@@ -48,5 +48,5 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $env:PYTHONDONTWRITEBYTECODE = '1'
           $scratch = Join-Path $env:RUNNER_TEMP 'ncd022-test'
-          uv run --locked --extra dev pytest -vv -s -p no:cacheprovider --basetemp $scratch tests/test_wpf_runtime_workflow_fixture.py::test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it
+          uv run --locked --extra dev pytest -vv -s -p no:cacheprovider -m gui_regression --basetemp $scratch tests/test_wpf_runtime_workflow_fixture.py::test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it
           exit $LASTEXITCODE
