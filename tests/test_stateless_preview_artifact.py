@@ -20,7 +20,7 @@ from copy import deepcopy
 from http.client import HTTPMessage
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from textwrap import dedent
+from textwrap import indent
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.response import addinfourl
 
 import pytest
+import yaml
 from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry, Resource
 
@@ -2529,15 +2530,20 @@ def _blocked_v3_exact_head_receipt(
     }
 
 
+@pytest.mark.parametrize("workflow_indent", ["", "  "], ids=["original", "reindented"])
 def test_functional_workflow_prepares_python_in_primary_owned_output(
     monkeypatch: pytest.MonkeyPatch,
+    workflow_indent: str,
 ) -> None:
     from scripts import run_sonarqube_exact_head as runner
 
-    checkout = PROJECT_ROOT
-    if checkout.parent.name == "worktrees" and checkout.parent.parent.name == ".agent":
-        checkout = checkout.parents[2]
-    scratch = checkout / ".agent"
+    common_dir = runner.resolve_git_path(
+        PROJECT_ROOT,
+        runner.git_output(
+            PROJECT_ROOT, runner.process_environment(), "rev-parse", "--git-common-dir"
+        ),
+    )
+    scratch = common_dir.parent / ".agent"
     scratch.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="preview-functional-python-", dir=scratch) as temporary:
         root = Path(temporary)
@@ -2579,12 +2585,15 @@ def test_functional_workflow_prepares_python_in_primary_owned_output(
         calls.clear()
 
         workflow_path = PROJECT_ROOT / ".github" / "workflows" / "stateless-preview.yml"
-        workflow = workflow_path.read_text(encoding="utf-8")
-        functional_step = workflow.split(
-            "      - name: Run required builds and functional producers\n", 1
-        )[1].split("\n      - name:", 1)[0]
-        embedded_python = dedent(
-            functional_step.split("          @'\n", 1)[1].split("\n          '@", 1)[0]
+        workflow = indent(workflow_path.read_text(encoding="utf-8"), workflow_indent)
+        (functional_script,) = [
+            step["run"]
+            for step in yaml.safe_load(workflow)["jobs"]["build"]["steps"]
+            if step.get("name") == "Run required builds and functional producers"
+        ]
+        (embedded_python,) = re.findall(
+            r"(?ms)^[ \t]*@'[ \t]*\n(.*?)^'@[ \t]*\|[ \t]*python[ \t]+-[ \t]*$",
+            functional_script,
         )
         module = ast.parse(embedded_python, filename=str(workflow_path))
         (preparation_index,) = [
