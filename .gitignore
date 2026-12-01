@@ -1,4 +1,5 @@
 # Agent workspace (local only)
+/.work/
 .agent/
 .agent-*/
 .codex/

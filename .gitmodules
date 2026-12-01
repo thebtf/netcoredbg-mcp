@@ -1,0 +1,3 @@
+[submodule "project-state"]
+	path = .project
+	url = https://github.com/thebtf/netcoredbg-mcp-project.git
