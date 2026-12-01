@@ -59,6 +59,45 @@ def test_tree_contains_automation_id_distinguishes_closed_and_open_submenus() ->
     assert _tree_contains_automation_id(open_tree, "submenuChild")
 
 
+@pytest.mark.asyncio
+async def test_submenu_cleanup_checks_all_observed_pids(monkeypatch) -> None:
+    checked = []
+
+    def pid_exists(pid: int) -> bool:
+        checked.append(pid)
+        return False
+
+    monkeypatch.setattr(wpf_submenu_consumer.psutil, "pid_exists", pid_exists)
+    before = {
+        ("netcoredbg", 11),
+        ("debuggee", 22),
+        ("flaui_bridge", 33),
+    }
+    proof = await wpf_submenu_consumer._confirm_submenu_cleanup(
+        before,
+        {
+            "complete": True,
+            "remaining_owners": 0,
+            "terminated": 0,
+            "processes": [
+                {"role": "flaui_bridge", "pid": 44, "alive": True},
+            ],
+        },
+    )
+
+    assert set(checked) == {11, 22, 33, 44}
+    assert proof["remaining_owners"] == 0
+
+
+@pytest.mark.asyncio
+async def test_zero_terminations_does_not_prove_cleanup() -> None:
+    with pytest.raises(AssertionError, match="cleanup incomplete"):
+        await wpf_submenu_consumer._confirm_submenu_cleanup(
+            set(),
+            {"complete": False, "remaining_owners": 1, "terminated": 0},
+        )
+
+
 def test_server_environment_preserves_required_tool_paths(monkeypatch) -> None:
     monkeypatch.setenv("FLAUI_BRIDGE_PATH", "C:/bridge/FlaUIBridge.exe")
     monkeypatch.setenv("NETCOREDBG_PATH", "C:/debug/netcoredbg.exe")

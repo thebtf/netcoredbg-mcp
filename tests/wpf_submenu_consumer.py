@@ -6,10 +6,12 @@ import asyncio
 import ctypes
 import json
 import os
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
 
+import psutil
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, TextContent
@@ -179,7 +181,47 @@ def _restore_num_lock(initial: bool) -> bool:
     return restored
 
 
-async def main() -> None:
+def _observed_live_processes(status: dict[str, Any]) -> set[tuple[str, int]]:
+    return {
+        (row["role"], row["pid"])
+        for row in status.get("processes", [])
+        if row.get("role") in {"netcoredbg", "debuggee", "flaui_bridge"}
+        and type(row.get("pid")) is int
+        and row["pid"] > 0
+        and row.get("alive") is True
+    }
+
+
+async def _confirm_submenu_cleanup(
+    before: set[tuple[str, int]],
+    cleanup: dict[str, Any],
+) -> dict[str, Any]:
+    assert cleanup.get("complete") is True and cleanup.get("remaining_owners") == 0, (
+        f"cleanup incomplete: {cleanup}"
+    )
+    roles = {role for role, _ in before}
+    assert roles == {"netcoredbg", "debuggee", "flaui_bridge"}, (
+        f"required process observations missing before submenu action: {roles}"
+    )
+    observed = sorted(before | _observed_live_processes(cleanup))
+    deadline = time.monotonic() + 5.0
+    while True:
+        liveness = [
+            {"role": role, "pid": pid, "alive": psutil.pid_exists(pid)} for role, pid in observed
+        ]
+        remaining = [row for row in liveness if row["alive"]]
+        if not remaining:
+            return {
+                "complete": True,
+                "remaining_owners": 0,
+                "terminated": cleanup.get("terminated"),
+                "post_cleanup_liveness": liveness,
+            }
+        assert time.monotonic() < deadline, f"observed process did not exit: {remaining}"
+        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+
+
+async def main(*, submenu_only: bool = False) -> None:
     consumer_cli = _environment("NETCOREDBG_MCP_CONSUMER_CLI")
     wpf_root = _environment("NETCOREDBG_MCP_WPF_ROOT")
     evidence: dict[str, Any] = {"installed_cli": os.path.basename(consumer_cli)}
@@ -193,6 +235,7 @@ async def main() -> None:
     async with stdio_client(params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             num_lock_initial: bool | None = None
+            before_processes: set[tuple[str, int]] | None = None
             try:
                 await session.initialize()
                 tools = await session.list_tools()
@@ -249,6 +292,10 @@ async def main() -> None:
                     pre_expansion_tree
                 )
                 evidence["pre_expansion"] = {"popup_tree_child_present": False}
+                if submenu_only:
+                    status = _data(await _call(session, "cleanup_processes", {"force": False}))
+                    before_processes = _observed_live_processes(status)
+                    evidence["before_processes"] = sorted(before_processes)
 
                 native_enter = _data(
                     await _call(
@@ -305,6 +352,10 @@ async def main() -> None:
                     )
                 )
                 assert output.get("text") == "WpfWorkflow Submenu child invoked", output
+                evidence["observable_result"] = output["text"]
+                evidence["polling"] = [parent_poll, child_poll]
+                if submenu_only:
+                    return
 
                 key_status_selector = {"automation_id": "keyEventStatus", "control_type": "Text"}
                 target_selector = {"automation_id": "txtOutput", "control_type": "Edit"}
@@ -443,8 +494,6 @@ async def main() -> None:
                     )
                     observed_keys[case] = json.loads(observed["name"])[-len(expected) :]
                 evidence["keypad_events"] = observed_keys
-                evidence["observable_result"] = output["text"]
-                evidence["polling"] = [parent_poll, child_poll]
             except AssertionError as error:
                 if str(error).startswith("discovery deadline: "):
                     evidence["discovery_deadline"] = json.loads(
@@ -457,8 +506,16 @@ async def main() -> None:
                         evidence["numlock_restored"] = _restore_num_lock(num_lock_initial)
                 finally:
                     try:
-                        cleanup = _data(await _call(session, "cleanup_processes", {"force": True}))
-                        evidence["cleanup"] = {"terminated": cleanup.get("terminated")}
+                        payload = await _call(session, "cleanup_processes", {"force": True})
+                        if submenu_only:
+                            evidence["cleanup"] = payload.get("data")
+                        cleanup = _data(payload)
+                        if before_processes is not None:
+                            evidence["cleanup"] = await _confirm_submenu_cleanup(
+                                before_processes, cleanup
+                            )
+                        elif not submenu_only:
+                            evidence["cleanup"] = {"terminated": cleanup.get("terminated")}
                     finally:
                         print(
                             "WPF installed submenu evidence:", json.dumps(evidence, sort_keys=True)
@@ -466,4 +523,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main(submenu_only="--submenu-only" in sys.argv[1:]))
