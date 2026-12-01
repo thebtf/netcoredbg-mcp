@@ -145,6 +145,157 @@ def test_unknown_keypad_name_fails_without_sending_an_event(send_keys, mock_user
     mock_user32.SendInput.assert_not_called()
 
 
+def _capture_until_vk_fails(mock_user32, fail_vk, fail_keyup=None):
+    """Record keyboard events; raise from SendInput on the targeted vk transition."""
+    events = []
+
+    def capture(_count, input_pointer, _size):
+        event = input_pointer._obj
+        key = event._input.ki
+        keyup = bool(key.dwFlags & 0x0002)
+        events.append((event.type, key.wVk, key.dwFlags))
+        if key.wVk == fail_vk and (fail_keyup is None or keyup is fail_keyup):
+            raise OSError(5, "SendInput failed")
+        return 1
+
+    mock_user32.SendInput.side_effect = capture
+    return events
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only SendInput")
+def test_prefix_press_failure_releases_modifier_already_pressed(send_keys, mock_user32):
+    """Ctrl goes down, Shift press fails: Ctrl must not stay held."""
+    events = _capture_until_vk_fails(mock_user32, 0x10, fail_keyup=False)
+
+    with pytest.raises(OSError) as error:
+        send_keys("^+a")
+
+    assert error.value.errno == 5
+    assert events == [
+        (1, 0x11, 0),
+        (1, 0x10, 0),
+        (1, 0x11, 0x0002),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only SendInput")
+def test_prefix_release_failure_still_releases_remaining_modifier(send_keys, mock_user32):
+    """A failed Shift release must not stop the Ctrl release, and must surface."""
+    events = _capture_until_vk_fails(mock_user32, 0x10, fail_keyup=True)
+
+    with pytest.raises(OSError) as error:
+        send_keys("^+a")
+
+    assert error.value.errno == 5
+    assert events == [
+        (1, 0x11, 0),
+        (1, 0x10, 0),
+        (1, 0x41, 0),
+        (1, 0x41, 0x0002),
+        (1, 0x10, 0x0002),
+        (1, 0x11, 0x0002),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only SendInput")
+def test_grouped_press_failure_releases_modifier_already_pressed(send_keys, mock_user32):
+    """Grouped prefix press failure must still release what went down."""
+    events = _capture_until_vk_fails(mock_user32, 0x10, fail_keyup=False)
+
+    with pytest.raises(OSError) as error:
+        send_keys("^+(ab)")
+
+    assert error.value.errno == 5
+    assert events == [
+        (1, 0x11, 0),
+        (1, 0x10, 0),
+        (1, 0x11, 0x0002),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only SendInput")
+def test_grouped_release_failure_still_releases_remaining_modifier(send_keys, mock_user32):
+    events = _capture_until_vk_fails(mock_user32, 0x10, fail_keyup=True)
+
+    with pytest.raises(OSError) as error:
+        send_keys("^+(ab)")
+
+    assert error.value.errno == 5
+    assert events == [
+        (1, 0x11, 0),
+        (1, 0x10, 0),
+        (1, 0x41, 0),
+        (1, 0x41, 0x0002),
+        (1, 0x42, 0),
+        (1, 0x42, 0x0002),
+        (1, 0x10, 0x0002),
+        (1, 0x11, 0x0002),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only SendInput")
+def test_char_extra_modifier_press_failure_releases_modifier_already_pressed(
+    send_keys, mock_user32
+):
+    """A character needing Shift+Ctrl+Alt: a Ctrl press failure must release Shift."""
+    mock_user32.VkKeyScanW.side_effect = None
+    mock_user32.VkKeyScanW.return_value = 0x41 | 0x700
+    events = _capture_until_vk_fails(mock_user32, 0x11, fail_keyup=False)
+
+    with pytest.raises(OSError) as error:
+        send_keys("A")
+
+    assert error.value.errno == 5
+    assert events == [
+        (1, 0x10, 0),
+        (1, 0x11, 0),
+        (1, 0x10, 0x0002),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only SendInput")
+def test_char_extra_modifier_release_failure_still_releases_remaining(send_keys, mock_user32):
+    """A failed Alt release must not stop the Ctrl and Shift releases."""
+    mock_user32.VkKeyScanW.side_effect = None
+    mock_user32.VkKeyScanW.return_value = 0x41 | 0x700
+    events = _capture_until_vk_fails(mock_user32, 0x12, fail_keyup=True)
+
+    with pytest.raises(OSError) as error:
+        send_keys("A")
+
+    assert error.value.errno == 5
+    assert events == [
+        (1, 0x10, 0),
+        (1, 0x11, 0),
+        (1, 0x12, 0),
+        (1, 0x41, 0),
+        (1, 0x41, 0x0002),
+        (1, 0x12, 0x0002),
+        (1, 0x11, 0x0002),
+        (1, 0x10, 0x0002),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only SendInput")
+def test_drag_release_failure_still_releases_remaining_modifier(send_keys, mock_user32):
+    """Drag: a failed Shift release must not leave Ctrl held, and must surface."""
+    from netcoredbg_mcp.ui.automation import _send_drag
+
+    events = _capture_until_vk_fails(mock_user32, 0x10, fail_keyup=True)
+
+    with pytest.raises(OSError) as error:
+        _send_drag(10, 20, 30, 40, speed_ms=20, hold_modifiers=["ctrl", "shift"])
+
+    assert error.value.errno == 5
+    assert events == [
+        (1, 0x11, 0),
+        (1, 0x10, 0),
+        (1, 0x10, 0x0002),
+        (1, 0x11, 0x0002),
+    ]
+    assert [call.args[0] for call in mock_user32.mouse_event.call_args_list] == [0x0002, 0x0004]
+
+
 class TestSendKeysParser:
     """Test key sequence parsing logic."""
 
