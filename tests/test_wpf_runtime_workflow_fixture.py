@@ -239,8 +239,10 @@ def test_wpf_submenu_fixture_uses_native_menu_keyboard_behavior() -> None:
 
 
 @pytest.mark.gui_regression
+@pytest.mark.parametrize("submenu_only", [False, True], ids=["combined", "submenu"])
 def test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it(
     tmp_path: Path,
+    submenu_only: bool,
 ) -> None:
     """Exercise the built wheel through its installed CLI and MCP tools/call route."""
 
@@ -342,8 +344,11 @@ def test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it(
             "FLAUI_BRIDGE_PATH": str(bridge_path),
         }
     )
+    command = [str(consumer_python), str(SUBMENU_CONSUMER_PROOF)]
+    if submenu_only:
+        command.append("--submenu-only")
     consumer = subprocess.run(
-        [str(consumer_python), str(SUBMENU_CONSUMER_PROOF)],
+        command,
         cwd=tmp_path,
         capture_output=True,
         text=True,
