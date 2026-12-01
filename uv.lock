@@ -509,6 +509,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "jsonschema" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -519,6 +520,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "jsonpath-ng", specifier = ">=1.8.0,<2.0.0" },
+    { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.20.0" },
     { name = "mcp", specifier = ">=1.5.0,<2.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "pillow", marker = "sys_platform == 'win32'", specifier = ">=10.0" },
