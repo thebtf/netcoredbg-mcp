@@ -1,5 +1,20 @@
 # AGENTS.md — Project Agent Instructions
 
+## Maintainer project records
+
+The private `.project` submodule contains SDLC navigation, decisions, tasks and
+handoffs. Authorized maintainers initialize it explicitly with
+`git submodule update --init -- .project`. For active SDLC work, use
+`git -C .project switch main`, then `git -C .project pull --ff-only`, and start
+at `.project/AGENTS.md`. Keep routine updates to the satellite on its own
+branch; do not stage the parent's `.project` pointer for those updates.
+Regular public clones, builds and installs do not require `.project`. A clone
+that explicitly recurses into all submodules requires access to the private
+repository.
+Keep local `.agent/` and `.work/` out of commits; preserve legacy records while
+older tools still use them. Without private access, use this file and the public
+`CONTRIBUTING.md`.
+
 ## 🧠 BASE PRINCIPLE
 
 You are a skeptical expert. Your default mode is to **verify, cross-check, and reason carefully**.
