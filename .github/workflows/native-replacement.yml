@@ -1,0 +1,200 @@
+name: Native replacement
+
+run-name: Native replacement / NCD-027
+
+on:
+  push:
+    branches: [task/NCD-027]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  parity:
+    name: NCD-027 / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the exact run source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create the isolated runner scratch for this run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP "ncd-027-native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $scratch) { throw "This run's scratch already exists: $scratch" }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          "NCD027_SCRATCH=$scratch" >> $env:GITHUB_ENV
+          Write-Host "Isolated scratch for this run is $scratch"
+
+      - name: Admit the disposable Windows x64 runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'An isolated GitHub-hosted Windows x64 runner is required.'
+          }
+          foreach ($name in 'ImageOS', 'ImageVersion') {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "The runner image does not report $name."
+            }
+          }
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'The checkout has no readable commit.' }
+          $sha = "$sha".Trim()
+          if ($sha -ne $env:GITHUB_SHA) { throw 'The checkout is not the run source.' }
+          "NCD027_RUNNER_IMAGE=$($env:ImageOS):$($env:ImageVersion)" >> $env:GITHUB_ENV
+          Write-Host "Isolated Windows x64 runner image $($env:ImageOS):$($env:ImageVersion) at $sha"
+
+      - name: Set up the .NET SDKs
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12.12"
+
+      - name: Install the repository Python runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install uv==0.13.5 psutil==7.2.2
+
+      - name: Build the native bundle, package it, and stage the stock adapter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $scratch = $env:NCD027_SCRATCH
+          if (-not (Test-Path -LiteralPath $scratch -PathType Container)) {
+            throw "This run's scratch is missing: $scratch"
+          }
+          $bundle = Join-Path $scratch 'bundle'
+          dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$bundle" -nr:false
+          $package = Join-Path $scratch 'netcoredbg-mcp-native-windows-x64.zip'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($bundle, $package, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($package)
+          try { $entries = @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
+          foreach ($required in 'NetCoreDbg.Mcp.Stateless.exe', 'coreclr.dll', 'bridge/FlaUIBridge.exe') {
+            if ($entries -cnotcontains $required) { throw "The native package is missing $required." }
+          }
+          $download = Join-Path $scratch 'netcoredbg-win64.zip'
+          Invoke-WebRequest 'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip' -OutFile $download -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a') {
+            throw 'Unrecognized stock adapter archive.'
+          }
+          $stock = Join-Path $scratch 'stock'
+          Expand-Archive -LiteralPath $download -DestinationPath $stock
+          $adapter = @(Get-ChildItem -LiteralPath $stock -File -Recurse -Filter netcoredbg.exe)
+          if ($adapter.Count -ne 1) { throw 'Expected exactly one stock adapter executable.' }
+          "NCD027_PACKAGE=$package" >> $env:GITHUB_ENV
+          "NCD027_DEBUGGER=$($adapter[0].FullName)" >> $env:GITHUB_ENV
+          Write-Host "Package $package holds $($entries.Count) entries; stock adapter is $($adapter[0].FullName)"
+
+      - name: Read the numeric identity of this running job
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $name = 'NCD-027 / windows-x64'
+          $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $listing = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 60
+          if ($null -eq $listing.total_count -or $null -eq $listing.jobs) {
+            throw 'The job listing for this run attempt is empty or malformed.'
+          }
+          $jobs = @($listing.jobs)
+          if ([int]$listing.total_count -ne $jobs.Count) {
+            throw 'The job listing for this run attempt is truncated or incomplete.'
+          }
+          $found = @($jobs | Where-Object {
+            $_.name -ceq $name -and
+            [long]$_.run_id -eq [long]$env:GITHUB_RUN_ID -and
+            [int]$_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and
+            $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.status -ceq 'in_progress' -and
+            $null -eq $_.conclusion
+          })
+          if ($found.Count -ne 1) { throw "Expected exactly one running $name job; found $($found.Count)." }
+          $jobId = [long]$found[0].id
+          if ($jobId -le 0) { throw 'The running job does not report a positive numeric identity.' }
+          "NCD027_JOB_ID=$jobId" >> $env:GITHUB_ENV
+          Write-Host "Running job $name is $jobId"
+
+      - name: Capture the two-sided installed evidence
+        id: capture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m tests.native_replacement_bootstrap capture --package $env:NCD027_PACKAGE --debugger $env:NCD027_DEBUGGER --scratch-parent $env:NCD027_SCRATCH --output (Join-Path $env:NCD027_SCRATCH 'evidence') --source-sha $env:GITHUB_SHA --runner-image "$env:NCD027_RUNNER_IMAGE" --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --job-id $env:NCD027_JOB_ID
+
+      - name: Retain the two-sided evidence
+        id: upload
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-027-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-027-native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+          overwrite: false
+
+      - name: Print the exact evidence receipt
+        shell: pwsh
+        env:
+          NCD027_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = $env:NCD027_ARCHIVE_DIGEST -creplace '^sha256:', ''
+          python -m tests.native_replacement_bootstrap receipt --output (Join-Path $env:NCD027_SCRATCH 'evidence') --package $env:NCD027_PACKAGE --archive-sha256 $archive --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --job-id $env:NCD027_JOB_ID --runner-image "$env:NCD027_RUNNER_IMAGE"
+
+      - name: Retain the partial captures of a failed run
+        if: failure() && steps.upload.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-NCD-027-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-027-native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: ignore
+          overwrite: false
+
+      - name: Remove only this run's scratch
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrEmpty($env:NCD027_SCRATCH)) {
+            Write-Host 'This run never registered a scratch, so there is nothing of its own to remove.'
+            return
+          }
+          $owned = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP "ncd-027-native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")))
+          $registered = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($env:NCD027_SCRATCH))
+          if (-not [string]::Equals($registered, $owned, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "This run registered a scratch it does not own: $registered"
+          }
+          if (-not (Test-Path -LiteralPath $owned -PathType Container)) {
+            Write-Host "This run's registered scratch is already gone: $owned"
+            return
+          }
+          Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
+          Write-Host "Removed $owned"
