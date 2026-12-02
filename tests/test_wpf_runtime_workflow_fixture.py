@@ -254,14 +254,47 @@ def test_wpf_fixture_exposes_opt_in_media_correlation_surface() -> None:
 def test_wpf_media_handler_writes_its_own_numbered_receipt() -> None:
     code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
 
-    handler = code[code.index("private void MediaPlayPause_Click") :]
-    handler_body = handler[: handler.index("\n    }\n")]
-    # The handler must advance its own sequence, not echo a requested identity.
-    assert "_viewModel.ToggleMedia();" in handler_body
-    assert "_viewModel.FormatMediaReceipt()" in handler_body
-    assert "requested_media" not in handler_body
+    producer = code[code.index("private void PerformMediaAction()") :]
+    producer_body = producer[: producer.index("\n    }\n")]
+    # The app must advance its own sequence, not echo a requested identity.
+    assert "_viewModel.ToggleMedia();" in producer_body
+    assert "_viewModel.FormatMediaReceipt()" in producer_body
+    assert "requested_media" not in producer_body
     assert "_mediaReceiptSequence++" in code
     assert "sequence = _mediaReceiptSequence" in code
+
+
+def test_wpf_media_handler_publishes_app_owned_diagnostics() -> None:
+    """Every correlation artifact must be written by the application itself."""
+
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+
+    assert "WPF_SMOKE_MEDIA_DIAGNOSTICS" in code
+    assert "WPF_SMOKE_MEDIA_CONFLICT" in code
+    assert "WPF_SMOKE_MEDIA_BASELINE" in code
+    assert "WriteMediaDiagnosticsFile(" in code
+    # Atomic publish: write a temporary file, then move it into place.
+    assert "File.WriteAllText(temporary, payload);" in code
+    assert "File.Move(temporary, path, overwrite: true);" in code
+    # The producer is inside the owned action, so the action writes evidence.
+    producer = code[code.index("private void PerformMediaAction()") :]
+    assert "WriteMediaDiagnostics();" in producer[: producer.index("\n    }\n")]
+
+
+def test_wpf_media_seed_runs_the_real_action_outside_the_tracepoint() -> None:
+    """The startup seed must not touch the UI handler the tracepoint measures."""
+
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+
+    seed = code[code.index('_mediaSeed = Environment.GetEnvironmentVariable') :]
+    seed_body = seed[: seed.index("if (_captureCalibrationMode")]
+    assert "PerformMediaAction();" in seed_body
+    assert "MediaPlayPause_Click" not in seed_body
+
+    handler = code[code.index("private void MediaPlayPause_Click") :]
+    handler_body = handler[: handler.index("\n    }\n")]
+    assert "PerformMediaAction();" in handler_body
+    assert "ToggleMedia" not in handler_body
 
 
 def test_wpf_fixture_media_identity_changes_per_process() -> None:
@@ -281,7 +314,7 @@ def test_wpf_media_consumer_proves_positive_negatives_and_control() -> None:
         "quick_evaluate",
         "SAME_MEDIA_INSTANCE",
         "NOT_COMPARABLE",
-        "unbounded_file",
+        "stale_app_file",
         "missing_source",
         "conflicting_identity",
         "no_opt_in_control",
@@ -360,14 +393,15 @@ def test_wpf_media_tracepoint_line_targets_handler_body_only() -> None:
 
     consumer_module = _load_consumer_module()
 
-    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
-    lines = code.splitlines()
-    target = consumer_module.TRACEPOINT_LINE
+    source = FIXTURE_ROOT / consumer_module.TRACEPOINT_FILE_NAME
+    assert source.is_file()
+    lines = source.read_text(encoding="utf-8").splitlines()
+    target = consumer_module.tracepoint_line_for(source)
 
     handler_start = next(
         index
         for index, line in enumerate(lines, start=1)
-        if "private void MediaPlayPause_Click" in line
+        if consumer_module.TRACEPOINT_HANDLER in line
     )
     handler_end = next(
         index
@@ -379,11 +413,15 @@ def test_wpf_media_tracepoint_line_targets_handler_body_only() -> None:
         f"tracepoint line {target} is outside MediaPlayPause_Click "
         f"({handler_start}-{handler_end})"
     )
-    assert "_viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();" in (
-        lines[target - 1]
+    assert lines[target - 1].strip() == consumer_module.TRACEPOINT_STATEMENT
+    # The seeded startup producer sits in a different method, so the tracepoint
+    # line cannot fire before the measured action.
+    producer_start = next(
+        index
+        for index, line in enumerate(lines, start=1)
+        if "private void PerformMediaAction()" in line
     )
-    # The fixture source must be resolvable next to the fixture root.
-    assert (FIXTURE_ROOT / consumer_module.TRACEPOINT_FILE_NAME).is_file()
+    assert not (producer_start <= target <= handler_start)
 
 
 @pytest.mark.gui_regression
@@ -654,3 +692,60 @@ def test_wpf_media_consumer_uses_a_pauseless_independent_expectation() -> None:
     assert consumer.index("_media_identity_from_receipt(session)") < consumer.index(
         "await _run_plan("
     )
+
+
+def test_wpf_media_consumer_never_fabricates_diagnostics_json() -> None:
+    """Every diagnostics artifact must come from the app, not the consumer."""
+
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    assert "_diagnostics_payload" not in consumer
+    assert "write_text(" not in consumer, "the consumer must not write evidence files"
+    # Paths are handed to the launched fixture through the real launch env.
+    for variable in (
+        "WPF_SMOKE_MEDIA_DIAGNOSTICS",
+        "WPF_SMOKE_MEDIA_CONFLICT",
+        "WPF_SMOKE_MEDIA_BASELINE",
+        "WPF_SMOKE_MEDIA_SEED",
+    ):
+        assert variable in consumer, variable
+    assert consumer.count("WPF_SMOKE_MEDIA_") >= 4
+
+
+def test_wpf_media_consumer_controls_are_app_produced() -> None:
+    """Conflict and stale controls must use real app artifacts."""
+
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    # The conflict control reads the app's contradictory artifact.
+    assert "conflict_path" in consumer
+    assert "app-diagnostics-conflict.json" in consumer
+    # The stale control reads the app's one-shot startup baseline.
+    assert "baseline_path" in consumer
+    assert "app-diagnostics-baseline.json" in consumer
+    # The stale control must not change verdict with the poll timeout.
+    assert "stale_app_file" in consumer
+    assert "for timeout_ms in (0, 2000, 5000):" in consumer
+
+
+def test_wpf_media_tracepoint_resolver_rejects_ambiguity() -> None:
+    """The tracepoint line must be resolved from source, never hardcoded."""
+
+    consumer_module = _load_consumer_module()
+
+    assert "TRACEPOINT_LINE = 495" not in MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+    assert consumer_module.TRACEPOINT_STATEMENT == "PerformMediaAction();"
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temporary:
+        source = Path(temporary) / "MainWindow.xaml.cs"
+        source.write_text(
+            "class A\n{\n    private void MediaPlayPause_Click()\n    {\n"
+            "        PerformMediaAction();\n        PerformMediaAction();\n    }\n}\n",
+            encoding="utf-8",
+        )
+        import pytest as _pytest
+
+        with _pytest.raises(AssertionError, match="exactly one"):
+            consumer_module.tracepoint_line_for(source)

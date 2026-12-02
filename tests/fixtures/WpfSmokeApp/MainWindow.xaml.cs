@@ -23,6 +23,10 @@ public partial class MainWindow : Window
     private readonly Stack<Action> _undoStack = new();
     private readonly List<object> _keyEvents = new();
     private readonly string? _mutableFile;
+    private readonly string? _mediaDiagnosticsPath;
+    private readonly string? _mediaBaselinePath;
+    private readonly string? _mediaConflictPath;
+    private readonly bool _mediaSeed;
     private const string CanonicalMutableFileBaseline = "baseline";
     private long _galleryGeneration;
     private int _dataGridAnchorIndex;
@@ -156,6 +160,23 @@ public partial class MainWindow : Window
         SetHoverState("closed", surfaceVisible: false);
         UpdateGuardedChildGestureStatus();
         PublishGalleryReadyStatus();
+        // Opt-in media evidence: the launched fixture owns the diagnostics path and
+        // can run its real media handler once at startup, outside any measured
+        // transition, so the consumer gets an independent identity and baseline.
+        _mediaDiagnosticsPath = Environment.GetEnvironmentVariable(
+            "WPF_SMOKE_MEDIA_DIAGNOSTICS");
+        _mediaBaselinePath = Environment.GetEnvironmentVariable(
+            "WPF_SMOKE_MEDIA_BASELINE");
+        _mediaConflictPath = Environment.GetEnvironmentVariable(
+            "WPF_SMOKE_MEDIA_CONFLICT");
+        _mediaSeed = Environment.GetEnvironmentVariable("WPF_SMOKE_MEDIA_SEED") == "1";
+        if (_mediaSeed)
+        {
+            PerformMediaAction();
+            // Baseline artifact: written once by the app at startup and never
+            // rewritten, so a later transition sees a genuinely old app file.
+            WriteMediaDiagnosticsFile(_mediaBaselinePath, null);
+        }
         if (_captureCalibrationMode is "marker" or "black")
         {
             ContentRendered += OnCalibrationContentRendered;
@@ -485,17 +506,69 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Owned media handler. It toggles playback and publishes its own monotonically
-    /// numbered receipt so a consumer can observe media identity from the app
-    /// rather than trusting the request that asked for it.
+    /// Owned media action. It toggles playback, publishes its own monotonically
+    /// numbered receipt and writes this process's diagnostics file, so every piece
+    /// of correlation evidence is produced by the application, never the consumer.
     /// </summary>
-    private void MediaPlayPause_Click(object sender, RoutedEventArgs e)
+    private void PerformMediaAction()
     {
         _viewModel.ToggleMedia();
         _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
+        WriteMediaDiagnostics();
         _viewModel.StatusText =
             $"WpfWorkflow Media route=Handler state={MainViewModel.MediaState}";
         Console.WriteLine(_viewModel.StatusText);
+    }
+
+    /// <summary>
+    /// Owned media handler. Only an actual UI invocation runs this, so an armed
+    /// tracepoint on its body proves the measured action reached the app handler
+    /// rather than the startup seed.
+    /// </summary>
+    private void MediaPlayPause_Click(object sender, RoutedEventArgs e)
+    {
+        PerformMediaAction();
+    }
+
+    /// <summary>
+    /// Atomically publish the current media diagnostics for the launched fixture.
+    /// The paths are supplied only to this process, so every byte of evidence is
+    /// written by the application that is under measurement.
+    /// </summary>
+    private void WriteMediaDiagnostics()
+    {
+        WriteMediaDiagnosticsFile(_mediaDiagnosticsPath, null);
+        // A deliberately contradictory report from the same application: its
+        // diagnostics claim a different media instance than its live state. This
+        // is the genuine conflict control, written by the app, not the consumer.
+        WriteMediaDiagnosticsFile(_mediaConflictPath, "previous-media-instance");
+    }
+
+    private static void WriteMediaDiagnosticsFile(string? path, string? instanceOverride)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        string payload = JsonSerializer.Serialize(new
+        {
+            schema = "netcoredbg.runtime_smoke.diagnostics.v1",
+            app = new { name = "WpfSmokeApp" },
+            status = "PASS",
+            observations = new[] { new { kind = "media.playback", status = "PASS" } },
+            redaction = new { omit_fields = Array.Empty<string>() },
+            limits = new { max_text_length = 240, max_list_items = 8, max_json_bytes = 32768 },
+            correlation = new
+            {
+                schema = "netcoredbg.runtime_smoke.correlation.v1",
+                media_engine_id = MainViewModel.MediaEngineId,
+                media_instance_id = instanceOverride ?? MainViewModel.MediaInstanceId,
+            },
+        });
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, payload);
+        File.Move(temporary, path, overwrite: true);
     }
 
     private void BtnScoped_Click(object sender, RoutedEventArgs e)

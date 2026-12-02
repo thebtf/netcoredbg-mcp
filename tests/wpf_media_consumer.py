@@ -35,6 +35,9 @@ READINESS_CALL_TIMEOUT_SECONDS = 5.0
 # actually yields the identity expressions.
 PAUSE_SETTLE_TIMEOUT_SECONDS = 20.0
 PAUSE_POLL_SECONDS = 0.2
+# The launched fixture publishes its own artifacts. This bounds the wait for the
+# startup pair, it does not paper over a race.
+APP_ARTIFACT_TIMEOUT_SECONDS = 60.0
 
 
 def _environment(name: str) -> str:
@@ -135,24 +138,16 @@ async def _call(session: ClientSession, name: str, arguments: dict[str, Any]) ->
     return _payload(await session.call_tool(name, arguments))
 
 
-def _diagnostics_payload(*, engine: str, media: str) -> dict[str, Any]:
-    return {
-        "schema": "netcoredbg.runtime_smoke.diagnostics.v1",
-        "app": {"name": "WpfSmokeApp"},
-        "status": "PASS",
-        "observations": [{"kind": "media.playback", "status": "PASS"}],
-        "redaction": {"omit_fields": []},
-        "limits": {
-            "max_text_length": 240,
-            "max_list_items": 8,
-            "max_json_bytes": 32768,
-        },
-        "correlation": {
-            "schema": CORRELATION_SCHEMA,
-            "media_engine_id": engine,
-            "media_instance_id": media,
-        },
-    }
+async def _wait_for_path(path: Path, *, timeout_seconds: float) -> None:
+    """Wait for an application-produced artifact to appear."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while True:
+        if path.is_file() and path.stat().st_size > 0:
+            return
+        if loop.time() >= deadline:
+            raise AssertionError(f"application did not produce {path} in time")
+        await asyncio.sleep(0.1)
 
 
 def _plan(
@@ -160,6 +155,7 @@ def _plan(
     diagnostics_path: Path,
     diagnostics_timeout_ms: int,
     tracepoint_file: Path,
+    tracepoint_line: int,
     include_action: bool = True,
 ) -> dict[str, Any]:
     transition: dict[str, Any] = {
@@ -188,7 +184,7 @@ def _plan(
                 # delivered log after it, so the hit is real rather than retroactive.
                 "phase": "both",
                 "file": str(tracepoint_file),
-                "line": TRACEPOINT_LINE,
+                "line": tracepoint_line,
                 "expression": TRACEPOINT_EXPRESSION,
                 "expected_hit_count": 1,
                 "correlation_source": "play-handler",
@@ -242,6 +238,11 @@ def _plan(
 
 # The fixture's source file name, resolved against the fixture root by the caller.
 TRACEPOINT_FILE_NAME = "MainWindow.xaml.cs"
+# The click handler body line that performs the media action. It is resolved from
+# the fixture source so the armed tracepoint cannot drift onto the startup seed,
+# which runs from the constructor rather than from a UI invocation.
+TRACEPOINT_HANDLER = "private void MediaPlayPause_Click"
+TRACEPOINT_STATEMENT = "PerformMediaAction();"
 # Type-qualified static members resolve in any paused frame, unlike instance
 # properties on an arbitrary frame's `this`.
 VM = "WpfSmokeApp.MainViewModel"
@@ -249,9 +250,34 @@ ENGINE_EXPRESSION = f"{VM}.MediaEngineId"
 INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"
 STATE_EXPRESSION = f"{VM}.MediaState"
 TRACEPOINT_EXPRESSION = f"{ENGINE_EXPRESSION} + \"|\" + {INSTANCE_EXPRESSION}"
-# Line 495 executes only inside MediaPlayPause_Click, so the armed tracepoint
-# proves the owned handler ran rather than merely that the button was invoked.
-TRACEPOINT_LINE = 495
+def tracepoint_line_for(source: Path) -> int:
+    """Resolve the unique handler-body line that the tracepoint targets.
+
+    Only a real UI invocation reaches ``MediaPlayPause_Click``, so this line
+    proves the measured action entered the app handler. The startup seed calls
+    the shared producer directly and never passes through it.
+    """
+    lines = source.read_text(encoding="utf-8").splitlines()
+    start = next(
+        index
+        for index, line in enumerate(lines, start=1)
+        if TRACEPOINT_HANDLER in line
+    )
+    end = next(
+        index for index in range(start + 1, len(lines) + 1)
+        if lines[index - 1].strip() == "}"
+    )
+    matches = [
+        index
+        for index in range(start + 1, end)
+        if lines[index - 1].strip() == TRACEPOINT_STATEMENT
+    ]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected exactly one {TRACEPOINT_STATEMENT!r} in {TRACEPOINT_HANDLER}, "
+            f"found {len(matches)}"
+        )
+    return matches[0]
 
 
 def _server_environment() -> dict[str, str]:
@@ -283,10 +309,25 @@ async def _media_identity_from_receipt(session: ClientSession) -> tuple[str, str
     into the receipt control, so a read-only UIA text read needs no pause at all.
     The receipt content is application output, not a plan-supplied value.
     """
-    payload = _data(
-        await _call(session, "ui_text", {"action": "read", "automation_id": "mediaReceipt"})
-    )
-    text = str(payload.get("text") or "")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + APP_ARTIFACT_TIMEOUT_SECONDS
+    text = ""
+    while True:
+        payload = _data(
+            await _call(
+                session,
+                "ui_text",
+                {"action": "read", "automation_id": "mediaReceipt"},
+            )
+        )
+        text = str(payload.get("text") or "")
+        if text:
+            break
+        if loop.time() >= deadline:
+            raise AssertionError(
+                "the application never published a media receipt after its startup seed"
+            )
+        await asyncio.sleep(READINESS_POLL_SECONDS)
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
@@ -331,6 +372,7 @@ async def main() -> None:
     consumer_cli = _environment("NETCOREDBG_MCP_CONSUMER_CLI")
     wpf_root = _environment("NETCOREDBG_MCP_WPF_ROOT")
     tracepoint_file = Path(wpf_root) / TRACEPOINT_FILE_NAME
+    tracepoint_line = tracepoint_line_for(tracepoint_file)
     evidence: dict[str, Any] = {"installed_cli": os.path.basename(consumer_cli)}
 
     params = StdioServerParameters(
@@ -341,6 +383,9 @@ async def main() -> None:
     )
     scratch = Path(tempfile.mkdtemp(prefix="ncd019-media-"))
     diagnostics_path = scratch / "app-diagnostics.json"
+    conflict_path = scratch / "app-diagnostics-conflict.json"
+    baseline_path = scratch / "app-diagnostics-baseline.json"
+    program = Path(wpf_root) / "bin/Debug/net8.0-windows/WpfSmokeApp.dll"
 
     async with stdio_client(params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
@@ -355,8 +400,16 @@ async def main() -> None:
                     session,
                     "start_debug",
                     {
-                        "program": "bin/Debug/net8.0-windows/WpfSmokeApp.dll",
+                        "program": str(program),
                         "pre_build": False,
+                        # The launched fixture owns these paths, so every byte of
+                        # app evidence is written by the application under test.
+                        "env": {
+                            "WPF_SMOKE_MEDIA_DIAGNOSTICS": str(diagnostics_path),
+                            "WPF_SMOKE_MEDIA_CONFLICT": str(conflict_path),
+                            "WPF_SMOKE_MEDIA_BASELINE": str(baseline_path),
+                            "WPF_SMOKE_MEDIA_SEED": "1",
+                        },
                     },
                 )
             )
@@ -366,9 +419,12 @@ async def main() -> None:
             # button to exist in the live UIA tree before touching debug state.
             evidence["ui_readiness"] = await _await_owned_ui_ready(session)
 
-            # Independent expectation from the application's own handler output.
-            # A read-only receipt read needs no pause, so it cannot be defeated by
-            # a debug-transport pause hiccup before the real probes run.
+            # The startup seed ran the real handler once outside any measured
+            # transition, so the app had already published its own identity and
+            # a baseline artifact before the first measurement began.
+            await _wait_for_path(
+                baseline_path, timeout_seconds=APP_ARTIFACT_TIMEOUT_SECONDS
+            )
             engine, media = await _media_identity_from_receipt(session)
             raw_tokens = [engine, media]
             evidence["identity_observed"] = {
@@ -378,17 +434,16 @@ async def main() -> None:
             }
             assert engine and media, "debuggee did not expose a media identity"
 
-            # Positive: all four declared sources agree, read from product code.
-            diagnostics_path.write_text(
-                json.dumps(_diagnostics_payload(engine=engine, media=media)),
-                encoding="utf-8",
-            )
+            # Positive: the measured action rewrites the app's own diagnostics
+            # file, so the file read after the action was written after the
+            # captured boundary. All four declared sources then agree.
             positive = await _run_plan(
                 session,
                 _plan(
                     diagnostics_path=diagnostics_path,
                     diagnostics_timeout_ms=5000,
                     tracepoint_file=tracepoint_file,
+                    tracepoint_line=tracepoint_line,
                 ),
             )
             _assert_no_raw_identity(positive, raw_tokens)
@@ -396,15 +451,8 @@ async def main() -> None:
             assert transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE", transition
             assert transition["correlation"]["status"] == "PASS", transition
             assert positive["correlations"][0]["comparison"] == "SAME_MEDIA_INSTANCE", positive
-            assert (
-                transition["probes"]["after"][0]["correlation"]["status"] == "OBSERVED"
-            ), transition["probes"]["after"][0]
-            assert (
-                transition["probes"]["after"][1]["correlation"]["status"] == "OBSERVED"
-            ), transition["probes"]["after"][1]
-            assert (
-                transition["probes"]["after"][2]["correlation"]["status"] == "OBSERVED"
-            ), transition["probes"]["after"][2]
+            for probe in transition["probes"]["after"]:
+                assert probe["correlation"]["status"] == "OBSERVED", probe
             assert transition["actions"][0]["correlation"]["status"] == "OBSERVED", transition[
                 "actions"
             ][0]
@@ -414,23 +462,16 @@ async def main() -> None:
                 "identity_fields": sorted(transition["correlation"]["identity"]),
             }
 
-            # Negative: different fresh identities must not compare.
-            mismatched = scratch / "app-diagnostics-mismatch.json"
-            mismatched.write_text(
-                json.dumps(
-                    _diagnostics_payload(
-                        engine=f"{engine}-other",
-                        media=f"{media}-other",
-                    )
-                ),
-                encoding="utf-8",
-            )
+            # Conflict: the app also writes a contradictory report for this same
+            # action, claiming a different media instance. It is fresh and
+            # app-produced, so only the identity comparison can reject it.
             negative_conflict = await _run_plan(
                 session,
                 _plan(
-                    diagnostics_path=mismatched,
+                    diagnostics_path=conflict_path,
                     diagnostics_timeout_ms=5000,
                     tracepoint_file=tracepoint_file,
+                    tracepoint_line=tracepoint_line,
                 ),
             )
             _assert_no_raw_identity(negative_conflict, raw_tokens)
@@ -439,28 +480,41 @@ async def main() -> None:
             assert conflict["status"] == "BLOCKED", conflict
             evidence["conflicting_identity"] = conflict["correlation"]["comparison"]
 
-            # Negative: an unbounded read of an existing file cannot certify a run.
-            unbounded = await _run_plan(
-                session,
-                _plan(
-                    diagnostics_path=diagnostics_path,
-                    diagnostics_timeout_ms=0,
-                    tracepoint_file=tracepoint_file,
-                ),
-            )
-            _assert_no_raw_identity(unbounded, raw_tokens)
-            unbounded_transition = _transition(unbounded)
-            assert (
-                unbounded_transition["correlation"]["comparison"] == "NOT_COMPARABLE"
-            ), unbounded_transition
-            evidence["unbounded_file"] = unbounded_transition["correlation"]["comparison"]
+            # Stale: the app wrote this artifact once at startup, before every
+            # measured transition, so a fresh boundary must reject it. A positive
+            # poll timeout is a wait, not freshness, so the verdict must not move.
+            verdicts = []
+            for timeout_ms in (0, 2000, 5000):
+                stale = await _run_plan(
+                    session,
+                    _plan(
+                        diagnostics_path=baseline_path,
+                        diagnostics_timeout_ms=timeout_ms,
+                        tracepoint_file=tracepoint_file,
+                        tracepoint_line=tracepoint_line,
+                    ),
+                )
+                _assert_no_raw_identity(stale, raw_tokens)
+                stale_transition = _transition(stale)
+                assert stale_transition["correlation"]["comparison"] == "NOT_COMPARABLE", (
+                    stale_transition
+                )
+                assert stale_transition["probes"]["after"][-1]["correlation"]["status"] == (
+                    "NOT_COMPARABLE"
+                ), stale_transition["probes"]["after"][-1]
+                verdicts.append(stale_transition["correlation"]["comparison"])
+            evidence["stale_app_file"] = {
+                "verdicts": verdicts,
+                "freshness_only": True,
+            }
 
             # Negative: a declared source with no observation must block.
             missing = _plan(
-                    diagnostics_path=diagnostics_path,
-                    diagnostics_timeout_ms=5000,
-                    tracepoint_file=tracepoint_file,
-                )
+                diagnostics_path=diagnostics_path,
+                diagnostics_timeout_ms=5000,
+                tracepoint_file=tracepoint_file,
+                tracepoint_line=tracepoint_line,
+            )
             missing["cases"][0]["transitions"][0]["correlation"]["required_sources"].append(
                 "absent-source"
             )
@@ -480,6 +534,7 @@ async def main() -> None:
                 diagnostics_path=diagnostics_path,
                 diagnostics_timeout_ms=5000,
                 tracepoint_file=tracepoint_file,
+                tracepoint_line=tracepoint_line,
                 include_action=True,
             )
             del control["cases"][0]["transitions"][0]["correlation"]
