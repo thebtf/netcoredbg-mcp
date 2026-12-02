@@ -208,6 +208,11 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
         owners = await launch_owners(session, args.debugger)
         stopped = await call(session, "stop_debug", {})
         assert stopped["state"] == "idle", stopped
+        inactive = await call(session, "ui_text", explicit)
+        assert inactive["data"] == {
+            "status": "BLOCKED", "effect_state": "not_started", "verified": False,
+            "reason": "no_active_session",
+        }, inactive
         cleanup = await call(session, "cleanup_processes", {"force": True})
         assert cleanup["data"]["complete"] is True, cleanup
         assert cleanup["data"]["remaining_owners"] == 0, cleanup
@@ -219,7 +224,8 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
         "fixture_assembly_sha256": sha256(args.fixture.with_suffix(".dll")),
         "entry_stop": True, "first_breakpoint": True, "assignment_verified": True,
         "sibling_unchanged": True, "ambiguous_refused": True, "restart_verified": True,
-        "owned_cleanup": True, "launch_pid": original.pid, "restart_pid": current.pid,
+        "owned_cleanup": True, "inactive_refused": True,
+        "launch_pid": original.pid, "restart_pid": current.pid,
         "exited_helper_pid": ambiguous["exitedHelperPid"],
     }
 
@@ -293,10 +299,18 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 assert refusal.startswith("CLR detach unconfirmed ("), stopped
                 acknowledged = "disconnect acknowledged;" in refusal
                 print(f"PROVIDER_ATTACH_DISCONNECT {refusal}", flush=True)
+                inactive = await call(mcp, "ui_text", {
+                    **target, "text": "after disconnect", "replacement_mode": "provider_value",
+                })
+                assert inactive["data"] == {
+                    "status": "BLOCKED", "effect_state": "not_started", "verified": False,
+                    "reason": "no_active_session",
+                }, inactive
                 (args.root / "post-disconnect.marker").touch()
                 after_disconnect = await observe(
                     args.root, fixture, after=changed["sequence"], lifecycle="post-disconnect",
                 )
+                assert values(after_disconnect) == values(changed), after_disconnect
         await asyncio.to_thread(adapter.wait, 8)
         assert not adapter.is_running(), adapter
         (args.root / "post-close.marker").touch()
