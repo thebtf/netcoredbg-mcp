@@ -672,6 +672,42 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var released = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(RepositoryLayout.Root,
+            "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!["catalog"]!["tools"]!;
+        var listed = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("windows-list")));
+        foreach (var name in new[] { "ui_find_element", "ui_get_window_tree", "ui_query", "ui_switch_window", "ui_wait_for" })
+        {
+            var tool = Assert.Single(listed["tools"]!.AsArray(), entry => entry!["name"]!.GetValue<string>() == name)!;
+            Assert.True(JsonNode.DeepEquals(released[name]!["inputSchema"], tool["inputSchema"]), name);
+            var args = name switch
+            {
+                "ui_get_window_tree" => new JsonObject(),
+                "ui_query" => new JsonObject { ["fields"] = new JsonArray("text"), ["name"] = "marker" },
+                _ => new JsonObject { ["name"] = "marker" },
+            };
+            var refused = await LegacyConsoleCallAsync(driver, name, args, new JsonObject());
+            Assert.Contains("owned local launch", refused["error"]!.GetValue<string>());
+        }
+        foreach (var (tool, args) in new (string, JsonObject)[]
+        {
+            ("ui_query", new() { ["fields"] = new JsonArray(7) }),
+            ("ui_find_element", new() { ["hwnd"] = "1" }),
+            ("ui_wait_for", new() { ["timeout"] = "slow" }),
+            ("ui_get_window_tree", new() { ["max_depth"] = 1.5 }),
+        })
+        {
+            var invalid = await LegacyConsoleCallAsync(driver, tool, args, new JsonObject());
+            Assert.Contains("invalid argument", invalid["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+        }
+        var nullable = await LegacyConsoleCallAsync(driver, "ui_find_element", new() { ["root_id"] = null }, new());
+        Assert.Contains("owned local launch", nullable["error"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
