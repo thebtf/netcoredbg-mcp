@@ -2,7 +2,7 @@ name: Installed native target binding
 
 on:
   push:
-    branches: [task/NCD-004]
+    branches: [task/NCD-004, task/NCD-005]
   workflow_dispatch:
 
 permissions:
@@ -50,8 +50,9 @@ jobs:
             Expand-Archive -LiteralPath $archive -DestinationPath $adapterDir
             $adapter = @(Get-ChildItem -LiteralPath $adapterDir -File -Recurse -Filter netcoredbg.exe)
             if ($adapter.Count -ne 1) { throw 'Expected one stock adapter.' }
-            python -m pip install psutil==7.2.2
+            python -m pip install psutil==7.2.2 Pillow==12.2.0
             python -m tests.native_target_binding_consumer --sha $sha --host (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe') --bridge (Join-Path $bundle 'bridge/FlaUIBridge.exe') --debugger $adapter[0].FullName --fixture (Join-Path $fixture 'ProviderAttachFixture.dll') --root (Join-Path $scratch 'oracle')
+            python -m tests.native_wpf_journey_consumer --sha $sha --host (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe') --bridge (Join-Path $bundle 'bridge/FlaUIBridge.exe') --debugger $adapter[0].FullName --fixture (Join-Path $fixture 'ProviderAttachFixture.dll') --root (Join-Path $scratch 'wpf-journey')
           } finally {
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }

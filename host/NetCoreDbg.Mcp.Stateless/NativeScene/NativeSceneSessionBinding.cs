@@ -29,6 +29,9 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
     private const int MaximumBridgeRequestBytes = 1_048_576;
     private const int MaximumBridgeResponseBytes = 100_663_296;
     private const int MaximumPngBase64Length = 89_478_488;
+    private const int MaximumObservedWindowPngBytes = 4 * 1024 * 1024;
+    private const int MaximumObservedWindowPngBase64Length = 5_592_408;
+    private const int MaximumObservedWindowWidth = 4_096;
     private static readonly TimeSpan BridgeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ArtifactRetention = TimeSpan.FromHours(4);
 
@@ -153,6 +156,167 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
 
     internal bool TryGetCandidate(out JsonElement candidate)
         => TryGetCandidate(NativeSceneContractCatalog.LegacyContract, out candidate);
+
+    internal async Task<JsonObject?> CaptureObservedWindowPngAsync(
+        JsonObject expectation,
+        int maxWidth,
+        Func<bool> isSessionCurrent,
+        CancellationToken cancellationToken)
+    {
+        if (!TryValidateObservedWindowRequest(expectation, maxWidth, out var validatedExpectation))
+            return null;
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
+                return null;
+            if (!OperatingSystem.IsWindows() || !TryGetBridgePath(out _))
+                return null;
+            if (_session is not { } session ||
+                !session.TryGetNativeUiInvokeTargetIdentity(out var target) ||
+                !TryGetBoundWindowHandle(out var hwnd))
+            {
+                return null;
+            }
+
+            var expectedHwnd = hwnd.ToString(CultureInfo.InvariantCulture);
+            if (NativeUiDiscoveryContract.Text(validatedExpectation, "processIdentity") != target.ProcessIdentity ||
+                NativeUiDiscoveryContract.Text(validatedExpectation, "hwnd") != expectedHwnd)
+            {
+                return null;
+            }
+
+            bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
+                session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
+                TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+
+            if (_bridgeProcess is not null)
+                await DisposeBridgeAsync().ConfigureAwait(false);
+
+            NativeSceneBridgeCallResult bridgeResult;
+            try
+            {
+                StartBridge(target.ProcessId);
+                bridgeResult = await _bridgeClient.SendAsync(
+                    AuthorizationNonce,
+                    new JsonObject
+                    {
+                        ["operation"] = "capture_observed_window_png",
+                        ["processId"] = target.ProcessId,
+                        ["processIdentity"] = target.ProcessIdentity,
+                        ["hwnd"] = hwnd,
+                        ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
+
+                        ["maxWidth"] = maxWidth,
+                    },
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            finally
+            {
+                await DisposeBridgeAsync().ConfigureAwait(false);
+            }
+
+            if (!bridgeResult.IsAvailable ||
+                bridgeResult.Payload is not { } payload ||
+                !IsWithinObservedWindowBounds(payload, hwnd, maxWidth) ||
+                !TryReadPng(payload, target, out var png) ||
+                !IsValidObservedWindowPng(png, payload, maxWidth))
+            {
+                return null;
+            }
+
+            if (cancellationToken.IsCancellationRequested || !Current())
+                return null;
+
+            return payload;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (NativeSceneObserverCleanupException)
+        {
+            return null;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    internal static bool TryValidateObservedWindowRequest(
+        JsonObject expectation,
+        int maxWidth,
+        [NotNullWhen(true)] out JsonObject? validatedExpectation)
+    {
+        validatedExpectation = null;
+        if (maxWidth is < 1 or > MaximumObservedWindowWidth)
+            return false;
+        if (!NativeUiDiscoveryContract.TryReadExpectation(
+                JsonSerializer.SerializeToElement(expectation), out var parsed) ||
+            parsed is null)
+        {
+            return false;
+        }
+
+        validatedExpectation = parsed;
+        return true;
+    }
+
+    private static bool IsWithinObservedWindowBounds(JsonObject payload, long hwnd, int maxWidth)
+    {
+        if (payload["provenance"] is not JsonObject provenance ||
+            !TryGetInt64(provenance, "hwnd", out var observedHwnd) || observedHwnd != hwnd ||
+            !TryGetInt32(provenance, "width", out var width) || width > maxWidth ||
+            !TryGetInt32(provenance, "height", out var height) || height > MaximumObservedWindowWidth ||
+            !TryGetInt32(payload, "byteLength", out var byteLength) ||
+            byteLength > MaximumObservedWindowPngBytes)
+        {
+            return false;
+        }
+
+        return payload["pngBase64"] is JsonValue node &&
+               node.TryGetValue<string>(out var pngBase64) &&
+               pngBase64.Length <= MaximumObservedWindowPngBase64Length;
+    }
+
+    private static bool IsValidObservedWindowPng(byte[] png, JsonObject payload, int maxWidth)
+    {
+        ReadOnlySpan<byte> signature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        ReadOnlySpan<byte> end = [0, 0, 0, 0, 73, 69, 78, 68, 0xAE, 0x42, 0x60, 0x82];
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10) || png.Length < 57 || !png.AsSpan(0, 8).SequenceEqual(signature) ||
+            !png.AsSpan().EndsWith(end) || System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(8, 4)) != 13 ||
+            png[12] != 'I' || png[13] != 'H' || png[14] != 'D' || png[15] != 'R' ||
+            payload["provenance"] is not JsonObject provenance)
+        {
+            return false;
+        }
+
+        var declaredWidth = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16, 4));
+        var declaredHeight = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20, 4));
+        if (declaredWidth is < 1 or > MaximumObservedWindowWidth || declaredHeight is < 1 or > MaximumObservedWindowWidth ||
+            declaredWidth > maxWidth || !TryGetInt32(provenance, "width", out var width) || width != declaredWidth ||
+            !TryGetInt32(provenance, "height", out var height) || height != declaredHeight) return false;
+        try
+        {
+            using var stream = new MemoryStream(png, writable: false);
+            using var image = System.Drawing.Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
+            return image.RawFormat.Guid == System.Drawing.Imaging.ImageFormat.Png.Guid && image.Width == width && image.Height == height;
+        }
+        catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException)
+        {
+            return false;
+        }
+    }
 
     internal bool TryGetCandidate(NativeSceneContractContext contract, out JsonElement candidate)
     {

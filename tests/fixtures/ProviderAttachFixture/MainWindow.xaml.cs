@@ -1,27 +1,44 @@
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace ProviderAttachFixture;
 
 public partial class MainWindow : Window
 {
+    private static readonly Color InitialMarkerColor = Color.FromRgb(0x24, 0x3B, 0xE1);
+    private static readonly Color InvokedMarkerColor = Color.FromRgb(0x1A, 0xC4, 0x56);
+    private static readonly Color CoverColor = Color.FromRgb(0xDD, 0x28, 0x9C);
+
     private readonly string _root;
     private readonly DispatcherTimer _timer;
     private long _sequence;
     private readonly string _processStartTicks;
     private int _invokeCount;
     private readonly int? _exitedHelperPid;
+    private readonly string? _role;
+    private readonly bool _replacementHandled;
+    private Border? _marker;
+    private bool _replacing;
 
-    public MainWindow()
+    public MainWindow() : this(false)
+    {
+    }
+
+    private MainWindow(bool replacementHandled)
     {
         InitializeComponent();
+        _replacementHandled = replacementHandled;
         using var process = System.Diagnostics.Process.GetCurrentProcess();
-        _processStartTicks = process.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _processStartTicks = process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
         _root = Environment.GetEnvironmentVariable("PROVIDER_ATTACH_ORACLE_DIR")
             ?? throw new InvalidOperationException("Missing fixture oracle directory.");
-        if (File.Exists(Path.Combine(_root, "helper.request")))
+        if (!replacementHandled && File.Exists(Path.Combine(_root, "helper.request")))
         {
             var start = new System.Diagnostics.ProcessStartInfo(
                 Path.Combine(AppContext.BaseDirectory, "ProviderAttachFixture.exe"), "--provider-proof-child")
@@ -34,6 +51,9 @@ public partial class MainWindow : Window
                 throw new InvalidOperationException("Owned proof child did not exit successfully.");
             _exitedHelperPid = child.Id;
         }
+        _role = Environment.GetEnvironmentVariable("NATIVE_WPF_JOURNEY_ROLE");
+        if (_role is "target" or "cover")
+            PrepareJourneySurface();
         TargetBox.Text = "initial target";
         SiblingBox.Text = "initial sibling";
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
@@ -42,25 +62,111 @@ public partial class MainWindow : Window
         Closed += (_, _) => _timer.Stop();
     }
 
-    private void RecordAction(object sender, RoutedEventArgs e) => _invokeCount++;
+    private void PrepareJourneySurface()
+    {
+        if (Application.Current is { } application)
+            application.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = 200;
+        Top = 200;
+        Width = 640;
+        Height = 420;
+        if (_role == "cover")
+        {
+            Title = "Provider attach cover";
+            Topmost = true;
+            ShowActivated = false;
+            Background = new SolidColorBrush(CoverColor);
+            Content = new TextBlock
+            {
+                Text = "cover",
+                FontSize = 12,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(8),
+            };
+            return;
+        }
+        Background = new SolidColorBrush(Color.FromRgb(0xF3, 0xE2, 0xC1));
+        _marker = new Border
+        {
+            Width = 520,
+            Height = 300,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = new SolidColorBrush(InitialMarkerColor),
+        };
+        var action = new Button
+        {
+            Content = "Record fixture action",
+            Width = 220,
+            Height = 34,
+            Margin = new Thickness(0, 0, 0, 16),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+        };
+        AutomationProperties.SetAutomationId(action, "nativeBindingAction");
+        action.Click += RecordAction;
+        _marker.Child = action;
+        Content = _marker;
+    }
+
+    private void RecordAction(object sender, RoutedEventArgs e)
+    {
+        _invokeCount++;
+        if (_marker is not null)
+            _marker.Background = new SolidColorBrush(InvokedMarkerColor);
+    }
+
+    private void Replace()
+    {
+        _replacing = true;
+        _timer.Stop();
+        try
+        {
+            var next = new MainWindow(replacementHandled: true)
+            {
+                Left = Left,
+                Top = Top,
+                Width = Width,
+                Height = Height,
+            };
+            if (Application.Current is { } application)
+                application.MainWindow = next;
+            next.Show();
+            Close();
+        }
+        finally
+        {
+            _replacing = false;
+        }
+    }
 
     private void Observe(object? sender, EventArgs e)
     {
+        if (_role == "target" && !_replacementHandled && !_replacing &&
+            File.Exists(Path.Combine(_root, "replace.request")))
+        {
+            Replace();
+            return;
+        }
         var exit = File.Exists(Path.Combine(_root, "exit.request"));
-        var lifecycle = File.Exists(Path.Combine(_root, "post-close.marker")) ? "post-close" :
-            File.Exists(Path.Combine(_root, "post-disconnect.marker")) ? "post-disconnect" : "active";
         var receipt = JsonSerializer.Serialize(new
         {
             pid = Environment.ProcessId,
             processStartTicks = _processStartTicks,
-            hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
+            hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle.ToInt64().ToString(CultureInfo.InvariantCulture),
             invokeCount = _invokeCount,
             sequence = ++_sequence,
             target = TargetBox.Text,
             sibling = SiblingBox.Text,
             exiting = exit,
             exitedHelperPid = _exitedHelperPid,
-            lifecycle,
+            lifecycle = File.Exists(Path.Combine(_root, "post-close.marker")) ? "post-close" :
+                File.Exists(Path.Combine(_root, "post-disconnect.marker")) ? "post-disconnect" : "active",
         });
         var temporary = Path.Combine(_root, "app.tmp");
         File.WriteAllText(temporary, receipt);
@@ -74,6 +180,10 @@ public partial class MainWindow : Window
             return;
         }
         if (exit)
+        {
             Close();
+            if (_role is "target" or "cover")
+                Application.Current?.Shutdown();
+        }
     }
 }

@@ -672,6 +672,41 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var owner = new JsonObject { ["muxSessionId"] = "wpf-owner" };
+        var foreign = new JsonObject { ["muxSessionId"] = "another-client" };
+        var start = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+        }, owner);
+        Assert.True(start["data"]?["success"]?.GetValue<bool>());
+        foreach (var tool in new[] { "ui_find_element", "ui_invoke", "ui_take_screenshot" })
+        {
+            var args = tool == "ui_take_screenshot" ? new JsonObject { ["format"] = "png" } : new JsonObject { ["automation_id"] = "button" };
+            var denied = await LegacyConsoleCallAsync(driver, tool, args, foreign);
+            Assert.Contains("owned by another", denied["error"]!.GetValue<string>());
+            var own = await LegacyConsoleCallAsync(driver, tool, args, owner);
+            Assert.False(string.IsNullOrWhiteSpace(own["error"]?.GetValue<string>()));
+            Assert.Null(own["data"]);
+        }
+        foreach (var literal in new[] { "1280.0", "1.28e3", "1280.000000000000000000000000000001" })
+        {
+            var numeric = await LegacyConsoleCallAsync(driver, "ui_take_screenshot",
+                new JsonObject { ["format"] = "png", ["max_width"] = JsonNode.Parse(literal) }, owner);
+            var error = numeric["error"]!.GetValue<string>();
+            if (literal.EndsWith('1')) Assert.Contains("invalid argument", error, StringComparison.OrdinalIgnoreCase);
+            else Assert.Contains("Find the element", error);
+        }
+        var extra = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", new JsonObject { ["format"] = "png", ["evidence"] = true }, owner);
+        Assert.Contains("invalid argument", extra["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+        _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+    }
+
+    [Fact]
     public async Task LegacyCompat_ConsoleJourney_UsesImplicitSessionAndPythonEnvelopes()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -3959,9 +3994,7 @@ public sealed class ModernProtocolContractTests
         {
             Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
             {
-                ["program"] = driver.InertProgramPath,
-                ["pre_build"] = false,
-                ["stop_at_entry"] = true
+                ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true
             }, owner))["data"]?["success"]?.GetValue<bool>());
             active = true;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -4013,7 +4046,9 @@ public sealed class ModernProtocolContractTests
         {
             Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
             {
-                ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true
             }, owner))["data"]?["success"]?.GetValue<bool>());
             active = true;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));

@@ -19,7 +19,7 @@ using NetCoreDbg.Mcp.Stateless.NativeUi;
 
 namespace NetCoreDbg.Mcp.Stateless;
 
-internal static class Program
+internal static partial class Program
 {
     private const string UnixProcessGroupProxy = "--unix-process-group-proxy";
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(5);
@@ -278,7 +278,7 @@ internal static class Program
     }
 
 
-    private sealed class DebugSessionRegistry : IAsyncDisposable
+    private sealed partial class DebugSessionRegistry : IAsyncDisposable
     {
         private const string StartDebug = "start_debug";
         private const string AttachDebug = "attach_debug";
@@ -862,7 +862,7 @@ internal static class Program
                 or PauseExecution or ContinueExecution or StopDebug or CleanupProcesses or RestartDebug or TerminateDebug or GetOutput or GetOutputTail or GetBuildDiagnostics or SearchOutput or DebuggeeActivity or VerifyDebugFreshness or "output_checkpoint" or "output_assert_since"
                 or AddBreakpoint or RemoveBreakpoint or AddFunctionBreakpoint or RemoveFunctionBreakpoint or ListBreakpoints or ClearBreakpoints or HygienePreflight or AddTracepoint or RemoveTracepoint or GroupCreate or GroupInspect or GroupClear or GetTraceLog or ClearTraceLog or MarkTraceCursor or GetTraceDelta or GetScopes or GetVariables or EvaluateExpression or QuickEvaluate
                 or SetVariable or ApplyCodeChange or ConfigureExceptions or GetExceptionInfo or GetStopContext or GetExceptionContext or GetModules or GetProgress or GetLoadedSources or GetStepInTargets or ReadMemory or WriteMemory or Disassemble or GetLocations or InspectLaunchCompatibility or RuntimeSmokeValidatePlan or RunRuntimeSmoke
-                or "create_snapshot" or "list_snapshots" or "diff_snapshots" or "analyze_collection" or "summarize_object") && !LegacyRuntimeSmokeFacade.IsTool(name))
+                or "create_snapshot" or "list_snapshots" or "diff_snapshots" or "analyze_collection" or "summarize_object") && !IsLegacyWpfTool(name) && !LegacyRuntimeSmokeFacade.IsTool(name))
                 return UnknownTool(name);
             var arguments = context.Params.Arguments is null
                 ? new Dictionary<string, JsonElement>(StringComparer.Ordinal)
@@ -981,7 +981,7 @@ internal static class Program
                         || !TryReadOutputLineCount(innerDepth, out var depth) || depth != 0);
                 var mutation = name is StartDebug or AttachDebug or StopDebug or RestartDebug or TerminateDebug or StepOver or StepInto or StepOut or PauseExecution
                     or ContinueExecution or AddBreakpoint or RemoveBreakpoint or AddFunctionBreakpoint or RemoveFunctionBreakpoint or ClearBreakpoints or HygienePreflight or AddTracepoint or RemoveTracepoint or GroupCreate or GroupInspect or GroupClear or ClearTraceLog or EvaluateExpression or QuickEvaluate or SetVariable or ApplyCodeChange or WriteMemory or ConfigureExceptions or GetStepInTargets
-                    or "create_snapshot" or "analyze_collection" or "summarize_object" or "output_checkpoint" or "output_assert_since" or RunRuntimeSmoke || LegacyRuntimeSmokeFacade.RequiresOwner(name) || consumesOutput || compositeMayEvaluate;
+                    or "create_snapshot" or "analyze_collection" or "summarize_object" or "output_checkpoint" or "output_assert_since" or RunRuntimeSmoke || IsLegacyWpfTool(name) || LegacyRuntimeSmokeFacade.RequiresOwner(name) || consumesOutput || compositeMayEvaluate;
                 var raw = context.JsonRpcRequest.Params as JsonObject;
                 var mux = raw?["_meta"]?["muxSessionId"];
                 if (mux is not null && (mux is not JsonValue muxValue || !muxValue.TryGetValue<string>(out _)))
@@ -1007,6 +1007,7 @@ internal static class Program
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
                     {
+                        Volatile.Write(ref _legacyWpfScope, null);
                         _legacyHasOwner = false;
                         _legacyOwner = null;
                     }
@@ -1018,6 +1019,27 @@ internal static class Program
                         _legacyOwner = muxId;
                     }
                     if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
+                }
+                if (name is StartDebug or StopDebug or RestartDebug or TerminateDebug or AttachDebug)
+                    Volatile.Write(ref _legacyWpfScope, null);
+                if (IsLegacyWpfTool(name))
+                {
+                    var state = LegacySnapshot().State;
+                    if (_legacyAttachSession is not null || _legacySessionId is not { } id ||
+                        !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
+                        return LegacyError("An owned local launch is required.", state);
+                    if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
+                        Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
+                    if (Interlocked.CompareExchange(ref scope.Busy, 1, 0) != 0)
+                        return LegacyError("Another window operation is in progress.", state);
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    try
+                    {
+                        return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug,
+                            context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally { Volatile.Write(ref scope.Busy, 0); }
                 }
                 if (_legacyAttachClosing && mutation && name != StopDebug)
                     return LegacyError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
@@ -4437,6 +4459,7 @@ internal static class Program
 
         private static bool HasInvalidLegacyArguments(string name, Dictionary<string, JsonElement> arguments)
         {
+            if (IsLegacyWpfTool(name)) return !ValidLegacyWpfArguments(name, arguments);
             if (LegacyRuntimeSmokeFacade.IsTool(name)) return !LegacyRuntimeSmokeFacade.ValidArguments(name, arguments);
             foreach (var key in arguments.Keys)
             {
@@ -9631,10 +9654,14 @@ internal static class Program
     {
         private const string OptionalStoppedThreadSchema = """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1},"threadId":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["debugSessionId"],"additionalProperties":false,"allOf":[{"not":{"required":["threadId","thread_id"]}}]}""";
         private const string OptionalStoppedThreadStrictSessionSchema = """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1,"pattern":"\\S"},"threadId":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["debugSessionId"],"additionalProperties":false,"allOf":[{"not":{"required":["threadId","thread_id"]}}]}""";
+        private const string ExactUiId = """{"type":"object","properties":{"automation_id":{"type":"string","minLength":1,"maxLength":256}},"required":["automation_id"],"additionalProperties":false}""";
         internal static ListToolsResult LegacyList() => new()
         {
             Tools =
             [
+                Tool("ui_find_element", "Find one exact AutomationId in the owned main window and retain its observed identity. Other selectors are not supported in this profile.", ExactUiId, new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("ui_invoke", "Invoke the last matching observed element via InvokePattern. Never sends physical input.", ExactUiId, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
+                Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode true is unsupported.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"const":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or literal output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),

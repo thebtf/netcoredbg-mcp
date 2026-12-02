@@ -13,9 +13,13 @@ namespace FlaUIBridge.Commands;
 internal static class NativeSceneEvidenceCommands
 {
     private const string CaptureVisualEvidenceOperation = "capture_visual_evidence";
+    private const string CaptureObservedWindowPngOperation = "capture_observed_window_png";
     private const string CaptureElementSnapshotOperation = "capture_element_snapshot";
     private const string CaptureNativeSceneOperation = "capture_native_scene";
     private const int MaximumPngBytes = 64 * 1024 * 1024;
+    private const int MaximumObservedWindowPngBytes = 4 * 1024 * 1024;
+    private const int MaximumObservedWindowWidth = 4_096;
+    private const uint GaRoot = 2;
     private const int MaximumSceneNodes = 4_096;
     private const int MaximumObservedTextLength = 256;
 
@@ -29,6 +33,9 @@ internal static class NativeSceneEvidenceCommands
 
         if (string.Equals(operation, CaptureVisualEvidenceOperation, StringComparison.Ordinal))
             return CaptureVisualEvidence(request, boundProcessId);
+
+        if (string.Equals(operation, CaptureObservedWindowPngOperation, StringComparison.Ordinal))
+            return CaptureObservedWindowPng(request, boundProcessId, automation);
 
         if (!string.Equals(operation, CaptureElementSnapshotOperation, StringComparison.Ordinal) &&
             !string.Equals(operation, CaptureNativeSceneOperation, StringComparison.Ordinal))
@@ -82,6 +89,11 @@ internal static class NativeSceneEvidenceCommands
             throw new InvalidDataException("Lossless PNG exceeds the bounded bridge response capacity.");
         }
 
+        return PngEvidence(capture, processId, processIdentity);
+    }
+
+    private static JsonObject PngEvidence(ScreenshotCommands.LosslessPngCapture capture, int processId, string processIdentity)
+    {
         return new JsonObject
         {
             ["pngBase64"] = Convert.ToBase64String(capture.Bytes),
@@ -107,6 +119,53 @@ internal static class NativeSceneEvidenceCommands
             },
         };
     }
+
+    private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation)
+    {
+        var target = ReadBoundTarget(request, boundProcessId);
+        if (request.Count != 6 || !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
+            request["maxWidth"] is not JsonValue limit || !limit.TryGetValue<int>(out var maxWidth) ||
+            maxWidth is < 1 or > MaximumObservedWindowWidth)
+            throw new InvalidDataException("Invalid observed window or capture width.");
+        using var process = Process.GetProcessById(target.ProcessId);
+        void RequireAuthority()
+        {
+            if (!IsBoundTargetCurrent(process, target) || process.MainWindowHandle != target.Hwnd ||
+                GetAncestor(target.Hwnd, GaRoot) != target.Hwnd || ScreenshotCommands.ReadCaptureAffinity(target.Hwnd) != 0)
+                throw new InvalidOperationException("Observed window identity or capture policy changed.");
+            var root = automation.FromHandle(target.Hwnd);
+            if (!NativeUiInvokeCommand.IsRootBound(root, target.ProcessId, target.Hwnd) ||
+                !NativeUiInvokeCommand.ReadRuntimeId(root).AsSpan().SequenceEqual(expectedRoot))
+                throw new InvalidOperationException("Observed window root changed.");
+        }
+        RequireAuthority();
+        var geometry = ScreenshotCommands.ReadWindowGeometry(target.Hwnd);
+        var width = geometry.WindowRight - geometry.WindowLeft;
+        var height = geometry.WindowBottom - geometry.WindowTop;
+        if (width <= 0 || width > maxWidth || height is < 1 or > MaximumObservedWindowWidth)
+            throw new InvalidOperationException("Observed window exceeds capture bounds.");
+        var capture = ScreenshotCommands.CaptureLosslessPng(target.Hwnd);
+        if (capture.Hwnd != target.Hwnd.ToInt64() || capture.Width != width || capture.Height != height ||
+            capture.Bytes.Length > MaximumObservedWindowPngBytes)
+            throw new InvalidOperationException("Observed raster changed or exceeds capture bounds.");
+        RequireAuthority();
+        return PngEvidence(capture, target.ProcessId, target.ProcessIdentity);
+    }
+
+    private static bool TryReadRuntimeId(JsonNode? node, out int[] runtimeId)
+    {
+        if (node is JsonArray { Count: >= 1 and <= 64 } values &&
+            values.All(static value => value is JsonValue number && number.TryGetValue<int>(out _)))
+        {
+            runtimeId = values.Select(static value => value!.GetValue<int>()).ToArray();
+            return true;
+        }
+
+        runtimeId = Array.Empty<int>();
+        return false;
+    }
+
+
 
     private static NativeSceneTarget ReadBoundTarget(JsonObject request, int boundProcessId)
     {
@@ -639,6 +698,9 @@ internal static class NativeSceneEvidenceCommands
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(IntPtr window, out RECT rect);
