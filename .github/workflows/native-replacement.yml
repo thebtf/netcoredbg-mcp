@@ -149,6 +149,14 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -m tests.native_replacement_bootstrap capture --package $env:NCD027_PACKAGE --debugger $env:NCD027_DEBUGGER --scratch-parent $env:NCD027_SCRATCH --output (Join-Path $env:NCD027_SCRATCH 'evidence') --source-sha $env:GITHUB_SHA --runner-image "$env:NCD027_RUNNER_IMAGE" --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --job-id $env:NCD027_JOB_ID
 
+      - name: Retain the exact native ZIP used in the comparison
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-027-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-027-native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Retain the two-sided evidence
         id: upload
         if: success()

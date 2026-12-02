@@ -14,15 +14,16 @@ from pathlib import Path, PurePosixPath
 from .installed_python_reference import (
     DIGEST,
     REFERENCE,
-    WHEEL,
     compare,
     fetch_wheel,
     install_and_capture,
     release_dependencies,
 )
+from .native_replacement_controls import exercise
 from .native_replacement_probe import capture as probe
 from .native_replacement_verify import (
     HOST,
+    check_equal,
     evidence,
     identity,
     load,
@@ -34,33 +35,88 @@ from .native_replacement_verify import (
 )
 
 
+def cli_spellings(call, function):
+    options = {key.arg: key.value for key in call.keywords}
+    if function == "argparse.ArgumentParser":
+        add_help = options.get("add_help")
+        if add_help is None or isinstance(add_help, ast.Constant) and add_help.value is True:
+            return ["-h", "--help"]
+    elif call.func.attr == "add_argument":
+        names = [
+            arg.value
+            for arg in call.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+        ]
+        choices = options.get("choices")
+        if names and not names[0].startswith("-") and isinstance(choices, (ast.List, ast.Tuple)):
+            return [
+                choice.value
+                for choice in choices.elts
+                if isinstance(choice, ast.Constant) and isinstance(choice.value, str)
+            ]
+        return names
+    return []
+
+
 def release_settings(wheel):
     """Collect public switch and environment spellings, never their live values."""
     require(sha256(wheel) == DIGEST, "wrong installed reference wheel")
     flags = []
     env = []
+    config = []
     with zipfile.ZipFile(wheel) as archive:
         for name in sorted(archive.namelist()):
             if not name.startswith("netcoredbg_mcp/") or not name.endswith(".py"):
                 continue
             for node in ast.walk(ast.parse(archive.read(name), filename=name)):
                 found = None
+                if (
+                    name == "netcoredbg_mcp/utils/project.py"
+                    and isinstance(node, ast.AnnAssign)
+                    and isinstance(node.target, ast.Name)
+                    and node.target.id == "env_var_names"
+                    and node.value is not None
+                ):
+                    env.extend(
+                        {
+                            "name": literal.value,
+                            "source": f"{name}:{literal.lineno}",
+                            "literal": True,
+                        }
+                        for literal in ast.walk(node.value)
+                        if isinstance(literal, ast.Constant) and isinstance(literal.value, str)
+                    )
+                if (
+                    name == "netcoredbg_mcp/setup/netcoredbg.py"
+                    and isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Subscript)
+                    and isinstance(node.targets[0].value, ast.Name)
+                    and node.targets[0].value.id == "config"
+                    and isinstance(node.targets[0].slice, ast.Constant)
+                    and isinstance(node.value, ast.Dict)
+                ):
+                    section = node.targets[0].slice.value
+                    config.extend(
+                        {
+                            "name": f"{section}.{key.value}",
+                            "source": f"{name}:{key.lineno}",
+                            "file": "~/.netcoredbg-mcp/config.json",
+                        }
+                        for key in node.value.keys
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    )
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                     func = ast.unparse(node.func)
-                    if node.func.attr == "add_argument":
-                        for arg in node.args:
-                            if (
-                                isinstance(arg, ast.Constant)
-                                and isinstance(arg.value, str)
-                                and arg.value.startswith("-")
-                            ):
-                                flags.append(
-                                    {
-                                        "name": arg.value,
-                                        "source": f"{name}:{node.lineno}",
-                                        "definition": ast.unparse(node),
-                                    }
-                                )
+                    if node.func.attr == "add_argument" or func == "argparse.ArgumentParser":
+                        flags.extend(
+                            {
+                                "name": spelling,
+                                "source": f"{name}:{node.lineno}",
+                                "definition": ast.unparse(node),
+                            }
+                            for spelling in cli_spellings(node, func)
+                        )
                     elif func in ("os.getenv", "os.environ.get") and node.args:
                         found = node.args[0]
                 elif isinstance(node, ast.Subscript) and ast.unparse(node.value) == "os.environ":
@@ -76,7 +132,7 @@ def release_settings(wheel):
                         }
                     )
     require(flags and env, "no installed CLI/config source observations")
-    return {"wheelSha256": DIGEST, "cli": flags, "environment": env}
+    return {"wheelSha256": DIGEST, "cli": flags, "environment": env, "config": config}
 
 
 def unpack(package, root):
@@ -109,18 +165,13 @@ def capture_run(args, stamp):
         dir=args.scratch_parent, prefix="installed-parity-"
     ) as scratch:
         root = Path(scratch).resolve()
-        install = args.reference_root.resolve() if args.reference_root else root
-        if args.reference_root:
-            wheel = install / WHEEL
-            captured = install / "reference" / "captured"
-        else:
-            wheel = fetch_wheel(install)
-            captured = install_and_capture(
-                install / "reference", wheel, release_dependencies(install), args.debugger
-            )
+        wheel = fetch_wheel(root)
+        captured = install_and_capture(
+            root / "reference", wheel, release_dependencies(root), args.debugger
+        )
         settings = release_settings(wheel)
         compare(REFERENCE, captured)
-        reference = install / "reference" / "env" / "Scripts" / "netcoredbg-mcp.exe"
+        reference = root / "reference" / "env" / "Scripts" / "netcoredbg-mcp.exe"
         native = unpack(args.package, root / "native")
         require(sha256(native) == stamp["hostSha256"], "extracted host differs from packaged bytes")
         raw = {
@@ -158,11 +209,6 @@ def main():
         if command == "capture":
             sub.add_argument("--debugger", type=Path, required=True)
             sub.add_argument("--scratch-parent", type=Path, required=True)
-            sub.add_argument(
-                "--reference-root",
-                type=Path,
-                help="reuse an existing locally captured wheel installation",
-            )
         if command == "receipt":
             sub.add_argument("--archive-sha256", required=True)
     args = parser.parse_args()
@@ -172,10 +218,13 @@ def main():
     if args.command == "capture":
         capture_run(args, stamp)
     summary = verify_output(args.output, stamp)
+    controls = {"identity": stamp, "rejections": exercise(args.output, stamp)}
+    controls_path = args.output / "controls.json"
     if args.command == "capture":
-        from .native_replacement_controls import exercise
-
-        print("Rejected controls: " + ", ".join(exercise(args.output, stamp)))
+        save(controls_path, controls)
+        print("Rejected controls: " + ", ".join(row["control"] for row in controls["rejections"]))
+    else:
+        check_equal(load(controls_path), controls, "archived control replay")
     if args.command == "receipt":
         require(
             re.fullmatch("[a-f0-9]{64}", args.archive_sha256), "missing evidence archive digest"

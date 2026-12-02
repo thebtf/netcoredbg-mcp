@@ -22,7 +22,9 @@ def exercise(output, stamp):
         except ValueError as error:
             if signal not in str(error):
                 raise AssertionError(f"{label}: unexpected failure: {error}") from error
-            rejected.append(label)
+            rejected.append(
+                {"control": label, "member": name, "expected": signal, "observed": str(error)}
+            )
         else:
             raise AssertionError(f"accepted {label}")
 
@@ -54,6 +56,19 @@ def exercise(output, stamp):
         "raw/reference.json",
         suppress_option,
         "/find_code_symbol/inputSchema/properties/name",
+    )
+
+    reject(
+        "missing release CLI",
+        "raw/settings.json",
+        lambda x: x["cli"].pop(),
+        "pinned 0.23.17 CLI/environment/config inventory mismatch",
+    )
+    reject(
+        "substituted marker bytes",
+        "raw/candidate.json",
+        lambda x: x["fixture"].update(sourceSha256="0" * 64),
+        "owned fixture source mismatch",
     )
 
     def refuse_all(data):

@@ -8,7 +8,24 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from .native_replacement_verify import HOST, TESTS, identity, load, source_deltas
+from .native_replacement_verify import HOST, TESTS, identity, load, missing_selector, source_deltas
+
+
+class ProfileWitnessTests(unittest.TestCase):
+    def test_reintroducing_or_reversing_selector_cannot_certify_a_missing_field(self):
+        full = {
+            "ui_find_element": {"inputSchema": {"properties": {"name": {}, "automation_id": {}}}}
+        }
+        restricted = {"ui_find_element": {"inputSchema": {"properties": {"automation_id": {}}}}}
+        self.assertEqual(
+            missing_selector(full, restricted), "/tools/ui_find_element/inputSchema/properties/name"
+        )
+        for left, right in ((full, full), (restricted, full), (full, {})):
+            with (
+                self.subTest(left=left, right=right),
+                self.assertRaisesRegex(ValueError, "missing-selector witness changed"),
+            ):
+                missing_selector(left, right)
 
 
 class InstalledIdentityTests(unittest.TestCase):

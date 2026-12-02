@@ -665,7 +665,13 @@ def test_inventory_console_runtime_ids_are_obligations_without_a_catalog_claim()
         if case.get("aspect") == "rid"
     }
 
-    assert set(rids) == {"win64", "linux-amd64", "linux-arm64", "osx-arm64", "win-x64"}
+    assert set(rids) == {"windows-x64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"}
+    by_rid = {row["name"]: row for row in result["cases"] if row.get("aspect") == "rid"}
+    assert by_rid["macos-x64"]["debuggerAssets"] == {"reference": "osx-amd64", "candidate": None}
+    assert by_rid["macos-arm64"]["debuggerAssets"] == {
+        "reference": "osx-amd64",
+        "candidate": "osx-arm64",
+    }
     assert set(rids.values()) == {UNVERIFIED}
 
 
@@ -679,7 +685,10 @@ def test_inventory_desktop_and_framework_obligations_stay_unverified() -> None:
         if case.get("aspect") in ("platform", "framework")
     ]
 
-    assert ecosystem
+    frameworks = {row["name"]: row for row in ecosystem if row["aspect"] == "framework"}
+    assert set(frameworks) == {"wpf", "winforms", "avalonia"}
+    desktop = {name for name in catalog["tools"] if name.startswith("ui_")}
+    assert all(desktop <= set(row["tools"]) for row in frameworks.values())
     assert all(case["status"] == UNVERIFIED for case in ecosystem)
 
 

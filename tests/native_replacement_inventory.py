@@ -67,10 +67,13 @@ ASPECTS = ("behavior", "return", "error")
 
 # Value types a probe offers to a property that does not declare them.
 PROBE_TYPES = ("string", "integer", "number", "boolean", "object", "array", "null")
-# Native asset keys of the debug installer loop and the published runtime id.
-# Source: host/NetCoreDbg.Mcp.Stateless/NativeDebuggerInstaller.cs:63-68 and
-# host/NetCoreDbg.Mcp.Stateless.Preview/NetCoreDbg.Mcp.Stateless.Preview.csproj:10.
-CONSOLE_RIDS = ("win64", "linux-amd64", "linux-arm64", "osx-arm64", "win-x64")
+DEBUGGER_ASSETS = {
+    "windows-x64": ("win64", "win64"),
+    "linux-x64": ("linux-amd64", "linux-amd64"),
+    "linux-arm64": ("linux-arm64", "linux-arm64"),
+    "macos-x64": ("osx-amd64", None),
+    "macos-arm64": ("osx-amd64", "osx-arm64"),
+}
 PROBE_BOUNDARIES = {
     "minimum": lambda value: value - 1,
     "maximum": lambda value: value + 1,
@@ -1314,23 +1317,11 @@ def _ecosystem_cases(
 ) -> list[dict]:
     expected = _family(reference, "tools")
     actual = _family(candidate, "tools")
-    buckets: dict[str, set[str]] = {
-        "windows-desktop": set(),
-        "wpf": set(),
-        "winforms": set(),
-        "avalonia": set(),
-    }
-    for name in sorted(set(expected) | set(actual)):
-        tool = actual.get(name) if name in actual else expected.get(name)
-        text = f"{name} {_description(tool)}".lower()
-        if name.startswith(DESKTOP_PREFIXES) or "desktop" in text or "window" in text:
-            buckets["windows-desktop"].add(name)
-        for framework in FRAMEWORKS:
-            if framework in text:
-                buckets[framework].add(name)
-
+    desktop = sorted(
+        name for name in expected.keys() | actual.keys() if name.startswith(DESKTOP_PREFIXES)
+    )
     cases = []
-    for rid in CONSOLE_RIDS:
+    for rid, (released_asset, native_asset) in DEBUGGER_ASSETS.items():
         identifier = f"obligation:rid#{rid}"
         cases.append(
             {
@@ -1339,17 +1330,22 @@ def _ecosystem_cases(
                 "aspect": "rid",
                 "family": "ecosystem",
                 "name": rid,
+                "debuggerAssets": {"reference": released_asset, "candidate": native_asset},
+                "sources": [
+                    "v0.23.17:src/netcoredbg_mcp/setup/netcoredbg.py:_detect_platform",
+                    "host/NetCoreDbg.Mcp.Stateless/NativeSetup.cs:CurrentAsset",
+                ],
                 "status": evidence.get(identifier, UNVERIFIED),
                 "certifiedBySchema": False,
                 "detail": (
-                    "the published console build target and native asset key; a name in "
-                    "the catalog does not prove the artifact ships or runs"
+                    "Server platform to qualify. Debugger asset selection is a source observation, "
+                    "not a verified native, translated or manual installation."
                 ),
             }
         )
-    for label, names in buckets.items():
-        if not names:
-            continue
+    if not desktop:
+        return cases
+    for label in ("windows-desktop", *FRAMEWORKS):
         aspect = "platform" if label == "windows-desktop" else "framework"
         identifier = f"obligation:{aspect}#{label}"
         cases.append(
@@ -1359,17 +1355,16 @@ def _ecosystem_cases(
                 "aspect": aspect,
                 "family": "ecosystem",
                 "name": label,
-                "tools": sorted(names),
+                "tools": desktop,
+                "applicablePlatform": "windows-x64",
+                "otherPlatforms": "Verify negotiated absence or refusal without desktop actions.",
+                "source": "README.md:Desktop UI",
                 "status": evidence.get(identifier, UNVERIFIED),
                 "certifiedBySchema": False,
                 "detail": f"{label} behavior is not stated by any tool schema",
             }
         )
     return cases
-
-
-def _description(tool: Any) -> str:
-    return str(tool.get("description") or "") if isinstance(tool, Mapping) else ""
 
 
 def _summary(

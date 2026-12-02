@@ -11,10 +11,13 @@ import zipfile
 from .installed_python_reference import DIGEST, RELEASE, TESTS, release_counts
 from .installed_reference_compare import differences, verify_negative_controls
 from .native_replacement_inventory import inventory
+from .native_replacement_probe import MARKER, PROFILE, SOURCE
+from .native_replacement_provenance import attach_origins
 
 CARD = "NCD-027"
 PLATFORM = "windows-x64"
 HOST = "NetCoreDbg.Mcp.Stateless.exe"
+
 FROZEN = {
     "catalog": "f24d471e530b613cafa6fcc75ab9cd2cdf7c0d1d",
     "observations": "ae5df6b8f9ec666c94296da5e535038e746ffd6e",
@@ -138,10 +141,31 @@ def verify_wire(side):
     rows = side["wire"]
     ids = {row["request"]["id"] for row in rows}
     require(len(ids) == len(rows), "duplicate wire request")
+    expected_frames = []
     for row in rows:
-        require(row["request"]["id"] == row["response"].get("id"), "uncorrelated wire record")
+        req, res = row["request"], row["response"]
+        require(
+            type(req["id"]) is int and type(res.get("id")) is int and req["id"] == res["id"],
+            "uncorrelated wire record",
+        )
+        expected_frames.extend((("sent", req), ("received", res)))
+        if req["method"] == "initialize":
+            expected_frames.append(
+                ("sent", {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            )
+    frames = side["frames"]
+    require(len(expected_frames) == len(frames), "missing or extra stdio frames")
+    for frame, (direction, message) in zip(frames, expected_frames, strict=True):
+        require(
+            frame["direction"] == direction and frame["text"].endswith("\n"), "invalid stdio frames"
+        )
+        check_equal(json.loads(frame["text"]), message, "stdio frames")
+    by_id = {row["request"]["id"]: row for row in rows}
     for call in side["calls"].values():
-        require(call in rows, "console result missing from raw wire")
+        require(
+            encoded(call) == encoded(by_id.get(call["request"]["id"])),
+            "console result missing from raw wire",
+        )
     catalog = side["catalog"]
     (init,) = (r for r in rows if r["request"]["method"] == "initialize")
     check_equal(catalog["initialize"], init["response"]["result"], "wire negotiation")
@@ -161,6 +185,52 @@ def verify_wire(side):
         check_equal(catalog[family], dict(zip(names, entries, strict=True)), f"wire {family}")
         check_equal(catalog["order"][family], names, f"wire order {family}")
         check_equal(catalog["pages"][family], list(map(len, outcomes)), f"wire pages {family}")
+
+
+def refusal(call, label):
+    request = call["request"]
+    response = call["response"]
+    require(response.get("id") == request["id"], f"uncorrelated {label} response")
+    require("result" in response and "error" not in response, f"{label} used a transport error")
+    result = response["result"]
+    require(result.get("isError") is True, f"{label} did not refuse the request")
+    (item,) = result["content"]
+    require(item.get("type") == "text", f"unexpected {label} content type")
+    return request, item["text"]
+
+
+def verify_profile_pair(reference, candidate):
+    tool, field = PROFILE["tool"], PROFILE["field"]
+    args = {"name": tool, "arguments": {field: PROFILE["invalid"]}}
+    expected = (
+        f"Error executing tool {tool}: 1 validation error for {tool}Arguments\n"
+        f"{field}\n  Input should be a valid integer "
+        "[type=int_type, input_value={}, input_type=dict]\n"
+        "    For further information visit https://errors.pydantic.dev/2.12/v/int_type"
+    )
+    ref_tools, native_tools = (side["catalog"]["tools"] for side in (reference, candidate))
+    require(
+        ref_tools[tool]["inputSchema"]["properties"][field]["type"] == "integer"
+        and tool not in native_tools,
+        "missing-tool witness changed",
+    )
+    for side, answer in ((reference, expected), (candidate, f"Unknown tool: {tool}")):
+        request, text = refusal(side["calls"]["profile"], "profile")
+        require(request["method"] == "tools/call", "wrong profile method")
+        check_equal(request["params"], args, "paired profile request")
+        check_equal(text, answer, "paired profile refusal")
+    return {"reference": expected, "candidate": f"Unknown tool: {tool}"}
+
+
+def missing_selector(reference, candidate):
+    tool, field = "ui_find_element", "name"
+    require(
+        field in reference[tool]["inputSchema"]["properties"]
+        and tool in candidate
+        and field not in candidate[tool]["inputSchema"]["properties"],
+        "missing-selector witness changed",
+    )
+    return "/tools/ui_find_element/inputSchema/properties/name"
 
 
 def console(side):
@@ -238,7 +308,7 @@ def case_keys(ledger):
         ids.append("anchor/" + anchor["id"])
         ids.extend("option/" + option["id"] for option in anchor["options"])
     for group, rows in ledger["referenceSettings"].items():
-        if group in ("cli", "environment"):
+        if group in ("cli", "environment", "config"):
             ids.extend(f"{group}/{row['source']}/{row['name']}" for row in rows)
     ids.extend("delta/" + row["sha"] for row in ledger["maintainedChanges"])
     require(len(set(ids)) == len(ids), "duplicate semantic case ID")
@@ -254,10 +324,9 @@ def rebuild(raw, stamp):
     for kind in counts:
         check_equal(ref["catalog"][kind], baseline[kind], "independent reference " + kind)
     require(
-        raw["settings"]["wheelSha256"] == DIGEST
-        and raw["settings"]["cli"]
-        and raw["settings"]["environment"],
-        "missing wheel CLI or environment inventory",
+        digest(raw["settings"])
+        == "aedf853a7403eaba5bac117ebccc7b3880e842e2ef060116a52b8fa31f38e18a",
+        "pinned 0.23.17 CLI/environment/config inventory mismatch",
     )
     markers = [console(side) for side in (ref, candidate)]
     for side, marker in zip((ref, candidate), markers, strict=True):
@@ -276,14 +345,20 @@ def rebuild(raw, stamp):
             requested_root,
             "explicit project root",
         )
-    check_equal(ref["fixture"], candidate["fixture"], "paired fixture")
+    expected_fixture = {
+        "file": "Marker.cs",
+        "symbol": MARKER,
+        "sourceSha256": hashlib.sha256(SOURCE).hexdigest(),
+    }
+    for side in (ref, candidate):
+        check_equal(side["fixture"], expected_fixture, "owned fixture source")
     check_equal(markers[0]["name"], markers[1]["name"], "positive sibling symbol")
     controls = verify_negative_controls(ref["catalog"])
     ref_tools, cand_tools = ref["catalog"]["tools"], candidate["catalog"]["tools"]
-    partial = "/tools/ui_find_element/inputSchema/properties/name"
+    partial = missing_selector(ref_tools, cand_tools)
+    profile = verify_profile_pair(ref, candidate)
     diffs = differences(
-        ref_tools["ui_find_element"]["inputSchema"],
-        cand_tools.get("ui_find_element", {}).get("inputSchema", {}),
+        ref_tools["ui_find_element"]["inputSchema"], cand_tools["ui_find_element"]["inputSchema"]
     )
     gaps = {"unadvertised": sorted(ref_tools.keys() - cand_tools.keys()), "ui_find_element": diffs}
     ledger = inventory(ref["catalog"], candidate["catalog"])
@@ -294,12 +369,14 @@ def rebuild(raw, stamp):
             "maintainedChanges": source_deltas(stamp["sourceSha"]),
             "wireObservations": raw["released-observations"]["observations"],
             "currentGaps": gaps,
+            "profileWitness": profile,
             "catalogEvidence": {
                 k: {"raw": f"raw/{k}.json", "digest": digest(raw[k]), "command": raw[k]["command"]}
                 for k in ("reference", "candidate")
             },
         }
     )
+    attach_origins(ledger, raw, digest)
     case_ids = case_keys(ledger)
     require(ledger["productStatus"] == "NOT_QUALIFIED", "bootstrap cannot qualify product parity")
     provenance = {
@@ -341,17 +418,27 @@ def rebuild(raw, stamp):
             "id": "AC-027-2",
             "observed": (
                 f"Both consoles returned idle and located {markers[0]['name']} in Marker.cs. "
+                f"On the same run the reference refused {PROFILE['tool']} "
+                f"{PROFILE['field']}={PROFILE['invalid']} through argument validation naming "
+                f"that field, while the candidate answered its documented "
+                f"'{profile['candidate']}' because it does not advertise the tool. "
                 "Controls detected a removed tool and changed required list at their exact paths."
             ),
-            "request": ref["calls"]["symbol"]["request"],
-            "reference": ref["calls"],
+            "request": {
+                "positive": ref["calls"]["symbol"]["request"],
+                "profile": ref["calls"]["profile"]["request"],
+            },
+            "reference": {
+                "calls": ref["calls"],
+                "profile": profile["reference"],
+                "missingFieldPointer": partial,
+            },
             "actual": {
                 "calls": candidate["calls"],
+                "profile": profile["candidate"],
+                "missingFieldPointer": partial,
+                "missingFieldOn": "candidate",
                 "expectedControlPaths": list(controls),
-                "nativeProfileObservation": {
-                    "path": partial,
-                    "missing": "/properties/name" in diffs,
-                },
                 "cleanup": candidate["cleanup"],
             },
         },

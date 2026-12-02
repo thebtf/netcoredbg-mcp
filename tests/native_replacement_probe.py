@@ -14,6 +14,7 @@ from .installed_reference_consumer import PROTOCOL, Wire, require
 
 MARKER = "ParityMarker"
 SOURCE = f"public class {MARKER} {{}}\n".encode()
+PROFILE = {"tool": "ui_get_window_tree", "field": "max_depth", "invalid": {}}
 LISTS = (
     ("tools/list", "tools", "name"),
     ("prompts/list", "prompts", "name"),
@@ -24,7 +25,7 @@ LISTS = (
 
 class RecordingWire(Wire):
     def __init__(self, process):
-        super().__init__(process)
+        super().__init__(process, frames=[])
         self.exchanges = []
 
     async def call(self, method, params):
@@ -131,6 +132,7 @@ async def capture(executable: Path, arguments: list[str], debugger: Path, worksp
                 for label, name, params in (
                     ("state", "get_debug_state", {}),
                     ("symbol", "find_code_symbol", {"name": MARKER}),
+                    ("profile", PROFILE["tool"], {PROFILE["field"]: PROFILE["invalid"]}),
                     ("unknown", "replacement_probe_unknown", {}),
                 ):
                     calls[label] = await wire.call(
@@ -161,6 +163,7 @@ async def capture(executable: Path, arguments: list[str], debugger: Path, worksp
     return {
         "catalog": catalog,
         "wire": wire.exchanges,
+        "frames": wire.frames,
         "calls": calls,
         "cli": options,
         "command": command,
