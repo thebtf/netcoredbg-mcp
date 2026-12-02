@@ -652,6 +652,8 @@ async def main() -> None:
             conflict = _transition(negative_conflict)
             assert conflict["correlation"]["comparison"] == "NOT_COMPARABLE", conflict
             assert conflict["status"] == "BLOCKED", conflict
+            conflict_reason = conflict["correlation"].get("reason")
+            assert conflict_reason == "correlation tuples are unequal", conflict
             evidence["conflicting_identity"] = conflict["correlation"]["comparison"]
 
             # Stale: the app wrote this artifact once at startup, before every

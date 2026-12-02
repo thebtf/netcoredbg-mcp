@@ -88,6 +88,16 @@ async def handle_debug_tracepoint(
         "hit_count": _coerce_int(result.get("hit_count"), default=0),
         "logs": logs,
     }
+    if (
+        phase == "after"
+        and probe.get("correlation_source")
+        and getattr(context.action_context, "correlation_enabled", False)
+    ):
+        boundary = trace_boundary_monotonic(context.action_context)
+        current_logs = (
+            [] if boundary is None else [entry for entry in logs if _is_after(entry, boundary)]
+        )
+        value = {"hit_count": len(current_logs), "logs": current_logs}
     output = {
         "name": probe_name(probe, kind),
         "kind": kind,
@@ -104,7 +114,7 @@ async def handle_debug_tracepoint(
         output["status"] = "BLOCKED"
         output["classification"] = classification
         output["reason"] = classification_reason
-        return _correlate(output, probe, context, logs=None)
+        return _correlate(output, probe, context, logs=logs)
     if "expected_hit_count" in probe:
         expected, expected_error = _required_int(
             probe["expected_hit_count"],
@@ -113,7 +123,7 @@ async def handle_debug_tracepoint(
         if expected_error is not None:
             output["status"] = "FAIL"
             output["reason"] = expected_error
-            return _correlate(output, probe, context, logs=None)
+            return _correlate(output, probe, context, logs=logs)
         expected_payload: dict[str, Any] = {"hit_count": expected}
         if probe.get("expected_route"):
             expected_payload["route"] = str(probe["expected_route"])
@@ -129,7 +139,7 @@ async def handle_debug_tracepoint(
             output["classification"] = "NO_ROUTE_HIT"
             output["reason"] = "expected tracepoint route was not hit"
             output["next_step"] = "Verify handler routing before blaming the debugger."
-            return _correlate(output, probe, context, logs=None)
+            return _correlate(output, probe, context, logs=logs)
         if phase == "after" and status == "PASS" and value["hit_count"] != expected:
             output["status"] = "FAIL"
             output["reason"] = "tracepoint hit count did not match"
@@ -174,6 +184,7 @@ def _correlate(
             raw_result={"thread_id": None, "frame_id": None},
         ),
         source_label=str(probe.get("correlation_source") or "") or None,
+        correlate=output.get("status") == "PASS",
     )
     if probe.get("correlation_source"):
         enriched["correlation_source"] = str(probe["correlation_source"])
@@ -216,15 +227,16 @@ def _newest_log_after_boundary(
     manager in this same process, so the comparison is clock-skew free and a
     wrapped buffer cannot resurrect an earlier transition's hit.
     """
-    for entry in reversed(logs):
-        if not isinstance(entry, dict):
-            continue
-        timestamp = entry.get("timestamp")
-        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
-            continue
-        if float(timestamp) > boundary:
-            return entry
-    return None
+    return next((entry for entry in reversed(logs) if _is_after(entry, boundary)), None)
+
+
+def _is_after(entry: Any, boundary: float) -> bool:
+    timestamp = entry.get("timestamp") if isinstance(entry, dict) else None
+    return (
+        isinstance(timestamp, (int, float))
+        and not isinstance(timestamp, bool)
+        and timestamp > boundary
+    )
 
 
 

@@ -749,6 +749,31 @@ async def test_replaced_debuggee_epoch_cannot_inherit_bound_provenance() -> None
 
 
 @pytest.mark.asyncio
+async def test_trace_expected_count_applies_to_each_correlated_action() -> None:
+    class CumulativeTraceSession(CorrelatedSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hits: list[dict[str, Any]] = []
+
+        async def invoke(self, **kwargs: Any) -> dict[str, Any]:
+            self.hits.append({"value": '"engine-01|media-01"', "timestamp": time.monotonic()})
+            return await super().invoke(**kwargs)
+
+        async def tracepoint(self, **_: Any) -> dict[str, Any]:
+            return {"status": "PASS", "hit_count": len(self.hits), "logs": list(self.hits)}
+
+    plan = _plan(required_sources=["play-handler"])
+    transitions = plan["cases"][0]["transitions"]
+    transitions.append({**transitions[0], "id": "play-again"})
+    result = await _runner(CumulativeTraceSession()).run(plan)
+
+    for transition in result["cases"][0]["transitions"]:
+        assert transition["status"] == "PASS", transition
+        assert transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE"
+        assert transition["probes"]["after"][1]["value"]["hit_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_trace_before_action_cannot_certify_after_action_or_leak_identity() -> None:
     class OldTraceSession(CorrelatedSession):
         hit: dict[str, Any] | None = None
