@@ -258,6 +258,7 @@ class _DapRun:
     attach_safe: bool = False
     attach_preparation: asyncio.Task[None] | None = None
     attach_dispatched: bool = False
+    detach_request_seq: int | None = None
     attach_restoring: bool = False
     attach_policy_uncertain: bool = False
     attach_restoration_done: asyncio.Event | None = None
@@ -862,7 +863,17 @@ class DAPClient:
     async def _finalize_run(self, run: _DapRun) -> DapTransportTerminal:
         """Settle work, join bounded observations, clean up, and publish once."""
 
+        drain_stdout = run.first_trigger in {
+            DapTerminalTrigger.PROCESS_EXIT,
+            DapTerminalTrigger.DAP_TERMINATED,
+        }
+        detach_seq = run.detach_request_seq if drain_stdout else None
+        detach = run.pending.pop(detach_seq, None) if detach_seq is not None else None
         self._settle_pending(run.pending)
+        if detach is not None and detach_seq is not None:
+            # Only a real attached disconnect reply can survive the process-exit
+            # race. All unrelated requests still fail at generation finalization.
+            run.pending[detach_seq] = detach
         if run.attach_preparation is not None:
             try:
                 await asyncio.shield(run.attach_preparation)
@@ -912,11 +923,10 @@ class DAPClient:
         # A process exit or DAP termination can precede buffered stdout EOF.
         # Let the reader contribute those facts within a fixed bound. Raw EOF
         # and reader-failure finalizers never await their own observer.
-        if run.first_trigger in {
-            DapTerminalTrigger.PROCESS_EXIT,
-            DapTerminalTrigger.DAP_TERMINATED,
-        }:
+        if drain_stdout:
             await self._join_observer(run.stdout_task, STREAM_DRAIN_TIMEOUT)
+        if detach is not None:
+            self._settle_pending(run.pending)
         await self._join_observer(run.stderr_task, STREAM_DRAIN_TIMEOUT)
 
         if run.stderr_task is not None and not run.stderr_task.done():
@@ -1066,6 +1076,11 @@ class DAPClient:
                 seq = self._seq
                 future = asyncio.get_running_loop().create_future()
                 run.pending[seq] = future
+                if (
+                    run.attach_safe and command == Commands.DISCONNECT
+                    and arguments is not None and arguments.get("terminateDebuggee") is False
+                ):
+                    run.detach_request_seq = seq
                 if on_response is not None:
                     run.response_observers[seq] = (command, on_response)
                     future.add_done_callback(lambda _future: run.response_observers.pop(seq, None))
@@ -1207,9 +1222,15 @@ class DAPClient:
                 )
                 if future and not future.done():
                     try:
-                        if observer is not None and observer[0] != message.command:
+                        expected = observer[0] if observer is not None else None
+                        if (
+                            response_run is not None
+                            and message.request_seq == response_run.detach_request_seq
+                        ):
+                            expected = Commands.DISCONNECT
+                        if expected is not None and expected != message.command:
                             raise RuntimeError(
-                                f"DAP response command mismatch: expected {observer[0]}, "
+                                f"DAP response command mismatch: expected {expected}, "
                                 f"received {message.command}"
                             )
                         if (observer is not None and response_run is not None
