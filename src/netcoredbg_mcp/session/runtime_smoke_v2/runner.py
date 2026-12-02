@@ -524,6 +524,17 @@ def _validate_v2_plan(
                             f"cases[{case_index}].transitions[{transition_index}]."
                             f"probes[{probe_index}].expression {policy_error}"
                         )
+                if probe.get("kind") == "debug.evaluate" and "thread_id" in probe:
+                    thread_value = probe.get("thread_id")
+                    if (
+                        isinstance(thread_value, bool)
+                        or not isinstance(thread_value, int)
+                        or thread_value <= 0
+                    ):
+                        errors.append(
+                            f"cases[{case_index}].transitions[{transition_index}]."
+                            f"probes[{probe_index}].thread_id must be a positive integer"
+                        )
                 path = probe_path(probe)
                 for phase in ("before", "after"):
                     if not probe_runs_in_phase(probe, phase):

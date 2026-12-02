@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from netcoredbg_mcp.dap.protocol import DAPResponse
+from netcoredbg_mcp.dap.protocol import DAPEvent, DAPResponse
 from netcoredbg_mcp.session.state import DebugState, StackFrame, ThreadInfo
 
 
@@ -44,9 +44,7 @@ async def test_quick_evaluate_uses_a_real_thread_when_none_is_selected() -> None
         return_value=_ok(2, "evaluate", {"result": "ok", "type": "string"})
     )
     manager._client.continue_execution = AsyncMock(return_value=_ok(3, "continue"))
-    manager.get_threads = AsyncMock(
-        return_value=[ThreadInfo(id=4711, name="Main Thread")]
-    )
+    manager.get_threads = AsyncMock(return_value=[ThreadInfo(id=4711, name="Main Thread")])
     manager.get_stack_trace = AsyncMock(
         return_value=[StackFrame(id=1, name="Main", source="t.cs", line=1, column=1)]
     )
@@ -161,3 +159,100 @@ async def test_quick_evaluate_still_uses_observed_current_thread() -> None:
 
     assert manager._client.pause.await_args.args[0] == 1234
     manager.get_threads.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_quick_evaluate_pauses_the_requested_worker_thread() -> None:
+    """An explicit live thread wins over the first adapter thread."""
+
+    manager = _manager()
+    manager._state.state = DebugState.RUNNING
+    manager._state.current_thread_id = None
+    manager._client.pause = AsyncMock(return_value=_ok(1, "pause"))
+    manager._client.evaluate = AsyncMock(
+        return_value=_ok(2, "evaluate", {"result": "ok", "type": "string"})
+    )
+    manager._client.continue_execution = AsyncMock(return_value=_ok(3, "continue"))
+    manager.get_threads = AsyncMock(
+        return_value=[
+            ThreadInfo(id=4711, name="Main Thread"),
+            ThreadInfo(id=9001, name="Fixture Worker"),
+        ]
+    )
+    manager.get_stack_trace = AsyncMock(
+        return_value=[StackFrame(id=77, name="Worker", source="t.cs", line=9, column=1)]
+    )
+
+    async def pause_worker(thread_id: int) -> DAPResponse:
+        manager._on_stopped(
+            DAPEvent(seq=1, event="stopped", body={"reason": "pause", "threadId": thread_id})
+        )
+        return _ok(1, "pause")
+
+    manager._client.pause.side_effect = pause_worker
+    result = await manager.quick_evaluate("WpfSmokeApp.MainViewModel.MediaState", thread_id=9001)
+
+    assert manager._client.pause.await_args.args[0] == 9001
+    # The frame comes from the requested thread, not from the first one.
+    manager.get_stack_trace.assert_awaited_once_with(thread_id=9001, levels=1)
+    manager._client.evaluate.assert_awaited_once_with("WpfSmokeApp.MainViewModel.MediaState", 77)
+    manager._client.continue_execution.assert_awaited_once_with(9001)
+    assert result["thread_id"] == 9001
+    assert result["frame_id"] == 77
+
+
+@pytest.mark.asyncio
+async def test_quick_evaluate_rejects_an_unobserved_thread_before_pausing() -> None:
+    """A thread the adapter never reported must fail without pausing anything."""
+
+    manager = _manager()
+    manager._state.state = DebugState.RUNNING
+    manager._state.current_thread_id = None
+    manager._client.pause = AsyncMock(return_value=_ok(1, "pause"))
+    manager._client.evaluate = AsyncMock()
+    manager.get_threads = AsyncMock(return_value=[ThreadInfo(id=4711, name="Main Thread")])
+
+    with pytest.raises(RuntimeError, match="Thread 9001 was not observed"):
+        await manager.quick_evaluate("x", thread_id=9001)
+
+    manager._client.pause.assert_not_called()
+    manager._client.evaluate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_quick_evaluate_preserves_an_unrelated_breakpoint_stop() -> None:
+    manager = _manager()
+    manager._state.state = DebugState.RUNNING
+    manager._client.evaluate = AsyncMock()
+    manager._client.continue_execution = AsyncMock()
+    manager.get_threads = AsyncMock(return_value=[ThreadInfo(id=321, name="Worker")])
+
+    async def pause_with_unrelated_stop(_: int) -> DAPResponse:
+        manager._on_stopped(
+            DAPEvent(seq=1, event="stopped", body={"reason": "breakpoint", "threadId": 4711})
+        )
+        return _ok(1, "pause")
+
+    manager._client.pause = AsyncMock(side_effect=pause_with_unrelated_stop)
+    with pytest.raises(RuntimeError, match="No confirmed pause on thread 321"):
+        await manager.quick_evaluate("x", thread_id=321)
+    manager._client.evaluate.assert_not_called()
+    manager._client.continue_execution.assert_not_called()
+    assert manager._state.current_thread_id == 4711
+
+
+@pytest.mark.asyncio
+async def test_quick_evaluate_reports_a_pause_that_never_stopped() -> None:
+    """An accepted pause with no stop must name the thread instead of a bare timeout."""
+
+    manager = _manager()
+    manager._state.state = DebugState.RUNNING
+    manager._state.current_thread_id = 9001
+    manager._client.pause = AsyncMock(return_value=_ok(1, "pause"))
+    manager._client.evaluate = AsyncMock()
+    manager._client.continue_execution = AsyncMock(return_value=_ok(3, "continue"))
+
+    with pytest.raises(RuntimeError, match="Thread 9001 did not pause within 5 seconds"):
+        await manager.quick_evaluate("x")
+
+    manager._client.evaluate.assert_not_called()

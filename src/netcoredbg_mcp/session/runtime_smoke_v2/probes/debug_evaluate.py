@@ -21,7 +21,16 @@ async def handle_debug_evaluate(
     phase: str,
 ) -> dict[str, Any]:
     expression = str(probe.get("expression") or "")
-    result = await _evaluate_probe_expression(context, expression)
+    thread_id, thread_error = _requested_thread_id(probe.get("thread_id"))
+    if thread_error is not None:
+        return {
+            "name": str(probe.get("name") or expression or KIND),
+            "kind": KIND,
+            "status": "BLOCKED",
+            "value": None,
+            "reason": thread_error,
+        }
+    result = await _evaluate_probe_expression(context, expression, thread_id=thread_id)
     result = _normalize_evaluate_result(result)
     status = str(result.get("status", "PASS"))
     value = result.get("value")
@@ -42,6 +51,7 @@ async def handle_debug_evaluate(
         output["reason"] = result.get("reason", "debug evaluation blocked")
 
     raw_correlation = None
+    identity_metadata: dict[str, Any] = {}
     identity_spec = debug_identity_spec(probe)
     if (
         getattr(context.action_context, "correlation_enabled", False)
@@ -50,15 +60,22 @@ async def handle_debug_evaluate(
         # Read the identity regardless of the assertion outcome so a failing
         # sample still has its raw value redacted. Eligibility below decides
         # only whether the sample may count in the comparison.
-        raw_correlation = await _read_debug_identity(context, identity_spec)
+        raw_correlation, identity_metadata = await _read_debug_identity(
+            context,
+            identity_spec,
+            thread_id=thread_id,
+        )
     if not getattr(context.action_context, "correlation_enabled", False):
         return output
+    observed = _observed_probe_metadata(result)
+    for field, observed_value in identity_metadata.items():
+        observed.setdefault(field, observed_value)
     envelope_output = attach_sample_correlation(
         output,
         raw_correlation,
         provenance=action_sample_provenance(
             context.action_context,
-            raw_result=result,
+            raw_result=observed,
         ),
         source_label=str(probe.get("correlation_source") or "") or None,
         correlate=status == "PASS",
@@ -68,10 +85,35 @@ async def handle_debug_evaluate(
     return envelope_output
 
 
+def _observed_probe_metadata(result: dict[str, Any]) -> dict[str, Any]:
+    """Return only the thread/frame metadata the adapter actually reported.
+
+    A requested ``thread_id`` is an instruction, not an observation, so it is
+    never promoted here. A session that reports neither leaves the provenance to
+    the live state, exactly as before this option existed.
+    """
+    observed: dict[str, Any] = {}
+    for field in ("thread_id", "frame_id"):
+        value, error = _requested_thread_id(result.get(field))
+        if value is not None and error is None:
+            observed[field] = value
+    return observed
+
+
+def _requested_thread_id(value: Any) -> tuple[int | None, str | None]:
+    if value is None:
+        return None, None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None, f"thread_id must be a positive integer, got {value!r}"
+    return value, None
+
+
 async def _read_debug_identity(
     context: Any,
     identity_spec: dict[str, str],
-) -> dict[str, Any] | None:
+    *,
+    thread_id: int | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Read engine and instance identity from the debuggee, not from the plan.
 
     A composite expression is evaluated once, so both ids come from one pause
@@ -79,31 +121,48 @@ async def _read_debug_identity(
     for a stopped target, where ``evaluate`` does not resume the program; on a
     running target without a composite expression no identity is claimed, rather
     than splicing a pair from two independent pauses.
+
+    The observed thread and frame of the read that produced the identity are
+    returned with it, so provenance reports the frame the identity came from
+    rather than whichever call happened to run first.
     """
     separator = identity_spec.get("separator")
     composite = identity_spec.get("composite_expression")
     if composite is not None and separator is not None:
         result = _normalize_evaluate_result(
-            await _evaluate_probe_expression(context, composite)
+            await _evaluate_probe_expression(context, composite, thread_id=thread_id)
         )
         if result.get("status") != "PASS":
-            return None
-        return split_composite_identity(result.get("value"), separator=separator)
+            return None, {}
+        return (
+            split_composite_identity(result.get("value"), separator=separator),
+            _observed_probe_metadata(result),
+        )
     if separator is None and composite is None and _target_is_running(context):
         # Two reads would each pause and resume the target, so the pair could
         # describe two different program states.
-        return None
-    engine = await _evaluate_probe_expression(context, identity_spec["engine_expression"])
+        return None, {}
+    engine = await _evaluate_probe_expression(
+        context, identity_spec["engine_expression"], thread_id=thread_id
+    )
     instance = await _evaluate_probe_expression(
-        context, identity_spec["instance_expression"]
+        context, identity_spec["instance_expression"], thread_id=thread_id
     )
     engine_value = _normalize_evaluate_result(engine)
     instance_value = _normalize_evaluate_result(instance)
     if engine_value.get("status") != "PASS" or instance_value.get("status") != "PASS":
-        return None
-    return raw_correlation_from_values(
-        engine_value.get("value"),
-        instance_value.get("value"),
+        return None, {}
+    # Both reads share the one stopped frame, so the engine read is authoritative
+    # and the instance read only fills a field the engine read did not report.
+    metadata = _observed_probe_metadata(engine_value)
+    for field, value in _observed_probe_metadata(instance_value).items():
+        metadata.setdefault(field, value)
+    return (
+        raw_correlation_from_values(
+            engine_value.get("value"),
+            instance_value.get("value"),
+        ),
+        metadata,
     )
 
 
@@ -115,10 +174,17 @@ def _target_is_running(context: Any) -> bool:
     return str(getattr(raw_state, "value", raw_state) or "").lower() == "running"
 
 
-async def _evaluate_probe_expression(context: Any, expression: str) -> Any:
+async def _evaluate_probe_expression(
+    context: Any,
+    expression: str,
+    *,
+    thread_id: int | None = None,
+) -> Any:
     adapters = context.action_context.service_adapters
     if KIND in adapters:
-        return await context.call_adapter(KIND, expression=expression)
+        if thread_id is None:
+            return await context.call_adapter(KIND, expression=expression)
+        return await context.call_adapter(KIND, expression=expression, thread_id=thread_id)
     evaluate = getattr(context.session, "evaluate_expression", None)
     if evaluate is None:
         return {
