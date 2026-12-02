@@ -4,6 +4,7 @@
     <TargetFramework Condition="'$(NativeBundleRuntime)' != 'true'">net8.0-windows</TargetFramework>
     <TargetFramework Condition="'$(NativeBundleRuntime)' == 'true'">net10.0-windows</TargetFramework>
     <RootNamespace>FlaUIBridge</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PublishSingleFile>true</PublishSingleFile>
@@ -18,5 +19,20 @@
     <PackageReference Include="FlaUI.UIA3" Version="5.0.0" />
     <PackageReference Include="System.Drawing.Common" Version="8.0.10" Condition="'$(NativeBundleRuntime)' != 'true'" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.14" Condition="'$(NativeBundleRuntime)' == 'true'" />
+  </ItemGroup>
+  <!--
+    Window compositor capture needs the Windows.Graphics.Capture projections. They are
+    referenced as plain assemblies at net8.0-windows / net10.0-windows instead of a
+    platform-suffixed TargetFramework, because every bridge consumer (test hosts, probes,
+    host tests) targets a bare net8.0-windows and would fail NU1201 against a suffix.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Windows.SDK.NET.Ref" Version="10.0.22621.57" GeneratePathProperty="true" ExcludeAssets="all" />
+    <Reference Include="Microsoft.Windows.SDK.NET">
+      <HintPath>$(PkgMicrosoft_Windows_SDK_NET_Ref)\lib\net8.0\Microsoft.Windows.SDK.NET.dll</HintPath>
+    </Reference>
+    <Reference Include="WinRT.Runtime">
+      <HintPath>$(PkgMicrosoft_Windows_SDK_NET_Ref)\lib\net8.0\WinRT.Runtime.dll</HintPath>
+    </Reference>
   </ItemGroup>
 </Project>
