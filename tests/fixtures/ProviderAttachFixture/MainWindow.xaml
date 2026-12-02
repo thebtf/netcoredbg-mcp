@@ -1,7 +1,7 @@
 <Window x:Class="ProviderAttachFixture.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Provider attach fixture" Height="240" Width="560"
+        Title="Provider attach fixture" Height="290" Width="560"
         AutomationProperties.AutomationId="providerAttachWindow"
         WindowStartupLocation="CenterScreen">
     <StackPanel Margin="16">
@@ -13,6 +13,8 @@
         <TextBlock Text="Sibling field" Margin="0,14,0,3"/>
         <TextBox x:Name="SiblingBox" Width="480" HorizontalAlignment="Left"
                  AutomationProperties.AutomationId="providerAttachSibling"/>
+        <Button Content="Record fixture action" AutomationProperties.AutomationId="nativeBindingAction"
+                Click="RecordAction"/>
         <TextBlock x:Name="StatusText" Margin="0,14,0,0" FontFamily="Consolas" FontSize="10"
                    AutomationProperties.AutomationId="providerAttachStatus"/>
     </StackPanel>

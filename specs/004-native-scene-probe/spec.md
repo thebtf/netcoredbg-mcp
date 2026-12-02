@@ -135,12 +135,21 @@ through either revision. Removing `/1` requires an explicitly incompatible
 revision after known supported consumers migrate and their compatibility
 obligations are met.
 
-On Windows, candidate capture also requires the opened process object to belong
-to the session's retained debugger job. An unavailable membership check or an
-out-of-job process leaves candidate identity unavailable. Membership does not
-prove that a same-job process is the incarnation originally reported by the DAP
-event if a PID was reused before capture; that attribution remains unresolved.
-This check does not change non-Windows capture or the installed Python route.
+On Windows, the configured local DAP adapter is trusted to implement launch.
+Before launch the adapter must be the only application process in its private
+job. On the first local launch event the reported process must be its only
+other application process. The host checks a complete live job census against
+lifetime accounting, including exits. It permits only verified live Windows
+system console hosts as companions, not as debuggees. A failed check leaves
+desktop authority unavailable without blocking ordinary debugging.
+
+The session retains a read-only handle to the original live target for new
+observations and actions. Later children cannot redirect that handle. Duplicate
+launch observations revoke live capture authority; an old candidate can remain
+historical metadata. Window-tree and guarded-invoke operations separately check
+the current main HWND and its owner. An explicit stale window/process identity
+must not authorize an operation on a replacement. Non-Windows capture and the
+installed Python route are unchanged.
 
 The `/1` declaration continues to advertise `/1`; a `/2` declaration contains
 `/2` and may also advertise `/1`. This revision-specific membership replaces

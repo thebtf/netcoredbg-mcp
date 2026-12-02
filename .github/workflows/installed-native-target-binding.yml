@@ -1,0 +1,57 @@
+name: Installed native target binding
+
+on:
+  push:
+    branches: [task/NCD-004]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.repository == 'thebtf/netcoredbg-mcp'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build and exercise the standalone bundle on the runner desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) {
+            throw 'An interactive GitHub-hosted Windows x64 VM is required.'
+          }
+          $sha = git rev-parse HEAD
+          if ($sha -ne $env:GITHUB_SHA) { throw 'Wrong checkout.' }
+          $scratch = Join-Path $env:RUNNER_TEMP 'native-binding-proof'
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $bundle = Join-Path $scratch 'bundle'
+            dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$bundle" -nr:false
+            $fixture = Join-Path $scratch 'fixture'
+            dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixture
+            $archive = Join-Path $scratch 'debugger.zip'
+            Invoke-WebRequest 'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip' -OutFile $archive -TimeoutSec 90
+            if ((Get-FileHash $archive).Hash -ne '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a') { throw 'Unrecognized stock adapter archive.' }
+            $adapterDir = Join-Path $scratch 'stock'
+            Expand-Archive -LiteralPath $archive -DestinationPath $adapterDir
+            $adapter = @(Get-ChildItem -LiteralPath $adapterDir -File -Recurse -Filter netcoredbg.exe)
+            if ($adapter.Count -ne 1) { throw 'Expected one stock adapter.' }
+            python -m pip install psutil==7.2.2
+            python -m tests.native_target_binding_consumer --sha $sha --host (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe') --bridge (Join-Path $bundle 'bridge/FlaUIBridge.exe') --debugger $adapter[0].FullName --fixture (Join-Path $fixture 'ProviderAttachFixture.dll') --root (Join-Path $scratch 'oracle')
+          } finally {
+            Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
+          }
