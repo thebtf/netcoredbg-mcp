@@ -91,7 +91,9 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
                 return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
                     "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
             }
-            return NativeUiDiscoveryContract.Text(response, "kind") == "ui_window_tree"
+            var expectedKind = NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
+                ? "legacy_discovery" : "ui_window_tree";
+            return NativeUiDiscoveryContract.Text(response, "kind") == expectedKind
                 ? response : NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
         }
         catch (OperationCanceledException) { throw; }

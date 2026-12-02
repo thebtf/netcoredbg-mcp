@@ -52,6 +52,21 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken);
     }
 
+    internal Task<JsonObject> ObserveLegacyAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
+        string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken)
+    {
+        if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query") ||
+            (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
+            return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
+        var request = TargetRequest("legacy_discovery", target, hwnd);
+        request["tool"] = tool;
+        request["arguments"] = arguments.DeepClone();
+        request["selectedWindow"] = selectedWindow?.DeepClone();
+        if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
+            return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_LIMIT_EXCEEDED"));
+        return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken);
+    }
+
     private async Task<JsonObject> RunAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false)
@@ -117,6 +132,9 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "ui_window_tree" &&
                         !NativeUiDiscoveryContract.IsObservation(result, target, hwnd,
                             request["maxDepth"]!.GetValue<int>(), request["maxChildren"]!.GetValue<int>()))
+                        result = Refused("UNREADABLE");
+                    else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
+                        !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd))
                         result = Refused("UNREADABLE");
                 }
             }

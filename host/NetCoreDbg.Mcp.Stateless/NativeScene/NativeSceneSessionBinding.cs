@@ -132,8 +132,16 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
             cancellationToken, expectedTarget, observed);
     }
 
-    internal async Task<JsonObject> ObserveWindowTreeAsync(int maxDepth, int maxChildren, Func<bool> isSessionCurrent,
-        CancellationToken cancellationToken)
+    internal Task<JsonObject> ObserveWindowTreeAsync(int maxDepth, int maxChildren, Func<bool> isSessionCurrent,
+        CancellationToken cancellationToken) => ObserveBoundAsync(isSessionCurrent, cancellationToken,
+            (bridge, target, hwnd, current) => _uiInvoke.ObserveAsync(bridge, target, hwnd, maxDepth, maxChildren, current, cancellationToken));
+
+    internal Task<JsonObject> ObserveLegacyDiscoveryAsync(string tool, JsonObject arguments, JsonObject? selectedWindow,
+        Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveBoundAsync(isSessionCurrent, cancellationToken,
+            (bridge, target, hwnd, current) => _uiInvoke.ObserveLegacyAsync(bridge, target, hwnd, tool, arguments, selectedWindow, current, cancellationToken));
+
+    private async Task<JsonObject> ObserveBoundAsync(Func<bool> isSessionCurrent, CancellationToken cancellationToken,
+        Func<string, NativeSceneTargetIdentity, long, Func<bool>, Task<JsonObject>> observe)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND");
@@ -146,8 +154,8 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
         bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
             session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
             TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
-        var result = await _uiInvoke.ObserveAsync(bridgePath, target, hwnd, maxDepth, maxChildren, Current, cancellationToken).ConfigureAwait(false);
-        if (NativeUiDiscoveryContract.Text(result, "kind") != "ui_window_tree")
+        var result = await observe(bridgePath, target, hwnd, Current).ConfigureAwait(false);
+        if (NativeUiDiscoveryContract.Text(result, "kind") == "tool_error")
             return result;
         if (cancellationToken.IsCancellationRequested)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_CANCELLED");
