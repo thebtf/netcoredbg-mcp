@@ -13,9 +13,13 @@ namespace FlaUIBridge.Commands;
 internal static class NativeSceneEvidenceCommands
 {
     private const string CaptureVisualEvidenceOperation = "capture_visual_evidence";
+    private const string CaptureObservedWindowPngOperation = "capture_observed_window_png";
     private const string CaptureElementSnapshotOperation = "capture_element_snapshot";
     private const string CaptureNativeSceneOperation = "capture_native_scene";
     private const int MaximumPngBytes = 64 * 1024 * 1024;
+    private const int MaximumObservedWindowPngBytes = 4 * 1024 * 1024;
+    private const int MaximumObservedWindowWidth = 4_096;
+    private const uint GaRoot = 2;
     private const int MaximumSceneNodes = 4_096;
     private const int MaximumObservedTextLength = 256;
 
@@ -29,6 +33,9 @@ internal static class NativeSceneEvidenceCommands
 
         if (string.Equals(operation, CaptureVisualEvidenceOperation, StringComparison.Ordinal))
             return CaptureVisualEvidence(request, boundProcessId);
+
+        if (string.Equals(operation, CaptureObservedWindowPngOperation, StringComparison.Ordinal))
+            return CaptureObservedWindowPng(request, boundProcessId);
 
         if (!string.Equals(operation, CaptureElementSnapshotOperation, StringComparison.Ordinal) &&
             !string.Equals(operation, CaptureNativeSceneOperation, StringComparison.Ordinal))
@@ -107,6 +114,190 @@ internal static class NativeSceneEvidenceCommands
             },
         };
     }
+
+    private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId)
+    {
+        var target = ReadObservedWindowTarget(request, boundProcessId);
+        using var process = Process.GetProcessById(target.ProcessId);
+        if (!IsObservedWindowCurrent(process, target))
+            throw new InvalidOperationException("Observed window target is unavailable.");
+        if (!TryReadOwnedMainWindow(process, target, out var hwnd) || hwnd != target.Hwnd)
+            throw new InvalidOperationException("Observed window is not the bound main window.");
+        if (!TryReadRootRuntimeId(hwnd, target, out var rootRuntimeId) ||
+            !rootRuntimeId.AsSpan().SequenceEqual(target.RootRuntimeId))
+        {
+            throw new InvalidOperationException("Observed root identity changed.");
+        }
+        if (!TryReadCaptureAffinity(hwnd))
+            throw new InvalidOperationException("Observed window capture policy is restricted or unknown.");
+
+        var geometry = ScreenshotCommands.ReadWindowGeometry(hwnd);
+        var width = geometry.WindowRight - geometry.WindowLeft;
+        var height = geometry.WindowBottom - geometry.WindowTop;
+        if (width <= 0 || height <= 0 || width > target.MaxWidth || width > MaximumObservedWindowWidth ||
+            height > MaximumObservedWindowWidth)
+        {
+            throw new InvalidOperationException("Observed window exceeds the bounded capture width.");
+        }
+
+        var capture = ScreenshotCommands.CaptureLosslessPng(hwnd);
+        if (capture.Hwnd != hwnd.ToInt64())
+            throw new InvalidOperationException("Observed window handle changed during capture.");
+        if (capture.Width > target.MaxWidth || capture.Width > MaximumObservedWindowWidth ||
+            capture.Height > MaximumObservedWindowWidth)
+        {
+            throw new InvalidOperationException("Observed window raster exceeds the bounded capture width.");
+        }
+        if (capture.Bytes.Length > MaximumObservedWindowPngBytes)
+            throw new InvalidOperationException("Observed window PNG exceeds the bounded payload.");
+
+        if (!IsObservedWindowCurrent(process, target) ||
+            !TryReadOwnedMainWindow(process, target, out var recheckedHwnd) || recheckedHwnd != hwnd ||
+            !TryReadRootRuntimeId(hwnd, target, out var recheckedRootRuntimeId) ||
+            !recheckedRootRuntimeId.AsSpan().SequenceEqual(target.RootRuntimeId) ||
+            !TryReadCaptureAffinity(hwnd))
+        {
+            throw new InvalidOperationException("Observed window identity or capture policy changed during capture.");
+        }
+
+        return new JsonObject
+        {
+            ["pngBase64"] = Convert.ToBase64String(capture.Bytes),
+            ["byteLength"] = capture.Bytes.Length,
+            ["sha256"] = Convert.ToHexString(SHA256.HashData(capture.Bytes)).ToLowerInvariant(),
+            ["provenance"] = new JsonObject
+            {
+                ["processId"] = target.ProcessId,
+                ["processIdentity"] = target.ProcessIdentity,
+                ["hwnd"] = capture.Hwnd,
+                ["width"] = capture.Width,
+                ["height"] = capture.Height,
+                ["clientRect"] = new JsonObject
+                {
+                    ["left"] = capture.ClientLeft,
+                    ["top"] = capture.ClientTop,
+                    ["right"] = capture.ClientRight,
+                    ["bottom"] = capture.ClientBottom,
+                },
+                ["dpi"] = capture.Dpi,
+                ["captureMethod"] = "PrintWindow",
+                ["printWindowFlags"] = 2,
+            },
+        };
+    }
+
+    private static ObservedWindowTarget ReadObservedWindowTarget(JsonObject request, int boundProcessId)
+    {
+        if (request.Count != 7 ||
+            request["processId"] is not JsonValue processIdValue ||
+            !processIdValue.TryGetValue<int>(out var processId) ||
+            processId != boundProcessId ||
+            request["processIdentity"] is not JsonValue processIdentityValue ||
+            !processIdentityValue.TryGetValue<string>(out var processIdentity) ||
+            string.IsNullOrWhiteSpace(processIdentity) ||
+            request["hwnd"] is not JsonValue hwndValue ||
+            !hwndValue.TryGetValue<long>(out var hwnd) ||
+            hwnd == 0 ||
+            !TryReadRuntimeId(request["rootRuntimeId"], out var rootRuntimeId) ||
+            !TryReadRuntimeId(request["elementRuntimeId"], out var elementRuntimeId) ||
+            request["maxWidth"] is not JsonValue maxWidthValue ||
+            !maxWidthValue.TryGetValue<int>(out var maxWidth) ||
+            maxWidth is < 1 or > MaximumObservedWindowWidth)
+        {
+            throw new InvalidDataException("Observed window capture requires the bound identity and a bounded width.");
+        }
+
+        return new ObservedWindowTarget(
+            processId, processIdentity, new IntPtr(hwnd), rootRuntimeId, elementRuntimeId, maxWidth);
+    }
+
+    private static bool TryReadRuntimeId(JsonNode? node, out int[] runtimeId)
+    {
+        if (node is JsonArray { Count: >= 1 and <= 64 } values &&
+            values.All(static value => value is JsonValue number && number.TryGetValue<int>(out _)))
+        {
+            runtimeId = values.Select(static value => value!.GetValue<int>()).ToArray();
+            return true;
+        }
+
+        runtimeId = Array.Empty<int>();
+        return false;
+    }
+
+    private static bool TryReadOwnedMainWindow(Process process, ObservedWindowTarget target, out IntPtr hwnd)
+    {
+        hwnd = IntPtr.Zero;
+        process.Refresh();
+        if (process.HasExited)
+            return false;
+        var window = process.MainWindowHandle;
+        if (window == IntPtr.Zero ||
+            GetWindowThreadProcessId(window, out var owner) == 0 || owner != (uint)target.ProcessId ||
+            GetAncestor(window, GaRoot) != window)
+        {
+            return false;
+        }
+
+        hwnd = window;
+        return true;
+    }
+
+    private static bool TryReadRootRuntimeId(IntPtr hwnd, ObservedWindowTarget target, out int[] runtimeId)
+    {
+        try
+        {
+            var root = JsonRpcHandler.Automation.FromHandle(hwnd);
+            if (!NativeUiInvokeCommand.IsRootBound(root, target.ProcessId, hwnd))
+            {
+                runtimeId = Array.Empty<int>();
+                return false;
+            }
+
+            runtimeId = NativeUiInvokeCommand.ReadRuntimeId(root);
+            return runtimeId.Length is >= 1 and <= 64;
+        }
+        catch (Exception)
+        {
+            runtimeId = Array.Empty<int>();
+            return false;
+        }
+    }
+
+    private static bool TryReadCaptureAffinity(IntPtr hwnd)
+    {
+        try
+        {
+            return ScreenshotCommands.ReadCaptureAffinity(hwnd) == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsObservedWindowCurrent(Process process, ObservedWindowTarget target)
+    {
+        try
+        {
+            process.Refresh();
+            return !process.HasExited &&
+                   string.Equals(target.ProcessIdentity, CreateProcessIdentity(process), StringComparison.Ordinal) &&
+                   GetWindowThreadProcessId(target.Hwnd, out var processId) != 0 &&
+                   processId == (uint)target.ProcessId;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private readonly record struct ObservedWindowTarget(
+        int ProcessId,
+        string ProcessIdentity,
+        IntPtr Hwnd,
+        int[] RootRuntimeId,
+        int[] ElementRuntimeId,
+        int MaxWidth);
 
     private static NativeSceneTarget ReadBoundTarget(JsonObject request, int boundProcessId)
     {
@@ -639,6 +830,9 @@ internal static class NativeSceneEvidenceCommands
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(IntPtr window, out RECT rect);

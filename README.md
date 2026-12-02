@@ -935,8 +935,21 @@ Success confirms only that InvokePattern returned, not arbitrary business
 completion. Discovery IPC has no invoke commit. This native slice is explicitly
 main-window-only: it does not provide Python's all-top-level-window coverage,
 `ui_find_element`, selected-window state, sibling/modal-window actions, or XPath.
-It is not full Python parity, does not change the Python default/catalog, and
-does not add UI actions to the published read-only preview.
+These are the **modern native** tool names. The source-built Windows x64 bundle
+also supports this sequence through the `--legacy-compat` entry configured by native setup:
+
+1. `start_debug` the local app, then `ui_find_element(automation_id="saveButton")`.
+2. Call `ui_invoke(automation_id="saveButton")` on the same connection. It uses
+   the observed element and InvokePattern; a changed window requires a new find.
+3. Call `ui_take_screenshot(format="png", max_width=1568)` before `stop_debug`.
+   Success returns inline `image/png` and JSON text with the HWND, process ID,
+   dimensions and SHA-256. No file is written. Oversized or unavailable frames
+   are refused, not resized or replaced with a desktop capture.
+
+This compatibility profile covers exact AutomationId, the original main window
+and explicit PNG. It does not implement Python's default WebP preview, HD file,
+XPath, crops, persistent evidence or modal-window selection. Python remains the
+default; the published read-only preview does not acquire UI actions.
 
 The source-built native scene tools accept `native-scene-probe/1` with probe
 schema `/1` or `/2`. A successful `/1` request keeps its original contract.

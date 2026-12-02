@@ -672,6 +672,33 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var owner = new JsonObject { ["muxSessionId"] = "wpf-owner" };
+        var foreign = new JsonObject { ["muxSessionId"] = "another-client" };
+        var start = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+        }, owner);
+        Assert.True(start["data"]?["success"]?.GetValue<bool>());
+        foreach (var tool in new[] { "ui_find_element", "ui_invoke", "ui_take_screenshot" })
+        {
+            var args = tool == "ui_take_screenshot" ? new JsonObject { ["format"] = "png" } : new JsonObject { ["automation_id"] = "button" };
+            var denied = await LegacyConsoleCallAsync(driver, tool, args, foreign);
+            Assert.Contains("owned by another", denied["error"]!.GetValue<string>());
+            var own = await LegacyConsoleCallAsync(driver, tool, args, owner);
+            Assert.False(string.IsNullOrWhiteSpace(own["error"]?.GetValue<string>()));
+            Assert.Null(own["data"]);
+        }
+        var extra = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", new JsonObject { ["format"] = "png", ["evidence"] = true }, owner);
+        Assert.Contains("invalid argument", extra["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+        _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+    }
+
+    [Fact]
     public async Task LegacyCompat_ConsoleJourney_UsesImplicitSessionAndPythonEnvelopes()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -4006,14 +4033,18 @@ public sealed class ModernProtocolContractTests
             new JsonObject { ["file"] = source, ["line"] = 6 }, owner))["data"]);
         Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
         {
-            ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7"
+            ["file"] = source,
+            ["line"] = 2,
+            ["expression"] = "6 * 7"
         }, owner))["data"]?["id"]);
         var active = false;
         try
         {
             Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
             {
-                ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true
             }, owner))["data"]?["success"]?.GetValue<bool>());
             active = true;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -6369,10 +6400,18 @@ public sealed class ModernProtocolContractTests
     {
         var events = oversized
             ? new JsonArray(
-                new JsonObject { ["event"] = "module", ["generatedTextLength"] = 160 * 1024,
-                    ["body"] = new JsonObject { ["reason"] = "new", ["module"] = new JsonObject { ["id"] = 1, ["name"] = "module" } } },
-                new JsonObject { ["event"] = "loadedSource", ["generatedTextLength"] = 110 * 1024,
-                    ["body"] = new JsonObject { ["reason"] = "new", ["source"] = new JsonObject { ["name"] = "source" } } })
+                new JsonObject
+                {
+                    ["event"] = "module",
+                    ["generatedTextLength"] = 160 * 1024,
+                    ["body"] = new JsonObject { ["reason"] = "new", ["module"] = new JsonObject { ["id"] = 1, ["name"] = "module" } }
+                },
+                new JsonObject
+                {
+                    ["event"] = "loadedSource",
+                    ["generatedTextLength"] = 110 * 1024,
+                    ["body"] = new JsonObject { ["reason"] = "new", ["source"] = new JsonObject { ["name"] = "source" } }
+                })
             : new JsonArray(new JsonObject { ["event"] = "loadedSource", ["body"] = new JsonObject { ["reason"] = "broken" } });
         var script = new JsonObject { ["launch"] = events };
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
