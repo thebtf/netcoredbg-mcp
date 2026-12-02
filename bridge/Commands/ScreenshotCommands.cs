@@ -361,17 +361,18 @@ public static class ScreenshotCommands
                 if (!IsProbablyBlackFrame(printWindowBitmap))
                 {
                     var printWindowResult = EncodeBitmap(printWindowBitmap);
-                    // Policy, target identity and the retained connected owner are
-                    // rechecked after the raster is encoded and immediately before the
-                    // result leaves the bridge.
-                    EnsurePostEncodeCaptureAuthority(
-                        hwnd, printWindowAfter, affinity, connectedProcessId);
                     printWindowResult["method"] = "PrintWindow";
                     printWindowResult["flags"] = (int)PW_RENDERFULLCONTENT;
                     printWindowResult["variance"] = printWindowVariance.Value;
                     AddCompositorRouteCapturePolicy(printWindowResult, affinity);
                     AddCaptureStability(printWindowResult, hwnd, before, printWindowAfter);
-                    return AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter);
+                    var printWindowAssembled = AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter);
+                    // Policy, target identity and the retained connected owner are
+                    // rechecked after every response field is assembled, so nothing
+                    // observable follows this gate.
+                    EnsurePostEncodeCaptureAuthority(
+                        hwnd, printWindowAfter, affinity, connectedProcessId);
+                    return printWindowAssembled;
                 }
             }
         }
@@ -408,7 +409,6 @@ public static class ScreenshotCommands
         // its own dimensions, never rescaled to window_bounds, and the physical bounds
         // stay recorded separately.
         var result = EncodeBitmap(compositor.Bitmap);
-        EnsurePostEncodeCaptureAuthority(hwnd, compositorAfter, affinity, connectedProcessId);
         result["method"] = "WindowsGraphicsCapture";
         result["evidence_grade"] = "compositor_window_raster";
         result["capture_authority"] = "hwnd_compositor_frame";
@@ -457,7 +457,11 @@ public static class ScreenshotCommands
         };
         AddCompositorRouteCapturePolicy(result, affinity);
         AddCaptureStability(result, hwnd, printWindowAfter, compositorAfter);
-        return AddCaptureProvenance(result, hwnd, compositorAfter);
+        var assembled = AddCaptureProvenance(result, hwnd, compositorAfter);
+        // Policy, target identity and the retained connected owner are rechecked after
+        // every response field is assembled, so nothing observable follows this gate.
+        EnsurePostEncodeCaptureAuthority(hwnd, compositorAfter, affinity, connectedProcessId);
+        return assembled;
     }
 
     private static void AddCompositorRouteCapturePolicy(JsonObject result, uint affinity)

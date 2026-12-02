@@ -122,8 +122,9 @@ internal static class CompositorWindowCapture
                 {
                     CheckWait(stopwatch, cancellationToken, Volatile.Read(ref closed));
                     var contentSize = frame.ContentSize;
-                    EnsureFrameGeometry(itemSize, contentSize);
-                    EnsureItemSize(item.Size);
+                    // The frame is accepted only when the item's freshly reported size still
+                    // matches the pixels being handed over; the earlier read may be stale.
+                    EnsureFrameGeometry(item.Size, contentSize);
                     var frameTimeTicks = frame.SystemRelativeTime.Ticks;
                     if (frameTimeTicks <= 0)
                         throw new InvalidOperationException("Compositor frame has no positive native timestamp.");
@@ -134,7 +135,7 @@ internal static class CompositorWindowCapture
                         using var softwareBitmap = Readback(surface, stopwatch, cancellationToken, ref closed);
                         CheckWait(stopwatch, cancellationToken, Volatile.Read(ref closed));
                         EnsureTarget(hwnd, expected, transport);
-                        EnsureFrameGeometry(itemSize, contentSize);
+                        EnsureFrameGeometry(item.Size, contentSize);
                         EnsureSoftwareBitmap(softwareBitmap, contentSize);
                         EnsureProcessIdentity(process, creationTicks);
                         var bitmap = CopyBitmap(softwareBitmap, contentSize);
@@ -142,8 +143,13 @@ internal static class CompositorWindowCapture
                         {
                             EnsureTarget(hwnd, expected, transport);
                             CheckWait(stopwatch, cancellationToken, Volatile.Read(ref closed));
+                            // The item is re-read once more before the raster is handed over:
+                            // a resize since acceptance invalidates the captured pixels.
+                            var finalItemSize = item.Size;
+                            EnsureFrameGeometry(finalItemSize, contentSize);
                             result = new CompositorCapture(bitmap, frameTimeTicks,
-                                itemSize.Width, itemSize.Height, contentSize.Width, contentSize.Height, false);
+                                finalItemSize.Width, finalItemSize.Height,
+                                contentSize.Width, contentSize.Height, false);
                         }
                         catch
                         {
@@ -158,11 +164,12 @@ internal static class CompositorWindowCapture
                 }
                 if (beforeAcceptanceForTesting is not null)
                     beforeAcceptanceForTesting(hwnd, () => Volatile.Read(ref closed) != 0);
-                cancellationToken.ThrowIfCancellationRequested();
+                // Final owner, window and acquisition checks run once the frame has been
+                // accepted, and the deadline/cancellation/closure triplet is enforced here
+                // rather than trusting the pre-readback check.
                 EnsureTarget(hwnd, expected, transport);
                 EnsureProcessIdentity(process, creationTicks);
-                if (Volatile.Read(ref closed) != 0)
-                    throw new InvalidOperationException("Compositor capture item closed during final target validation.");
+                CheckWait(stopwatch, cancellationToken, Volatile.Read(ref closed));
             }
             finally
             {
@@ -182,6 +189,9 @@ internal static class CompositorWindowCapture
                     }
                 }
             }
+            // Cancellation that arrives during dispatcher cleanup must still refuse the
+            // accepted raster instead of returning pixels captured for a canceled request.
+            cancellationToken.ThrowIfCancellationRequested();
             return result ?? throw new InvalidOperationException("Compositor capture did not return a frame.");
         }
         catch
