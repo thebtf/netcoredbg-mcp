@@ -1,0 +1,67 @@
+name: Installed provider attach
+
+on:
+  push:
+    branches: [task/NCD-026]
+
+permissions:
+  contents: read
+
+jobs:
+  provider-attach:
+    if: github.repository == 'thebtf/netcoredbg-mcp'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Exercise exact installed provider attach
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) {
+            throw 'Expected a hosted interactive Windows x64 session.'
+          }
+          $sha = git rev-parse HEAD
+          if ($sha -ne $env:GITHUB_SHA) { throw 'Checkout SHA mismatch.' }
+          $scratch = Join-Path $env:RUNNER_TEMP 'provider-attach'
+          New-Item -Type Directory -Path $scratch | Out-Null
+          $archive = Join-Path $scratch 'debugger.zip'
+          $debuggerDir = Join-Path $scratch 'debugger'
+          Invoke-WebRequest -Uri 'https://github.com/Samsung/netcoredbg/releases/download/3.1.3-1062/netcoredbg-win64.zip' -OutFile $archive -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'c67ae052e0bcb9ce37000f261e2d397a0d5b6615cafe30c868239a78598dfb37') {
+            throw 'Debugger archive digest mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $debuggerDir
+          $debugger = @(Get-ChildItem -LiteralPath $debuggerDir -Filter netcoredbg.exe -Recurse -File)
+          if ($debugger.Count -ne 1) { throw 'Expected one verified debugger executable.' }
+          $bridgeDir = Join-Path $scratch 'bridge'
+          $fixtureDir = Join-Path $scratch 'fixture'
+          dotnet publish bridge/FlaUIBridge.csproj -c Release -o $bridgeDir
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixtureDir
+          python -m pip install uv==0.13.5
+          $wheelDir = Join-Path $scratch 'wheel'
+          uv build --wheel --out-dir $wheelDir
+          $wheel = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -File)
+          if ($wheel.Count -ne 1) { throw 'Expected one exact wheel.' }
+          $consumerRoot = Join-Path $scratch 'consumer'
+          uv venv --python python $consumerRoot
+          $consumerPython = Join-Path $consumerRoot 'Scripts\python.exe'
+          uv pip install --python $consumerPython $wheel[0].FullName
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          $consumer = Join-Path $env:GITHUB_WORKSPACE 'tests\provider_attach_consumer.py'
+          Push-Location $scratch
+          try {
+            & $consumerPython -I $consumer --sha $sha --wheel $wheel[0].FullName --bridge (Join-Path $bridgeDir 'FlaUIBridge.exe') --fixture (Join-Path $fixtureDir 'ProviderAttachFixture.exe') --debugger $debugger[0].FullName --root (Join-Path $scratch 'oracle')
+          } finally {
+            Pop-Location
+          }
