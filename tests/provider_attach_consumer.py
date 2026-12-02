@@ -65,6 +65,15 @@ def read_app_report(root: Path) -> dict[str, Any]:
         return {}
 
 
+async def response_sequence(root: Path, pid: int) -> int:
+    async with asyncio.timeout(15):
+        while True:
+            report = read_app_report(root)
+            if report.get("pid") == pid:
+                return report["sequence"]
+            await asyncio.sleep(0.05)
+
+
 async def observe(
     root: Path,
     fixture: subprocess.Popen,
@@ -113,14 +122,14 @@ async def launched_entry(session: ClientSession) -> psutil.Process:
 
 
 async def launched_observation(
-    root: Path, process: psutil.Process, target: str, *, after: int = 0,
+    root: Path, process: psutil.Process, target: str | None, *, after: int = 0,
 ) -> dict[str, Any]:
     async with asyncio.timeout(15):
         while True:
             report = read_app_report(root)
             assert process.is_running(), report
             if (report.get("pid") == process.pid and report["sequence"] > after
-                    and report["target"] == target):
+                    and (target is None or report["target"] == target)):
                 assert report["sibling"] == "initial sibling" and not report["exiting"], report
                 return report
             await asyncio.sleep(0.05)
@@ -177,14 +186,17 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
             "status": "BLOCKED", "effect_state": "not_started", "verified": False,
             "reason": "replacement_mode_required",
         }, refusal
-        before = await launched_observation(
-            args.root, original, "initial target", after=before["sequence"],
+        after_refusal = await launched_observation(
+            args.root, original, None, after=await response_sequence(args.root, original.pid),
         )
+        assert values(after_refusal) == values(before), after_refusal
         written = await call(session, "ui_text", explicit)
         assert written["data"] == {
             "status": "PASS", "effect_state": "completed", "verified": True, "reason": "verified",
         }, written
-        await launched_observation(args.root, original, explicit["text"], after=before["sequence"])
+        await launched_observation(
+            args.root, original, explicit["text"], after=after_refusal["sequence"],
+        )
         first_owners = await launch_owners(session, args.debugger)
         (args.root / "helper.request").touch()
         restarted = await call(session, "restart_debug", {"rebuild": False})
@@ -202,9 +214,10 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
             "status": "BLOCKED", "effect_state": "not_started", "verified": False,
             "reason": "process_identity_unavailable",
         }, refused
-        await launched_observation(
-            args.root, current, "initial target", after=ambiguous["sequence"],
+        after_refusal = await launched_observation(
+            args.root, current, None, after=await response_sequence(args.root, current.pid),
         )
+        assert values(after_refusal) == values(ambiguous), after_refusal
         owners = await launch_owners(session, args.debugger)
         stopped = await call(session, "stop_debug", {})
         assert stopped["state"] == "idle", stopped
@@ -278,7 +291,9 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                     "status": "BLOCKED", "effect_state": "not_started",
                     "verified": False, "reason": "replacement_mode_required",
                 }, refusal
-                refused_snapshot = await observe(args.root, fixture, after=before["sequence"])
+                refused_snapshot = await observe(
+                    args.root, fixture, after=await response_sequence(args.root, fixture.pid),
+                )
                 assert values(refused_snapshot) == values(before), refused_snapshot
                 text = "updated by the installed provider"
                 written = await call(mcp, "ui_text", {

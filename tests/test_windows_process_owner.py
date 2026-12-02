@@ -224,7 +224,7 @@ async def test_provider_job_binds_only_original_live_child(monkeypatch, conditio
     if condition == "earlier-helper":
         totals[0] = 2
     api.job_counts = lambda _: tuple(totals)
-    api.process_id = lambda h: 41 if h == 21 else 77
+    api.process_id = lambda h: 41 if h == 21 or condition == "same-pid" else 77
     api.wait_for_process = lambda h, _: h == 21 and condition == "root-exited"
     api.is_process_in_job = lambda h, j: j == 11 and (h == 21 or condition != "unrelated-member")
     if condition == "attach-safe":
