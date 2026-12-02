@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -29,22 +30,90 @@ from .native_window_discovery_receipt import (
     CARD,
     CASES,
     FRAMEWORKS,
+    TOOLS,
     profiles,
     receipt,
     write_evidence,
 )
 
 
+def fixture_runtime(installed_dotnet, directory):
+    directory.mkdir()
+    cli = directory / installed_dotnet.name
+    shutil.copyfile(installed_dotnet, cli)
+    for relative in (
+        Path("host/fxr"),
+        Path("shared/Microsoft.NETCore.App"),
+        Path("shared/Microsoft.WindowsDesktop.App"),
+    ):
+        versions = [
+            p
+            for p in (installed_dotnet.parent / relative).glob("8.*")
+            if p.is_dir() and all(x.isdecimal() for x in p.name.split("."))
+        ]
+        require(versions, f".NET 8 runtime component missing: {relative}")
+        version = max(versions, key=lambda p: tuple(map(int, p.name.split("."))))
+        shutil.copytree(version, directory / relative / version.name)
+    result = subprocess.run(
+        [cli, "--list-sdks"],
+        cwd=directory,
+        env={**os.environ, "DOTNET_MULTILEVEL_LOOKUP": "0"},
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    require(not result.stdout.strip(), "fixture runtime can still build the release bridge")
+    return cli
+
+
+def installed_entry(host, env, fixture, expected_bridge, output):
+    setup = subprocess.run(
+        [host, "--legacy-compat", "--setup"],
+        cwd=fixture.parent,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    require(
+        setup.returncode == 0,
+        f"native setup failed: {setup.stderr.decode(errors='replace')[-800:]}",
+    )
+    config = json.loads(setup.stdout)
+    entry = config["mcpServers"]["netcoredbg"]
+    require(Path(entry["command"]).resolve(strict=True) == host, "setup selected another host")
+    require(
+        entry["args"] == ["--legacy-compat", "--project-from-cwd"],
+        "setup did not select the released client surface",
+    )
+    emitted = entry["env"]
+    require(
+        set(emitted) <= {"NETCOREDBG_PATH", "FLAUI_BRIDGE_PATH"}
+        and Path(emitted["NETCOREDBG_PATH"]) == Path(env["NETCOREDBG_PATH"]),
+        "setup selected another adapter",
+    )
+    bridge = emitted.get("FLAUI_BRIDGE_PATH")
+    require(
+        (Path(bridge) if bridge else None) == expected_bridge, "setup selected the wrong bridge"
+    )
+    save(output, config)
+    return [entry["command"], *entry["args"]], {**env, **emitted}
+
+
 def private_environment(workspace, host, debugger, bridge, dotnet):
     env = environment(workspace, host, debugger)
     env.update(
         DOTNET_ROOT=str(dotnet.parent),
-        FLAUI_BRIDGE_PATH=str(bridge),
+        DOTNET_ROOT_X64=str(dotnet.parent),
+        DOTNET_MULTILEVEL_LOOKUP="0",
         DOTNET_CLI_HOME=str(workspace),
         DOTNET_NOLOGO="1",
         DOTNET_CLI_TELEMETRY_OPTOUT="1",
     )
     env["PATH"] += os.pathsep + str(dotnet.parent)
+    if bridge is not None:
+        env["FLAUI_BRIDGE_PATH"] = str(bridge)
     return env
 
 
@@ -125,17 +194,25 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 )
 
 
-async def capture_side(side, framework, paths, workspace, output, proof):
+async def capture_side(side, framework, paths, workspace, output, proof, cell="primary"):
     from .native_window_discovery_consumer import journey
+
+    if cell == "fallback":
+        from .native_window_fallback_consumer import fallback_journey as journey
 
     fixture, host, bridge, debugger, dotnet = paths
     oracle, decoy = workspace / "fixture", workspace / "decoy"
     oracle.mkdir(parents=True)
     decoy.mkdir()
-    env = private_environment(workspace, host, debugger, bridge, dotnet)
+    env = private_environment(
+        workspace, host, debugger, bridge if side == "reference" else None, dotnet
+    )
+    label = f"{framework}-{side}" if cell == "primary" else f"{cell}-{framework}-{side}"
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
-    label = f"{framework}-{side}"
+        command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
+    else:
+        command = [host, "--project", fixture.parent]
     shares = {"peer": {}, "decoy": {}}
     frames = []
     try:
@@ -155,10 +232,10 @@ async def capture_side(side, framework, paths, workspace, output, proof):
                 shares["decoy"],
                 decoy_dir=decoy,
             ) as (decoy_proc, _):
-                args = ["--legacy-compat"] if side == "candidate" else []
-                async with managed(
-                    [host, *args, "--project", fixture.parent], workspace, env, pe, shares["peer"]
-                ) as (proc, seen):
+                async with managed(command, fixture.parent, env, pe, shares["peer"]) as (
+                    proc,
+                    seen,
+                ):
                     wire = RecordingWire(proc)
                     frames = wire.frames
                     hello = await wire.request(
@@ -172,8 +249,6 @@ async def capture_side(side, framework, paths, workspace, output, proof):
                     require(hello.get("protocolVersion") == PROTOCOL, "wrong negotiated protocol")
                     await wire.send(method="notifications/initialized", params={})
                     catalog, _, _ = await wire.catalog("tools/list", "tools", "name")
-                    from .native_window_discovery_receipt import TOOLS
-
                     require(set(TOOLS) <= catalog.keys(), "incomplete installed discovery surface")
                     async with asyncio.timeout(240):
                         observations = await journey(wire, fixture, oracle, decoy, framework, side)
@@ -192,10 +267,14 @@ async def capture_side(side, framework, paths, workspace, output, proof):
                         not stopped.get("isError") and not _tool_error(stopped), "stop_debug failed"
                     )
         images = {Path(path) for path in shares["peer"]["images"]}
-        require(
-            debugger in images and bridge in images,
-            "installed peer did not run its own bridge and the stock debugger",
-        )
+        require(debugger in images, "installed peer did not run the stock debugger")
+        if bridge is None:
+            require(
+                not any(p.name.lower() == "flauibridge.exe" for p in images),
+                "bridge-less cell launched FlaUIBridge",
+            )
+        else:
+            require(bridge in images, "installed peer did not run its selected bridge")
         if side == "candidate":
             require(
                 not any(p.name.lower().startswith(("python", "pypy")) for p in images),
@@ -217,8 +296,6 @@ async def capture_side(side, framework, paths, workspace, output, proof):
 
 
 def _tool_error(result):
-    import json
-
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
         return structured.get("error")
@@ -267,32 +344,79 @@ def capture(args, stamp):
                 "fixtureSha256": {f: sha256(getattr(args, f)) for f in FRAMEWORKS},
             },
         )
+        runtime = fixture_runtime(dotnet, root / "runtime")
         keys = [*CASES, *profiles()]
+        fallback_keys = [*CASES, *("tool:" + name for name in TOOLS)]
         observations = {key: [] for key in keys}
-        cleanup = {}
-        for framework in sorted(FRAMEWORKS):
-            fixture = getattr(args, framework)
-            peers = []
-            cleanup[framework] = {}
-            for side, host, bridge in (
-                ("reference", reference, args.reference_bridge),
-                ("candidate", candidate, native_bridge),
-            ):
-                paths = (fixture, host, bridge, args.debugger, dotnet)
-                peers.append(
-                    asyncio.run(
-                        capture_side(
-                            side,
-                            framework,
-                            paths,
-                            root / f"{framework}-{side}",
-                            raw,
-                            cleanup[framework],
-                        )
+        cleanup = {framework: {} for framework in FRAMEWORKS}
+
+        failures = {}
+
+        def run(framework, side, host, bridge, cell):
+            label = f"{framework}-{side}" if cell == "primary" else f"{cell}-{framework}-{side}"
+            paths = (getattr(args, framework), host, bridge, args.debugger, runtime)
+            try:
+                return asyncio.run(
+                    capture_side(
+                        side,
+                        framework,
+                        paths,
+                        root / f"{cell}-{framework}-{side}",
+                        raw,
+                        cleanup[framework].setdefault(cell, {}),
+                        cell,
                     )
                 )
-            for key, samples in peers[0].merge(peers[1], keys).items():
+            except Exception as exc:
+                failures[label] = f"{type(exc).__name__}: {exc}"
+                save(raw / f"{label}-failure.json", {"error": failures[label]})
+                print(f"FAILED {label}: {failures[label][:600]}", flush=True)
+                observed = load(raw / f"{label}-processes.json")
+                require(
+                    all(p.get("remaining_observed_processes") == 0 for p in observed.values()),
+                    f"cannot start another desktop cell after unconfirmed cleanup in {label}",
+                )
+                return None
+
+        def collect(left, right, rows, left_cell, right_cell):
+            if left is None or right is None:
+                return
+            try:
+                merged = left.merge(right, rows)
+            except ValueError as exc:
+                label = f"{right.framework}-{right_cell}-comparison"
+                failures[label] = str(exc)
+                save(raw / f"{label}-failure.json", {"error": str(exc)})
+                return
+            for key, samples in merged.items():
+                for sample in samples:
+                    sample["reference"]["cell"] = left_cell
+                    sample["actual"]["cell"] = right_cell
                 observations[key].extend(samples)
+
+        references = {}
+        for framework in sorted(FRAMEWORKS):
+            references[framework] = run(
+                framework, "reference", reference, args.reference_bridge, "primary"
+            )
+            primary = run(framework, "candidate", candidate, native_bridge, "primary")
+            collect(references[framework], primary, keys, "primary", "primary")
+        alternate = unpack(args.package, root / "alternate")
+        require(sha256(alternate) == stamp["hostSha256"], "wrong alternate host")
+        original = alternate.parent / "bridge" / "FlaUIBridge.exe"
+        parked = root / "optional-bridge.exe"
+        original.rename(parked)
+        try:
+            for framework in sorted(FRAMEWORKS):
+                left = run(framework, "reference", reference, None, "fallback")
+                right = run(framework, "candidate", alternate, None, "fallback")
+                collect(left, right, fallback_keys, "fallback", "fallback")
+        finally:
+            parked.rename(original)
+        require(sha256(original) == sha256(native_bridge), "restored bridge differs from package")
+        restored = run("wpf", "candidate", alternate, original, "restored")
+        collect(references["wpf"], restored, keys, "primary", "restored")
+        require(not failures, "Failed installed comparisons: " + ", ".join(failures))
     write_evidence(args.output, stamp, observations, cleanup)
 
 

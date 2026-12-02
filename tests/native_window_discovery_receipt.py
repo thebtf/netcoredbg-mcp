@@ -98,24 +98,26 @@ def _index_row(record):
 
 def _cleanup(proof):
     require(set(proof) == FRAMEWORKS, "missing framework cleanup")
-    for framework, peers in proof.items():
-        require(
-            set(peers)
-            in (
-                {"reference", "candidate", "decoy"},
-                {"reference", "candidate", "referenceDecoy", "candidateDecoy"},
-            ),
-            f"missing process owners for {framework}",
-        )
-        for peer, result in peers.items():
-            require(
-                type(result.get("exit_code")) is int
-                and result["exit_code"] == 0
-                and type(result.get("remaining_observed_processes")) is int
-                and result["remaining_observed_processes"] == 0
-                and result.get("forced") is False,
-                f"unclean exit for {framework}/{peer}",
-            )
+    for framework, cells in proof.items():
+        require(set(cells) == _cells(framework), f"missing backend cleanup for {framework}")
+        for cell, peers in cells.items():
+            expected = {"candidate", "candidateDecoy"}
+            if cell != "restored":
+                expected.update(("reference", "referenceDecoy"))
+            require(set(peers) == expected, f"missing process owners for {framework}/{cell}")
+            for peer, result in peers.items():
+                require(
+                    type(result.get("exit_code")) is int
+                    and result["exit_code"] == 0
+                    and type(result.get("remaining_observed_processes")) is int
+                    and result["remaining_observed_processes"] == 0
+                    and result.get("forced") is False,
+                    f"unclean exit for {framework}/{cell}/{peer}",
+                )
+
+
+def _cells(framework):
+    return {"primary", "fallback", "restored"} if framework == "wpf" else {"primary", "fallback"}
 
 
 def _summary(stamp, rows):
@@ -153,8 +155,13 @@ def _wire(output):
     indexes = {}
     budget = 64 * 1024**2
     for framework in FRAMEWORKS:
-        for side in ("reference", "candidate"):
-            path = output / "raw" / f"{framework}-{side}-wire.json"
+        for side, cell in (
+            (side, cell)
+            for cell in _cells(framework)
+            for side in (("candidate",) if cell == "restored" else ("reference", "candidate"))
+        ):
+            prefix = "" if cell == "primary" else cell + "-"
+            path = output / "raw" / f"{prefix}{framework}-{side}-wire.json"
             budget -= path.stat().st_size
             require(budget >= 0, "raw wire evidence exceeds its budget")
             index = {}
@@ -166,7 +173,7 @@ def _wire(output):
                 key = (frame["direction"], identity)
                 require(key not in index, "duplicate wire identity")
                 index[key] = message
-            indexes[framework, side] = index
+            indexes[framework, side, cell] = index
     return indexes
 
 
@@ -179,7 +186,7 @@ def _paired_calls(key, framework, requests, reference, actual, wire):
     for side, capture in (("reference", reference), ("candidate", actual)):
         pairs = capture.get("calls")
         require(isinstance(pairs, list) and pairs, f"missing {side} calls for {key}")
-        index = wire[framework, side]
+        index = wire[framework, side, capture["cell"]]
         for pair in pairs:
             request = pair["request"]
             identity = request.get("id")
@@ -242,6 +249,15 @@ def verify_evidence(output: Path, stamp: dict):
                 and len({len(a) for a in arrays}) == 1,
                 f"unpaired capture for {key} on {framework}",
             )
+            required = {("primary", "primary")}
+            if key in CASES or "/" not in key:
+                required.add(("fallback", "fallback"))
+            if framework == "wpf":
+                required.add(("primary", "restored"))
+            pairs = {
+                (r.get("cell"), a.get("cell")) for r, a in zip(arrays[1], arrays[2], strict=True)
+            }
+            require(required <= pairs, f"missing backend observations for {framework}/{key}")
             for request, reference, actual in zip(*arrays, strict=True):
                 _paired_calls(key, framework, request, reference, actual, wire)
         rows[key] = _index_row(record)

@@ -47,28 +47,39 @@ def captured(tmp_path):
             ]
         )
         side = {"calls": [{"request": request, "response": response}], "facts": {"marker": "modal"}}
-        samples[key] = [
-            dict(
-                framework=f,
-                observed=f"Observed modal marker for {key}",
-                request={"calls": [request]},
-                reference=side,
-                actual=side,
-            )
-            for f in FRAMEWORKS
-        ]
+        samples[key] = []
+        for framework in FRAMEWORKS:
+            for cell in ("primary", "fallback", "restored"):
+                if cell == "restored" and framework != "wpf":
+                    continue
+                samples[key].append(
+                    dict(
+                        framework=framework,
+                        observed=f"Observed modal marker for {key}",
+                        request={"calls": [request]},
+                        reference={**side, "cell": "primary" if cell == "restored" else cell},
+                        actual={**side, "cell": cell},
+                    )
+                )
     raw = tmp_path / "raw"
     raw.mkdir()
+    cleanup = {f: {} for f in FRAMEWORKS}
     for framework in FRAMEWORKS:
-        for role in ("candidate", "reference"):
-            (raw / f"{framework}-{role}-wire.json").write_text(json.dumps(frames), encoding="utf-8")
-    cleanup = {
-        f: {
-            peer: {"exit_code": 0, "forced": False, "remaining_observed_processes": 0}
-            for peer in ("reference", "candidate", "decoy")
-        }
-        for f in FRAMEWORKS
-    }
+        for cell in (
+            ["primary", "fallback", "restored"] if framework == "wpf" else ["primary", "fallback"]
+        ):
+            cleanup[framework][cell] = {}
+            prefix = "" if cell == "primary" else cell + "-"
+            for role in ["candidate"] if cell == "restored" else ["reference", "candidate"]:
+                (raw / f"{prefix}{framework}-{role}-wire.json").write_text(
+                    json.dumps(frames), encoding="utf-8"
+                )
+                for peer in (role, role + "Decoy"):
+                    cleanup[framework][cell][peer] = {
+                        "exit_code": 0,
+                        "forced": False,
+                        "remaining_observed_processes": 0,
+                    }
     return stamp, samples, cleanup
 
 
@@ -107,8 +118,20 @@ def test_disagreeing_observed_facts_block_receipt(tmp_path, captured):
 
 def test_empty_foreign_decoy_cleanup_cannot_pass(tmp_path, captured):
     stamp, samples, cleanup = captured
-    cleanup["wpf"]["decoy"]["remaining_observed_processes"] = 1
-    with pytest.raises(ValueError, match="unclean exit for wpf/decoy"):
+    cleanup["wpf"]["fallback"]["candidateDecoy"]["remaining_observed_processes"] = 1
+    with pytest.raises(ValueError, match="unclean exit for wpf/fallback/candidateDecoy"):
+        write_evidence(tmp_path, stamp, samples, cleanup)
+
+
+def test_primary_pass_does_not_cover_absent_fallback(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    key = "tool:ui_find_element"
+    samples[key] = [
+        s for s in samples[key] if s["framework"] != "winforms" or s["actual"]["cell"] != "fallback"
+    ]
+    with pytest.raises(
+        ValueError, match="missing backend observations for winforms/tool:ui_find_element"
+    ):
         write_evidence(tmp_path, stamp, samples, cleanup)
 
 
