@@ -25,6 +25,16 @@ from mcp.types import CallToolResult
 
 CORRELATION_SCHEMA = "netcoredbg.runtime_smoke.correlation.v1"
 RECEIPT_SEQUENCE = 1
+# Real owned-UI readiness deadlines. These bound a deterministic condition wait,
+# they do not paper over a race: the condition is the fixture window and the
+# media target existing in the live UIA tree.
+BRIDGE_READINESS_TIMEOUT_SECONDS = 45.0
+READINESS_POLL_SECONDS = 0.25
+READINESS_CALL_TIMEOUT_SECONDS = 5.0
+# A pause only counts once the debugger reports STOPPED and the stopped frame
+# actually yields the identity expressions.
+PAUSE_SETTLE_TIMEOUT_SECONDS = 20.0
+PAUSE_POLL_SECONDS = 0.2
 
 
 def _environment(name: str) -> str:
@@ -32,6 +42,75 @@ def _environment(name: str) -> str:
     if not value:
         raise SystemExit(f"missing required environment variable: {name}")
     return value
+
+
+async def _await_owned_ui_ready(session: ClientSession) -> dict[str, Any]:
+    """Wait for the owned WPF window and its media button to exist in UIA.
+
+    The fixture writes no readiness flag. The real condition is that the live
+    UIA tree contains the fixture root and the media play button, which is
+    exactly what the later action needs.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + BRIDGE_READINESS_TIMEOUT_SECONDS
+    attempts = 0
+    last: dict[str, Any] | None = None
+    while True:
+        attempts += 1
+        try:
+            tree = await asyncio.wait_for(
+                _call(session, "ui_get_window_tree", {"max_depth": 8, "max_children": 200}),
+                timeout=READINESS_CALL_TIMEOUT_SECONDS,
+            )
+        except (asyncio.TimeoutError, AssertionError) as exc:
+            last = {"error": type(exc).__name__}
+        else:
+            data = tree.get("data") if isinstance(tree.get("data"), dict) else {}
+            last = {"count": data.get("count")}
+            if _tree_has_automation_id(data, "mainWindow") and _tree_has_automation_id(
+                data, "mediaPlayPause"
+            ):
+                return {"attempts": attempts, "window_count": data.get("count")}
+        if loop.time() >= deadline:
+            raise AssertionError(
+                f"owned WPF UI did not become ready within "
+                f"{BRIDGE_READINESS_TIMEOUT_SECONDS}s: {json.dumps(last, sort_keys=True)}"
+            )
+        await asyncio.sleep(READINESS_POLL_SECONDS)
+
+
+def _tree_has_automation_id(value: Any, automation_id: str) -> bool:
+    if isinstance(value, dict):
+        if value.get("automationId") == automation_id:
+            return True
+        return any(_tree_has_automation_id(child, automation_id) for child in value.values())
+    if isinstance(value, list):
+        return any(_tree_has_automation_id(child, automation_id) for child in value)
+    return False
+
+
+async def _await_stopped_state(session: ClientSession) -> dict[str, Any]:
+    """Wait until the debugger reports STOPPED after a pause request.
+
+    A bare pause returns immediately; the deterministic condition is the session
+    state becoming ``stopped``. Evaluating before that is the race this avoids.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + PAUSE_SETTLE_TIMEOUT_SECONDS
+    attempts = 0
+    last_state: Any = None
+    while True:
+        attempts += 1
+        state_payload = _data(await _call(session, "get_debug_state", {}))
+        last_state = state_payload.get("state")
+        if last_state == "stopped":
+            return {"attempts": attempts, "state": last_state}
+        if loop.time() >= deadline:
+            raise AssertionError(
+                f"debuggee did not reach a stopped state within "
+                f"{PAUSE_SETTLE_TIMEOUT_SECONDS}s; last state={last_state!r}"
+            )
+        await asyncio.sleep(PAUSE_POLL_SECONDS)
 
 
 def _payload(result: CallToolResult) -> dict[str, Any]:
@@ -80,6 +159,7 @@ def _plan(
     *,
     diagnostics_path: Path,
     diagnostics_timeout_ms: int,
+    tracepoint_file: Path,
     include_action: bool = True,
 ) -> dict[str, Any]:
     transition: dict[str, Any] = {
@@ -94,11 +174,11 @@ def _plan(
                 "kind": "debug.evaluate",
                 "name": "engine-state",
                 "phase": "after",
-                "expression": "MediaState",
+                "expression": STATE_EXPRESSION,
                 "correlation_source": "engine-state",
                 "identity": {
-                    "engine_expression": "MediaEngineId",
-                    "instance_expression": "MediaInstanceId",
+                    "engine_expression": ENGINE_EXPRESSION,
+                    "instance_expression": INSTANCE_EXPRESSION,
                 },
             },
             {
@@ -107,15 +187,15 @@ def _plan(
                 # "both" arms the tracepoint before the action and reads the
                 # delivered log after it, so the hit is real rather than retroactive.
                 "phase": "both",
-                "file": TRACEPOINT_FILE,
+                "file": str(tracepoint_file),
                 "line": TRACEPOINT_LINE,
-                "expression": "MediaEngineId + \"|\" + MediaInstanceId",
+                "expression": TRACEPOINT_EXPRESSION,
                 "expected_hit_count": 1,
                 "correlation_source": "play-handler",
                 "identity": {
                     "separator": "|",
-                    "engine_expression": "MediaEngineId",
-                    "instance_expression": "MediaInstanceId",
+                    "engine_expression": ENGINE_EXPRESSION,
+                    "instance_expression": INSTANCE_EXPRESSION,
                 },
             },
             {
@@ -160,7 +240,15 @@ def _plan(
     }
 
 
-TRACEPOINT_FILE = "MainWindow.xaml.cs"
+# The fixture's source file name, resolved against the fixture root by the caller.
+TRACEPOINT_FILE_NAME = "MainWindow.xaml.cs"
+# Type-qualified static members resolve in any paused frame, unlike instance
+# properties on an arbitrary frame's `this`.
+VM = "WpfSmokeApp.MainViewModel"
+ENGINE_EXPRESSION = f"{VM}.MediaEngineId"
+INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"
+STATE_EXPRESSION = f"{VM}.MediaState"
+TRACEPOINT_EXPRESSION = f"{ENGINE_EXPRESSION} + \"|\" + {INSTANCE_EXPRESSION}"
 # Line 495 executes only inside MediaPlayPause_Click, so the armed tracepoint
 # proves the owned handler ran rather than merely that the button was invoked.
 TRACEPOINT_LINE = 495
@@ -191,21 +279,22 @@ async def _run_plan(session: ClientSession, plan: dict[str, Any]) -> dict[str, A
 async def _media_identity(session: ClientSession) -> tuple[str, str]:
     """Read media identity from the running debuggee.
 
-    ``quick_evaluate`` is the running route (atomic pause-eval-resume), so this
-    exercises the same adapter branch the runtime-smoke probes use while running.
+    Callers must first observe real owned-UI readiness, so the app's message pump
+    is up before ``quick_evaluate`` pauses it. That readiness gate is what removes
+    the module-loading race; the pause window itself is unchanged.
     """
     evaluate_engine = _data(
         await _call(
             session,
             "quick_evaluate",
-            {"expression": "MediaEngineId"},
+            {"expression": ENGINE_EXPRESSION},
         )
     )
     evaluate_media = _data(
         await _call(
             session,
             "quick_evaluate",
-            {"expression": "MediaInstanceId"},
+            {"expression": INSTANCE_EXPRESSION},
         )
     )
     engine = _result_value(evaluate_engine)
@@ -228,6 +317,7 @@ def _result_value(payload: dict[str, Any]) -> Any:
 async def main() -> None:
     consumer_cli = _environment("NETCOREDBG_MCP_CONSUMER_CLI")
     wpf_root = _environment("NETCOREDBG_MCP_WPF_ROOT")
+    tracepoint_file = Path(wpf_root) / TRACEPOINT_FILE_NAME
     evidence: dict[str, Any] = {"installed_cli": os.path.basename(consumer_cli)}
 
     params = StdioServerParameters(
@@ -259,6 +349,10 @@ async def main() -> None:
             )
             assert launch.get("success") is True, launch
 
+            # Deterministic readiness: wait for the owned WPF window and media
+            # button to exist in the live UIA tree before touching debug state.
+            evidence["ui_readiness"] = await _await_owned_ui_ready(session)
+
             engine, media = await _media_identity(session)
             raw_tokens = [engine, media]
             evidence["identity_observed"] = {
@@ -274,7 +368,11 @@ async def main() -> None:
             )
             positive = await _run_plan(
                 session,
-                _plan(diagnostics_path=diagnostics_path, diagnostics_timeout_ms=5000),
+                _plan(
+                    diagnostics_path=diagnostics_path,
+                    diagnostics_timeout_ms=5000,
+                    tracepoint_file=tracepoint_file,
+                ),
             )
             _assert_no_raw_identity(positive, raw_tokens)
             transition = _transition(positive)
@@ -312,7 +410,11 @@ async def main() -> None:
             )
             negative_conflict = await _run_plan(
                 session,
-                _plan(diagnostics_path=mismatched, diagnostics_timeout_ms=5000),
+                _plan(
+                    diagnostics_path=mismatched,
+                    diagnostics_timeout_ms=5000,
+                    tracepoint_file=tracepoint_file,
+                ),
             )
             _assert_no_raw_identity(negative_conflict, raw_tokens)
             conflict = _transition(negative_conflict)
@@ -323,7 +425,11 @@ async def main() -> None:
             # Negative: an unbounded read of an existing file cannot certify a run.
             unbounded = await _run_plan(
                 session,
-                _plan(diagnostics_path=diagnostics_path, diagnostics_timeout_ms=0),
+                _plan(
+                    diagnostics_path=diagnostics_path,
+                    diagnostics_timeout_ms=0,
+                    tracepoint_file=tracepoint_file,
+                ),
             )
             _assert_no_raw_identity(unbounded, raw_tokens)
             unbounded_transition = _transition(unbounded)
@@ -333,7 +439,11 @@ async def main() -> None:
             evidence["unbounded_file"] = unbounded_transition["correlation"]["comparison"]
 
             # Negative: a declared source with no observation must block.
-            missing = _plan(diagnostics_path=diagnostics_path, diagnostics_timeout_ms=5000)
+            missing = _plan(
+                    diagnostics_path=diagnostics_path,
+                    diagnostics_timeout_ms=5000,
+                    tracepoint_file=tracepoint_file,
+                )
             missing["cases"][0]["transitions"][0]["correlation"]["required_sources"].append(
                 "absent-source"
             )
@@ -352,6 +462,7 @@ async def main() -> None:
             control = _plan(
                 diagnostics_path=diagnostics_path,
                 diagnostics_timeout_ms=5000,
+                tracepoint_file=tracepoint_file,
                 include_action=True,
             )
             del control["cases"][0]["transitions"][0]["correlation"]
@@ -369,8 +480,11 @@ async def main() -> None:
 
             # Stopped route: pause the debuggee so identity reads go through the
             # stopped-frame `evaluate` path rather than `quick_evaluate`.
+            # A bare pause returns immediately, so wait for the real STOPPED
+            # state before scheduling any evaluate probe.
             paused = _data(await _call(session, "pause_execution", {}))
             evidence["pause_execution"] = paused.get("success", paused.get("status"))
+            evidence["stopped_state"] = await _await_stopped_state(session)
             stopped_plan = {
                 "schema": "netcoredbg.runtime_smoke.v2",
                 "name": "installed media correlation stopped evaluate",
@@ -395,11 +509,11 @@ async def main() -> None:
                                         "kind": "debug.evaluate",
                                         "name": "engine-state",
                                         "phase": "after",
-                                        "expression": "MediaState",
+                                        "expression": STATE_EXPRESSION,
                                         "correlation_source": "engine-state",
                                         "identity": {
-                                            "engine_expression": "MediaEngineId",
-                                            "instance_expression": "MediaInstanceId",
+                                            "engine_expression": ENGINE_EXPRESSION,
+                                            "instance_expression": INSTANCE_EXPRESSION,
                                         },
                                     }
                                 ],
@@ -422,9 +536,9 @@ async def main() -> None:
                 "identity_observed": True,
             }
 
-            resumed = _data(await _call(session, "continue_execution", {}))
-            evidence["continue_execution"] = resumed.get("success", resumed.get("status"))
-
+            # The debuggee is deliberately left stopped: stopping the debug session
+            # next would otherwise race a blocking `continue_execution` wait that a
+            # long-lived WPF app never satisfies.
             timeline = await _call(session, "debug_stop", {"mode": "graceful"})
             evidence["debug_stop"] = _data(timeline).get("status")
 

@@ -493,7 +493,8 @@ public partial class MainWindow : Window
     {
         _viewModel.ToggleMedia();
         _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
-        _viewModel.StatusText = $"WpfWorkflow Media route=Handler state={_viewModel.MediaState}";
+        _viewModel.StatusText =
+            $"WpfWorkflow Media route=Handler state={MainViewModel.MediaState}";
         Console.WriteLine(_viewModel.StatusText);
     }
 
@@ -1240,14 +1241,19 @@ public class MainViewModel : INotifyPropertyChanged
     private int _selectorSafetyCount;
     private int _mediaReceiptSequence;
 
-    /// <summary>Media engine identity published by this fixture instance.</summary>
-    public string MediaEngineId { get; } = "wpf-smoke-engine";
+    /// <summary>
+    /// Media engine identity published by this fixture process.
+    /// Static and type-qualified on purpose: a debugger expression must resolve
+    /// in any paused frame, not only inside a MainWindow instance method.
+    /// </summary>
+    public static string MediaEngineId { get; } = "wpf-smoke-engine";
 
     /// <summary>Media instance identity, unique to this process launch.</summary>
-    public string MediaInstanceId { get; } =
+    public static string MediaInstanceId { get; } =
         $"wpf-smoke-media-{Guid.NewGuid():N}";
 
-    public string MediaState { get; private set; } = "Paused";
+    /// <summary>Media state, readable from any frame as a static member.</summary>
+    public static string MediaState { get; private set; } = "Paused";
 
     public string MediaReceiptText
     {

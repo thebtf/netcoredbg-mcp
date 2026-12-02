@@ -294,6 +294,98 @@ def test_wpf_media_consumer_proves_positive_negatives_and_control() -> None:
     assert '"correlation" not in control_transition' in consumer
 
 
+def test_wpf_media_consumer_gates_on_real_owned_ui_readiness() -> None:
+    """The module-loading race is fixed by observing the live UIA tree."""
+
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    assert "_await_owned_ui_ready" in consumer
+    assert '"ui_get_window_tree"' in consumer
+    # Readiness must require both the fixture root and the media target.
+    assert '_tree_has_automation_id' in consumer
+    assert '"mainWindow"' in consumer
+    assert '"mediaPlayPause"' in consumer
+    # Readiness must be observed before any identity read.
+    assert consumer.index("_await_owned_ui_ready(session)") < consumer.index(
+        "await _media_identity(session)"
+    )
+
+
+def test_wpf_media_consumer_waits_for_real_stopped_state_before_stopped_cell() -> None:
+    """A bare pause returns immediately; the stopped cell must wait for STOPPED."""
+
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    assert "_await_stopped_state" in consumer
+    assert '"get_debug_state"' in consumer
+    assert 'last_state == "stopped"' in consumer
+    pause_index = consumer.index('_call(session, "pause_execution"')
+    settle_index = consumer.index("_await_stopped_state(session)")
+    assert pause_index < settle_index
+
+
+def test_wpf_media_identity_is_resolvable_from_any_frame() -> None:
+    """Identity must be static and type-qualified to resolve outside a handler."""
+
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    assert "public static string MediaEngineId" in code
+    assert "public static string MediaInstanceId" in code
+    assert "public static string MediaState" in code
+    # Expressions the debugger evaluates are fully type-qualified.
+    assert 'VM = "WpfSmokeApp.MainViewModel"' in consumer
+    assert 'ENGINE_EXPRESSION = f"{VM}.MediaEngineId"' in consumer
+    assert 'INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"' in consumer
+    assert 'TRACEPOINT_EXPRESSION = f"{ENGINE_EXPRESSION}' in consumer
+    # No unqualified instance-property reads remain in evaluated expressions.
+    assert '"expression": "MediaEngineId"' not in consumer
+    assert '"engine_expression": "MediaEngineId"' not in consumer
+
+
+def _load_consumer_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "wpf_media_consumer_contract", MEDIA_CONSUMER_PROOF
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_wpf_media_tracepoint_line_targets_handler_body_only() -> None:
+    """The armed tracepoint line must execute only inside the owned handler."""
+
+    consumer_module = _load_consumer_module()
+
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+    lines = code.splitlines()
+    target = consumer_module.TRACEPOINT_LINE
+
+    handler_start = next(
+        index
+        for index, line in enumerate(lines, start=1)
+        if "private void MediaPlayPause_Click" in line
+    )
+    handler_end = next(
+        index
+        for index in range(handler_start, len(lines) + 1)
+        if lines[index - 1].strip() == "}"
+    )
+
+    assert handler_start < target < handler_end, (
+        f"tracepoint line {target} is outside MediaPlayPause_Click "
+        f"({handler_start}-{handler_end})"
+    )
+    assert "_viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();" in (
+        lines[target - 1]
+    )
+    # The fixture source must be resolvable next to the fixture root.
+    assert (FIXTURE_ROOT / consumer_module.TRACEPOINT_FILE_NAME).is_file()
+
+
 @pytest.mark.gui_regression
 @pytest.mark.parametrize("submenu_only", [False, True], ids=["combined", "submenu"])
 def test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it(
