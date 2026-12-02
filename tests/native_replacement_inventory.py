@@ -109,7 +109,7 @@ def inventory(
     coverage = _coverage(reference_catalog, candidate_catalog)
     anchors = _anchors(reference_catalog, candidate_catalog, evidence)
 
-    schema_cases, identical = _schema_cases(reference_catalog, candidate_catalog)
+    schema_cases, schema_verdicts = _schema_cases(reference_catalog, candidate_catalog)
     cases = []
     cases.extend(_coverage_cases(coverage, reference_catalog, candidate_catalog, initialize))
     cases.extend(schema_cases)
@@ -122,7 +122,7 @@ def inventory(
     cases.extend(_probe_cases(reference_catalog, candidate_catalog, evidence))
     cases.sort(key=lambda case: case["id"])
 
-    summary = _summary(anchors, cases, identical, reference_catalog, candidate_catalog)
+    summary = _summary(anchors, cases, schema_verdicts, reference_catalog, candidate_catalog)
     reasons = _product_reasons(cases)
 
     result = {
@@ -741,9 +741,9 @@ def _classify_absence(
 def _schema_cases(
     reference: Mapping[str, Any],
     candidate: Mapping[str, Any],
-) -> tuple[list[dict], int]:
+) -> tuple[list[dict], dict[str, int]]:
     cases: list[dict] = []
-    identical = 0
+    verdicts = dict.fromkeys(("IDENTICAL", "EQUIVALENT", "DIFFERENT", "UNKNOWN"), 0)
     for family in FAMILIES:
         expected_family = _family(reference, family)
         actual_family = _family(candidate, family)
@@ -751,6 +751,7 @@ def _schema_cases(
             expected = expected_family[name]
             actual = actual_family[name]
             if not isinstance(expected, Mapping) or not isinstance(actual, Mapping):
+                verdicts["UNKNOWN"] += 1
                 cases.append(
                     {
                         "id": f"schema:{family}#{name}",
@@ -767,8 +768,11 @@ def _schema_cases(
                 continue
             differences = _field_differences(expected, actual, owner=f"{family}#{name}")
             if not differences:
-                identical += 1
+                verdicts["IDENTICAL"] += 1
                 continue
+            verdicts[
+                "EQUIVALENT" if all(d["presentation"] for d in differences) else "DIFFERENT"
+            ] += 1
             for difference in differences:
                 cases.append(
                     {
@@ -785,7 +789,7 @@ def _schema_cases(
                         "fieldFingerprint": difference["fieldFingerprint"],
                     }
                 )
-    return cases, identical
+    return cases, verdicts
 
 
 def _field_differences(
@@ -1370,16 +1374,12 @@ def _ecosystem_cases(
 def _summary(
     anchors: list[dict],
     cases: list[dict],
-    identical: int,
+    schema_verdicts: dict[str, int],
     reference: Mapping[str, Any],
     candidate: Mapping[str, Any],
 ) -> dict:
-    verdicts = {"IDENTICAL": identical, "EQUIVALENT": 0, "DIFFERENT": 0, "UNKNOWN": 0}
     obligations = {"pass": 0, "fail": 0, "unverified": 0}
     for case in cases:
-        verdict = case.get("verdict")
-        if verdict in verdicts:
-            verdicts[verdict] += 1
         if case["kind"] == "obligation":
             status = case.get("status", UNVERIFIED)
             if status == PASS:
@@ -1395,7 +1395,7 @@ def _summary(
             "candidate": _parameter_total(_family(candidate, "tools")),
         },
         "cases": len(cases),
-        "schemaVerdicts": verdicts,
+        "schemaVerdicts": schema_verdicts,
         "obligations": obligations,
     }
 

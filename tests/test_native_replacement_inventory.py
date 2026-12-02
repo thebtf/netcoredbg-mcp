@@ -370,8 +370,22 @@ def test_inventory_order_reversal_is_reported_with_moved_names() -> None:
     order = _cases(result, "order")
 
     assert len(order) == 1
+    assert result["summary"]["schemaVerdicts"]["DIFFERENT"] == 0
     assert order[0]["missing"] == []
     assert len(order[0]["moved"]) == len(reference["order"]["tools"]) - 1
+
+
+def test_multiple_differences_in_one_schema_produce_one_entry_verdict() -> None:
+    reference = _catalog()
+    candidate = copy.deepcopy(reference)
+    tool = candidate["tools"]["find_code_symbol"]
+    tool["description"] = "New prose"
+    tool["inputSchema"]["properties"]["name"]["type"] = "number"
+    tool["inputSchema"]["required"] = []
+    result = inventory(reference, candidate)
+    counts = result["summary"]["schemaVerdicts"]
+    assert counts["DIFFERENT"] == 1 and counts["EQUIVALENT"] == 0
+    assert sum(counts.values()) == sum(len(reference[f]) for f in BASELINE)
 
 
 def test_inventory_matching_order_produces_no_order_case() -> None:
