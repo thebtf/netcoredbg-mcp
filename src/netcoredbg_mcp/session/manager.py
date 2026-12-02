@@ -1767,6 +1767,21 @@ class SessionManager:
             outcome_unknown=self._state.execution_outcome_unknown,
         )
 
+    async def _pause_target_thread(self) -> int:
+        """Return a thread id the adapter can actually pause.
+
+        Prefers the observed current thread. When the session has not selected a
+        thread (normal for a running GUI app), asks the debugger for real threads
+        exactly like ``pause`` does. Raises instead of inventing an id.
+        """
+        tid = self._state.current_thread_id
+        if tid is not None:
+            return tid
+        threads = await self.get_threads()
+        if threads:
+            return threads[0].id
+        raise RuntimeError("No threads available to pause. The program may not be running.")
+
     async def quick_evaluate(self, expression: str, frame_id: int | None = None) -> dict[str, Any]:
         """Pause → evaluate → resume atomically. For use while program is running."""
         self._require_confirmed_execution()
@@ -1777,10 +1792,17 @@ class SessionManager:
             )
 
         async with self._quick_eval_lock:
-            # Pause — prepare_for_execution MUST be before pause to avoid race
-            tid = self._state.current_thread_id or 1
+            # Pause — prepare_for_execution MUST be before pause to avoid race.
+            # Never invent a thread id: netcoredbg only reports Stopped for a
+            # real existing thread (or all threads), so a fabricated id silently
+            # never pauses and burns the whole wait window.
+            tid = await self._pause_target_thread()
             self.prepare_for_execution()
-            await self._client.pause(tid)
+            response = await self._client.pause(tid)
+            if not response.success:
+                raise RuntimeError(
+                    f"Pause request failed: {response.message or 'adapter rejected pause'}"
+                )
             # Wait for stopped
             try:
                 await asyncio.wait_for(self._execution_event.wait(), timeout=5.0)
