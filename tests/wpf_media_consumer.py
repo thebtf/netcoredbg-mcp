@@ -172,7 +172,7 @@ def _plan(
                 "kind": "debug.evaluate",
                 "name": "engine-state",
                 "phase": "after",
-                "expression": STATE_EXPRESSION,
+                "expression": COMPOSITE_EXPRESSION,
                 "thread_id": worker_thread,
                 "frame_name": WORKER_FRAME_NAME,
                 "correlation_source": "engine-state",
@@ -262,7 +262,6 @@ RENDEZVOUS_POLL_SECONDS = 0.2
 VM = "WpfSmokeApp.MainViewModel"
 ENGINE_EXPRESSION = f"{VM}.MediaEngineId"
 INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"
-STATE_EXPRESSION = f"{VM}.MediaState"
 # One composite expression: a single pause window yields both ids, exactly the
 # adapter's composite contract. The separator never appears inside either id.
 COMPOSITE_EXPRESSION = f'{ENGINE_EXPRESSION} + "|" + {INSTANCE_EXPRESSION}'
@@ -763,7 +762,7 @@ async def main() -> None:
                                         "kind": "debug.evaluate",
                                         "name": "engine-state",
                                         "phase": "after",
-                                        "expression": STATE_EXPRESSION,
+                                        "expression": COMPOSITE_EXPRESSION,
                                         "thread_id": worker_thread,
                                         "frame_name": WORKER_FRAME_NAME,
                                         "correlation_source": "engine-state",

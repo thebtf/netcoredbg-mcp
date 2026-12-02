@@ -205,6 +205,31 @@ def _runner(session: CorrelatedSession) -> RuntimeSmokeRunner:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expected", [None, "different media"])
+async def test_debug_probe_reads_composite_identity_once_and_redacts_it(
+    expected: str | None,
+) -> None:
+    expression = 'mediaEngine.EngineId + "|" + mediaEngine.InstanceId'
+    plan = _plan(required_sources=["engine-state"])
+    probe = plan["cases"][0]["transitions"][0]["probes"][0]
+    probe.update(
+        phase="after", expression=expression,
+        identity={"composite_expression": expression, "separator": "|"},
+    )
+    if expected is not None:
+        probe["expected"] = expected
+    session = CorrelatedSession(trace_value='"engine-01|media-01"')
+    result = await _runner(session).run(plan)
+    transition = result["cases"][0]["transitions"][0]
+    assert session.evaluated == [expression]
+    assert transition["correlation"]["comparison"] == (
+        "SAME_MEDIA_INSTANCE" if expected is None else "NOT_COMPARABLE"
+    )
+    assert "engine-01" not in str(result)
+    assert "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_receipt_is_read_only_after_the_action_dispatches() -> None:
     events: list[str] = []
 

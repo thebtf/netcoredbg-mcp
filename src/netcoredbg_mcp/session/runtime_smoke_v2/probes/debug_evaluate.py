@@ -63,12 +63,18 @@ async def handle_debug_evaluate(
         # Read the identity regardless of the assertion outcome so a failing
         # sample still has its raw value redacted. Eligibility below decides
         # only whether the sample may count in the comparison.
-        raw_correlation, identity_metadata = await _read_debug_identity(
-            context,
-            identity_spec,
-            thread_id=thread_id,
-            frame_name=frame_name,
-        )
+        composite = identity_spec.get("composite_expression")
+        separator = identity_spec.get("separator")
+        if composite == expression and separator is not None and result.get("status") == "PASS":
+            raw_correlation = split_composite_identity(value, separator=separator)
+            identity_metadata = _observed_probe_metadata(result)
+        else:
+            raw_correlation, identity_metadata = await _read_debug_identity(
+                context,
+                identity_spec,
+                thread_id=thread_id,
+                frame_name=frame_name,
+            )
     if not getattr(context.action_context, "correlation_enabled", False):
         return output
     observed = _observed_probe_metadata(result)
