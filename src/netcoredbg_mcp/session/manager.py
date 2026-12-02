@@ -42,7 +42,7 @@ from ..dap.events import (
     TerminatedEventBody,
     ThreadEventBody,
 )
-from ..dap.protocol import Events
+from ..dap.protocol import Commands, Events
 from ..enc.detect import detect_enc_support
 from ..posix_process_owner import PosixCleanupResult, PosixOwnedProcess
 from ..process_registry import CleanupOutcome, ProcessEntry, ProcessRegistry
@@ -55,7 +55,12 @@ from ..ui.foreground import (
 )
 from ..ui.temp_manager import SessionTempManager
 from ..utils.version import check_version_compatibility
-from ..windows_process_owner import DrainStatus, OwnedProcessRef, OwnerDrainReceipt
+from ..windows_process_owner import (
+    DrainStatus,
+    OwnedProcessRef,
+    OwnerDrainReceipt,
+    WindowsOwnedProcess,
+)
 from .hygiene import RuntimeHygieneService
 from .instrumentation import InstrumentationGroupService
 from .output_assertions import OutputAssertionService
@@ -91,6 +96,15 @@ MAX_OUTPUT_ENTRY = int(os.environ.get("NETCOREDBG_MAX_OUTPUT_ENTRY", "100000")) 
 
 
 BreakpointResourceSnapshot = tuple[tuple[str, int, int | None, str | None, bool], ...]
+
+
+@dataclass(eq=False)
+class _ProviderLaunch:
+    owner: WindowsOwnedProcess
+    generation: object
+    epoch: object
+    pid: int | None = None
+    ready: bool = False
 
 
 @dataclass(eq=False)
@@ -183,6 +197,7 @@ class SessionManager:
         self._provider_text_operations: dict[tuple[int, str], _ProviderTextOperation] = {}
         self._provider_text_receivers: set[asyncio.Task[dict[str, Any]]] = set()
         self._provider_text_close_pending: set[_ProviderTextOperation] = set()
+        self._provider_launch: _ProviderLaunch | None = None
         self._provider_target: tuple[object, Any] | None = None
         self._provider_target_close_pending: list[Any] = []
 
@@ -193,6 +208,7 @@ class SessionManager:
             self._provider_target_close_pending.append(binding)
 
     def _clear_provider_target(self) -> None:
+        self._provider_launch = None
         pending, self._provider_target_close_pending = self._provider_target_close_pending, []
         for binding in pending:
             self._close_provider_target(binding)
@@ -218,6 +234,40 @@ class SessionManager:
             if binding is not None:
                 self._close_provider_target(binding)
             return None
+
+    def _start_provider_launch(self, generation: object | None) -> _ProviderLaunch | None:
+        owner = getattr(self._client, "adapter_cleanup_owner", None)
+        if generation is None or not isinstance(owner, WindowsOwnedProcess):
+            return None
+        if self._client._active_run_for_generation(generation) is None:
+            return None
+        if owner.has_provider_launch_baseline() is not True:
+            return None
+        self._provider_launch = _ProviderLaunch(owner, generation, self._state.activity_epoch)
+        return self._provider_launch
+
+    def _admit_provider_launch(self, launch: _ProviderLaunch, pid: int) -> None:
+        if (
+            launch.generation is not self._active_dap_run
+            or launch.epoch is not self._state.activity_epoch
+            or launch.owner is not self._client.adapter_cleanup_owner
+            or self._debuggee_mode != (launch.generation, "launch")
+        ):
+            self._clear_provider_target()
+            return
+        if not launch.ready or launch.pid != pid or self._provider_target is not None:
+            return
+        binding = self._capture_provider_target(pid)
+        if binding is not None:
+            try:
+                matches = binding.matches_launch_owner(launch.owner)
+            except (OSError, RuntimeError, ValueError):
+                matches = False
+            if matches is True:
+                self._provider_target = (launch.epoch, binding)
+                return
+            self._close_provider_target(binding)
+        self._clear_provider_target()
 
     def _release_provider_text(self, operation: _ProviderTextOperation) -> None:
         identity = operation.binding.identity
@@ -270,6 +320,8 @@ class SessionManager:
             return provider_text.blocked("no_active_session")
         if type(pid) is not int or pid <= 0:
             return provider_text.blocked("process_unavailable")
+        if self._provider_launch is not None:
+            self._admit_provider_launch(self._provider_launch, pid)
         target = self._provider_target
         try:
             if (
@@ -1133,7 +1185,10 @@ class SessionManager:
         self._client.on_event(Events.EXITED, self._on_exited)
         self._client.on_event(Events.OUTPUT, self._on_output)
         self._client.on_event(Events.THREAD, self._on_thread)
-        self._client.on_event(Events.PROCESS, self._on_process)
+        self._client.on_event(
+            Events.PROCESS,
+            lambda event: self._on_process(event) if self._client is bound_client else None,
+        )
         self._client.on_event(Events.BREAKPOINT, self._on_breakpoint)
         self._client.on_event(Events.MODULE, self._on_module)
         self._client.on_event(Events.CAPABILITIES, self._on_capabilities)
@@ -1557,6 +1612,8 @@ class SessionManager:
         so this handler cannot race EOF or process exit into a second outcome.
         """
 
+        if self._provider_launch is not None:
+            self._clear_provider_target()
         body = TerminatedEventBody.from_dict(event.body)
         if body.restart is not None:
             logger.info("Debug session reported termination with restart data")
@@ -1566,6 +1623,8 @@ class SessionManager:
     def _on_exited(self, event: DAPEvent) -> None:
         """Retain the DAP debuggee exit code as a distinct protocol fact."""
 
+        if self._provider_launch is not None:
+            self._clear_provider_target()
         body = ExitedEventBody.from_dict(event.body)
         self._state.exit_code = body.exit_code
         self._publish_resource_updates(STATE_URI)
@@ -1625,6 +1684,19 @@ class SessionManager:
 
     def _on_process(self, event: DAPEvent) -> None:
         """Handle process event."""
+        launch = self._provider_launch
+        if launch is not None:
+            raw = event.body if isinstance(event.body, dict) else {}
+            pid = raw.get("systemProcessId")
+            if (
+                launch.pid is not None or type(pid) is not int or pid <= 0
+                or not isinstance(raw.get("name"), str) or not raw["name"]
+                or raw.get("startMethod") != "launch"
+                or raw.get("isLocalProcess") is not True
+            ):
+                self._clear_provider_target()
+            else:
+                launch.pid = pid
         body = ProcessEventBody.from_dict(event.body)
         pid = body.system_process_id
         name = body.name
@@ -2636,6 +2708,7 @@ class SessionManager:
 
         # Launch program with justMyCode=False to show all stack frames
         self._begin_debuggee_epoch()
+        provider_launch = self._start_provider_launch(dap_generation)
         response = await self._client.launch(
             program=program,
             cwd=cwd,
@@ -2645,6 +2718,10 @@ class SessionManager:
             just_my_code=False,
         )
 
+        if provider_launch is not None and (
+            response.success is not True or response.command != Commands.LAUNCH
+        ):
+            self._clear_provider_target()
         if not response.success:
             raise RuntimeError(f"Launch failed: {response.message}")
         self._require_live_dap_generation(dap_generation, "launch")
@@ -2684,6 +2761,11 @@ class SessionManager:
             "stealth_mode": stealth_mode,
         }
 
+        if provider_launch is not None and self._provider_launch is provider_launch:
+            if response.success is True and response.command == Commands.CONFIGURATION_DONE:
+                provider_launch.ready = True
+            else:
+                self._clear_provider_target()
         result: dict[str, Any] = {"success": True, "program": program}
         if version_warning:
             result["warning"] = version_warning

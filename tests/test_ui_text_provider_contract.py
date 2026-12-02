@@ -1224,6 +1224,89 @@ async def test_failed_original_process_wait_does_not_clear_unknown_fence(harness
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("condition", [
+    "ordinary", "late-event", "helper-before-bind", "no-baseline", "no-event",
+    "remote", "attach-event", "missing-name", "duplicate", "duplicate-after-bind",
+    "config-failed", "wrong-launch-reply", "wrong-config-reply", "nonboolean-success", "old-epoch",
+])
+async def test_launch_provider_write_requires_single_current_stock_job_target(
+    harness_factory, monkeypatch, condition,
+):
+    harness = harness_factory("public")
+    session = harness.session
+    client = session.client
+    run = client._run
+    owner = MagicMock(spec=WindowsOwnedProcess)
+    owner.pid = 43
+    owner.returncode = None
+    owner.observe_liveness.return_value = True
+    owner.has_provider_launch_baseline = MagicMock(return_value=condition != "no-baseline")
+    owner.matches_only_launched_process = MagicMock(return_value=condition != "helper-before-bind")
+    run.owner = run.process = client._process = owner
+    session._register_event_handlers()
+    session._initialized_event.set()
+    monkeypatch.setattr(session, "_enable_hot_reload_if_supported", AsyncMock())
+    monkeypatch.setattr(session, "_sync_all_breakpoints", AsyncMock())
+    monkeypatch.setattr(session, "check_dbgshim_compatibility", lambda *_: None)
+    monkeypatch.setattr("netcoredbg_mcp.setup.dbgshim.select_and_swap_dbgshim", lambda *_: False)
+    monkeypatch.setattr(client, "set_exception_breakpoints", AsyncMock())
+    monkeypatch.setattr(FakeBinding, "matches_launch_owner", lambda b, o:
+                        o.matches_only_launched_process(b.pid, b), raising=False)
+
+    def process_event():
+        body = {"name": "fixture", "systemProcessId": harness.process.pid,
+                "startMethod": "attach" if condition == "attach-event" else "launch",
+                "isLocalProcess": condition != "remote"}
+        if condition == "missing-name":
+            body.pop("name")
+        client._handle_message({"type": "event", "seq": 1, "event": "process", "body": body}, run)
+
+    async def launch(**_):
+        if condition not in ("no-event", "late-event"):
+            process_event()
+        if condition == "duplicate":
+            process_event()
+        return MagicMock(success=True, command="threads" if condition == "wrong-launch-reply"
+                         else "launch")
+
+    async def configure():
+        if condition == "config-failed":
+            premature = await harness.replace()
+            assert premature["effect_state"] == "not_started"
+            return MagicMock(success=False, message="fixture configuration failed")
+        return MagicMock(success="false" if condition == "nonboolean-success" else True,
+                         command="threads" if condition == "wrong-config-reply"
+                         else "configurationDone")
+
+    monkeypatch.setattr(client, "launch", launch)
+    monkeypatch.setattr(client, "configuration_done", configure)
+    if condition == "config-failed":
+        with pytest.raises(RuntimeError, match="Configuration failed"):
+            await session.launch("fixture.dll")
+    else:
+        await session.launch("fixture.dll")
+    if condition == "late-event":
+        process_event()
+    elif condition == "old-epoch":
+        session._begin_debuggee_epoch(lifecycle_state=DebugState.RUNNING)
+        process_event()
+
+    result = await harness.replace()
+    allowed = condition in ("ordinary", "late-event", "duplicate-after-bind")
+    assert result["effect_state"] == ("completed" if allowed else "not_started"), result
+    assert len(harness.runner.effects) == int(allowed)
+    if condition == "duplicate-after-bind":
+        process_event()
+        assert (await harness.replace())["effect_state"] == "not_started"
+        assert len(harness.runner.effects) == 1
+    if condition == "helper-before-bind":
+        owner.matches_only_launched_process.return_value = True
+        assert (await harness.replace())["effect_state"] == "not_started"
+        assert not harness.runner.effects
+    harness.assert_no_generic_input()
+
+
+@pytest.mark.asyncio
 async def test_delayed_launch_process_event_after_pid_reuse_refuses_provider_dispatch(
     harness, monkeypatch, caplog
 ):

@@ -159,6 +159,11 @@ class ProcessBinding:
             return False
         raise RuntimeError("process_liveness_unavailable")
 
+    def matches_launch_owner(self, owner: WindowsOwnedProcess) -> bool:
+        return self._handle is not None and owner.matches_only_launched_process(
+            self.pid, self._handle
+        )
+
     def close(self) -> None:
         if self._handle is not None:
             if not self._kernel32.CloseHandle(self._handle):

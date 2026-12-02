@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -207,6 +208,59 @@ class _FakeApi:
 
     def close_handle(self, handle: int) -> None:
         self.events.append(f"close:{handle}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition", [
+    "valid", "unknown-image", "unrelated-member", "dead-helper", "wrong-pid", "same-pid",
+    "root-exited", "target-exited", "unobservable", "attach-safe", "earlier-helper",
+])
+async def test_provider_job_binds_only_original_live_child(monkeypatch, condition):
+    events = []
+    api = _FakeApi(events)
+    owner = await _launch(monkeypatch, api, events)
+    owner._stock_provider_adapter = condition != "unknown-image"
+    totals = [1, 1]
+    if condition == "earlier-helper":
+        totals[0] = 2
+    api.job_counts = lambda _: tuple(totals)
+    api.process_id = lambda h: 41 if h == 21 else 77
+    api.wait_for_process = lambda h, _: h == 21 and condition == "root-exited"
+    api.is_process_in_job = lambda h, j: j == 11 and (h == 21 or condition != "unrelated-member")
+    if condition == "attach-safe":
+        owner._attach_safe = True
+    baseline = owner.has_provider_launch_baseline()
+    if condition in ("unknown-image", "earlier-helper", "root-exited", "attach-safe"):
+        assert baseline is False
+        return
+    assert baseline is True
+    totals[:] = [3 if condition == "dead-helper" else 2, 2]
+    if condition == "target-exited":
+        api.wait_for_process = lambda h, _: h == 31
+    if condition == "unobservable":
+        def unavailable(_):
+            raise _Win32CallError(AdmissionStage.VERIFY, 5)
+        api.job_counts = unavailable
+    pid = 41 if condition == "same-pid" else 99 if condition == "wrong-pid" else 77
+    assert owner.matches_only_launched_process(pid, 31) is (condition == "valid")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows executable sharing contract")
+def test_qualified_adapter_file_stays_pinned_until_creation(tmp_path, monkeypatch):
+    image = tmp_path / "adapter.exe"
+    image.write_bytes(b"qualified image")
+    monkeypatch.setattr(windows_process_owner, "_STOCK_PROVIDER_IMAGES", {
+        hashlib.sha256(image.read_bytes()).hexdigest(),
+    })
+    with windows_process_owner._pinned_provider_adapter(str(image), None) as qualified:
+        assert Path(qualified).samefile(image)
+        with pytest.raises(PermissionError):
+            image.write_bytes(b"changed image")
+        with pytest.raises(PermissionError):
+            image.rename(tmp_path / "other.exe")
+    image.write_bytes(b"changed image")
+    with windows_process_owner._pinned_provider_adapter(str(image), None) as qualified:
+        assert qualified is None
 
 
 class _FakePipes:

@@ -672,6 +672,7 @@ class DAPClient:
             # Windows must never launch an executing asyncio child and then try
             # to admit it. The private boundary returns only after admission.
             owner = await WindowsOwnedProcess.launch(
+                qualify_provider_adapter=True,
                 generation=generation,
                 argv=(adapter_argv0, "--interpreter=vscode"),
                 cwd=None,

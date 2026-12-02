@@ -1248,12 +1248,16 @@ element identity are refused before the assignment. A DAP run must still be
 active when the request is admitted and immediately before dispatch. NUL and
 unpaired Unicode surrogates are rejected; other text is passed literally.
 
-Provider replacement currently requires an attached debuggee whose exact process
-instance was observed at attach admission and remains live. If that observation
-is unavailable, attach can still succeed, but provider replacement is refused.
-For launched debuggees, a PID-only DAP process event cannot establish the original
-instance, so provider replacement is refused until stronger launch authority exists.
-An exited or unobservable adapter owner also prevents provider dispatch.
+On Windows, an attached debuggee must be the same live process observed at
+attach admission. For ordinary local launches with the qualified stock Windows
+x64 adapters (3.1.3-1062 and 3.2.0-1092), the server also checks the history
+of its private Windows Job. The adapter must be its only member before launch.
+At the first explicit replacement, the launched process must be its only other
+member ever and both must still be alive. The server keeps a read-only handle
+to that instance for later writes. An extra helper before binding (even if it
+already exited), an ambiguous process event, or an unrecognized adapter blocks
+replacement without blocking normal debugging. Stopping or restarting the
+session retires the old binding.
 
 The helper makes no explicit keyboard, pointer, or focus calls and does not retry
 the assignment. UI Automation or the application provider can still change focus
