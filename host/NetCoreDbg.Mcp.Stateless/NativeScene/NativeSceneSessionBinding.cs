@@ -207,7 +207,7 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
                         ["processIdentity"] = target.ProcessIdentity,
                         ["hwnd"] = hwnd,
                         ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
-                        ["elementRuntimeId"] = validatedExpectation["elementRuntimeId"]!.DeepClone(),
+
                         ["maxWidth"] = maxWidth,
                     },
                     cancellationToken).ConfigureAwait(false);
@@ -229,7 +229,7 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
                 bridgeResult.Payload is not { } payload ||
                 !IsWithinObservedWindowBounds(payload, hwnd, maxWidth) ||
                 !TryReadPng(payload, target, out var png) ||
-                !HasObservedWindowPngHeader(png, payload, maxWidth))
+                !IsValidObservedWindowPng(png, payload, maxWidth))
             {
                 return null;
             }
@@ -289,10 +289,12 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
                pngBase64.Length <= MaximumObservedWindowPngBase64Length;
     }
 
-    private static bool HasObservedWindowPngHeader(byte[] png, JsonObject payload, int maxWidth)
+    private static bool IsValidObservedWindowPng(byte[] png, JsonObject payload, int maxWidth)
     {
         ReadOnlySpan<byte> signature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-        if (png.Length < 24 || !png.AsSpan(0, 8).SequenceEqual(signature) ||
+        ReadOnlySpan<byte> end = [0, 0, 0, 0, 73, 69, 78, 68, 0xAE, 0x42, 0x60, 0x82];
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10) || png.Length < 57 || !png.AsSpan(0, 8).SequenceEqual(signature) ||
+            !png.AsSpan().EndsWith(end) || System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(8, 4)) != 13 ||
             png[12] != 'I' || png[13] != 'H' || png[14] != 'D' || png[15] != 'R' ||
             payload["provenance"] is not JsonObject provenance)
         {
@@ -301,11 +303,19 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
 
         var declaredWidth = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16, 4));
         var declaredHeight = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20, 4));
-        return declaredWidth is > 0 and <= MaximumObservedWindowWidth &&
-               declaredHeight is > 0 and <= MaximumObservedWindowWidth &&
-               declaredWidth <= maxWidth &&
-               TryGetInt32(provenance, "width", out var width) && width == declaredWidth &&
-               TryGetInt32(provenance, "height", out var height) && height == declaredHeight;
+        if (declaredWidth is < 1 or > MaximumObservedWindowWidth || declaredHeight is < 1 or > MaximumObservedWindowWidth ||
+            declaredWidth > maxWidth || !TryGetInt32(provenance, "width", out var width) || width != declaredWidth ||
+            !TryGetInt32(provenance, "height", out var height) || height != declaredHeight) return false;
+        try
+        {
+            using var stream = new MemoryStream(png, writable: false);
+            using var image = System.Drawing.Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
+            return image.RawFormat.Guid == System.Drawing.Imaging.ImageFormat.Png.Guid && image.Width == width && image.Height == height;
+        }
+        catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException)
+        {
+            return false;
+        }
     }
 
     internal bool TryGetCandidate(NativeSceneContractContext contract, out JsonElement candidate)

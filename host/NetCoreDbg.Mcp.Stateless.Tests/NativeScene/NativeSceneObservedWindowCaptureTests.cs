@@ -96,10 +96,20 @@ public sealed class NativeSceneObservedWindowCaptureTests
     }
 
     [Fact]
-    public void ObservedWindowPng_MatchingHeaderAndProvenance_IsAccepted()
+    public void ObservedWindowPng_HeaderWithoutImageData_IsRefused()
     {
         var png = BuildPngHeader(640, 480);
-        Assert.True(HasPngHeader(png, Provenance(width: 640, height: 480)));
+        Assert.False(HasPngHeader(png, Provenance(width: 640, height: 480)));
+    }
+
+    [Fact]
+    public void ObservedWindowPng_ValidRasterAccepted_TruncatedRasterRefused()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAFElEQVR4nGNUsX74nwEKmGAMEA0AM3sCQzEx96AAAAAASUVORK5CYII=");
+        Assert.True(HasPngHeader(png, Provenance(3, 2)));
+        Assert.False(HasPngHeader(png[..^12], Provenance(3, 2)));
+        Assert.False(HasPngHeader([.. png[..33], .. png[^12..]], Provenance(3, 2)));
     }
 
     [Fact]
@@ -174,7 +184,7 @@ public sealed class NativeSceneObservedWindowCaptureTests
     private static bool HasPngHeader(byte[] png, JsonObject payload, int maxWidth = MaximumWidth)
     {
         var header = BindingType.GetMethod(
-            "HasObservedWindowPngHeader",
+            "IsValidObservedWindowPng",
             BindingFlags.Static | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("Observed window PNG header guard was not found.");
         Assert.True(header.IsAssembly || header.IsPrivate, "The PNG header guard must stay non-public.");

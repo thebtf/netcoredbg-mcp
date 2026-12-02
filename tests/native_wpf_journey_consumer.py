@@ -31,6 +31,7 @@ from tests.native_target_binding_consumer import (
 INITIAL = (36, 59, 225)
 INVOKED = (26, 196, 86)
 COVER = (221, 40, 156)
+FRAME = (243, 226, 193)
 
 
 async def tool_call(wire: Wire, name: str, **args) -> dict:
@@ -48,7 +49,9 @@ def envelope(result: dict, *, refused: bool = False) -> dict:
     return body
 
 
-def verify_png(result: dict, report: dict, marker: tuple[int, int, int]) -> str:
+def verify_png(
+    result: dict, report: dict, marker: tuple[int, int, int], size: tuple[int, int]
+) -> str:
     require(not result.get("isError"), "screenshot returned a tool error")
     blocks = result["content"]
     if len(blocks) != 2 or [b["type"] for b in blocks] != ["image", "text"]:
@@ -65,7 +68,7 @@ def verify_png(result: dict, report: dict, marker: tuple[int, int, int]) -> str:
     )
     with Image.open(io.BytesIO(raw)) as image:
         require(
-            image.format == "PNG" and image.size == (meta["width"], meta["height"]),
+            image.format == "PNG" and image.size == size == (meta["width"], meta["height"]),
             "invalid PNG provenance",
         )
         require(
@@ -81,21 +84,39 @@ def verify_png(result: dict, report: dict, marker: tuple[int, int, int]) -> str:
             and histogram.get(marker, 0) > rgb.width * rgb.height // 32,
             f"wrong visual state at center: {rgb.getpixel(center)}; expected {marker}",
         )
+        require(
+            all(
+                rgb.getpixel(p) == FRAME
+                for p in [(rgb.width // 2, rgb.height // 16), (rgb.width // 32, rgb.height // 2)]
+            ),
+            "expected the window frame outside the colored marker",
+        )
         require(histogram.get(COVER, 0) == 0, "covering window leaked into the screenshot")
     return sha
 
 
-def covered(target: int, cover: int) -> bool:
+def window_observation(target: int, cover: int) -> tuple[tuple[int, int], bool]:
     api = ctypes.WinDLL("user32", use_last_error=True)
     api.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     api.WindowFromPoint.argtypes = [wintypes.POINT]
     api.WindowFromPoint.restype = wintypes.HWND
     api.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     api.GetAncestor.restype = wintypes.HWND
-    box = wintypes.RECT()
-    require(bool(api.GetWindowRect(target, ctypes.byref(box))), "lost fixture HWND")
-    center = wintypes.POINT((box.left + box.right) // 2, (box.top + box.bottom) // 2)
-    return api.GetAncestor(api.WindowFromPoint(center), 2) == cover
+    api.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    api.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    previous = api.SetThreadDpiAwarenessContext(
+        -4
+    )  # PER_MONITOR_AWARE_V2: measure physical pixels.
+    require(bool(previous), "could not measure physical window geometry")
+    try:
+        box = wintypes.RECT()
+        require(bool(api.GetWindowRect(target, ctypes.byref(box))), "lost fixture HWND")
+        center = wintypes.POINT((box.left + box.right) // 2, (box.top + box.bottom) // 2)
+        return (box.right - box.left, box.bottom - box.top), api.GetAncestor(
+            api.WindowFromPoint(center), 2
+        ) == cover
+    finally:
+        require(bool(api.SetThreadDpiAwarenessContext(previous)), "could not restore DPI context")
 
 
 async def next_report(root: Path, condition) -> dict:
@@ -162,14 +183,20 @@ async def fixture_journey(
             other["pid"] != target.pid and other["hwnd"] != original["hwnd"],
             "cover is not independent",
         )
+
+        def measured(report):
+            return window_observation(int(report["hwnd"]), int(other["hwnd"]))
+
         async with asyncio.timeout(8):
-            while not covered(int(original["hwnd"]), int(other["hwnd"])):
+            while not measured(original)[1]:
                 await asyncio.sleep(0.1)
 
         async def screenshot():
             return await tool_call(wire, "ui_take_screenshot", format="png", max_width=1568)
 
-        before = verify_png(await screenshot(), original, INITIAL)
+        size, occluded = measured(original)
+        require(occluded, "original window no longer covered")
+        before = verify_png(await screenshot(), original, INITIAL, size)
         invoked = envelope(await tool_call(wire, "ui_invoke", **selector))["data"]
         require(
             invoked.get("invoked") is True and invoked.get("method") == "InvokePattern",
@@ -183,9 +210,9 @@ async def fixture_journey(
             "wrong action target",
         )
         await observation(app, changed["sequence"] + 1)
-        image_sha = verify_png(await screenshot(), changed, INVOKED)
+        image_sha = verify_png(await screenshot(), changed, INVOKED, size)
         require(
-            before != image_sha and covered(int(changed["hwnd"]), int(other["hwnd"])),
+            before != image_sha and measured(changed) == (size, True),
             "target not covered across capture",
         )
         (app / "replace.request").touch()
@@ -211,7 +238,7 @@ async def fixture_journey(
             rebound.get("found") is True and rebound["automationId"] == ACTION,
             "replacement was not independently selectable",
         )
-        verify_png(await screenshot(), fresh, INITIAL)
+        verify_png(await screenshot(), fresh, INITIAL, measured(fresh)[0])
         stopped = envelope(await tool_call(wire, "stop_debug"))
         require(stopped["state"] == "idle", str(stopped))
         await asyncio.to_thread(target.wait, 10)

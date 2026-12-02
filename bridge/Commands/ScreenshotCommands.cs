@@ -705,7 +705,7 @@ public static class ScreenshotCommands
             snapshot.Dpi);
     }
 
-    internal static CaptureSnapshot ReadCaptureSnapshot(IntPtr hwnd) =>
+    private static CaptureSnapshot ReadCaptureSnapshot(IntPtr hwnd) =>
         CaptureTransport.ReadSnapshot(hwnd);
 
     internal static uint ReadCaptureAffinity(IntPtr hwnd) => CaptureTransport.ReadCaptureAffinity(hwnd);

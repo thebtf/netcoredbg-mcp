@@ -32,8 +32,16 @@ internal static partial class Program
                     IsValidUiInvokeAutomationId(id.GetString()!);
             return args.Keys.All(key => key is "format" or "max_width") && args.TryGetValue("format", out var format) &&
                 format.ValueKind == JsonValueKind.String && format.GetString() == "png" &&
-                (!args.TryGetValue("max_width", out var width) || (width.ValueKind == JsonValueKind.Number &&
-                    width.TryGetInt32(out var pixels) && pixels is >= 1 and <= 1568));
+                TryReadLegacyWpfWidth(args, out _);
+        }
+
+        private static bool TryReadLegacyWpfWidth(Dictionary<string, JsonElement> args, out int width)
+        {
+            width = 1568;
+            if (!args.TryGetValue("max_width", out var raw)) return true;
+            if (!TryReadOutputLineCount(raw, out var exact) || exact is < 1 or > 1568) return false;
+            width = (int)exact;
+            return true;
         }
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
@@ -96,7 +104,7 @@ internal static partial class Program
                     data["method"] = "InvokePattern";
                     return LegacyResponse(data, state);
                 }
-                var maxWidth = args.TryGetValue("max_width", out var width) ? width.GetInt32() : 1568;
+                if (!TryReadLegacyWpfWidth(args, out var maxWidth)) return LegacyError("Invalid screenshot width.", state);
                 var image = await binding.CaptureObservedWindowPngAsync(selected.Target, maxWidth, Current, cancellation.Token).ConfigureAwait(false);
                 if (image is null || !Current()) return LegacyError("No PNG is available for the originally observed window.", state);
                 var source = image["provenance"]!;

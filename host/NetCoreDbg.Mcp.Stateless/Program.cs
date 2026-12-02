@@ -4280,9 +4280,7 @@ internal static partial class Program
             var observed = new JsonObject
             {
                 ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate",
-                ["status"] = "BLOCKED",
-                ["value"] = null,
+                ["kind"] = "debug.evaluate", ["status"] = "BLOCKED", ["value"] = null,
             };
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;

@@ -90,6 +90,7 @@ public partial class MainWindow : Window
             };
             return;
         }
+        Background = new SolidColorBrush(Color.FromRgb(0xF3, 0xE2, 0xC1));
         _marker = new Border
         {
             Width = 520,
