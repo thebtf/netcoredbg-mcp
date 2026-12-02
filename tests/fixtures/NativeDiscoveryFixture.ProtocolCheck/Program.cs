@@ -1,0 +1,282 @@
+// Headless protocol check for the NCD-028 discovery fixtures.
+// Exercises command parsing, observation shape and atomic writes without opening a window.
+using System.Text.Json.Nodes;
+using NativeDiscoveryFixture;
+
+var directory = Path.Combine(Path.GetTempPath(), "ncd028-protocol-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(directory);
+var failures = 0;
+
+void Check(string name, bool condition, string detail)
+{
+    if (condition)
+    {
+        Console.WriteLine($"PASS {name}");
+        return;
+    }
+    failures++;
+    Console.WriteLine($"FAIL {name}: {detail}");
+}
+
+try
+{
+    var writer = new DiscoveryObservationWriter(directory);
+
+    var main = new DiscoveryWindowFact("main", DiscoveryContract.MainTitle, "111", true, null, null,
+        DiscoveryContract.MainMarkerName);
+    var modal = new DiscoveryWindowFact("modal", DiscoveryContract.ModalTitle, "222", true, "111", null,
+        DiscoveryContract.ModalMarkerName);
+
+    var observation = DiscoveryObservation.Create(7, new[] { main, modal }, Array.Empty<DiscoveryWindowFact>(),
+        new[] { DiscoveryContract.OpenModal }, exitRequested: false);
+    writer.Write(observation, force: true);
+
+    var path = Path.Combine(directory, DiscoveryContract.ObservationFileName);
+    var text = File.ReadAllText(path);
+    var parsed = JsonNode.Parse(text)!.AsObject();
+
+    Check("observation is valid JSON with schemaVersion",
+        parsed["schemaVersion"]?.GetValue<int>() == DiscoveryContract.SchemaVersion, text);
+    Check("last applied seq is recorded", parsed["seq"]?.GetValue<long>() == 7, text);
+    Check("phase follows the live modal", (string?)parsed["phase"] == DiscoveryContract.PhaseModal, text);
+    Check("pid and process identity are published",
+        parsed["pid"] is not null && ((string?)parsed["processStartTicks"])?.Length > 0, text);
+    Check("per-window titles are lifted",
+        (string?)parsed["mainTitle"] == DiscoveryContract.MainTitle &&
+        (string?)parsed["modalTitle"] == DiscoveryContract.ModalTitle &&
+        parsed["popupTitle"] is null, text);
+
+    var windows = parsed["windows"]!.AsArray();
+    Check("both windows are reported", windows.Count == 2, text);
+    Check("window automation ids differ from the marker id",
+        windows.All(window =>
+            (string?)window!["automationId"] is { Length: > 0 } id &&
+            id != DiscoveryContract.MarkerAutomationId), text);
+    Check("main window automation id matches the contract",
+        (string?)windows[0]!["automationId"] == DiscoveryContract.MainWindowAutomationId, text);
+    Check("modal keeps the shared ScopedMarker id with its own name",
+        (string?)windows[1]!["marker"]!["automationId"] == DiscoveryContract.MarkerAutomationId &&
+        (string?)windows[1]!["marker"]!["name"] == DiscoveryContract.ModalMarkerName, text);
+    Check("modal reports its owner handle", (string?)windows[1]!["ownerHandle"] == "111", text);
+    Check("marker list mirrors the live windows",
+        parsed["markers"]!.AsArray().Count == 2, text);
+    Check("cleanup is not claimed before exit", (string?)parsed["cleanup"] == "none", text);
+    Check("no refusals are invented when every command applied",
+        parsed["rejections"] is JsonArray { Count: 0 }, text);
+
+    var withRejection = DiscoveryObservation.Create(8, new[] { main }, Array.Empty<DiscoveryWindowFact>(),
+        new[] { DiscoveryContract.OpenModal },
+        exitRequested: false,
+        rejections: new[] { new DiscoveryRejection(8, DiscoveryContract.OpenPopup, "an owned popup is already open") });
+    writer.Write(withRejection, force: true);
+    var rejectedParsed = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+    var rejection = rejectedParsed["rejections"]!.AsArray();
+    Check("refused commands are reported with seq, action and reason",
+        rejection.Count == 1 &&
+        (long?)rejection[0]!["seq"] == 8 &&
+        (string?)rejection[0]!["action"] == DiscoveryContract.OpenPopup &&
+        (string?)rejection[0]!["reason"] == "an owned popup is already open",
+        rejectedParsed.ToJsonString());
+    Check("a refused command leaves the live windows untouched",
+        rejectedParsed["windows"]!.AsArray().Count == 1 &&
+        (string?)rejectedParsed["phase"] == DiscoveryContract.PhaseMain,
+        rejectedParsed.ToJsonString());
+
+    var exited = DiscoveryObservation.Create(9, Array.Empty<DiscoveryWindowFact>(),
+        new[] { main, modal }, new[] { DiscoveryContract.Exit }, exitRequested: true);
+    writer.Write(exited, force: true);
+    var exitedParsed = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+    Check("exit reports phase exited",
+        (string?)exitedParsed["phase"] == DiscoveryContract.PhaseExited, File.ReadAllText(path));
+    Check("exit reports cleanup and closed windows",
+        (string?)exitedParsed["cleanup"] == "closed-all" &&
+        exitedParsed["closedWindows"]!.AsArray().Count == 2, File.ReadAllText(path));
+
+    // Command parsing.
+    Check("missing command file yields no command",
+        DiscoveryCommands.TryRead(directory, 0) is null, "unexpected command");
+
+    var commandPath = Path.Combine(directory, DiscoveryContract.CommandFileName);
+    File.WriteAllText(commandPath, """{"seq": 3, "action": "open-popup"}""");
+    var command = DiscoveryCommands.TryRead(directory, 2);
+    Check("valid command is read", command is { Action: DiscoveryContract.OpenPopup, Sequence: 3 },
+        command?.ToString() ?? "null");
+    Check("already applied command is ignored",
+        DiscoveryCommands.TryRead(directory, 3) is null, "reapplied");
+    Check("unknown action is refused",
+        Run(() => File.WriteAllText(commandPath, """{"seq": 4, "action": "click"}""")) &&
+        DiscoveryCommands.TryRead(directory, 3) is null, "accepted unknown action");
+    Check("malformed command is refused",
+        Run(() => File.WriteAllText(commandPath, """{"seq": "5", "action": "exit"}""")) &&
+        DiscoveryCommands.TryRead(directory, 3) is null, "accepted malformed command");
+    Check("half-written command is refused",
+        Run(() => File.WriteAllText(commandPath, """{"seq": 6, "action":""")) &&
+        DiscoveryCommands.TryRead(directory, 3) is null, "accepted truncated command");
+
+    var decoyPath = Path.Combine(directory, DiscoveryContract.DecoyCommandFileName);
+    File.WriteAllText(decoyPath, """{"seq": 2, "action": "exit"}""");
+    Check("decoy reads its own command file",
+        DiscoveryCommands.TryRead(directory, 0, decoy: true) is { Sequence: 2 },
+        "decoy command unread");
+    Check("candidate never consumes the decoy command",
+        DiscoveryCommands.TryRead(directory, 0) is null, "cross-consumed decoy command");
+
+    var state = new DecoySceneState();
+    var snapshot = state.Snapshot("333", true, false);
+    Check("decoy publishes pristine counters",
+        (int?)snapshot["events"]!["invoke"] == 0 && (int?)snapshot["events"]!["focus"] == 0,
+        snapshot.ToJsonString());
+    Check("decoy keeps its own automation id and marker text",
+        (string?)snapshot["automationId"] == DiscoveryContract.DecoyWindowAutomationId &&
+        (string?)snapshot["marker"]!["text"] == DiscoveryContract.DecoyMarkerName,
+        snapshot.ToJsonString());
+
+    Check("no window automation id collides with another role",
+        new[] { "main", "modal", "popup", DiscoveryContract.RoleDecoy }
+            .Select(DiscoveryContract.WindowAutomationId)
+            .Distinct(StringComparer.Ordinal)
+            .Count() == 4, "duplicate window automation id");
+    Check("marker names are distinct per role",
+        new[] { DiscoveryContract.MainMarkerName, DiscoveryContract.ModalMarkerName, DiscoveryContract.PopupMarkerName }
+            .Distinct(StringComparer.Ordinal).Count() == 3, "duplicate marker name");
+
+    // Scoped-Enter contract for AC-028-2.
+    var idle = DiscoveryObservation.Create(7, new[] { main, modal }, Array.Empty<DiscoveryWindowFact>(),
+        new[] { DiscoveryContract.OpenModal }, exitRequested: false);
+    var idleInput = idle["input"]!;
+    Check("an observation always carries the input fact",
+        (string?)idleInput["trigger"] == DiscoveryInputFact.TriggerNone &&
+        idleInput["openedPopup"]?.GetValue<bool>() == false &&
+        idleInput["scoped"]?.GetValue<bool>() == false,
+        idle.ToJsonString());
+
+    var tracker = new DiscoveryInputTracker();
+    tracker.Arm("222");
+    Check("nothing is scoped before any key arrives",
+        !tracker.Snapshot().Scoped &&
+        (string?)tracker.Snapshot().ExpectedHandle == "222", Show(tracker.Snapshot()));
+
+    var openedByStranger = tracker.ReportKey(DiscoveryInputFact.CaptureWpfHook,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "999", 7, out var stranger);
+    Check("an Enter delivered to another window is not scoped",
+        !openedByStranger && !stranger.Scoped && !stranger.OpenedPopup &&
+        (string?)stranger.RecipientHandle == "999", Show(stranger));
+    Check("a foreign message still counts as an observed message",
+        stranger.Count == 1 && (string?)stranger.Trigger == DiscoveryInputFact.TriggerPostedKey,
+        Show(stranger));
+
+    var openedByKeyUp = tracker.ReportKey(DiscoveryInputFact.CaptureWpfHook,
+        DiscoveryInputFact.MessageKeyUpId, DiscoveryInputFact.VirtualKeyReturn, "222", 7, out var keyUp);
+    Check("only WM_KEYDOWN opens the popup",
+        !openedByKeyUp && keyUp.Scoped && !keyUp.OpenedPopup && keyUp.AwaitingScopedEnter,
+        Show(keyUp));
+
+    var opened = tracker.ReportKey(DiscoveryInputFact.CaptureWpfHook,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 7, out var scopedEnter);
+    Check("the scoped Enter opens the owned popup",
+        opened && scopedEnter.Scoped && scopedEnter.OpenedPopup &&
+        (string?)scopedEnter.Key == "Enter" &&
+        (string?)scopedEnter.Message == DiscoveryInputFact.MessageKeyDown &&
+        scopedEnter.VirtualKey == DiscoveryInputFact.VirtualKeyReturn &&
+        scopedEnter.AtSeq == 7 &&
+        (string?)scopedEnter.RecipientHandle == (string?)scopedEnter.ExpectedHandle,
+        Show(scopedEnter));
+
+    var repeat = tracker.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 7, out _);
+    Check("the same Enter cannot open a second popup",
+        !repeat, "reopened from one message");
+
+    tracker.Rearm();
+    var second = tracker.ReportKey(DiscoveryInputFact.CaptureAvaloniaHook,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 8, out var resecond);
+    Check("after the popup closes the same modal can supply another scoped Enter",
+        second && resecond.Count == 5 && resecond.AtSeq == 8 &&
+        (string?)resecond.Capture == DiscoveryInputFact.CaptureAvaloniaHook,
+        Show(resecond));
+
+    var withInput = DiscoveryObservation.Create(11, new[] { main, modal, new DiscoveryWindowFact(
+            "popup", DiscoveryContract.PopupTitle, "333", true, "111", null, DiscoveryContract.PopupMarkerName) },
+        Array.Empty<DiscoveryWindowFact>(), new[] { DiscoveryContract.OpenModal },
+        exitRequested: false, input: resecond);
+    var inputParsed = withInput["input"]!;
+    Check("the observation publishes the scoped input with its capture point",
+        inputParsed["scoped"]?.GetValue<bool>() == true &&
+        inputParsed["openedPopup"]?.GetValue<bool>() == true &&
+        (string?)inputParsed["capture"] == DiscoveryInputFact.CaptureAvaloniaHook &&
+        (string?)inputParsed["message"] == DiscoveryInputFact.MessageKeyDown,
+        withInput.ToJsonString());
+    Check("the scoped Enter and the popup it opened agree",
+        (string?)withInput["phase"] == DiscoveryContract.PhasePopup &&
+        inputParsed["count"]!.GetValue<int>() > 0,
+        withInput.ToJsonString());
+
+    // post-enter: the fixture posts the key itself, and only to a modal it still owns.
+    File.WriteAllText(commandPath, """{"seq": 12, "action": "post-enter"}""");
+    Check("post-enter is a known command",
+        DiscoveryCommands.TryRead(directory, 11) is { Action: DiscoveryContract.PostEnter, Sequence: 12 },
+        "post-enter was rejected as unknown");
+
+    var noModal = DiscoveryScopedInput.PostEnter(null, "222");
+    Check("post-enter refuses without a live modal",
+        !noModal.Posted && noModal.Reason == "no live modal handle",
+        noModal.ToJson().ToJsonString());
+
+    var wrongModal = DiscoveryScopedInput.PostEnter("333", "222");
+    Check("post-enter refuses a handle that is not the armed modal",
+        !wrongModal.Posted && wrongModal.Reason is "the live modal is not the armed scoped target" &&
+        (string?)wrongModal.RecipientHandle == "333" && (string?)wrongModal.ExpectedHandle == "222",
+        wrongModal.ToJson().ToJsonString());
+
+    var deadWindow = DiscoveryScopedInput.PostEnter("2147483632", "2147483632");
+    Check("post-enter refuses a handle that is not a window",
+        !deadWindow.Posted && deadWindow.Reason == "the modal handle is no longer a window",
+        deadWindow.ToJson().ToJsonString());
+
+    var refusedPost = DiscoveryObservation.Create(12, new[] { main, modal },
+        Array.Empty<DiscoveryWindowFact>(), new[] { DiscoveryContract.PostEnter },
+        exitRequested: false, rejections: new[] { new DiscoveryRejection(12, DiscoveryContract.PostEnter,
+            wrongModal.Reason ?? string.Empty) }, post: wrongModal);
+    Check("a refused post is published with its raw identity and the reason",
+        refusedPost["post"]!["posted"]?.GetValue<bool>() == false &&
+        (string?)refusedPost["post"]!["reason"] == "the live modal is not the armed scoped target" &&
+        (string?)refusedPost["rejections"]![0]!["action"] == DiscoveryContract.PostEnter &&
+        (string?)refusedPost["phase"] == DiscoveryContract.PhaseModal,
+        refusedPost.ToJsonString());
+    Check("a refused post opens nothing",
+        refusedPost["windows"]!.AsArray().Count == 2 &&
+        refusedPost["input"]!["openedPopup"]?.GetValue<bool>() == false,
+        refusedPost.ToJsonString());
+
+    var postedShape = new DiscoveryPostResult(true, null, "222", "222", Environment.ProcessId,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, 0x001C0001);
+    Check("a posted Enter reports recipient pid and the exact message",
+        postedShape.ToJson()["posted"]?.GetValue<bool>() == true &&
+        (int?)postedShape.ToJson()["recipientPid"] == Environment.ProcessId &&
+        (int?)postedShape.ToJson()["messageId"] == DiscoveryInputFact.MessageKeyDownId &&
+        (int?)postedShape.ToJson()["virtualKey"] == DiscoveryInputFact.VirtualKeyReturn,
+        postedShape.ToJson().ToJsonString());
+
+    var fresh = new DiscoveryInputTracker();
+    fresh.Arm("222");
+    Check("a fresh fixture has not earned a reopen yet",
+        !fresh.EverOpenedPopup, "the reopen latch started open");
+    Check("open-popup is a reopen, so the latch is what gates it",
+        !fresh.EverOpenedPopup && tracker.EverOpenedPopup,
+        $"{fresh.EverOpenedPopup} / {tracker.EverOpenedPopup}");
+}
+finally
+{
+    try { Directory.Delete(directory, recursive: true); } catch (IOException) { }
+}
+
+Console.WriteLine(failures == 0 ? "ALL CHECKS PASSED" : $"{failures} CHECK(S) FAILED");
+return failures == 0 ? 0 : 1;
+
+static bool Run(Action action)
+{
+    action();
+    return true;
+}
+
+static string Show(DiscoveryInputFact fact) => fact.ToJson().ToJsonString();

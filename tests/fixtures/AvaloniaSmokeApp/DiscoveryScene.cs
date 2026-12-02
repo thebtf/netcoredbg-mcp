@@ -1,0 +1,418 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Automation.Peers;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Input;
+using Avalonia.Platform;
+using Avalonia.Threading;
+using NativeDiscoveryFixture;
+
+namespace AvaloniaSmokeApp;
+
+/// <summary>
+/// Opt-in self-driving scene for NCD-028. Active only when
+/// <c>NATIVE_DISCOVERY_ORACLE_DIR</c> is set; the plain smoke fixture is unchanged otherwise.
+/// With <c>NATIVE_DISCOVERY_ROLE=decoy</c> the same binary runs a foreign single-window decoy.
+/// </summary>
+internal sealed class DiscoveryScene
+{
+    private readonly IClassicDesktopStyleApplicationLifetime _lifetime;
+    private readonly string _directory;
+    private readonly DiscoveryObservationWriter _writer;
+    private readonly DispatcherTimer _timer;
+    private readonly List<string> _appliedActions = new();
+    private readonly List<DiscoveryWindowFact> _closedWindows = new();
+    private readonly List<DiscoveryRejection> _rejections = new();
+    private readonly DiscoveryInputTracker _input = new();
+    private readonly DecoySceneState? _decoy;
+
+    private string _rejectionReason = string.Empty;
+
+    private DiscoveryPostResult? _post;
+
+    private long _sequence;
+    private bool _exitRequested;
+    private Window? _main;
+    private Window? _modal;
+    private Window? _popup;
+    private string? _mainHandle;
+    private string? _modalHandle;
+    private string? _popupHandle;
+
+    private DiscoveryScene(IClassicDesktopStyleApplicationLifetime lifetime, string directory, bool decoy)
+    {
+        _lifetime = lifetime;
+        _directory = directory;
+        if (decoy)
+            _decoy = new DecoySceneState();
+        _writer = new DiscoveryObservationWriter(
+            directory,
+            decoy ? DiscoveryContract.DecoyObservationFileName : null);
+        _timer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(DiscoveryContract.PollIntervalMilliseconds),
+        };
+        _timer.Tick += OnTick;
+    }
+
+    public static void Run(IClassicDesktopStyleApplicationLifetime lifetime, string directory, bool decoy)
+        => new DiscoveryScene(lifetime, directory, decoy).Start();
+
+    private void Start()
+    {
+        _lifetime.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        _main = _decoy is null
+            ? CreateWindow("main", DiscoveryContract.MainTitle, 520, 320)
+            : CreateDecoyWindow(_decoy);
+        _lifetime.MainWindow = _main;
+        _main.Show();
+        _timer.Start();
+        Publish(force: true);
+    }
+
+    private Window CreateWindow(string role, string title, int width, int height)
+    {
+        var marker = new TextBlock
+        {
+            Text = DiscoveryContract.MarkerName(role),
+            FontSize = 14,
+        };
+        AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
+        AutomationProperties.SetName(marker, DiscoveryContract.MarkerName(role));
+
+        var window = new Window
+        {
+            Title = title,
+            Width = width,
+            Height = height,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Content = new DiscoveryRoot(role, marker),
+        };
+        AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
+        window.Opened += (_, _) =>
+        {
+            window.Position = new PixelPoint(240, 240);
+            CaptureHandle(role, window);
+        };
+        return window;
+    }
+
+    private Window CreateDecoyWindow(DecoySceneState state)
+    {
+        var marker = new TextBlock
+        {
+            Text = state.MarkerText,
+            FontSize = 14,
+        };
+        AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
+        AutomationProperties.SetName(marker, DiscoveryContract.DecoyMarkerName);
+
+        var action = new Button
+        {
+            Content = "Decoy action",
+            Width = 120,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left,
+        };
+        AutomationProperties.SetAutomationId(action, DiscoveryContract.DecoyActionAutomationId);
+        AutomationProperties.SetName(action, "Decoy action");
+        action.Click += (_, _) => Interlocked.Increment(ref state.InvokeCount);
+
+        var stack = new StackPanel { Spacing = 12 };
+        stack.Children.Add(marker);
+        stack.Children.Add(action);
+
+        var window = new Window
+        {
+            Title = DiscoveryContract.DecoyTitle,
+            Width = 320,
+            Height = 200,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Content = new DiscoveryRoot(DiscoveryContract.RoleDecoy, stack),
+        };
+        AutomationProperties.SetAutomationId(window, DiscoveryContract.DecoyWindowAutomationId);
+        window.Opened += (_, _) =>
+        {
+            window.Position = new PixelPoint(720, 240);
+            CaptureHandle("main", window);
+        };
+        window.Activated += (_, _) => Interlocked.Increment(ref state.ActivatedCount);
+        window.AddHandler(InputElement.KeyDownEvent, (_, _) =>
+            Interlocked.Increment(ref state.KeyCount), handledEventsToo: true);
+        window.AddHandler(
+            InputElement.PointerPressedEvent,
+            (_, _) => Interlocked.Increment(ref state.MouseCount),
+            Avalonia.Interactivity.RoutingStrategies.Tunnel,
+            handledEventsToo: true);
+        window.PropertyChanged += (_, change) =>
+        {
+            if (change.Property == Window.IsActiveProperty && change.NewValue is true)
+                Interlocked.Increment(ref state.FocusCount);
+        };
+        return window;
+    }
+
+    private void CaptureHandle(string role, Window window)
+    {
+        var handle = window.TryGetPlatformHandle();
+        if (handle is null || handle.Handle == IntPtr.Zero)
+            return;
+        var text = handle.Handle.ToInt64().ToString(CultureInfo.InvariantCulture);
+        switch (role)
+        {
+            case "main": _mainHandle = text; break;
+            case "modal": _modalHandle = text; break;
+            case "popup": _popupHandle = text; break;
+        }
+    }
+
+    private void OnTick(object? sender, EventArgs e)
+    {
+        if (_exitRequested)
+            return;
+
+        var decoy = _decoy is not null;
+        var command = DiscoveryCommands.TryRead(_directory, _sequence, decoy);
+        if (command is null)
+        {
+            Publish();
+            return;
+        }
+
+        _sequence = command.Sequence;
+        if (!Apply(command))
+        {
+            _rejections.Add(new DiscoveryRejection(command.Sequence, command.Action, _rejectionReason));
+            Publish(force: true);
+            return;
+        }
+        _appliedActions.Add(command.Action);
+        Publish(force: true);
+    }
+
+    /// <summary>
+    /// Applies one command. Returns false when the fixture refuses it, leaving every
+    /// window exactly as it was; the reason is in <see cref="_rejectionReason"/>.
+    /// </summary>
+    private bool Apply(DiscoveryCommand command)
+    {
+        _rejectionReason = string.Empty;
+        if (_decoy is not null)
+        {
+            Interlocked.Exchange(ref _decoy.Sequence, command.Sequence);
+            if (command.Action != DiscoveryContract.Exit)
+                return Refuse("the decoy host only honours exit");
+            Exit();
+            return true;
+        }
+
+        switch (command.Action)
+        {
+            case DiscoveryContract.OpenModal:
+                if (_modal is not null)
+                    return Refuse("a modal dialog is already open");
+                OpenModal();
+                return true;
+            case DiscoveryContract.OpenPopup:
+                if (_popup is not null)
+                    return Refuse("an owned popup is already open");
+                if (!_input.EverOpenedPopup)
+                    return Refuse("open-popup only reopens: a scoped Enter must open the popup first");
+                OpenPopup();
+                return true;
+            case DiscoveryContract.PostEnter:
+                if (_modal is null)
+                    return Refuse("no live modal to receive the scoped Enter");
+                _post = DiscoveryScopedInput.PostEnter(_modalHandle, _input.Snapshot().ExpectedHandle);
+                if (!_post.Posted)
+                    return Refuse(_post.Reason ?? "the scoped Enter was not posted");
+                return true;
+            case DiscoveryContract.CloseChild:
+                CloseChild();
+                return true;
+            case DiscoveryContract.Exit:
+                Exit();
+                return true;
+            default:
+                return Refuse("unknown action");
+        }
+    }
+
+    private bool Refuse(string reason)
+    {
+        _rejectionReason = reason;
+        return false;
+    }
+
+    private void OpenModal()
+    {
+        if (_modal is not null || _main is null)
+            return;
+
+        var modal = CreateWindow("modal", DiscoveryContract.ModalTitle, 380, 220);
+        modal.Opened += (_, _) => AttachInputHook(modal);
+        _modal = modal;
+        modal.Closed += (_, _) =>
+        {
+            _input.Disarm();
+            if (ReferenceEquals(_modal, modal))
+            {
+                _closedWindows.Add(Fact("modal", DiscoveryContract.ModalTitle, _modalHandle));
+                _modal = null;
+                Publish(force: true);
+            }
+        };
+        // Same-process modal: ShowDialog returns only when the dialog closes.
+        modal.ShowDialog(_main);
+        Publish(force: true);
+    }
+
+    /// <summary>
+    /// Arms the scoped expectation with the modal's own HWND and hooks that window's WndProc, so
+    /// a key message posted to this exact handle is observed even though Avalonia filters posted
+    /// key messages before its input pipeline. The popup is therefore opened from the message
+    /// capture itself; the observation reports <c>capture = avalonia-win32-wndproc-hook</c>.
+    /// </summary>
+    private void AttachInputHook(Window window)
+    {
+        var handle = window.TryGetPlatformHandle();
+        if (handle is null || handle.Handle == IntPtr.Zero)
+            return;
+
+        _input.Arm(DiscoveryContract.HandleText(handle.Handle));
+        Win32Properties.AddWndProcHookCallback(window, OnWindowMessage);
+    }
+
+    private IntPtr OnWindowMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message is not (DiscoveryInputFact.MessageKeyDownId
+            or DiscoveryInputFact.MessageKeyUpId or DiscoveryInputFact.MessageCharId))
+            return IntPtr.Zero;
+
+        var recipient = DiscoveryContract.HandleText(hwnd);
+        if (!_input.ReportKey(DiscoveryInputFact.CaptureAvaloniaHook, (int)message, wParam.ToInt32(),
+                recipient, _sequence, out _))
+            return IntPtr.Zero;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            OpenPopup();
+            Publish(force: true);
+        });
+        return IntPtr.Zero;
+    }
+
+    private void OpenPopup()
+    {
+        if (_popup is not null || _main is null)
+            return;
+
+        var popup = CreateWindow("popup", DiscoveryContract.PopupTitle, 320, 200);
+        popup.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_popup, popup))
+            {
+                _closedWindows.Add(Fact("popup", DiscoveryContract.PopupTitle, _popupHandle));
+                _popup = null;
+                _input.Rearm();
+                Publish(force: true);
+            }
+        };
+        _popup = popup;
+        popup.Show(_main);
+    }
+
+    private void CloseChild()
+    {
+        if (_popup is not null)
+        {
+            _popup.Close();
+            return;
+        }
+        if (_modal is not null)
+        {
+            _modal.Close();
+            return;
+        }
+        _main?.Close();
+    }
+
+    private void Exit()
+    {
+        _exitRequested = true;
+        _timer.Stop();
+
+        _popup?.Close();
+        _modal?.Close();
+        _main?.Close();
+        _popup = null;
+        _modal = null;
+        _main = null;
+        Publish(force: true);
+
+        _lifetime.Shutdown();
+    }
+
+    private static DiscoveryWindowFact Fact(string role, string title, string? handle)
+        => new(role, title, handle, Visible: false, OwnerHandle: null,
+            PlatformHandleDescriptor: null, DiscoveryContract.MarkerName(role));
+
+    private void Publish(bool force = false)
+    {
+        if (_decoy is not null)
+        {
+            _writer.Write(_decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested), force);
+            return;
+        }
+
+        var live = new List<DiscoveryWindowFact>();
+        if (_main is not null)
+            live.Add(new DiscoveryWindowFact("main", _main.Title ?? string.Empty, _mainHandle,
+                _main.IsVisible, null, null, DiscoveryContract.MarkerName("main")));
+        if (_modal is not null)
+            live.Add(new DiscoveryWindowFact("modal", _modal.Title ?? string.Empty, _modalHandle,
+                _modal.IsVisible, _mainHandle, null, DiscoveryContract.MarkerName("modal")));
+        if (_popup is not null)
+            live.Add(new DiscoveryWindowFact("popup", _popup.Title ?? string.Empty, _popupHandle,
+                _popup.IsVisible, _mainHandle, null, DiscoveryContract.MarkerName("popup")));
+
+        var observation = DiscoveryObservation.Create(
+            _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        _writer.Write(observation, force);
+    }
+}
+
+/// <summary>
+/// Root container carrying <c>ScopedRoot</c>. Avalonia's <see cref="ContentControl"/> and
+/// <see cref="Border"/> expose no control peer, so the root supplies its own to keep the
+/// marker inside a selectable, named subtree.
+/// </summary>
+internal sealed class DiscoveryRoot : ContentControl
+{
+    public DiscoveryRoot(string role, Control content)
+    {
+        HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Left;
+        VerticalContentAlignment = Avalonia.Layout.VerticalAlignment.Top;
+        Content = content;
+        AutomationProperties.SetAutomationId(this, DiscoveryContract.RootAutomationId);
+        AutomationProperties.SetName(this, DiscoveryContract.RootAutomationId);
+    }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => new DiscoveryRootPeer(this);
+
+    private sealed class DiscoveryRootPeer : ContentControlAutomationPeer
+    {
+        public DiscoveryRootPeer(DiscoveryRoot owner) : base(owner)
+        {
+        }
+
+        protected override AutomationControlType GetAutomationControlTypeCore()
+            => AutomationControlType.Group;
+
+        // ContentControlAutomationPeer hides the element by default; the discovery root
+        // must stay addressable through the control view, as the WPF GroupBox is.
+        protected override bool IsControlElementCore() => true;
+        protected override bool IsContentElementCore() => true;
+    }
+}
