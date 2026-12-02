@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 from mcp.server.fastmcp import Context, FastMCP
+from pydantic import StrictBool
 
 from ..response import build_error_response, build_response
 from ..session import SessionManager
@@ -773,6 +774,8 @@ def register_ui_tools(
 
         try:
             bridge_result = await ui.client.call("screenshot", bridge_request)
+        except TimeoutError as error:
+            raise refuse("Compositor capture bridge request timed out") from error
         except RuntimeError as error:
             raise refuse(f"Compositor capture was refused: {error}") from error
 
@@ -1908,7 +1911,7 @@ def register_ui_tools(
         expected_hwnd: int | None = None,
         expected_physical_width: int | None = None,
         expected_physical_height: int | None = None,
-        compositor_fallback: bool = False,
+        compositor_fallback: StrictBool = False,
     ) -> Any:
         """Take a screenshot of the debugged application's window.
 
@@ -1925,8 +1928,10 @@ def register_ui_tools(
         Set ``compositor_fallback`` with evidence to select the guarded Windows Graphics
         Capture route instead: the live FlaUI bridge keeps PrintWindow primary and may
         return one compositor frame for the same HWND, which is accepted only with a
-        ``compositor_window_raster`` receipt. A refused or untrusted receipt yields no
-        pixels and persists nothing. Omission keeps every older capture route as it was.
+        ``compositor_window_raster`` receipt. The route requires a successful window
+        display-affinity query with no capture restriction. If Windows cannot report
+        that policy or the receipt is untrusted, it returns no pixels and persists
+        nothing. Omission keeps every older capture route as it was.
 
         Args:
             max_width: Maximum image width. Default 1280; max useful is 1568.
@@ -2037,13 +2042,26 @@ def register_ui_tools(
             target_comparability: dict[str, Any] | None = (
                 {"status": "UNASSERTED"} if evidence else None
             )
-            pid = session.state.process_id
+            capture_state = session.state
+            pid = capture_state.process_id
             if not pid:
                 return build_error_response(
                     "No debug process. Start debugging first.", state=session.state.state
                 )
 
             sid = getattr(session, "session_id", None)
+            capture_epoch = getattr(capture_state, "activity_epoch", None)
+
+            def capture_session_is_current() -> bool:
+                return (
+                    session.state is capture_state
+                    and capture_state.process_id == pid
+                    and session.session_id == sid
+                    and getattr(capture_state, "activity_epoch", None) is capture_epoch
+                    and getattr(capture_state, "transport_terminal", None) is None
+                    and capture_state.state not in (DebugState.IDLE, DebugState.TERMINATED)
+                )
+
             temp_manager = getattr(session, "temp_manager", None)
             if evidence and (not sid or temp_manager is None):
                 raise ValueError(
@@ -2574,9 +2592,7 @@ def register_ui_tools(
                 None,
                 lambda: create_preview(png_bytes, max_width=max_width, quality=80),
             )
-            if compositor_fallback and (
-                session.state.process_id != pid or session.session_id != sid
-            ):
+            if compositor_fallback and not capture_session_is_current():
                 raise _PhysicalCaptureProvenanceUnavailableError(
                     "Compositor capture target changed before publication"
                 )
@@ -2597,6 +2613,16 @@ def register_ui_tools(
                 if bundle is None:
                     raise ValueError("Failed to persist screenshot evidence bundle")
                 raw_path, crop_path = bundle
+                if compositor_fallback and not capture_session_is_current():
+                    for path in (raw_path, crop_path):
+                        if path is not None:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                logger.warning("Failed to discard stale compositor evidence")
+                    raise _PhysicalCaptureProvenanceUnavailableError(
+                        "Compositor capture target changed while saving evidence"
+                    )
                 if crop_bytes is not None and crop_path is None:
                     raise ValueError("Failed to persist cropped screenshot evidence")
 

@@ -27,7 +27,10 @@ def _png(color: tuple[int, int, int], size: tuple[int, int] = (64, 64)) -> bytes
     return buffer.getvalue()
 
 
-@pytest.mark.parametrize("case", ["bitblt", "unverified_compositor", "verified_compositor"])
+@pytest.mark.parametrize(
+    "case",
+    ["bitblt", "unverified_compositor", "verified_compositor", "stale_after_save", "timeout"],
+)
 @pytest.mark.asyncio
 async def test_selected_compositor_only_publishes_verified_raster(
     capturing_mcp, monkeypatch, tmp_path, case
@@ -46,7 +49,7 @@ async def test_selected_compositor_only_publishes_verified_raster(
         "width": 64,
         "height": 64,
     }
-    if case == "verified_compositor":
+    if case in {"verified_compositor", "stale_after_save"}:
         snapshot = {
             "hwnd": 123,
             "process_id": 42,
@@ -96,6 +99,8 @@ async def test_selected_compositor_only_publishes_verified_raster(
             },
         )
     bridge_call = AsyncMock(return_value=receipt)
+    if case == "timeout":
+        bridge_call.side_effect = TimeoutError
     backend = FlaUIBackend.__new__(FlaUIBackend)
     backend._process_id = 42
     backend._client = SimpleNamespace(call=bridge_call, is_running=True)
@@ -103,6 +108,8 @@ async def test_selected_compositor_only_publishes_verified_raster(
     def save_raw(_sid, data, filename, _crop, _crop_name):
         path = tmp_path / filename
         path.write_bytes(data)
+        if case == "stale_after_save":
+            session.state.activity_epoch = object()
         return path, None
 
     save = Mock(side_effect=save_raw)
@@ -113,6 +120,7 @@ async def test_selected_compositor_only_publishes_verified_raster(
         session_id="capture-session",
         temp_manager=SimpleNamespace(save_screenshot_bundle=save, save_screenshot=Mock()),
     )
+    session.state.activity_epoch = object()
     desktop_capture = Mock(side_effect=AssertionError("unexpected desktop capture"))
     monkeypatch.setattr("netcoredbg_mcp.ui.screenshot.get_hwnd_for_pid", desktop_capture)
     with patch("netcoredbg_mcp.ui.backend.create_backend", return_value=backend):
@@ -132,8 +140,38 @@ async def test_selected_compositor_only_publishes_verified_raster(
         assert [path.read_bytes() for path in tmp_path.iterdir()] == [raw]
     else:
         assert response["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
-        save.assert_not_called()
+        if case == "stale_after_save":
+            save.assert_called_once()
+            assert not list(tmp_path.iterdir())
+        else:
+            save.assert_not_called()
+        if case == "timeout":
+            assert "timed out" in response["error"]
         session.temp_manager.save_screenshot.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fastmcp_rejects_non_boolean_compositor_selection(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from netcoredbg_mcp.session.manager import DebugState
+    from netcoredbg_mcp.tools.ui import register_ui_tools
+
+    desktop_lookup = Mock(return_value=None)
+    monkeypatch.setattr("netcoredbg_mcp.ui.screenshot.get_hwnd_for_pid", desktop_lookup)
+    session = SimpleNamespace(
+        state=SimpleNamespace(state=DebugState.RUNNING, process_id=42), stealth_mode=False
+    )
+    server = FastMCP("screenshot-contract-test")
+    register_ui_tools(server, session, check_session_access=lambda _ctx: None)
+
+    with pytest.raises(ToolError, match="compositor_fallback"):
+        await server.call_tool("ui_take_screenshot", {"compositor_fallback": 0})
+
+    desktop_lookup.assert_not_called()
 
 
 def test_analyze_screenshot_frame_distinguishes_near_black_from_uniform_nonblack() -> None:
