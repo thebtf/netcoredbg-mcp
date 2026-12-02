@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..runtime_smoke_correlation import (
@@ -38,11 +38,19 @@ DEFAULT_TRACEPOINT_TIMEOUT_MS = 2000
 TRACEPOINT_POLL_MS = 50
 
 
+@dataclass
+class CaseCorrelationEvidence:
+    identity_tokens: set[str] = field(default_factory=set)
+    probe_paths: dict[str, str] = field(default_factory=dict)
+    used_probe_paths: set[str] = field(default_factory=set)
+
+
 async def execute_transition(
     transition: dict[str, Any],
     action_context: ActionContext,
     *,
     timeout_seconds: float | None = None,
+    case_evidence: CaseCorrelationEvidence,
 ) -> tuple[dict[str, Any], int]:
     """Execute one transition and attach its opt-in correlation envelope."""
     policy = transition_correlation_policy(transition)
@@ -57,13 +65,16 @@ async def execute_transition(
     sensitive_values = frozenset(
         state.pop("transition_sensitive_values", ()) if state is not None else ()
     )
-    return _apply_transition_correlation(result, policy, sensitive_values), action_count
+    case_evidence.identity_tokens.update(sensitive_values)
+    enriched = _apply_transition_correlation(result, policy, sensitive_values, case_evidence)
+    return enriched, action_count
 
 
 def _apply_transition_correlation(
     result: dict[str, Any],
     policy: dict[str, Any],
     sensitive_values: frozenset[str],
+    case_evidence: CaseCorrelationEvidence,
 ) -> dict[str, Any]:
     """Attach the transition envelope and fail closed on a non-comparable run.
 
@@ -92,9 +103,9 @@ def _apply_transition_correlation(
                 "inside one run, debuggee and action window."
             ),
         }
-    if sensitive_values:
-        paths: dict[str, str] = {}
-        used_paths: set[str] = set()
+    if case_evidence.identity_tokens:
+        paths = case_evidence.probe_paths
+        used_paths = case_evidence.used_probe_paths
         for phase in ("before", "after", "diff"):
             for path in enriched.get(phase, {}):
                 if path not in paths:

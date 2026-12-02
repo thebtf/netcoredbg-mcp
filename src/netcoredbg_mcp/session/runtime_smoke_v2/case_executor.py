@@ -3,11 +3,12 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from ..runtime_smoke_correlation import redact_sensitive_tokens
 from .actions import ActionContext
 from .cleanup import cleanup_steps_from_case, run_cleanup
 from .metrics import evaluate_metric_thresholds, merge_case_metrics
 from .run_confidence import aggregate_transition_confidence
-from .transition_executor import execute_transition
+from .transition_executor import CaseCorrelationEvidence, execute_transition
 
 
 async def execute_case(
@@ -19,6 +20,7 @@ async def execute_case(
     max_actions: int | None = None,
     timeout_seconds: float | None = None,
 ) -> tuple[dict[str, Any], int]:
+    case_evidence = CaseCorrelationEvidence()
     transitions: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
     before: dict[str, Any] = {}
@@ -51,6 +53,7 @@ async def execute_case(
             dict(transition),
             transition_context,
             timeout_seconds=remaining,
+            case_evidence=case_evidence,
         )
         action_count += transition_actions
         transitions.append(transition_result)
@@ -82,14 +85,27 @@ async def execute_case(
         status = "FAIL"
         reason = "metric threshold exceeded"
 
+    public_case_id = case.get("id")
+    if case_evidence.identity_tokens:
+        safe_case_id = redact_sensitive_tokens(case_id, frozenset(case_evidence.identity_tokens))
+        if safe_case_id != case_id:
+            if public_case_id is not None:
+                public_case_id = safe_case_id
+            for transition in transitions:
+                for records in (transition["actions"], *transition["probes"].values()):
+                    for record in records:
+                        run = record.get("correlation", {}).get("provenance", {}).get("run")
+                        if isinstance(run, dict):
+                            run["case_id"] = safe_case_id
+
     cleanup = await run_cleanup(
         cleanup_steps_from_case(case),
         context,
-        case_id=str(case.get("id") or ""),
+        case_id=str(public_case_id or ""),
     )
 
     result = {
-        "id": case.get("id"),
+        "id": public_case_id,
         "status": status,
         "reason": reason,
         "actions": actions,

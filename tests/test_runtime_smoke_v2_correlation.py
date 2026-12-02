@@ -447,15 +447,17 @@ async def test_new_debuggee_generation_accepts_a_lower_fresh_receipt_sequence() 
     restarted_case["id"] = "media-playback-restarted"
     plan["cases"] = [first_case, restarted_case]
 
-    def restart_debuggee(case_result: dict[str, Any]) -> None:
-        if case_result.get("id") != first_case["id"]:
-            return
+    def replace_debuggee(_: dict[str, Any]) -> None:
         # The manager replaces per-debuggee state, which restarts the output
         # cursor and the application's own receipt numbering.
         session.state.activity_epoch = object()
         session.state.process_id = 405
         session.state.output_sequence = 1
         session.current_receipt = _receipt(2)
+
+    def progress(case_result: dict[str, Any]) -> None:
+        if case_result.get("id") == first_case["id"]:
+            replace_debuggee(case_result)
 
     runner = RuntimeSmokeRunner(
         session,
@@ -466,16 +468,18 @@ async def test_new_debuggee_generation_accepts_a_lower_fresh_receipt_sequence() 
             "debug.tracepoint": session.tracepoint,
         },
     )
-    runner.attach_case_progress_notifier(restart_debuggee)
+    runner.attach_case_progress_notifier(progress)
     result = await runner.run(plan)
 
     first, restarted = (case["transitions"][0] for case in result["cases"])
 
     assert first["actions"][0]["receipt"]["observable"] is True
     assert first["actions"][0]["receipt"]["sequence"] == 9
-    assert restarted["actions"][0]["receipt"]["baseline_sequence"] == 2
-    assert restarted["actions"][0]["receipt"]["sequence"] == 3
+    restarted_receipt = restarted["actions"][0]["receipt"]
+    assert restarted_receipt.get("observable") is True, restarted_receipt
+    assert restarted_receipt.get("sequence") == 3, restarted_receipt
     assert restarted["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE", restarted
+    assert restarted_receipt.get("baseline_sequence") == 2, restarted_receipt
     assert result["status"] == "PASS", result
 
 
@@ -861,6 +865,19 @@ async def test_unnamed_case_provenance_cannot_alias_an_explicit_case_id() -> Non
 
 
 @pytest.mark.asyncio
+async def test_public_case_id_does_not_emit_observed_raw_identity() -> None:
+    plan = _plan(required_sources=["play-action", "engine-state"])
+    plan["cases"][0]["id"] = "case-media-01"
+
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1)])).run(plan)
+
+    case = result["cases"][0]
+    assert result["correlations"][0]["case_id"] == case["id"]
+    assert case["cleanup"]["case_id"] == case["id"]
+    assert "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_public_transition_id_does_not_emit_observed_raw_identity() -> None:
     plan = _plan(required_sources=["play-action", "engine-state"])
     plan["cases"][0]["transitions"][0]["id"] = "step-media-01"
@@ -887,18 +904,28 @@ async def test_shared_source_cannot_reintroduce_a_redacted_probe_label() -> None
 
 
 @pytest.mark.asyncio
-async def test_redacted_probe_paths_remain_unique_and_consistent() -> None:
+@pytest.mark.parametrize("separate_transitions", [False, True])
+async def test_redacted_probe_paths_remain_unique_and_consistent(
+    separate_transitions: bool,
+) -> None:
     plan = _plan(required_sources=["play-action", "engine-state"])
-    probes = plan["cases"][0]["transitions"][0]["probes"]
+    transitions = plan["cases"][0]["transitions"]
+    probes = transitions[0]["probes"]
     probes[0]["name"] = "sample-engine-01"
-    probes.append({**probes[0], "name": "sample-media-01", "correlation_source": "second"})
-    result = await _runner(CorrelatedSession(receipts=[_receipt(1)])).run(plan)
+    second = {**probes[0], "name": "sample-media-01"}
+    if separate_transitions:
+        transitions.append({**transitions[0], "id": "again", "probes": [second, probes[1]]})
+    else:
+        probes.append({**second, "correlation_source": "second"})
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1), _receipt(2)])).run(plan)
     assert result["status"] == "PASS", result
-    transition = result["cases"][0]["transitions"][0]
+    case = result["cases"][0]
     for phase in ("before", "after"):
-        paths = [probe["path"] for probe in transition["probes"][phase]]
-        assert len(set(paths)) == len(paths)
-        assert set(paths) == set(transition[phase])
+        for transition in case["transitions"]:
+            paths = [probe["path"] for probe in transition["probes"][phase]]
+            assert len(set(paths)) == len(paths)
+            assert set(paths) == set(transition[phase])
+        assert len(case[phase]) == 3
     assert "engine-01" not in str(result)
     assert "media-01" not in str(result)
 
