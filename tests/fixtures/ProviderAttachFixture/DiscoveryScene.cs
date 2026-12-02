@@ -105,6 +105,7 @@ internal sealed class DiscoveryScene
             Content = root,
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
+        AutomationProperties.SetName(window, title);
         window.SourceInitialized += (_, _) => CaptureHandle(role, window);
         return window;
     }
@@ -169,6 +170,7 @@ internal sealed class DiscoveryScene
             Content = root,
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.DecoyWindowAutomationId);
+        AutomationProperties.SetName(window, DiscoveryContract.DecoyTitle);
         window.SourceInitialized += (_, _) => CaptureHandle("main", window);
         window.Activated += (_, _) => Interlocked.Increment(ref state.ActivatedCount);
         window.PreviewKeyDown += (_, _) => Interlocked.Increment(ref state.KeyCount);

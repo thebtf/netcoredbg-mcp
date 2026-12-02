@@ -870,12 +870,34 @@ async def journey(
     modal = modal_state["windows"]["modal"]
     modal_tree = await call(wire, "ui_get_window_tree")
     modal_facts = tree_facts(modal_tree.body)
-    require(
-        sorted(root["title"] for root in modal_facts["roots"])
-        == sorted([TITLES["main"], TITLES["modal"]]),
-        f"{side} did not enumerate the modal as a sibling root: {modal_facts['roots']}",
-    )
     into_modal = await call(wire, "ui_switch_window", {"name": TITLES["modal"]})
+    if sorted(root["title"] for root in modal_facts["roots"]) != sorted(
+        [TITLES["main"], TITLES["modal"]]
+    ):
+        by_id = await call(wire, "ui_switch_window", {"automation_id": modal["automationId"]})
+        actual_popup = await oracle.settled("post-enter")
+        extra_tree = await call(wire, "ui_get_window_tree")
+        extra_switch = await call(
+            wire,
+            "ui_switch_window",
+            {"automation_id": actual_popup["windows"]["popup"]["automationId"]},
+        )
+        witness_log(
+            oracle_dir,
+            "missing-top-level-modal",
+            {
+                "modal": modal,
+                "roots": modal_facts,
+                "titleSwitch": into_modal.pair(),
+                "idSwitch": by_id.pair(),
+                "popupTree": extra_tree.pair(),
+                "popupSwitch": extra_switch.pair(),
+            },
+        )
+        raise ObservationError(
+            f"{side} did not enumerate the modal as a separate root; "
+            f"switch by title: {into_modal.body}; by ID: {by_id.body}; popup: {extra_switch.body}"
+        )
     require(
         switch_facts(into_modal).get("title") == TITLES["modal"],
         f"{side} did not enter the modal: {into_modal.body}",

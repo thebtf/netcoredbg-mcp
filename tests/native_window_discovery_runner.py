@@ -375,7 +375,10 @@ def capture(args, stamp):
                 failures[label] = f"{type(exc).__name__}: {exc}"
                 save(raw / f"{label}-failure.json", {"error": failures[label]})
                 print(f"FAILED {label}: {failures[label][:600]}", flush=True)
-                observed = load(raw / f"{label}-processes.json")
+                process_log = raw / f"{label}-processes.json"
+                if not process_log.is_file():
+                    raise
+                observed = load(process_log)
                 require(
                     all(p.get("remaining_observed_processes") == 0 for p in observed.values()),
                     f"cannot start another desktop cell after unconfirmed cleanup in {label}",
