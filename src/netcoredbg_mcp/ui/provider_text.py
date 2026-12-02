@@ -398,5 +398,5 @@ async def run_provider_text(
             _retain_cleanup(cleanup)
             try:
                 await asyncio.wait_for(asyncio.shield(cleanup), timeout=6.0)
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 pass

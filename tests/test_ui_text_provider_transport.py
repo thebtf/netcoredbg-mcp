@@ -389,6 +389,40 @@ async def test_only_ready_dispatched_uncertainty_fences_live_session(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_completed_assignment_survives_timed_out_cleanup(monkeypatch):
+    dispatched = asyncio.Event()
+    helper = FakeHelper(dispatched)
+    install_helper(monkeypatch, helper)
+    release = asyncio.Event()
+    receipt = helper.drain_after_grace.return_value
+
+    async def delayed_drain(**_):
+        await release.wait()
+        return receipt
+
+    helper.drain_after_grace.side_effect = delayed_drain
+    wait_for = asyncio.wait_for
+
+    async def short_cleanup_wait(awaitable, timeout):
+        return await wait_for(awaitable, timeout=0 if asyncio.isfuture(awaitable) else timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", short_cleanup_wait)
+    pending_before = set(provider_text._cleanup_tasks)
+    binding = SimpleNamespace(pid=42, creation_time="123", is_signaled=lambda: False)
+    try:
+        result = await provider_text.run_provider_text(
+            binding=cast(provider_text.ProcessBinding, binding), selector={"name": "fixture"},
+            text="replacement", on_dispatch=dispatched.set,
+        )
+        assert result == completed()
+        helper.aclose.assert_not_awaited()
+    finally:
+        release.set()
+        await wait_for(asyncio.gather(*(provider_text._cleanup_tasks - pending_before)), 2)
+    helper.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_predispatch_cancellation_retains_launch_and_drains_only_its_helper(monkeypatch):
     dispatched = asyncio.Event()
     helper = FakeHelper(dispatched)
