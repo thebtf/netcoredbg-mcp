@@ -648,7 +648,10 @@ async def main() -> None:
                     worker_thread=worker_thread,
                 ),
             )
-            _assert_no_raw_identity(negative_conflict, raw_tokens)
+            conflict_report = json.loads(conflict_path.read_text(encoding="utf-8"))
+            conflict_id = conflict_report["correlation"]["media_instance_id"]
+            assert isinstance(conflict_id, str) and conflict_id and conflict_id != media
+            _assert_no_raw_identity(negative_conflict, [*raw_tokens, conflict_id])
             conflict = _transition(negative_conflict)
             assert conflict["correlation"]["comparison"] == "NOT_COMPARABLE", conflict
             assert conflict["status"] == "BLOCKED", conflict

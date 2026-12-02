@@ -1835,9 +1835,7 @@ class SessionManager:
             # never pauses and burns the whole wait window.
             epoch = self._state.activity_epoch
             tid = await self._pause_target_thread(thread_id)
-            if thread_id is not None and (
-                self._state.activity_epoch is not epoch or self._state.state != DebugState.RUNNING
-            ):
+            if self._state.activity_epoch is not epoch or self._state.state != DebugState.RUNNING:
                 raise RuntimeError("The running debuggee changed while selecting its thread")
             self.prepare_for_execution()
             response = await self._client.pause(tid)
@@ -1856,13 +1854,14 @@ class SessionManager:
                     "Nothing was evaluated."
                 )
 
-            if thread_id is not None and (
+            if (
                 self._state.activity_epoch is not epoch
                 or self._state.state != DebugState.STOPPED
                 or self._state.stop_reason != "pause"
                 or self._state.current_thread_id != tid
             ):
                 raise RuntimeError(f"No confirmed pause on thread {tid}; nothing was evaluated.")
+            stop_sequence = self._state.stopped_events
 
             try:
                 # Evaluate
@@ -1890,7 +1889,14 @@ class SessionManager:
             except Exception as e:
                 result = {"error": str(e)}
 
-            # Resume (always — even if evaluate failed)
+            if (
+                self._state.activity_epoch is not epoch
+                or self._state.state != DebugState.STOPPED
+                or self._state.stopped_events != stop_sequence
+            ):
+                return {"error": "The evaluation pause no longer belongs to this call"}
+
+            # Resume even when evaluate failed, but only from this call's own pause.
             try:
                 self.prepare_for_execution()
                 await self._request_execution(lambda: self._client.continue_execution(tid))

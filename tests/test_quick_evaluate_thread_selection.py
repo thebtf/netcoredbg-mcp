@@ -48,13 +48,13 @@ async def test_quick_evaluate_uses_a_real_thread_when_none_is_selected() -> None
     manager.get_stack_trace = AsyncMock(
         return_value=[StackFrame(id=1, name="Main", source="t.cs", line=1, column=1)]
     )
-    original_prepare = manager.prepare_for_execution
+    async def pause_thread(thread_id: int) -> DAPResponse:
+        manager._on_stopped(
+            DAPEvent(seq=1, event="stopped", body={"reason": "pause", "threadId": thread_id})
+        )
+        return _ok(1, "pause")
 
-    def mock_prepare() -> None:
-        original_prepare()
-        manager._execution_event.set()
-
-    manager.prepare_for_execution = mock_prepare
+    manager._client.pause.side_effect = pause_thread
 
     result = await manager.quick_evaluate("MediaState")
 
@@ -77,13 +77,13 @@ async def test_quick_evaluate_never_invents_thread_id_one() -> None:
     )
     manager._client.continue_execution = AsyncMock(return_value=_ok(3, "continue"))
     manager.get_stack_trace = AsyncMock(return_value=[])
-    original_prepare = manager.prepare_for_execution
+    async def pause_thread(thread_id: int) -> DAPResponse:
+        manager._on_stopped(
+            DAPEvent(seq=1, event="stopped", body={"reason": "pause", "threadId": thread_id})
+        )
+        return _ok(1, "pause")
 
-    def mock_prepare() -> None:
-        original_prepare()
-        manager._execution_event.set()
-
-    manager.prepare_for_execution = mock_prepare
+    manager._client.pause.side_effect = pause_thread
 
     await manager.quick_evaluate("x")
 
@@ -147,13 +147,13 @@ async def test_quick_evaluate_still_uses_observed_current_thread() -> None:
     manager.get_stack_trace = AsyncMock(
         return_value=[StackFrame(id=1, name="Main", source="t.cs", line=1, column=1)]
     )
-    original_prepare = manager.prepare_for_execution
+    async def pause_thread(thread_id: int) -> DAPResponse:
+        manager._on_stopped(
+            DAPEvent(seq=1, event="stopped", body={"reason": "pause", "threadId": thread_id})
+        )
+        return _ok(1, "pause")
 
-    def mock_prepare() -> None:
-        original_prepare()
-        manager._execution_event.set()
-
-    manager.prepare_for_execution = mock_prepare
+    manager._client.pause.side_effect = pause_thread
 
     await manager.quick_evaluate("x")
 
@@ -249,6 +249,49 @@ async def test_quick_evaluate_preserves_an_unrelated_breakpoint_stop() -> None:
     manager._client.evaluate.assert_not_called()
     manager._client.continue_execution.assert_not_called()
     assert manager._state.current_thread_id == 4711
+
+
+@pytest.mark.asyncio
+async def test_quick_evaluate_does_not_pause_a_new_debuggee_after_thread_discovery() -> None:
+    manager = _manager()
+    manager._state.state = DebugState.RUNNING
+    manager._client.pause = AsyncMock()
+
+    async def threads_from_replaced_session() -> list[ThreadInfo]:
+        manager._state.activity_epoch = object()
+        return [ThreadInfo(id=321, name="old worker")]
+
+    manager.get_threads = threads_from_replaced_session
+    with pytest.raises(RuntimeError, match="debuggee changed"):
+        await manager.quick_evaluate("x")
+    manager._client.pause.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_quick_evaluate_does_not_resume_a_stop_that_replaced_its_pause() -> None:
+    manager = _manager()
+    manager._state.state = DebugState.RUNNING
+    manager._state.current_thread_id = 321
+    manager._client.continue_execution = AsyncMock()
+
+    async def pause(_: int) -> DAPResponse:
+        manager._on_stopped(
+            DAPEvent(seq=1, event="stopped", body={"reason": "pause", "threadId": 321})
+        )
+        return _ok(1, "pause")
+
+    async def evaluate(_: str, _frame: int) -> DAPResponse:
+        manager._on_stopped(
+            DAPEvent(seq=2, event="stopped", body={"reason": "breakpoint", "threadId": 4711})
+        )
+        return _ok(2, "evaluate", {"result": "stale evaluation"})
+
+    manager._client.pause = AsyncMock(side_effect=pause)
+    manager._client.evaluate = AsyncMock(side_effect=evaluate)
+    result = await manager.quick_evaluate("x", frame_id=1)
+    assert "no longer belongs" in result["error"]
+    assert manager._state.current_thread_id == 4711
+    manager._client.continue_execution.assert_not_called()
 
 
 @pytest.mark.asyncio

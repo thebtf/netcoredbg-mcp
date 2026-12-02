@@ -45,7 +45,7 @@ async def execute_transition(
     policy = transition_correlation_policy(transition)
     result, action_count = await _run_transition(
         transition,
-        action_context,
+        replace(action_context, correlation_enabled=policy is not None),
         timeout_seconds=timeout_seconds,
     )
     if policy is None:
@@ -97,7 +97,7 @@ async def _run_transition(
     action_for_context = dict(raw_action) if isinstance(raw_action, dict) else {}
     action_context = replace(
         action_context,
-        transition_id=str(transition.get("id") or "") or None,
+        transition_id=str(transition.get("id") or f"transition-{action_context.transition_index}"),
         action_kind=str(action_for_context.get("kind") or "") or None,
         action_id=action_id_fallback(action_for_context),
     )

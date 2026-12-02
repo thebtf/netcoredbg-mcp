@@ -1485,7 +1485,6 @@ public class MainViewModel : INotifyPropertyChanged
         KeyEventStatusText = string.Empty;
         MediaReceiptText = string.Empty;
         MediaState = "Paused";
-        _mediaReceiptSequence = 0;
         IsFeatureEnabled = false;
         InvokeCount = 0;
         SelectorSafetyCount = 0;

@@ -88,11 +88,7 @@ async def handle_debug_tracepoint(
         "hit_count": _coerce_int(result.get("hit_count"), default=0),
         "logs": logs,
     }
-    if (
-        phase == "after"
-        and probe.get("correlation_source")
-        and getattr(context.action_context, "correlation_enabled", False)
-    ):
+    if phase == "after" and getattr(context.action_context, "correlation_enabled", False):
         boundary = trace_boundary_monotonic(context.action_context)
         current_logs = (
             [] if boundary is None else [entry for entry in logs if _is_after(entry, boundary)]
@@ -176,19 +172,19 @@ def _correlate(
             if raw is not None:
                 tokens.update((raw["media_engine_id"], raw["media_instance_id"]))
     raw_correlation = _raw_correlation_from_logs(probe, logs, context)
-    enriched = attach_sample_correlation(
+    source = str(probe.get("correlation_source") or "") or None
+    if source is not None:
+        output["correlation_source"] = source
+    return attach_sample_correlation(
         redact_raw_correlation(output, sensitive_values=frozenset(tokens)),
         raw_correlation,
         provenance=action_sample_provenance(
             context.action_context,
             raw_result={"thread_id": None, "frame_id": None},
         ),
-        source_label=str(probe.get("correlation_source") or "") or None,
+        source_label=source,
         correlate=output.get("status") == "PASS",
     )
-    if probe.get("correlation_source"):
-        enriched["correlation_source"] = str(probe["correlation_source"])
-    return enriched
 
 
 def _raw_correlation_from_logs(

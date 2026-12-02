@@ -702,11 +702,18 @@ async def test_diagnostic_poll_waits_for_replacement_and_does_not_reuse_it(
 ) -> None:
     path = tmp_path / "app.json"
     plan = _plan(
-        required_sources=["app-state"],
+        required_sources=["app_diagnostics.app-state"],
         diagnostics_source=_diagnostics_probe(path, timeout_ms=200, poll_interval_ms=5),
     )
     transitions = plan["cases"][0]["transitions"]
+    transitions[0].pop("id")
+    diagnostics = transitions[0]["probes"][-1]
+    diagnostics.pop("correlation_source")
     transitions.append({**transitions[0], "id": "play-again"})
+    unselected = {**transitions[0], "id": "unselected"}
+    unselected.pop("correlation")
+    unselected["probes"] = []
+    transitions.insert(1, unselected)
     replacement_tasks: list[asyncio.Task[None]] = []
 
     async def replace_report() -> None:
@@ -721,14 +728,17 @@ async def test_diagnostic_poll_waits_for_replacement_and_does_not_reuse_it(
                 replacement_tasks.append(asyncio.create_task(replace_report()))
             return await super().invoke(**kwargs)
 
+    session = DiagnosticSession(receipts=[_receipt(1), _receipt(2)])
     try:
-        result = await _runner(DiagnosticSession(receipts=[_receipt(1), _receipt(2)])).run(plan)
+        result = await _runner(session).run(plan)
     finally:
         await asyncio.gather(*replacement_tasks)
 
-    first, second = result["cases"][0]["transitions"]
+    first, unselected_result, second = result["cases"][0]["transitions"]
     assert first["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE", first
     assert second["correlation"]["comparison"] == "NOT_COMPARABLE", second
+    assert "correlation" not in unselected_result["actions"][0]
+    assert session.text_reads == 4
     assert "engine-01" not in str(result)
     assert "media-01" not in str(result)
 

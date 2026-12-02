@@ -13,6 +13,7 @@ from ...runtime_smoke_correlation import (
     UNBOUNDED_DIAGNOSTIC_SOURCE,
     action_sample_provenance,
     attach_sample_correlation,
+    correlation_source,
     diagnostic_baseline,
     record_diagnostic_baseline,
     redact_raw_correlation,
@@ -172,7 +173,7 @@ async def capture_app_diagnostic_baselines(
         return
     state = getattr(action_context, "correlation_state", None)
     for probe in probes:
-        if probe.get("kind") != "app_diagnostics" or not probe.get("correlation_source"):
+        if probe.get("kind") != "app_diagnostics":
             continue
         _, source = _diagnostic_json_source(probe, action_context)
         if source is None or not isinstance(raw_path := source.get("path"), str) or not raw_path:
@@ -199,16 +200,15 @@ def _correlate_diagnostic(
     """Attach a diagnostic sample, only honouring an independently bounded read."""
     if not getattr(context.action_context, "correlation_enabled", False):
         return output
-    enriched = attach_sample_correlation(
+    source = correlation_source(probe, fallback=probe_name(probe, "app_diagnostics"))
+    output["correlation_source"] = source
+    return attach_sample_correlation(
         output,
         raw_correlation,
         provenance=action_sample_provenance(context.action_context),
-        source_label=str(probe.get("correlation_source") or "") or None,
+        source_label=source,
         boundary_source=None if bound else UNBOUNDED_DIAGNOSTIC_SOURCE,
     )
-    if probe.get("correlation_source"):
-        enriched["correlation_source"] = str(probe["correlation_source"])
-    return enriched
 
 
 def _verify_declared_freshness(probe: dict[str, Any], context: Any) -> dict[str, Any] | None:
@@ -381,7 +381,6 @@ async def _probe_with_diagnostic_json(
         progress_reporter=progress_reporter,
         require_observed_boundary=(
             phase == "after"
-            and bool(probe.get("correlation_source"))
             and getattr(context.action_context, "correlation_enabled", False)
         ),
     )
