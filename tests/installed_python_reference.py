@@ -17,7 +17,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-from installed_reference_compare import differences, verify_negative_controls
+from .installed_reference_compare import differences, verify_negative_controls
 
 TESTS = Path(__file__).resolve().parent
 REFERENCE = TESTS / "fixtures" / "installed_python_0.23.17"
@@ -28,7 +28,7 @@ SOURCE = "https://pypi.org/pypi/netcoredbg-mcp/0.23.17/json"
 FILES = ("catalog.json", "observations.json")
 
 
-def run(*argv: str | Path, cwd: Path, timeout: int = 120) -> None:
+def run(*argv: str | Path, cwd: Path, timeout: int | None = 120) -> None:
     subprocess.run(argv, cwd=cwd, check=True, timeout=timeout)
 
 
@@ -75,7 +75,17 @@ def install_and_capture(root: Path, wheel: Path, requirements: Path, debugger: P
     run(*install, "--no-deps", wheel, cwd=root)
     run("uv", "pip", "check", "--python", python, cwd=root)
     output = root / "captured"
-    run(python, "-I", TESTS / "installed_reference_consumer.py", wheel, output, debugger, cwd=root)
+    # Only the consumer owns the live subprocess tree and its shutdown deadline.
+    run(
+        python,
+        "-I",
+        TESTS / "installed_reference_consumer.py",
+        wheel,
+        output,
+        debugger,
+        cwd=root,
+        timeout=None,
+    )
     return output
 
 
@@ -88,6 +98,25 @@ def compare(expected: Path, observed: Path) -> None:
         changed = differences(read_json(expected / name), read_json(observed / name))
         if changed:
             raise ValueError(f"{name} contract differs:\n" + "\n".join(changed))
+
+
+def publish_capture(captured: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        ready = Path(tmp) / "complete"
+        ready.mkdir()
+        for name in FILES:
+            shutil.copyfile(captured / name, ready / name)
+        # Windows rename refuses an existing destination, including one created during capture.
+        ready.rename(target)
+
+
+def release_counts(catalog: dict) -> dict:
+    expected = {"tools": 135, "prompts": 8, "resources": 4, "resourceTemplates": 0}
+    counts = {key: len(catalog[key]) for key in expected}
+    if counts != expected:
+        raise ValueError(f"incomplete catalog for the pinned release: {counts}")
+    return counts
 
 
 def main() -> None:
@@ -118,14 +147,12 @@ def main() -> None:
         second = install_and_capture(root / "second", wheel, requirements, debugger)
         compare(first, second)
         catalog = read_json(first / FILES[0])["catalog"]
-        counts = {k: len(catalog[k]) for k in ("tools", "prompts", "resources")}
-        if counts != {"tools": 135, "prompts": 8, "resources": 4}:
-            raise ValueError(f"incomplete catalog for the pinned release: {counts}")
+        counts = release_counts(catalog)
         controls = verify_negative_controls(catalog)
         if args.verify:
             compare(REFERENCE, first)
         else:
-            shutil.copytree(first, args.capture)
+            publish_capture(first, args.capture)
         print(
             json.dumps(
                 {

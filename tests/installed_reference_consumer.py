@@ -12,6 +12,7 @@ import subprocess
 import sys
 import sysconfig
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,7 @@ class Wire:
             type(msg.get("id")) is int and msg["id"] == request_id and "method" not in msg,
             f"unexpected response to {request_id}: {msg.keys()}",
         )
+        require(("result" in msg) != ("error" in msg), "response must have exactly one outcome")
         return msg
 
     async def request(self, method: str, params: dict) -> dict:
@@ -206,6 +208,19 @@ async def exchange(wire: Wire, project: Path) -> tuple[dict, dict]:
     }
 
 
+@contextmanager
+def diagnostic_log(path: Path):
+    with path.open("w+b") as stream:
+        try:
+            yield stream
+        except Exception:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 4096))
+            tail = stream.read(4096).decode("utf-8", errors="replace")
+            print("Installed CLI stderr (local tail):", json.dumps(tail), file=sys.stderr)
+            raise
+
+
 async def capture(wheel: Path, output: Path, debugger: Path) -> None:
     source = provenance(wheel)
     home = Path.cwd().resolve()
@@ -230,7 +245,7 @@ async def capture(wheel: Path, output: Path, debugger: Path) -> None:
             "NETCOREDBG_PATH": str(debugger),
         }
     )
-    with (home / "server.stderr").open("wb") as err:
+    with diagnostic_log(home / "server.stderr") as err:
         proc = await asyncio.create_subprocess_exec(
             str(exe),
             cwd=cwd,
