@@ -240,6 +240,7 @@ class RuntimeStateOracleRunner:
         terminal_reason = "runtime smoke v2 scenario passed"
         blocked_payload: dict[str, Any] | None = None
 
+        used_case_ids = {str(case["id"]) for case in cases if case.get("id")}
         for case_index, case in enumerate(cases):
             if budgets["max_actions"] is not None and action_count >= budgets["max_actions"]:
                 terminal_status = "IMPASSE"
@@ -258,11 +259,16 @@ class RuntimeStateOracleRunner:
                 if max_actions_budget is None
                 else int(max_actions_budget) - action_count
             )
+            case_id = str(case.get("id") or f"case-{case_index}")
+            if not case.get("id"):
+                while case_id in used_case_ids:
+                    case_id = f"{case_id}-unnamed"
+                used_case_ids.add(case_id)
             try:
                 case_result, executed_actions = await execute_case(
                     case,
                     context,
-                    case_index=case_index,
+                    case_id=case_id,
                     metrics_thresholds=metrics_thresholds,
                     timeout_seconds=remaining,
                     max_actions=remaining_actions,

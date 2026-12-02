@@ -14,7 +14,7 @@ async def execute_case(
     case: dict[str, Any],
     context: ActionContext,
     *,
-    case_index: int,
+    case_id: str,
     metrics_thresholds: dict[str, Any] | None = None,
     max_actions: int | None = None,
     timeout_seconds: float | None = None,
@@ -44,7 +44,7 @@ async def execute_case(
             break
         transition_context = replace(
             context,
-            case_id=str(case.get("id") or f"case-{case_index}"),
+            case_id=case_id,
             transition_index=transition_index,
         )
         transition_result, transition_actions = await execute_transition(

@@ -88,6 +88,32 @@ def test_separate_evaluate_values_are_still_decoded_once() -> None:
     }
 
 
+def test_observed_identity_does_not_rename_probe_protocol_fields() -> None:
+    raw = {
+        "schema": _CORRELATION_SCHEMA,
+        "media_engine_id": "status",
+        "media_instance_id": "name",
+    }
+    output = attach_sample_correlation(
+        {"name": "name", "status": "PASS", "value": {"name": "status"}},
+        raw,
+        provenance=_provenance(),
+    )
+    assert output["status"] == "PASS"
+    assert output["name"] == _REDACTED
+    assert output["value"] == {_REDACTED: _REDACTED}
+
+
+def test_observed_identity_does_not_replace_a_probe_status_discriminator() -> None:
+    output = attach_sample_correlation(
+        {"status": "PASS", "value": "PASS"},
+        {"schema": _CORRELATION_SCHEMA, "media_engine_id": "engine", "media_instance_id": "PASS"},
+        provenance=_provenance(),
+    )
+    assert output["status"] == "PASS"
+    assert output["value"] == _REDACTED
+
+
 def test_observed_identity_is_redacted_from_mapping_keys() -> None:
     raw = {
         "schema": _CORRELATION_SCHEMA,

@@ -428,6 +428,58 @@ async def test_stale_receipt_sequence_is_not_comparable() -> None:
 
 
 @pytest.mark.asyncio
+async def test_new_debuggee_generation_accepts_a_lower_fresh_receipt_sequence() -> None:
+    """A replaced debuggee restarts the application's receipt numbering.
+
+    The first case accepts sequence 9 for the selector and pins the run-wide
+    monotonic floor at 9. The manager then replaces the debuggee, and the
+    restarted application publishes its own receipt 2 before the action and 3
+    after it. That read is fresh against the baseline this transition observed,
+    so the new generation must not inherit the previous floor of 9 and be called
+    stale.
+    """
+    session = CorrelatedSession()
+    session.current_receipt = _receipt(2)
+    session._receipts = [_receipt(9), _receipt(3)]
+    plan = _plan(required_sources=["play-action"])
+    first_case = json.loads(json.dumps(plan["cases"][0]))
+    restarted_case = json.loads(json.dumps(first_case))
+    restarted_case["id"] = "media-playback-restarted"
+    plan["cases"] = [first_case, restarted_case]
+
+    def restart_debuggee(case_result: dict[str, Any]) -> None:
+        if case_result.get("id") != first_case["id"]:
+            return
+        # The manager replaces per-debuggee state, which restarts the output
+        # cursor and the application's own receipt numbering.
+        session.state.activity_epoch = object()
+        session.state.process_id = 405
+        session.state.output_sequence = 1
+        session.current_receipt = _receipt(2)
+
+    runner = RuntimeSmokeRunner(
+        session,
+        service_adapters={
+            "ui.invoke": session.invoke,
+            "ui.text.read": session.read_text,
+            "debug.evaluate": session.evaluate,
+            "debug.tracepoint": session.tracepoint,
+        },
+    )
+    runner.attach_case_progress_notifier(restart_debuggee)
+    result = await runner.run(plan)
+
+    first, restarted = (case["transitions"][0] for case in result["cases"])
+
+    assert first["actions"][0]["receipt"]["observable"] is True
+    assert first["actions"][0]["receipt"]["sequence"] == 9
+    assert restarted["actions"][0]["receipt"]["baseline_sequence"] == 2
+    assert restarted["actions"][0]["receipt"]["sequence"] == 3
+    assert restarted["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE", restarted
+    assert result["status"] == "PASS", result
+
+
+@pytest.mark.asyncio
 async def test_missing_required_source_is_not_comparable() -> None:
     session = CorrelatedSession(receipts=[_receipt(1)])
     result = await _runner(session).run(
@@ -790,9 +842,74 @@ async def test_diagnostic_poll_waits_for_replacement_and_does_not_reuse_it(
 
 
 @pytest.mark.asyncio
-async def test_correlated_probe_name_is_redacted_in_records_and_aggregate_paths() -> None:
+async def test_unnamed_case_provenance_cannot_alias_an_explicit_case_id() -> None:
+    plan = _plan(required_sources=["engine-state"])
+    case = plan["cases"][0]
+    case["id"] = "case-0"
+    plan["cases"].insert(0, {"transitions": case["transitions"]})
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1), _receipt(2)])).run(plan)
+    assert result["status"] == "PASS", result
+    case_ids = [
+        record["transitions"][0]["probes"]["after"][0]["correlation"]["provenance"]["run"][
+            "case_id"
+        ]
+        for record in result["cases"]
+    ]
+    assert case_ids[1] == "case-0"
+    assert case_ids[0] != case_ids[1]
+    assert result["cases"][0]["id"] is None
+
+
+@pytest.mark.asyncio
+async def test_public_transition_id_does_not_emit_observed_raw_identity() -> None:
     plan = _plan(required_sources=["play-action", "engine-state"])
-    plan["cases"][0]["transitions"][0]["probes"][0]["name"] = "sample-media-01"
+    plan["cases"][0]["transitions"][0]["id"] = "step-media-01"
+
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1)])).run(plan)
+
+    transition = result["cases"][0]["transitions"][0]
+    assert result["correlations"][0]["transition_id"] == transition["id"]
+    assert "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_shared_source_cannot_reintroduce_a_redacted_probe_label() -> None:
+    plan = _plan(required_sources=["media-01"])
+    probes = plan["cases"][0]["transitions"][0]["probes"]
+    probes[0]["correlation_source"] = probes[1]["correlation_source"] = "media-01"
+    probes[1].pop("identity")
+    probes[1]["expression"] = "1"
+
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1)])).run(plan)
+
+    assert result["status"] == "BLOCKED"
+    assert "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_redacted_probe_paths_remain_unique_and_consistent() -> None:
+    plan = _plan(required_sources=["play-action", "engine-state"])
+    probes = plan["cases"][0]["transitions"][0]["probes"]
+    probes[0]["name"] = "sample-engine-01"
+    probes.append({**probes[0], "name": "sample-media-01", "correlation_source": "second"})
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1)])).run(plan)
+    assert result["status"] == "PASS", result
+    transition = result["cases"][0]["transitions"][0]
+    for phase in ("before", "after"):
+        paths = [probe["path"] for probe in transition["probes"][phase]]
+        assert len(set(paths)) == len(paths)
+        assert set(paths) == set(transition[phase])
+    assert "engine-01" not in str(result)
+    assert "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe_name", ["sample-media-01", 123])
+async def test_correlated_probe_name_is_safe_in_records_and_aggregate_paths(
+    probe_name: str | int,
+) -> None:
+    plan = _plan(required_sources=["play-action", "engine-state"])
+    plan["cases"][0]["transitions"][0]["probes"][0]["name"] = probe_name
 
     result = await _runner(CorrelatedSession(receipts=[_receipt(1)])).run(plan)
 

@@ -206,6 +206,7 @@ def _correlate_diagnostic(
         output,
         raw_correlation,
         provenance=action_sample_provenance(context.action_context),
+        context=context.action_context,
         source_label=source,
         boundary_source=None if bound else UNBOUNDED_DIAGNOSTIC_SOURCE,
     )

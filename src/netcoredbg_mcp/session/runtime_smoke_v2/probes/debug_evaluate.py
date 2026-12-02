@@ -97,6 +97,7 @@ async def handle_debug_evaluate(
             context.action_context,
             raw_result=observed,
         ),
+        context=context.action_context,
         source_label=str(probe.get("correlation_source") or "") or None,
         correlate=status == "PASS",
     )

@@ -5,7 +5,6 @@ from typing import Any
 from ...runtime_smoke_correlation import (
     action_sample_provenance,
     attach_sample_correlation,
-    redact_raw_correlation,
     split_composite_identity,
     trace_boundary_monotonic,
 )
@@ -176,8 +175,10 @@ def _correlate(
     if source is not None:
         output["correlation_source"] = source
     return attach_sample_correlation(
-        redact_raw_correlation(output, sensitive_values=frozenset(tokens)),
+        output,
         raw_correlation,
+        context=context.action_context,
+        extra_sensitive_values=frozenset(tokens),
         provenance=action_sample_provenance(
             context.action_context,
             raw_result={"thread_id": None, "frame_id": None},

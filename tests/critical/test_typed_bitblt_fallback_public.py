@@ -704,10 +704,11 @@ async def test_public_consumer_rejects_live_spawned_role_after_cleanup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owned_foreground", [True, False])
+@pytest.mark.parametrize("owned_foreground,current_pid", [(True, 42), (False, 42), (True, 77)])
 async def test_capture_fixture_requires_completed_activation_on_owned_foreground(
     monkeypatch: pytest.MonkeyPatch,
     owned_foreground: bool,
+    current_pid: int,
 ) -> None:
     from unittest.mock import AsyncMock
 
@@ -718,18 +719,25 @@ async def test_capture_fixture_requires_completed_activation_on_owned_foreground
             "activated": False, "foreground": {"hwnd": 123},
             "foreground_matches_target": owned_foreground, "stealth_mode": True,
         }},
+        {"data": {"processes": [{"role": "debuggee", "pid": current_pid, "alive": True}]}},
         {"data": {
             "activated": True, "foreground": {"hwnd": 123},
             "foreground_matches_target": True, "stealth_mode": False,
         }},
     ])
     monkeypatch.setattr(consumer, "_call", call)
-    if owned_foreground:
-        await consumer._activate_capture_fixture(object())
+    monkeypatch.setattr(consumer, "_physical_window_for_process", lambda *_: (123, 800, 600))
+    target = SimpleNamespace(pid=42, is_running=lambda: True)
+    if owned_foreground and current_pid == 42:
+        await consumer._activate_capture_fixture(object(), target, 123, None)
+        assert call.await_count == 3
+    elif owned_foreground:
+        with pytest.raises(AssertionError, match="debuggee"):
+            await consumer._activate_capture_fixture(object(), target, 123, None)
         assert call.await_count == 2
     else:
         with pytest.raises(AssertionError, match="foreground_matches_target"):
-            await consumer._activate_capture_fixture(object())
+            await consumer._activate_capture_fixture(object(), target, 123, None)
         assert call.await_count == 1
 
 

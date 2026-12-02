@@ -33,6 +33,11 @@ UNBOUNDED_DIAGNOSTIC_SOURCE = "unbounded"
 
 _REDACTED = "<redacted correlation identity>"
 _RAW_IDENTITY_FIELDS = ("media_engine_id", "media_instance_id")
+_SAMPLE_RECORD_KEYS = frozenset({
+    "name", "kind", "status", "value", "expected", "reason", "result", "selector",
+    "duration_ms", "route", "blocked", "evidence_ref", "correlation_source",
+})
+_SAMPLE_DISCRIMINATORS = frozenset({"kind", "status", "route"})
 
 
 def validate_correlation_payload(
@@ -135,6 +140,8 @@ def attach_sample_correlation(
     source_label: str | None = None,
     boundary_source: str | None = None,
     correlate: bool = True,
+    context: Any = None,
+    extra_sensitive_values: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Redact raw identity from ``result`` and attach its sample envelope.
 
@@ -157,13 +164,18 @@ def attach_sample_correlation(
     if media_identity is not None and raw_values & emitted_values:
         media_identity = None
         reason = "media identity collides with emitted provenance"
-    output = redact_raw_correlation(result, sensitive_values=raw_values)
+    sensitive_values = raw_values | extra_sensitive_values
+    state = getattr(context, "correlation_state", None)
+    if isinstance(state, dict) and sensitive_values:
+        state.setdefault("transition_sensitive_values", set()).update(sensitive_values)
+    pattern = _sensitive_pattern(sensitive_values)
+    output = _redact(result, pattern, False, preserve_keys=_SAMPLE_RECORD_KEYS)
+    for key in _SAMPLE_DISCRIMINATORS & result.keys():
+        output[key] = result[key]
     envelope: dict[str, Any] = {
         "schema": CORRELATION_SCHEMA,
         "status": "OBSERVED" if media_identity is not None else NOT_COMPARABLE,
-        "provenance": redact_raw_correlation(
-            _copy_provenance(provenance), sensitive_values=raw_values
-        ),
+        "provenance": redact_correlation_provenance(_copy_provenance(provenance), sensitive_values),
         "media_identity": media_identity,
     }
     if reason is not None:
@@ -298,9 +310,20 @@ def capture_transition_boundary(context: Any) -> None:
     session = getattr(context, "session", None)
     session_state = getattr(session, "state", None)
     epoch = getattr(session_state, "activity_epoch", None)
+    session_id = _text_or_none(getattr(session, "session_id", None))
+    pid = _int_or_none(getattr(session_state, "process_id", None))
+    previous = state.get("provenance_boundary")
+    if (
+        not isinstance(previous, dict)
+        or previous["epoch"] is not epoch
+        or previous["session_id"] != session_id
+        or previous["pid"] != pid
+    ):
+        state.pop("receipt_sequences", None)
+    state.pop("receipt_baselines", None)
     state["provenance_boundary"] = {
-        "session_id": _text_or_none(getattr(session, "session_id", None)),
-        "pid": _int_or_none(getattr(session_state, "process_id", None)),
+        "session_id": session_id,
+        "pid": pid,
         "sequence": _int_or_none(getattr(session_state, "output_sequence", None)),
         # Object identity is stable for one debuggee epoch and changes when the
         # manager replaces per-debuggee state.
@@ -309,6 +332,7 @@ def capture_transition_boundary(context: Any) -> None:
     }
     # The pre-action file baseline belongs to one path for one transition.
     state["diagnostic_baselines"] = {}
+    state.pop("transition_sensitive_values", None)
     state.pop("trace_boundary_monotonic", None)
 
 
@@ -537,7 +561,13 @@ def redact_raw_correlation(
     return _redact(value, _sensitive_pattern(sensitive_values), redact_condition_values)
 
 
-def _redact(value: Any, pattern: re.Pattern[str] | None, redact_condition_values: bool) -> Any:
+def _redact(
+    value: Any,
+    pattern: re.Pattern[str] | None,
+    redact_condition_values: bool,
+    *,
+    preserve_keys: frozenset[str] = frozenset(),
+) -> Any:
     if isinstance(value, dict):
         is_condition_metadata = isinstance(value.get("jsonpath"), str)
         condition_values_are_sensitive = is_condition_metadata and (
@@ -549,7 +579,7 @@ def _redact(value: Any, pattern: re.Pattern[str] | None, redact_condition_values
                 condition_values_are_sensitive and key in {"expected", "value"}
             ):
                 continue
-            if pattern is not None and isinstance(key, str):
+            if pattern is not None and isinstance(key, str) and key not in preserve_keys:
                 key = _unambiguous_key(pattern.sub(_REDACTED, key), redacted)
             redacted[key] = _redact(item, pattern, redact_condition_values)
         if condition_values_are_sensitive and any(key in value for key in {"expected", "value"}):
@@ -562,6 +592,21 @@ def _redact(value: Any, pattern: re.Pattern[str] | None, redact_condition_values
     if isinstance(value, str) and pattern is not None:
         return pattern.sub(_REDACTED, value)
     return value
+
+
+def redact_correlation_provenance(
+    provenance: Mapping[str, Any], sensitive_values: frozenset[str]
+) -> dict[str, Any]:
+    pattern = _sensitive_pattern(sensitive_values)
+
+    def redact_value(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {key: redact_value(item) for key, item in value.items()}
+        if isinstance(value, str) and pattern is not None:
+            return pattern.sub(_REDACTED, value)
+        return value
+
+    return redact_value(provenance)
 
 
 def redact_sensitive_tokens(value: str, sensitive_values: frozenset[str]) -> str:

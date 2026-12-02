@@ -427,6 +427,7 @@ async def _attach_action_correlation(
         result,
         raw_correlation,
         provenance=provenance,
+        context=context,
         source_label=str(action.get("correlation_source") or "") or None,
     )
     if receipt_evidence:

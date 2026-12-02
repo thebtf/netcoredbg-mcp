@@ -8,7 +8,7 @@ from typing import Any
 from ..runtime_smoke_correlation import (
     capture_transition_boundary,
     correlation_samples,
-    correlation_source,
+    redact_correlation_provenance,
     redact_raw_correlation,
     redact_sensitive_tokens,
     transition_correlation,
@@ -53,13 +53,17 @@ async def execute_transition(
     )
     if policy is None:
         return result, action_count
-    return _apply_transition_correlation(result, policy, transition), action_count
+    state = action_context.correlation_state
+    sensitive_values = frozenset(
+        state.pop("transition_sensitive_values", ()) if state is not None else ()
+    )
+    return _apply_transition_correlation(result, policy, sensitive_values), action_count
 
 
 def _apply_transition_correlation(
     result: dict[str, Any],
     policy: dict[str, Any],
-    transition: dict[str, Any],
+    sensitive_values: frozenset[str],
 ) -> dict[str, Any]:
     """Attach the transition envelope and fail closed on a non-comparable run.
 
@@ -74,24 +78,6 @@ def _apply_transition_correlation(
     envelope = transition_correlation(policy, samples)
     if envelope is None:
         return result
-    hidden_labels: set[str] = set()
-    for phase in ("before", "after"):
-        for probe, observed in zip(
-            _probes_for_phase(transition.get("probes", []), phase),
-            probes.get(phase, []) if isinstance(probes, dict) else [],
-            strict=False,
-        ):
-            label = correlation_source(probe, fallback=probe_path(probe))
-            if observed.get("correlation_source") not in (None, label):
-                hidden_labels.add(label)
-            name = probe.get("name")
-            if name and "correlation" in observed and observed.get("name") != name:
-                hidden_labels.add(name)
-    action = transition.get("action")
-    if isinstance(action, dict) and actions:
-        label = correlation_source(action, fallback="")
-        if label and actions[0].get("correlation_source") not in (None, label):
-            hidden_labels.add(label)
     enriched = dict(result)
     enriched["correlation"] = envelope
     if envelope.get("comparison") != "SAME_MEDIA_INSTANCE" and enriched.get("status") == "PASS":
@@ -106,20 +92,51 @@ def _apply_transition_correlation(
                 "inside one run, debuggee and action window."
             ),
         }
-    if hidden_labels:
-        sensitive_values = frozenset(hidden_labels)
-        if isinstance(probes, dict):
-            for records in probes.values():
-                for record in records:
-                    for field in ("name", "path"):
-                        value = record.get(field)
-                        if isinstance(value, str):
-                            record[field] = redact_sensitive_tokens(value, sensitive_values)
-        for field in ("correlation", "blocked", "before", "after", "diff"):
+    if sensitive_values:
+        paths: dict[str, str] = {}
+        used_paths: set[str] = set()
+        for phase in ("before", "after", "diff"):
+            for path in enriched.get(phase, {}):
+                if path not in paths:
+                    base = redact_sensitive_tokens(path, sensitive_values)
+                    unique = base
+                    suffix = 2
+                    while unique in used_paths:
+                        unique = f"{base}#{suffix}"
+                        suffix += 1
+                    paths[path] = unique
+                    used_paths.add(unique)
+        for records in (actions, *(probes.values() if isinstance(probes, dict) else ())):
+            for record in records:
+                sample = record.get("correlation")
+                if isinstance(sample, dict) and isinstance(sample.get("provenance"), dict):
+                    sample["provenance"] = redact_correlation_provenance(
+                        sample["provenance"], sensitive_values
+                    )
+                if (path := record.get("path")) in paths:
+                    record["path"] = paths[path]
+                for field in ("id", "name", "correlation_source", "value", "expected"):
+                    if field in record:
+                        record[field] = redact_raw_correlation(
+                            record[field], sensitive_values=sensitive_values
+                        )
+        if isinstance(enriched.get("id"), str):
+            enriched["id"] = redact_sensitive_tokens(enriched["id"], sensitive_values)
+        for field in ("before", "after", "diff"):
             if field in enriched:
-                enriched[field] = redact_raw_correlation(
-                    enriched[field], sensitive_values=sensitive_values
-                )
+                enriched[field] = {
+                    paths[path]: redact_raw_correlation(value, sensitive_values=sensitive_values)
+                    for path, value in enriched[field].items()
+                }
+        for key in ("sources", "missing_sources", "invalid_sources", "ambiguous_sources"):
+            if key in envelope:
+                envelope[key] = [
+                    redact_sensitive_tokens(label, sensitive_values) for label in envelope[key]
+                ]
+        if enriched.get("status") == "BLOCKED":
+            requested = enriched.get("blocked", {}).get("requested", {})
+            if "sources" in requested:
+                requested["sources"] = envelope["sources"]
     return enriched
 
 
