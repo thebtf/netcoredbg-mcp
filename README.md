@@ -15,14 +15,15 @@ stop it deliberately, and inspect the state that explains the behavior.
 
 **Python 3.10+ · Windows GUI automation · 135 tools · 8 prompts · 4 resources · v0.23.17**
 
-The prepared v0.23.17 PATCH fixes nullable launch environments (#362): string
+The v0.23.17 PATCH fixes nullable launch environments (#362): string
 overrides survive beside `null`, and `null` removes inherited variables, including
 Windows case variants. An idle adapter uses guarded drain/restart; with
 `pre_build=False`, removal requests refuse an active debuggee without stopping it.
 The parent and pre-build environments stay unchanged. Python remains the default.
 Upgrade and restart the MCP server; this does not hot-reload shared receivers.
-See the [release notes](RELEASE_NOTES.md) for scope and verification boundaries;
-preparation is not publication.
+Version 0.23.17 is published on [GitHub](https://github.com/thebtf/netcoredbg-mcp/releases/tag/v0.23.17)
+and [PyPI](https://pypi.org/project/netcoredbg-mcp/0.23.17/). The [release notes](RELEASE_NOTES.md)
+describe its scope and verification boundaries; this checkout also contains unreleased source work.
 
 ## What it enables
 
@@ -66,11 +67,84 @@ does not change the installed Python default or provide full #552 compatibility.
 
 At host startup, the legacy route uses a nonempty `NETCOREDBG_PATH` as given.
 Otherwise it searches `~/.netcoredbg-mcp/netcoredbg/` (including one directory
-level below it), then `PATH`. Unlike Python discovery, a managed-directory
-enumeration error falls through to `PATH`, which may select a different version.
-An invalid explicit path is not replaced by a different debugger. This native
-lookup does not download or build a debugger; native setup and complete Python
-replacement remain open.
+level below it), then `PATH`. If no debugger was found at startup, launch
+inspection and `start_debug` search again, so an installation made while the
+host is running is visible. A valid legacy `start_debug` then automatically
+downloads a supported Samsung release when no debugger is found, using the
+same verified, no-overwrite installer and deadline described below. Inspection
+and `attach_debug` do not download. Concurrent installations in different
+processes can conflict; a failed attempt does not replace the destination.
+Host shutdown requests cancellation and waits for provisioning cleanup. A
+cancelled request can leave an already published installation; the returned
+debugger path is logged to stderr before launch. If publication succeeds but
+staging cleanup fails, the error includes both paths for inspection.
+For `DEBUGGER_PROVISION_FAILED`, run native setup for diagnostic details; do not
+delete an existing destination without inspecting its contents.
+Unlike Python discovery, a managed-directory enumeration error falls through
+to `PATH`, and an invalid explicit path is not replaced by another debugger.
+Complete Python replacement remains open.
+
+In this opt-in mode, `--help` and `--version` exit without starting the MCP
+server; the version is the native host's build version, not the Python package
+version. Invalid arguments and conflicting project options fail before startup.
+`--legacy-compat setup --enc` (or `--legacy-compat --setup --enc`) invokes the
+packaged PowerShell installer for the pinned Windows EnC debugger. It downloads
+from GitHub and writes to `~/.netcoredbg-mcp`; an existing installation and
+configuration are retained in sibling backup paths reported by the installer.
+Backups are not removed automatically. The installer refuses malformed or
+excessively nested configuration before replacement; successful configuration
+updates use UTF-8 without BOM. Failures report recovery paths, and replacement
+is not crash-atomic. Without `--enc`, `--legacy-compat setup` (or `--setup`)
+prints a JSON MCP client configuration for this exact source-built apphost or
+`dotnet` and managed host. It reuses an existing debugger or downloads the
+latest matching Samsung GitHub release into the managed directory, verifying
+the release's published SHA-256 digest. Download supports Windows x64, Linux
+x64/arm64 and macOS arm64; a missing digest or an existing destination without
+a usable debugger fails without overwriting it. Acquisition has a 120-second
+cancellation deadline, including response-body reads; blocked local filesystem
+operations may take longer. Linux and macOS require an available exclusive
+directory-rename primitive. Interrupted setup can leave a `.netcoredbg-stage-*`
+directory; a cleanup failure reports its path. An invalid
+explicit debugger or `FLAUI_BRIDGE_PATH` fails without falling back. A valid
+explicit bridge takes precedence; on Windows setup then checks the managed
+bridge and finally `bridge/FlaUIBridge.exe` beside the native host. Setup does
+not build or start the bridge. Diagnostics go to stderr. On Windows, setup
+caches discovered runtime dbgshim files without overwriting a different existing cached file;
+conflicts and partial failures are reported. Each file is limited to 32 MiB,
+and a run adds at most 256 MiB; this is not a lifetime cache quota. Existing
+reparse-point cache directories are refused, but the path checks do not pin
+ancestors against replacement by another process during setup. For an eligible
+managed Windows installation, a legacy launch can use a same-major cached shim
+from a per-session debugger copy without changing the shared installation or cache.
+Eligibility requires a native installation receipt and a compatible cached shim.
+For a standard Python-managed Windows installation with a matching GitHub version
+record, setup may download that exact official release, verify its published
+SHA-256 and compare the existing package before adding only the receipt. It does
+not replace the debugger, shim, configuration, or an existing receipt. Verification
+has a 10-second deadline; missing digests, offline access, or mismatches leave the
+configured debugger in use without staging. During verification and while a
+private copy is owned, ancestor directory handles may prevent those directories
+from being renamed or removed until cleanup completes. The receipt records local
+consistency, not authenticity against a concurrent same-user writer.
+Linux and macOS shim caching remains unimplemented. Setup does not edit client
+configuration or modify PATH. File checks and release digests do not prove binary
+compatibility. Python remains the installed default.
+
+For a Windows x64 source candidate, use the .NET 10 SDK to publish the host,
+compiler and bridge as self-contained .NET 10 outputs. Ordinary source builds and
+the separately published read-only preview keep their existing runtime targets:
+
+```powershell
+dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=C:\path\new-bundle"
+```
+
+Keep the full output tree, including bridge sidecars. Omit `-restore` only when
+the host, compiler and bridge have already been restored with matching build
+inputs. The output directory must not exist; partial output after failure is
+retained for inspection.
+The existence check is not an atomic reservation against another writer changing
+the output path or its ancestors. This is a candidate build route, not an
+installed release or proof of safe UI operation.
 
 The source-built legacy `attach_debug` route is Windows-only. It retains a
 handle to the requested process and, after a possible attach write, sends at
@@ -114,10 +188,10 @@ produce warnings; without expectations and `require_active_process`, `PASS` can
 occur even without a session or observations. An identified foreign mux owner is
 refused, an untagged direct read remains allowed, and this read does not claim
 or hold ownership. A named read is refused if a different named owner appears before
-it publishes its result. Native name matching uses .NET case-insensitive comparison
-and invariant lowercasing, not Python's full Unicode `casefold`; path display and
-normalization also follow .NET rules. Full parity remains open (#552, #550). The
-standalone tool does not populate Python runtime-smoke evidence storage.
+it publishes its result. Process and module names use Unicode 15.1 case folding,
+matching the observed Python 3.13 profile; other Python versions may differ.
+Path display and normalization follow .NET rules. Full parity remains open
+(#552, #550). The standalone tool does not populate Python runtime-smoke evidence storage.
 
 `get_build_diagnostics(include_warnings=true)` reads the latest accepted legacy
 pre-build result, retained across stop. A new pre-build clears the prior result;
@@ -1101,10 +1175,11 @@ inspect the selected runtime and shim without starting the process.
 
 The source-built opt-in `--legacy-compat` host also provides this read-only
 diagnostic. It reports the shim beside the configured absolute debugger and a
-cached candidate, but native launch does not select or replace a cached shim.
-Matching major versions are a heuristic, not proof of the loaded shim or of
-runtime compatibility. A mismatch or unavailable version produces `unknown`,
-not `compatible_after_swap`.
+cached candidate. An eligible managed Windows launch may instead run a private
+copy with a compatible cached shim; the diagnostic does not prove which shim
+will be loaded. Matching major versions are a heuristic, not proof of runtime
+compatibility. A mismatch or unavailable version produces `unknown`, not
+`compatible_after_swap`.
 Relative diagnostic paths use the selected project root, while legacy launch
 resolves them against the server working directory. Both resolve existing targets
 and select a matching `.dll` for a no-build `.exe` launch; pre-build link

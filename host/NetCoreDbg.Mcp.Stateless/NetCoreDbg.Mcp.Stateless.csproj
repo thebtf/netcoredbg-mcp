@@ -1,7 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework Condition="'$(NativeBundleRuntime)' != 'true'">net8.0</TargetFramework>
+    <TargetFramework Condition="'$(NativeBundleRuntime)' == 'true'">net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -23,6 +24,7 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="../../LICENSE" LogicalName="NetCoreDbg.Mcp.Stateless.LICENSE" />
+    <None Include="../../scripts/build-netcoredbg-enc.ps1" Link="scripts/build-netcoredbg-enc.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/native-scene-probe.schema.json" Link="NativeScene/native-scene-probe.schema.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.native-scene-probe.schema.json" />
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/native-scene-probe-v2.schema.json" Link="NativeScene/native-scene-probe-v2.schema.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.native-scene-probe-v2.schema.json" />

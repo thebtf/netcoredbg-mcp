@@ -37,6 +37,7 @@ dev = [
     "pytest-asyncio>=0.21",
     "ruff>=0.1",
     "mypy>=1.0",
+    "jsonschema>=4.20.0",
     "tomli>=2.0; python_version < '3.11'",
 ]
 
@@ -59,6 +60,10 @@ exclude = [
     "/.claude/**",
     "/.codex",
     "/.codex/**",
+    "/.project",
+    "/.project/**",
+    "/.work",
+    "/.work/**",
     "/.mypy_cache/**",
     "/.pytest_cache/**",
     "/.ruff_cache/**",

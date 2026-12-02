@@ -131,6 +131,41 @@ def _tap(vk: int) -> None:
     _release(vk)
 
 
+def _press_tracked(vks: list[int], pressed: list[int]) -> None:
+    """Press keys in order, recording in ``pressed`` each one that went down.
+
+    The caller owns cleanup: whatever reached ``pressed`` is released through
+    ``_release_pressed``, so a failure halfway through the loop never leaves the
+    earlier keys held.
+    """
+    import time
+
+    for vk in vks:
+        _press(vk)
+        pressed.append(vk)
+        time.sleep(0.01)
+
+
+def _release_pressed(pressed_vks: list[int]) -> None:
+    """Release pressed keys in reverse order, attempting every one.
+
+    A failing release does not stop the remaining ones. The first failure is
+    raised after the rest were released, so the error stays visible.
+    """
+    import time
+
+    first_error: Exception | None = None
+    for vk in reversed(pressed_vks):
+        try:
+            _release(vk)
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+        time.sleep(0.01)
+    if first_error is not None:
+        raise first_error
+
+
 def _send_click(x: int, y: int, button: str = "left") -> None:
     """Click at screen coordinates using SendInput (modern, DPI-aware).
 
@@ -326,13 +361,12 @@ def _send_keys_via_input(keys: str) -> None:
             extra_mods.append(VK_CONTROL)
         if needs_alt and VK_MENU not in held_modifiers:
             extra_mods.append(VK_MENU)
-        for m in extra_mods:
-            _press(m)
-            time.sleep(0.01)
-        _tap(vk)
-        for m in reversed(extra_mods):
-            _release(m)
-            time.sleep(0.01)
+        pressed_extra: list[int] = []
+        try:
+            _press_tracked(extra_mods, pressed_extra)
+            _tap(vk)
+        finally:
+            _release_pressed(pressed_extra)
 
     i = 0
     length = len(keys)
@@ -355,27 +389,23 @@ def _send_keys_via_input(keys: str) -> None:
             if close == -1:
                 raise ValueError(f"Unclosed parenthesis in key sequence at position {i}")
             group_chars = keys[i + 1 : close]
-            for mod_vk in held_modifiers:
-                _press(mod_vk)
-                time.sleep(0.01)
+            pressed_group: list[int] = []
             try:
+                _press_tracked(held_modifiers, pressed_group)
                 for gch in group_chars:
                     _type_char(gch, held_modifiers)
                     time.sleep(0.02)
             finally:
-                for mod_vk in reversed(held_modifiers):
-                    _release(mod_vk)
-                    time.sleep(0.01)
+                _release_pressed(pressed_group)
             i = close + 1
             time.sleep(0.02)
             continue
 
         # Press held modifiers
-        for mod_vk in held_modifiers:
-            _press(mod_vk)
-            time.sleep(0.01)
-
+        pressed_held: list[int] = []
         try:
+            _press_tracked(held_modifiers, pressed_held)
+
             if ch == "{":
                 # Special key in braces: {ENTER}, {F4}, etc.
                 if keys.startswith("{}}", i):
@@ -404,10 +434,7 @@ def _send_keys_via_input(keys: str) -> None:
                 _type_char(ch, held_modifiers)
                 i += 1
         finally:
-            # Release held modifiers in reverse order
-            for mod_vk in reversed(held_modifiers):
-                _release(mod_vk)
-                time.sleep(0.01)
+            _release_pressed(pressed_held)
 
         time.sleep(0.02)
 
@@ -469,10 +496,7 @@ def _send_drag(
     sleep_per_step = speed_ms / steps / 1000.0
 
     try:
-        for modifier_vk in modifier_vks:
-            _press(modifier_vk)
-            pressed_modifier_vks.append(modifier_vk)
-            time.sleep(0.01)
+        _press_tracked(modifier_vks, pressed_modifier_vks)
 
         user32.mouse_event(mouseeventf_leftdown, 0, 0, 0, RUNNER_INPUT_SIGNATURE)
         mouse_down_sent = True
@@ -487,9 +511,7 @@ def _send_drag(
             if mouse_down_sent:
                 user32.mouse_event(mouseeventf_leftup, 0, 0, 0, RUNNER_INPUT_SIGNATURE)
     finally:
-        for modifier_vk in reversed(pressed_modifier_vks):
-            _release(modifier_vk)
-            time.sleep(0.01)
+        _release_pressed(pressed_modifier_vks)
 
 
 logger = logging.getLogger(__name__)

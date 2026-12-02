@@ -34,7 +34,7 @@ internal static class LegacyLaunchCompatibility
         {
             verdict = "unknown";
             compatible = null;
-            warning = "Active dbgshim version is unavailable; native launch does not select a cached candidate.";
+            warning = "Active dbgshim version is unavailable; native launch may select a cached candidate for a verified managed Windows installation. The loaded shim and runtime compatibility are not verified.";
         }
         else if (target.Major == active.Major)
         {
@@ -46,7 +46,7 @@ internal static class LegacyLaunchCompatibility
         {
             verdict = "unknown";
             compatible = null;
-            warning = "Target and adjacent dbgshim major versions differ; native launch does not select a cached candidate, and the loaded shim is not verified.";
+            warning = "Target and adjacent dbgshim major versions differ; native launch may select a cached candidate for a verified managed Windows installation. The loaded shim and runtime compatibility are not verified.";
         }
         if (!Path.IsPathFullyQualified(program))
             warning = (warning is null ? "" : warning + " ") + "The diagnostic resolves a relative program against the project root; native launch resolves it against the server working directory.";
@@ -220,12 +220,12 @@ internal static class LegacyLaunchCompatibility
     {
         const string selection = "same_major_highest_numeric_tuple";
         CandidateEvidence Empty(string status) => new(null, null, null, null, selection, status);
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (string.IsNullOrEmpty(home)) return Empty("unreadable");
-        var cache = Path.Combine(home, ".netcoredbg-mcp", "dbgshim");
-        var filename = OperatingSystem.IsWindows() ? "dbgshim.dll" : "libdbgshim.so";
         try
         {
+            var home = LegacyDebuggerDiscovery.GetHomeDirectory();
+            if (string.IsNullOrWhiteSpace(home)) return Empty("unreadable");
+            var cache = Path.Combine(Path.GetFullPath(home), ".netcoredbg-mcp", "dbgshim");
+            var filename = OperatingSystem.IsWindows() ? "dbgshim.dll" : "libdbgshim.so";
             if ((File.GetAttributes(cache) & FileAttributes.Directory) == 0) return Empty("no_match");
             string? bestPath = null;
             BigInteger[]? bestKey = null;
@@ -245,7 +245,7 @@ internal static class LegacyLaunchCompatibility
             return new(version?.Text, version?.Major, bestPath, "cache_directory_name", selection, version is null ? "malformed" : "known");
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return Empty("missing"); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return Empty("unreadable"); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return Empty("unreadable"); }
     }
 
     private static int Compare(BigInteger[] left, BigInteger[] right)

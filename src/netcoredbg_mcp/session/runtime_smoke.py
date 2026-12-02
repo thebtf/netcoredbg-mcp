@@ -154,8 +154,10 @@ class RuntimeSmokeRunner:
     ) -> None:
         self._app_diagnostics_progress_notifier = notifier
 
-    async def run(self, plan: Any) -> dict[str, Any]:
+    async def run(self, plan: Any, *, run_id: str | None = None) -> dict[str, Any]:
         self._ui_operation_attempted = False
+        generated_run_id = run_id is None
+        effective_run_id = run_id or f"runtime-smoke-{uuid.uuid4().hex}"
         started = self._clock()
         completed_steps: list[dict[str, Any]] = []
         failed_assertions: list[dict[str, Any]] = []
@@ -190,13 +192,17 @@ class RuntimeSmokeRunner:
         if isinstance(plan, dict) and plan.get("schema") == SCHEMA_VERSION_V2:
             from .runtime_smoke_v2 import RuntimeStateOracleRunner
 
-            return await RuntimeStateOracleRunner(
+            result = await RuntimeStateOracleRunner(
                 self._session,
                 service_adapters=self._service_adapters,
                 clock=self._clock,
                 case_progress_notifier=self._case_progress_notifier,
                 app_diagnostics_progress_notifier=self._app_diagnostics_progress_notifier,
+                run_id=effective_run_id,
             ).run(plan)
+            if generated_run_id:
+                result.setdefault("run_id", effective_run_id)
+            return result
 
         budgets = _budgets(plan)
         action_count = 0
@@ -834,6 +840,21 @@ def _collect_case_app_diagnostics_entries(
     return entries
 
 
+async def _run_runner_with_run_id(
+    runner: RuntimeSmokeRunner,
+    plan: Any,
+    run_id: str,
+) -> dict[str, Any]:
+    """Run a runner with its lifecycle run id when that runner accepts one."""
+    try:
+        parameters = inspect.signature(runner.run).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "run_id" in parameters:
+        return await runner.run(plan, run_id=run_id)
+    return await runner.run(plan)
+
+
 class RuntimeSmokeRunRegistry:
     """Per-session durable runtime-smoke lifecycle run registry."""
 
@@ -1206,7 +1227,7 @@ class RuntimeSmokeRunRegistry:
                 lambda entry: self.record_app_diagnostics_progress(record.run_id, entry)
             )
         try:
-            result = await runner.run(plan)
+            result = await _run_runner_with_run_id(runner, plan, record.run_id)
             status = str(result.get("status") or "FAIL")
             event_kind = "completed"
         except asyncio.CancelledError:

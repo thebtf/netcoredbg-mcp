@@ -308,6 +308,60 @@ def diagnostic_schema_contract() -> dict[str, Any]:
             "runtime_limits": _tracepoint_runtime_limits(),
         },
         "evidence_pack_manifest": _evidence_pack_manifest_contract(),
+        "correlation_envelope": _correlation_envelope_contract(),
+    }
+
+
+def _correlation_envelope_contract() -> dict[str, Any]:
+    """Document the opt-in same-media-instance correlation envelope."""
+    from .runtime_smoke_correlation import (
+        CORRELATION_SCHEMA,
+        MEDIA_INSTANCE_SCOPE,
+        NOT_COMPARABLE,
+        SAME_MEDIA_INSTANCE,
+        TRUSTED_BOUNDARY_SOURCES,
+    )
+
+    return {
+        "schema": CORRELATION_SCHEMA,
+        "scope": MEDIA_INSTANCE_SCOPE,
+        "opt_in": "transition.correlation.scope = media_instance",
+        "required_sources_field": "transition.correlation.required_sources",
+        "source_label_field": "correlation_source",
+        "transition_policy": {
+            "comparison": {
+                "PASS": SAME_MEDIA_INSTANCE,
+                "BLOCKED": NOT_COMPARABLE,
+            },
+            "exactly_one_sample_per_source": True,
+            "unknown_source_labels_are_ignored": True,
+        },
+        "provenance": {
+            "session_id": "debug-session id captured from the live session",
+            "debuggee": ["pid", "sequence"],
+            "run": ["id", "case_id", "transition_id", "transition_index", "action"],
+            "optional": ["thread_id", "frame_id"],
+            "all_fields_required": True,
+        },
+        "trusted_diagnostic_boundaries": list(TRUSTED_BOUNDARY_SOURCES),
+        "product_media_identity": {
+            "read_from": [
+                "ui.text.read handler receipt",
+                "debug.evaluate / quick_evaluate",
+                "debug.tracepoint delivered log",
+                "app_diagnostics acquired file",
+            ],
+            "emitted_fields": [
+                "media_engine_sha256",
+                "media_instance_sha256",
+            ],
+            "raw_fields_never_emitted": ["media_engine_id", "media_instance_id"],
+        },
+        "comparison_rule": (
+            "Every required source must observe an identity and all samples must "
+            "share one session, debuggee PID/sequence, run, case, transition and "
+            "action; otherwise NOT_COMPARABLE."
+        ),
     }
 
 

@@ -1796,6 +1796,130 @@ async def test_session_operation_adapters_preserve_non_pass_statuses() -> None:
     assert stop == {"status": "BLOCKED", "reason": "debuggee is busy"}
 
 
+class ThreadedEvaluateSession(FakeRuntimeSmokeSession):
+    """Session double that records how the running evaluate route was called."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.state.state = DebugState.RUNNING
+        self.quick_calls: list[tuple[str, dict[str, Any]]] = []
+        self.stopped_calls: list[str] = []
+        self.reported_thread: int | None = None
+        self.quick_result: dict[str, Any] | None = None
+
+    async def quick_evaluate(self, expression: str, **kwargs: Any) -> dict[str, Any]:
+        self.quick_calls.append((expression, dict(kwargs)))
+        if self.quick_result is not None:
+            return dict(self.quick_result)
+        result: dict[str, Any] = {"result": "On", "type": "string",
+                                  "variablesReference": 0}
+        if self.reported_thread is not None:
+            result["thread_id"] = self.reported_thread
+        return result
+
+    async def evaluate(self, expression: str) -> dict[str, Any]:
+        self.stopped_calls.append(expression)
+        return {"result": "Stopped", "type": "string"}
+
+
+@pytest.mark.asyncio
+async def test_debug_evaluate_adapter_passes_the_requested_live_thread() -> None:
+    session = ThreadedEvaluateSession()
+    session.reported_thread = 9001
+    adapters = ui_operation_adapters(_no_ui_backend, session=session)
+
+    result = await adapters["debug.evaluate"](
+        expression="WpfSmokeApp.MainViewModel.MediaState",
+        thread_id=9001,
+    )
+
+    assert session.quick_calls == [
+        ("WpfSmokeApp.MainViewModel.MediaState", {"thread_id": 9001}),
+    ]
+    assert result["status"] == "PASS"
+    assert result["value"] == "On"
+    assert result["thread_id"] == 9001
+
+
+@pytest.mark.asyncio
+async def test_debug_evaluate_adapter_keeps_the_default_call_without_a_thread() -> None:
+    """No requested thread must call the route exactly as before."""
+
+    session = ThreadedEvaluateSession()
+    adapters = ui_operation_adapters(_no_ui_backend, session=session)
+
+    result = await adapters["debug.evaluate"](expression="Settings.Mode")
+
+    assert session.quick_calls == [("Settings.Mode", {})]
+    assert "thread_id" not in result
+
+
+@pytest.mark.asyncio
+async def test_debug_evaluate_adapter_never_reports_an_unobserved_thread() -> None:
+    """A session that reports no thread must not have the request echoed back."""
+
+    session = ThreadedEvaluateSession()
+    adapters = ui_operation_adapters(_no_ui_backend, session=session)
+
+    result = await adapters["debug.evaluate"](expression="Settings.Mode", thread_id=9001)
+
+    assert session.quick_calls == [("Settings.Mode", {"thread_id": 9001})]
+    assert "thread_id" not in result
+
+
+@pytest.mark.asyncio
+async def test_debug_evaluate_adapter_surfaces_an_unobserved_thread_refusal() -> None:
+    """The session's membership refusal must reach the caller as BLOCKED."""
+
+    session = ThreadedEvaluateSession()
+    session.quick_result = {
+        "error": "Thread 9001 was not observed by the adapter (live threads: [4711])"
+    }
+    adapters = ui_operation_adapters(_no_ui_backend, session=session)
+
+    result = await adapters["debug.evaluate"](expression="Settings.Mode", thread_id=9001)
+
+    assert result["status"] == "BLOCKED"
+    assert "was not observed by the adapter" in result["reason"]
+    assert result["value"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_value", [0, -1, True, "9001", 1.5])
+async def test_debug_evaluate_adapter_rejects_a_non_positive_thread_id(
+    thread_value: Any,
+) -> None:
+    """A malformed id blocks without touching the session."""
+
+    session = ThreadedEvaluateSession()
+    adapters = ui_operation_adapters(_no_ui_backend, session=session)
+
+    result = await adapters["debug.evaluate"](
+        expression="Settings.Mode",
+        thread_id=thread_value,
+    )
+
+    assert result["status"] == "BLOCKED"
+    assert "thread_id must be a positive integer" in result["reason"]
+    assert session.quick_calls == []
+
+
+@pytest.mark.asyncio
+async def test_debug_evaluate_adapter_stopped_route_keeps_its_frame_selection() -> None:
+    """A requested thread must not change the existing stopped-route call."""
+
+    session = ThreadedEvaluateSession()
+    session.state.state = DebugState.STOPPED
+    adapters = ui_operation_adapters(_no_ui_backend, session=session)
+
+    result = await adapters["debug.evaluate"](expression="Settings.Mode", thread_id=9001)
+
+    assert session.stopped_calls == ["Settings.Mode"]
+    assert session.quick_calls == []
+    assert result["status"] == "PASS"
+    assert "thread_id" not in result
+
+
 @pytest.mark.asyncio
 async def test_process_registry_count_blocks_registry_errors() -> None:
     class FailingRegistry:
