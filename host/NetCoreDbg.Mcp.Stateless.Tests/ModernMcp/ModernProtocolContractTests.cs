@@ -703,6 +703,14 @@ public sealed class ModernProtocolContractTests
             var invalid = await LegacyConsoleCallAsync(driver, tool, args, new JsonObject());
             Assert.Contains("invalid argument", invalid["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         }
+        var unknown = await LegacyConsoleCallAsync(driver, "ui_query", new() { ["fields"] = new JsonArray("noSuchField") }, new());
+        Assert.Equal("FAIL", unknown["data"]?["status"]?.GetValue<string>());
+        Assert.Equal("noSuchField", unknown["data"]?["invalid_fields"]?[0]?.GetValue<string>());
+        foreach (var tool in new[] { "ui_wait_for", "ui_switch_window" })
+        {
+            var missing = await LegacyConsoleCallAsync(driver, tool, new(), new());
+            Assert.Contains("at least one", missing["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+        }
         var nullable = await LegacyConsoleCallAsync(driver, "ui_find_element", new() { ["root_id"] = null }, new());
         Assert.Contains("owned local launch", nullable["error"]!.GetValue<string>());
     }

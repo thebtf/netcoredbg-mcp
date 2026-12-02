@@ -1027,7 +1027,7 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     if (_legacyAttachSession is not null || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
-                        return LegacyError("An owned local launch is required.", state);
+                        return LegacyDiscoveryInputResult(name, arguments, state) ?? LegacyError("An owned local launch is required.", state);
                     if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
                         Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
                     if (Interlocked.CompareExchange(ref scope.Busy, 1, 0) != 0)

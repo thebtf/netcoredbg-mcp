@@ -64,6 +64,18 @@ internal static partial class Program
             return true;
         }
 
+        private static CallToolResult? LegacyDiscoveryInputResult(string name, Dictionary<string, JsonElement> args, string state)
+        {
+            bool Has(string key) => args.TryGetValue(key, out var value) && !string.IsNullOrEmpty(value.GetString());
+            if (name == "ui_switch_window" && !Has("name") && !Has("automation_id"))
+                return LegacyError("ui_switch_window requires at least one of: name, automation_id", state);
+            if (name == "ui_wait_for" && !Has("automation_id") && !Has("name") && !Has("control_type") && !Has("xpath"))
+                return LegacyError("At least one search criterion must be provided.", state);
+            if (name == "ui_query" && FlaUIBridge.Commands.LegacyQueryProjection.InvalidFields(JsonSerializer.SerializeToNode(args)!.AsObject()) is { } invalid)
+                return LegacyResponse(invalid, state);
+            return null;
+        }
+
         private static async Task<CallToolResult> CallLegacyDiscoveryAsync(string name, Dictionary<string, JsonElement> args,
             string state, LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
         {
@@ -71,12 +83,8 @@ internal static partial class Program
             foreach (var key in new[] { "max_depth", "max_children", "max_results" })
                 if (args.TryGetValue(key, out var raw) && TryReadOutputLineCount(raw, out var integer)) arguments[key] = integer;
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
-            bool Has(string key) => !string.IsNullOrEmpty(arguments[key]?.GetValue<string>());
-            if (name == "ui_switch_window" && !Has("name") && !Has("automation_id"))
-                return LegacyError("ui_switch_window requires at least one of: name, automation_id", state);
+            if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
             var waiting = name == "ui_wait_for";
-            if (waiting && !Has("automation_id") && !Has("name") && !Has("control_type") && !Has("xpath"))
-                return LegacyError("At least one search criterion must be provided.", state);
             var seconds = waiting && args.TryGetValue("timeout", out var timeout) ? Math.Clamp(timeout.GetDouble(), 0.5, 30) : 5;
             arguments.Remove("timeout");
             var start = Stopwatch.GetTimestamp();
