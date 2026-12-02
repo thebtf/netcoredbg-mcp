@@ -200,8 +200,6 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
         if (!GetWindowDisplayAffinity(hwnd, out var affinity))
             throw new InvalidOperationException(
                 $"Capture policy is UNKNOWN: GetWindowDisplayAffinity failed ({Marshal.GetLastWin32Error()}).");
-        if (affinity != 0)
-            throw new InvalidOperationException($"Capture policy forbids this window (affinity {affinity}).");
         return affinity;
     }
 

@@ -411,6 +411,7 @@ async def _run_case(
         {
             "FLAUI_BRIDGE_PATH": str(bridge_path),
             "NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256": source_identity,
+            "TMPDIR": str(case_root),
             "TEMP": str(case_root),
             "TMP": str(case_root),
         }
@@ -497,9 +498,17 @@ async def _run_case(
                 )
                 if expected in {"ordinary_fallback", "ordinary_final_black"}:
                     activation = _data(await _call(session, "ui_bring_to_front", {}))
+                    for _ in range(3):
+                        if activation.get("activated") or activation.get("foreground", {}).get(
+                            "hwnd"
+                        ) is not None:
+                            break
+                        await asyncio.sleep(0.25)
+                        activation = _data(await _call(session, "ui_bring_to_front", {}))
                     assert activation.get("activated") is True, activation
                     assert activation.get("stealth_mode") is False, activation
-                foreground_before = _foreground_hwnd()
+                compositor_case = expected.startswith("compositor_")
+                foreground_before = None if compositor_case else _foreground_hwnd()
                 expected_hwnd = hwnd
                 selected_width, selected_height = width, height
                 if expected == "target_mismatch":
@@ -522,7 +531,6 @@ async def _run_case(
                             "expected_physical_height": expected_height,
                         }
                     )
-                compositor_case = expected.startswith("compositor_")
                 if compositor_case:
                     evidence["compositor_result"] = await _exercise_compositor(
                         session,

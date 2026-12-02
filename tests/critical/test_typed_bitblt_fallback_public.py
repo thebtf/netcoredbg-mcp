@@ -288,6 +288,7 @@ def _run_two_application_verification(
             "NETCOREDBG_TYPED_BITBLT_PRODUCTION_IDENTITY_PATH": str(production_bridge),
             "NETCOREDBG_TYPED_BITBLT_PRODUCTION_IDENTITY_SHA256": _sha256(production_bridge),
             "NETCOREDBG_TYPED_BITBLT_TEMP_ROOT": str(temp_root),
+            "TMPDIR": str(temp_root),
             "TEMP": str(temp_root),
             "TMP": str(temp_root),
         }
