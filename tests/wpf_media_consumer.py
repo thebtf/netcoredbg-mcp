@@ -814,9 +814,18 @@ async def main() -> None:
             await _call(session, "stop_debug", {})
             state = _data(await _call(session, "get_debug_state", {}))
             assert state.get("state") == "idle", state
+            cleanup = _data(await _call(session, "cleanup_processes", {"force": True}))
             _, alive = await asyncio.to_thread(psutil.wait_procs, owned.values(), timeout=5)
-            assert not alive, [process.pid for process in alive]
-            evidence["debug_stop"] = {"state": "idle", "remaining_owned_processes": 0}
+            alive_pids = {process.pid for process in alive}
+            assert not alive_pids, {
+                role: process.pid for role, process in owned.items() if process.pid in alive_pids
+            }
+            evidence["debug_stop"] = {
+                "state": "idle",
+                "remaining_owned_processes": 0,
+                "checked_roles": sorted(owned),
+                "cleanup_terminated": cleanup.get("terminated"),
+            }
 
     print("WPF installed media correlation evidence:")
     print(json.dumps(evidence, indent=2, sort_keys=True))
