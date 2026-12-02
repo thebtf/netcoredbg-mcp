@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -27,6 +28,7 @@ public partial class MainWindow : Window
     private readonly string? _mediaBaselinePath;
     private readonly string? _mediaConflictPath;
     private readonly bool _mediaSeed;
+    private readonly bool _mediaWorker;
     private const string CanonicalMutableFileBaseline = "baseline";
     private long _galleryGeneration;
     private int _dataGridAnchorIndex;
@@ -176,6 +178,20 @@ public partial class MainWindow : Window
             // Baseline artifact: written once by the app at startup and never
             // rewritten, so a later transition sees a genuinely old app file.
             WriteMediaDiagnosticsFile(_mediaBaselinePath, null);
+        }
+        _mediaWorker = Environment.GetEnvironmentVariable("WPF_SMOKE_MEDIA_WORKER") == "1";
+        if (_mediaWorker)
+        {
+            // App-owned worker thread. The debugger can stop it on the
+            // rendezvous below and get a frame that this assembly owns, so a
+            // debugger expression resolves the media identity there. The UI
+            // thread keeps pumping, so the measured action still runs.
+            Thread worker = new(RunMediaIdentityWorker)
+            {
+                IsBackground = true,
+                Name = "WpfSmokeMediaIdentityWorker",
+            };
+            worker.Start();
         }
         if (_captureCalibrationMode is "marker" or "black")
         {
@@ -518,6 +534,34 @@ public partial class MainWindow : Window
         _viewModel.StatusText =
             $"WpfWorkflow Media route=Handler state={MainViewModel.MediaState}";
         Console.WriteLine(_viewModel.StatusText);
+    }
+
+    /// <summary>
+    /// Idle loop for the app-owned worker. It keeps an application frame on the
+    /// stack so a debugger stop lands in this assembly, not in native code.
+    /// </summary>
+    private static void RunMediaIdentityWorker()
+    {
+        while (true)
+        {
+            MediaIdentityRendezvous();
+        }
+    }
+
+    /// <summary>
+    /// Breakpoint rendezvous for debug identity evaluation. The stack here is
+    /// entirely owned by this application, so a paused evaluation can resolve
+    /// <see cref="MainViewModel.MediaEngineId"/> and
+    /// <see cref="MainViewModel.MediaInstanceId"/> with a type-qualified name.
+    /// </summary>
+    private static void MediaIdentityRendezvous()
+    {
+        // Yield so the worker does not peg a core for the whole session. The wait
+        // is inside this method on purpose: whenever this thread is paused, its
+        // top frame is still owned by this assembly, so a paused evaluation can
+        // resolve the media identity there.
+        _ = MainViewModel.MediaEngineId.Length;
+        Thread.Sleep(50);
     }
 
     /// <summary>

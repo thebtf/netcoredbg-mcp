@@ -173,6 +173,10 @@ def _plan(
                 "expression": STATE_EXPRESSION,
                 "correlation_source": "engine-state",
                 "identity": {
+                    # One pause window for both ids: the adapter forbids splicing
+                    # a running target's identity from two quick_evaluate calls.
+                    "composite_expression": COMPOSITE_EXPRESSION,
+                    "separator": "|",
                     "engine_expression": ENGINE_EXPRESSION,
                     "instance_expression": INSTANCE_EXPRESSION,
                 },
@@ -243,13 +247,36 @@ TRACEPOINT_FILE_NAME = "MainWindow.xaml.cs"
 # which runs from the constructor rather than from a UI invocation.
 TRACEPOINT_HANDLER = "private void MediaPlayPause_Click"
 TRACEPOINT_STATEMENT = "PerformMediaAction();"
+# The app-owned worker rendezvous: a line the debugger can stop on where the
+# paused frame belongs to the fixture assembly, so identity resolves there.
+RENDEZVOUS_STATEMENT = "_ = MainViewModel.MediaEngineId.Length;"
+RENDEZVOUS_TIMEOUT_SECONDS = 45.0
+RENDEZVOUS_POLL_SECONDS = 0.2
 # Type-qualified static members resolve in any paused frame, unlike instance
 # properties on an arbitrary frame's `this`.
 VM = "WpfSmokeApp.MainViewModel"
 ENGINE_EXPRESSION = f"{VM}.MediaEngineId"
 INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"
 STATE_EXPRESSION = f"{VM}.MediaState"
-TRACEPOINT_EXPRESSION = f"{ENGINE_EXPRESSION} + \"|\" + {INSTANCE_EXPRESSION}"
+# One composite expression: a single pause window yields both ids, exactly the
+# adapter's composite contract. The separator never appears inside either id.
+COMPOSITE_EXPRESSION = f"{ENGINE_EXPRESSION} + \"|\" + {INSTANCE_EXPRESSION}"
+TRACEPOINT_EXPRESSION = COMPOSITE_EXPRESSION
+def rendezvous_line_for(source: Path) -> int:
+    """Resolve the unique app-owned worker line used as a debugger rendezvous."""
+    lines = source.read_text(encoding="utf-8").splitlines()
+    matches = [
+        index
+        for index, line in enumerate(lines, start=1)
+        if line.strip() == RENDEZVOUS_STATEMENT
+    ]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected exactly one rendezvous statement, found {len(matches)}"
+        )
+    return matches[0]
+
+
 def tracepoint_line_for(source: Path) -> int:
     """Resolve the unique handler-body line that the tracepoint targets.
 
@@ -341,6 +368,176 @@ async def _media_identity_from_receipt(session: ClientSession) -> tuple[str, str
     return str(engine), str(media)
 
 
+async def _await_stopped_thread(
+    session: ClientSession,
+    *,
+    source: Path,
+) -> dict[str, Any]:
+    """Drive the app-owned worker rendezvous and return the stopped thread.
+
+    The breakpoint is a real debugger stop in the fixture's own assembly, so the
+    paused frame can resolve the media identity. The breakpoint is removed before
+    the caller continues, so the worker loop is not re-trapped mid-plan.
+    """
+    loop = asyncio.get_running_loop()
+    line = rendezvous_line_for(source)
+    added = _data(
+        await _call(
+            session,
+            "add_breakpoint",
+            {"file": str(source), "line": line},
+        )
+    )
+    evidence: dict[str, Any] = {
+        "file": source.name,
+        "line": line,
+        "verified": added.get("verified"),
+    }
+    try:
+        deadline = loop.time() + RENDEZVOUS_TIMEOUT_SECONDS
+        attempts = 0
+        while True:
+            attempts += 1
+            state = _data(await _call(session, "get_debug_state", {}))
+            if state.get("state") == "stopped":
+                evidence["attempts"] = attempts
+                evidence["thread_id"] = state.get("currentThreadId")
+                evidence["frame_id"] = state.get("currentFrameId")
+                break
+            if loop.time() >= deadline:
+                raise AssertionError(
+                    "the app-owned worker never reached its debugger rendezvous; "
+                    f"last state={state.get('state')!r}"
+                )
+            await asyncio.sleep(RENDEZVOUS_POLL_SECONDS)
+    finally:
+        # Always disarm: the worker loops forever, so a live breakpoint would
+        # stop it again during the measured plan.
+        await _call(session, "remove_breakpoint", {"file": str(source), "line": line})
+    if evidence["thread_id"] is None:
+        raise AssertionError(f"rendezvous stopped without a current thread: {evidence}")
+    return evidence
+
+
+async def _prove_identity_resolves_at_rendezvous(
+    session: ClientSession,
+    *,
+    expected: tuple[str, str],
+) -> dict[str, Any]:
+    """Prove the paused rendezvous frame can evaluate the composite identity."""
+    stack = _data(await _call(session, "get_call_stack", {"levels": 1}))
+    frames = stack.get("frames") or []
+    if not frames:
+        raise AssertionError("rendezvous stop has no stack frame")
+    top = frames[0]
+    evaluated = _data(
+        await _call(
+            session,
+            "evaluate_expression",
+            {"expression": COMPOSITE_EXPRESSION, "frame_id": top["id"]},
+        )
+    )
+    raw = str(_result_value(evaluated) or "")
+    decoded = _decode_string_scalar(raw)
+    engine, found, media = decoded.partition("|")
+    if not found:
+        raise AssertionError(f"composite identity did not split: {decoded[:120]!r}")
+    if (engine, media) != expected:
+        raise AssertionError(
+            "the rendezvous frame reported a different media identity than the "
+            f"application receipt: {decoded[:120]!r}"
+        )
+    return {
+        "frame_name": top.get("name"),
+        "frame_source": Path(str(top.get("source") or "")).name,
+        "frame_line": top.get("line"),
+        "identity_resolved": True,
+    }
+
+
+async def _await_running_state(session: ClientSession) -> dict[str, Any]:
+    """Wait until the debugger reports RUNNING after a continue."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + RENDEZVOUS_TIMEOUT_SECONDS
+    while True:
+        state = _data(await _call(session, "get_debug_state", {}))
+        if state.get("state") == "running":
+            return state
+        if loop.time() >= deadline:
+            raise AssertionError(
+                f"debuggee did not resume after the rendezvous; state={state.get('state')!r}"
+            )
+        await asyncio.sleep(RENDEZVOUS_POLL_SECONDS)
+
+
+def _require_fixture_frame_identity(
+    transition: dict[str, Any],
+    evidence: dict[str, Any],
+) -> None:
+    """Fail with the observed frame when the running identity cannot resolve.
+
+    A paused frame outside the fixture assembly cannot see ``WpfSmokeApp`` types,
+    so the identity probe blocks. Report the frame instead of a bare comparison
+    mismatch, because that distinction decides the design rather than the code.
+    """
+    probe = next(
+        (
+            item
+            for item in transition.get("probes", {}).get("after", [])
+            if item.get("name") == "engine-state"
+        ),
+        None,
+    )
+    if probe is None or probe.get("correlation", {}).get("status") == "OBSERVED":
+        return
+    provenance = probe.get("correlation", {}).get("provenance") or {}
+    raise AssertionError(
+        "the running identity probe could not read the app frame: "
+        f"reason={probe.get('reason')!r} "
+        f"probe_thread_id={provenance.get('thread_id')!r} "
+        f"probe_frame_id={provenance.get('frame_id')!r} "
+        f"selected_thread_after_continue={evidence.get('selected_thread_after_continue')!r} "
+        f"worker_thread={evidence.get('worker_thread')!r} "
+        f"rendezvous={evidence.get('rendezvous_identity')!r}"
+    )
+
+
+async def _await_worker_thread_selected(
+    session: ClientSession,
+    worker_thread: int,
+) -> bool:
+    """Wait until the session's pause target is the fixture worker thread."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + RENDEZVOUS_TIMEOUT_SECONDS
+    last: Any = None
+    while True:
+        state = _data(await _call(session, "get_debug_state", {}))
+        last = state.get("currentThreadId")
+        if last == worker_thread:
+            return True
+        if loop.time() >= deadline:
+            raise AssertionError(
+                "the session did not keep the fixture worker as its pause target; "
+                f"currentThreadId={last!r} worker_thread={worker_thread!r}. "
+                "The running identity probe would pause a frame that cannot "
+                "resolve WpfSmokeApp types."
+            )
+        await asyncio.sleep(RENDEZVOUS_POLL_SECONDS)
+
+
+def _decode_string_scalar(value: str) -> str:
+    """Decode one DAP string scalar, which may arrive JSON-quoted."""
+    text = value
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError:
+            return text
+        if isinstance(decoded, str):
+            return decoded
+    return text
+
+
 async def _media_identity_stopped(session: ClientSession) -> tuple[str, str]:
     """Read identity from a real stopped frame via ``evaluate_expression``.
 
@@ -409,6 +606,9 @@ async def main() -> None:
                             "WPF_SMOKE_MEDIA_CONFLICT": str(conflict_path),
                             "WPF_SMOKE_MEDIA_BASELINE": str(baseline_path),
                             "WPF_SMOKE_MEDIA_SEED": "1",
+                            # An app-owned worker gives the debugger a frame that
+                            # belongs to this assembly, so identity resolves there.
+                            "WPF_SMOKE_MEDIA_WORKER": "1",
                         },
                     },
                 )
@@ -434,6 +634,34 @@ async def main() -> None:
             }
             assert engine and media, "debuggee did not expose a media identity"
 
+            # Real breakpoint rendezvous: stop the app-owned worker, prove the
+            # paused frame resolves the composite identity, then resume. This is
+            # a real debugger stop in fixture code, not a faked evaluation.
+            evidence["rendezvous"] = await _await_stopped_thread(
+                session,
+                source=tracepoint_file,
+            )
+            evidence["rendezvous_identity"] = await _prove_identity_resolves_at_rendezvous(
+                session,
+                expected=(engine, media),
+            )
+            worker_thread = evidence["rendezvous"].pop("thread_id")
+            await _call(
+                session,
+                "continue_execution",
+                {"thread_id": worker_thread},
+            )
+            evidence["worker_thread"] = worker_thread
+            evidence["resumed"] = (await _await_running_state(session)).get("state")
+
+            # The running probe pauses whatever thread the session has selected.
+            # Prove that is the fixture worker, so the pause lands in the fixture
+            # assembly instead of an arbitrary thread. A silent fallback to another
+            # thread is what made the identity probe unreadable before.
+            evidence["selected_worker_thread"] = await _await_worker_thread_selected(
+                session, worker_thread
+            )
+
             # Positive: the measured action rewrites the app's own diagnostics
             # file, so the file read after the action was written after the
             # captured boundary. All four declared sources then agree.
@@ -448,6 +676,7 @@ async def main() -> None:
             )
             _assert_no_raw_identity(positive, raw_tokens)
             transition = _transition(positive)
+            _require_fixture_frame_identity(transition, evidence)
             assert transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE", transition
             assert transition["correlation"]["status"] == "PASS", transition
             assert positive["correlations"][0]["comparison"] == "SAME_MEDIA_INSTANCE", positive
@@ -557,6 +786,11 @@ async def main() -> None:
             paused = _data(await _call(session, "pause_execution", {}))
             evidence["pause_execution"] = paused.get("success", paused.get("status"))
             evidence["stopped_state"] = await _await_stopped_state(session)
+            # Same requirement as the running route: the stopped frame must be the
+            # fixture worker, or the stopped evaluate cannot resolve its types.
+            evidence["stopped_worker_thread"] = await _await_worker_thread_selected(
+                session, worker_thread
+            )
             stopped_plan = {
                 "schema": "netcoredbg.runtime_smoke.v2",
                 "name": "installed media correlation stopped evaluate",
@@ -584,6 +818,8 @@ async def main() -> None:
                                         "expression": STATE_EXPRESSION,
                                         "correlation_source": "engine-state",
                                         "identity": {
+                                            "composite_expression": COMPOSITE_EXPRESSION,
+                                            "separator": "|",
                                             "engine_expression": ENGINE_EXPRESSION,
                                             "instance_expression": INSTANCE_EXPRESSION,
                                         },

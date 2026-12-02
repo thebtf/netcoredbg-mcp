@@ -370,7 +370,8 @@ def test_wpf_media_identity_is_resolvable_from_any_frame() -> None:
     assert 'VM = "WpfSmokeApp.MainViewModel"' in consumer
     assert 'ENGINE_EXPRESSION = f"{VM}.MediaEngineId"' in consumer
     assert 'INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"' in consumer
-    assert 'TRACEPOINT_EXPRESSION = f"{ENGINE_EXPRESSION}' in consumer
+    assert 'COMPOSITE_EXPRESSION = f"{ENGINE_EXPRESSION}' in consumer
+    assert "TRACEPOINT_EXPRESSION = COMPOSITE_EXPRESSION" in consumer
     # No unqualified instance-property reads remain in evaluated expressions.
     assert '"expression": "MediaEngineId"' not in consumer
     assert '"engine_expression": "MediaEngineId"' not in consumer
@@ -749,3 +750,95 @@ def test_wpf_media_tracepoint_resolver_rejects_ambiguity() -> None:
 
         with _pytest.raises(AssertionError, match="exactly one"):
             consumer_module.tracepoint_line_for(source)
+
+
+def test_wpf_fixture_owns_a_real_debugger_rendezvous_frame() -> None:
+    """The app must expose an app-owned frame, not rely on a native pause frame."""
+
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+
+    assert "WPF_SMOKE_MEDIA_WORKER" in code
+    assert "Thread worker = new(RunMediaIdentityWorker)" in code
+    assert "IsBackground = true" in code
+    # The loop keeps an application frame on the stack for the debugger stop.
+    worker = code[code.index("private static void RunMediaIdentityWorker()") :]
+    worker_body = worker[: worker.index("\n    }\n")]
+    assert "MediaIdentityRendezvous();" in worker_body
+    assert "while (true)" in worker_body
+    # The rendezvous touches the fixture type, so the frame can resolve it.
+    rendezvous = code[code.index("private static void MediaIdentityRendezvous()") :]
+    rendezvous_body = rendezvous[: rendezvous.index("\n    }\n")]
+    assert "MainViewModel.MediaEngineId" in rendezvous_body
+
+
+def test_wpf_media_consumer_drives_a_real_stopped_rendezvous() -> None:
+    """The consumer must prove the frame for real, then resume before planning."""
+
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    assert "_await_stopped_thread" in consumer
+    assert '"add_breakpoint"' in consumer
+    assert '"remove_breakpoint"' in consumer
+    assert '"get_call_stack"' in consumer
+    assert "_prove_identity_resolves_at_rendezvous" in consumer
+    # The rendezvous is verified before the measured plan starts.
+    assert consumer.index("_await_stopped_thread(") < consumer.index(
+        "await _run_plan("
+    )
+    # The breakpoint must be disarmed, or the worker loop re-traps mid-plan.
+    assert consumer.index('"add_breakpoint"') < consumer.index('"remove_breakpoint"')
+    # And the target must be resumed, so the measured action can still run.
+    assert '"continue_execution"' in consumer
+
+
+def test_wpf_media_identity_probe_declares_one_composite_read() -> None:
+    """A running identity probe must not splice two pause windows."""
+
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    assert consumer.count('"composite_expression": COMPOSITE_EXPRESSION') == 2
+    assert consumer.count('"separator": "|"') >= 2
+    # The composite is one expression, joined with the same separator the
+    # tracepoint identity uses.
+    assert 'COMPOSITE_EXPRESSION = f"{ENGINE_EXPRESSION} + \\"|\\" + {INSTANCE_EXPRESSION}"' in (
+        consumer
+    )
+
+
+def test_wpf_media_consumer_decodes_one_dap_string_scalar() -> None:
+    """A JSON-quoted DAP scalar must decode before splitting on the separator."""
+
+    consumer_module = _load_consumer_module()
+
+    assert consumer_module._decode_string_scalar('"a|b"') == "a|b"
+    assert consumer_module._decode_string_scalar("a|b") == "a|b"
+    # Truncated or non-string JSON stays untouched rather than raising.
+    assert consumer_module._decode_string_scalar('"a|b') == '"a|b'
+    assert consumer_module._decode_string_scalar("") == ""
+
+
+def test_wpf_media_rendezvous_line_is_resolved_not_hardcoded() -> None:
+    """The rendezvous statement must be located in fixture source."""
+
+    consumer_module = _load_consumer_module()
+    source = FIXTURE_ROOT / consumer_module.TRACEPOINT_FILE_NAME
+
+    line = consumer_module.rendezvous_line_for(source)
+    lines = source.read_text(encoding="utf-8").splitlines()
+
+    assert lines[line - 1].strip() == consumer_module.RENDEZVOUS_STATEMENT
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temporary:
+        ambiguous = Path(temporary) / "MainWindow.xaml.cs"
+        ambiguous.write_text(
+            "class A\n{\n    void M()\n    {\n"
+            "        _ = MainViewModel.MediaEngineId.Length;\n"
+            "        _ = MainViewModel.MediaEngineId.Length;\n    }\n}\n",
+            encoding="utf-8",
+        )
+        import pytest as _pytest
+
+        with _pytest.raises(AssertionError, match="exactly one rendezvous"):
+            consumer_module.rendezvous_line_for(ambiguous)
