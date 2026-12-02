@@ -1855,6 +1855,46 @@ async def test_attach_safe_finalizer_closes_only_naturally_drained_owner():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply_command", ["disconnect", None, "threads"])
+async def test_attach_disconnect_observes_late_stdout_without_inventing_a_reply(reply_command):
+    from netcoredbg_mcp.dap.client import DapTerminalTrigger
+
+    stdout = asyncio.StreamReader()
+    process = TreeProcess(pid=43053, stdout=stdout, stderr=BlockingStream())
+    client = DAPClient("/path")
+    client._process = process
+    run = client._run_for_direct_reader()
+    run.attach_safe = True
+    run.stdout_task = asyncio.create_task(client._read_loop(run))
+    sent = asyncio.get_running_loop().create_future()
+
+    async def send(request: DAPRequest) -> None:
+        sent.set_result(request)
+
+    client._send = send
+    disconnect = asyncio.create_task(client.disconnect(terminate=False))
+    request = await sent
+    assert request.arguments["terminateDebuggee"] is False
+    finalizer, _ = client._request_finalization(run, DapTerminalTrigger.PROCESS_EXIT)
+    await asyncio.sleep(0)
+    if reply_command is not None:
+        frame = json.dumps({
+            "seq": 1, "type": "response", "request_seq": request.seq,
+            "success": True, "command": reply_command,
+        }).encode()
+        stdout.feed_data(f"Content-Length: {len(frame)}\r\n\r\n".encode() + frame)
+    stdout.feed_eof()
+    await finalizer
+    if reply_command == "disconnect":
+        assert (await disconnect).success is True
+    else:
+        error = "netcoredbg process died" if reply_command is None else "command mismatch"
+        with pytest.raises(RuntimeError, match=error):
+            await disconnect
+    assert process.kill_calls == 0 and process.terminate_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_finalizer_joins_pending_attach_safety_preparation():
     from netcoredbg_mcp.dap.client import DapTerminalTrigger
 
@@ -1946,6 +1986,7 @@ async def test_posix_policy_ack_timeouts_retain_owner_and_late_ack_recovers(monk
     assert not run.attach_dispatched
 
 
+@pytest.mark.usefixtures("synthetic_attach_target")
 @pytest.mark.asyncio
 async def test_terminal_before_preparation_does_not_strand_attach_mode():
     from netcoredbg_mcp.dap.client import DapTerminalTrigger

@@ -10,6 +10,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..build import BuildError, BuildManager, BuildResult
@@ -41,11 +42,12 @@ from ..dap.events import (
     TerminatedEventBody,
     ThreadEventBody,
 )
-from ..dap.protocol import Events
+from ..dap.protocol import Commands, Events
 from ..enc.detect import detect_enc_support
 from ..posix_process_owner import PosixCleanupResult, PosixOwnedProcess
 from ..process_registry import CleanupOutcome, ProcessEntry, ProcessRegistry
 from ..resource_updates import BREAKPOINTS_URI, OUTPUT_URI, STATE_URI, THREADS_URI
+from ..ui import provider_text
 from ..ui.foreground import (
     get_foreground_window,
     get_window_process_id,
@@ -53,7 +55,12 @@ from ..ui.foreground import (
 )
 from ..ui.temp_manager import SessionTempManager
 from ..utils.version import check_version_compatibility
-from ..windows_process_owner import DrainStatus, OwnedProcessRef, OwnerDrainReceipt
+from ..windows_process_owner import (
+    DrainStatus,
+    OwnedProcessRef,
+    OwnerDrainReceipt,
+    WindowsOwnedProcess,
+)
 from .hygiene import RuntimeHygieneService
 from .instrumentation import InstrumentationGroupService
 from .output_assertions import OutputAssertionService
@@ -89,6 +96,31 @@ MAX_OUTPUT_ENTRY = int(os.environ.get("NETCOREDBG_MAX_OUTPUT_ENTRY", "100000")) 
 
 
 BreakpointResourceSnapshot = tuple[tuple[str, int, int | None, str | None, bool], ...]
+
+
+@dataclass(eq=False)
+class _ProviderLaunch:
+    owner: WindowsOwnedProcess
+    generation: object
+    epoch: object
+    pid: int | None = None
+    ready: bool = False
+
+
+@dataclass(eq=False)
+class _ProviderTextOperation:
+    binding: Any
+    task: asyncio.Task[dict[str, Any]] | None = None
+    dispatched: bool = False
+    released: bool = False
+    binding_closed: bool = False
+    outcome: dict[str, Any] | None = None
+
+    def target_exited(self) -> bool:
+        try:
+            return self.binding.is_signaled() is True
+        except Exception:
+            return False
 
 
 class _ResourceOutputBuffer(deque[OutputEntry]):
@@ -168,6 +200,254 @@ class SessionManager:
         self._retained_posix_attach: set[object] = set()
         self._registry_observations: dict[object | None, list[ProcessEntry]] = {}
         self._registry_owner_tokens: dict[object, object] = {}
+        self._provider_text_operations: dict[tuple[int, str], _ProviderTextOperation] = {}
+        self._provider_text_receivers: set[asyncio.Task[dict[str, Any]]] = set()
+        self._provider_text_close_pending: set[_ProviderTextOperation] = set()
+        self._provider_launch: _ProviderLaunch | None = None
+        self._provider_target: tuple[object, Any] | None = None
+        self._provider_target_close_pending: list[Any] = []
+
+    def _close_provider_target(self, binding: Any) -> None:
+        try:
+            binding.close()
+        except Exception:
+            self._provider_target_close_pending.append(binding)
+
+    def _clear_provider_target(self) -> None:
+        self._provider_launch = None
+        pending, self._provider_target_close_pending = self._provider_target_close_pending, []
+        for binding in pending:
+            self._close_provider_target(binding)
+        target, self._provider_target = self._provider_target, None
+        if target is not None:
+            self._close_provider_target(target[1])
+
+    def _capture_provider_target(self, pid: int) -> Any | None:
+        binding = None
+        try:
+            binding = provider_text.capture_process(pid)
+            identity = binding.identity
+            if (
+                not isinstance(identity, tuple)
+                or len(identity) != 2
+                or identity[0] != pid
+                or binding.is_signaled() is not False
+            ):
+                self._close_provider_target(binding)
+                return None
+            return binding
+        except Exception:
+            if binding is not None:
+                self._close_provider_target(binding)
+            return None
+
+    def _start_provider_launch(self, generation: object | None) -> _ProviderLaunch | None:
+        owner = getattr(self._client, "adapter_cleanup_owner", None)
+        if generation is None or not isinstance(owner, WindowsOwnedProcess):
+            return None
+        if self._client._active_run_for_generation(generation) is None:
+            return None
+        if owner.has_provider_launch_baseline() is not True:
+            return None
+        self._provider_launch = _ProviderLaunch(owner, generation, self._state.activity_epoch)
+        return self._provider_launch
+
+    def _admit_provider_launch(self, launch: _ProviderLaunch, pid: int) -> None:
+        if (
+            launch.generation is not self._active_dap_run
+            or launch.epoch is not self._state.activity_epoch
+            or launch.owner is not self._client.adapter_cleanup_owner
+            or self._debuggee_mode != (launch.generation, "launch")
+        ):
+            self._clear_provider_target()
+            return
+        if not launch.ready or launch.pid != pid or self._provider_target is not None:
+            return
+        binding = self._capture_provider_target(pid)
+        if binding is not None:
+            try:
+                matches = binding.matches_launch_owner(launch.owner)
+            except (OSError, RuntimeError, ValueError):
+                matches = False
+            if matches is True:
+                self._provider_target = (launch.epoch, binding)
+                return
+            self._close_provider_target(binding)
+        self._clear_provider_target()
+
+    def _reap_provider_operations(self) -> None:
+        for retired in tuple(self._provider_text_close_pending):
+            self._release_provider_text(retired)
+        for previous in tuple(self._provider_text_operations.values()):
+            if previous.target_exited():
+                self._release_provider_text(previous)
+
+    def _release_provider_text(self, operation: _ProviderTextOperation) -> None:
+        identity = operation.binding.identity
+        if self._provider_text_operations.get(identity) is operation:
+            self._provider_text_operations.pop(identity)
+        operation.released = True
+        if operation.task is not None and not operation.task.done():
+            return
+        if not operation.binding_closed:
+            try:
+                operation.binding.close()
+            except Exception:
+                self._provider_text_close_pending.add(operation)
+                return
+            operation.binding_closed = True
+            self._provider_text_close_pending.discard(operation)
+
+    def _finish_provider_text(self, operation: _ProviderTextOperation) -> None:
+        task = operation.task
+        if task is None or not task.done():
+            return
+        self._provider_text_receivers.discard(task)
+        try:
+            operation.outcome = provider_text.sanitize_result(task.result())
+        except (Exception, asyncio.CancelledError):
+            operation.outcome = (
+                provider_text.unknown()
+                if operation.dispatched
+                else provider_text.blocked("provider_unavailable")
+            )
+        if (operation.released or not operation.dispatched
+                or operation.outcome["effect_state"] != "unknown" or operation.target_exited()):
+            self._release_provider_text(operation)
+
+    async def replace_text_provider(self, selector: dict[str, Any], text: str) -> dict[str, Any]:
+        """Reserve one process instance and retain uncertainty across session resets."""
+        refused = provider_text.validate_request(selector, text)
+        if refused is not None:
+            return refused
+        pid = self._state.process_id
+        dap_generation = self._active_dap_run
+        source_client = self._client
+        dap_run = source_client._active_run_for_generation(dap_generation)
+        if (
+            not self.is_active
+            or dap_run is None
+            or self._state.transport_terminal is not None
+            or (
+                self._active_dap_run is not None
+                and self._stopping_dap_run == self._active_dap_run
+            )
+        ):
+            return provider_text.blocked("no_active_session")
+        if type(pid) is not int or pid <= 0:
+            return provider_text.blocked("process_unavailable")
+        if self._provider_launch is not None:
+            self._admit_provider_launch(self._provider_launch, pid)
+        target = self._provider_target
+        try:
+            if (
+                target is None
+                or target[0] is not self._state.activity_epoch
+                or target[1].identity[0] != pid
+                or target[1].is_signaled() is not False
+            ):
+                return provider_text.blocked("process_identity_unavailable")
+        except Exception:
+            return provider_text.blocked("process_identity_unavailable")
+        self._reap_provider_operations()
+        if any(identity[0] == pid for identity in self._provider_text_operations):
+            return provider_text.blocked("provider_operation_unresolved")
+        binding = None
+        try:
+            binding = provider_text.capture_process(pid)
+            identity = binding.identity
+            if (
+                not isinstance(identity, tuple)
+                or len(identity) != 2
+                or identity[0] != pid
+                or identity != target[1].identity
+                or binding.is_signaled() is not False
+            ):
+                self._release_provider_text(_ProviderTextOperation(binding))
+                return provider_text.blocked("process_identity_unavailable")
+        except Exception:
+            if binding is not None:
+                self._release_provider_text(_ProviderTextOperation(binding))
+            return provider_text.blocked(
+                "unsupported_platform" if os.name != "nt" else "process_identity_unavailable"
+            )
+
+        operation = _ProviderTextOperation(binding)
+        activity_epoch = self._state.activity_epoch
+        if source_client._active_run_for_generation(dap_generation) is not dap_run:
+            self._release_provider_text(operation)
+            return provider_text.blocked("no_active_session")
+        adapter_owner = source_client.adapter_cleanup_owner
+
+        def owns_session() -> bool:
+            try:
+                return (
+                    self.is_active
+                    and self._state.transport_terminal is None
+                    and (dap_generation is None or self._stopping_dap_run != dap_generation)
+                    and self._state.process_id == pid
+                    and self._state.activity_epoch is activity_epoch
+                    and self._active_dap_run is dap_generation
+                    and self._client is source_client
+                    and self._provider_target is target
+                    and target[1].is_signaled() is False
+                    and source_client._active_run_for_generation(dap_generation) is dap_run
+                    and source_client.adapter_cleanup_owner is adapter_owner
+                )
+            except Exception:
+                return False
+
+        self._provider_text_operations[identity] = operation
+
+        def on_dispatch() -> None:
+            if (
+                operation.released
+                or self._provider_text_operations.get(identity) is not operation
+                or not owns_session()
+                or binding.is_signaled() is not False
+            ):
+                raise RuntimeError("provider_dispatch_refused")
+            operation.dispatched = True
+
+        async def receive() -> dict[str, Any]:
+            try:
+                result = await provider_text.run_provider_text(
+                    binding=binding,
+                    selector=dict(selector),
+                    text=text,
+                    on_dispatch=on_dispatch,
+                )
+                return provider_text.sanitize_result(result)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return (
+                    provider_text.unknown()
+                    if operation.dispatched
+                    else provider_text.blocked("provider_unavailable")
+                )
+
+        task = asyncio.create_task(receive())
+        operation.task = task
+        self._provider_text_receivers.add(task)
+        task.add_done_callback(lambda _task: self._finish_provider_text(operation))
+        try:
+            result = await asyncio.shield(task)
+            if result["effect_state"] == "completed" and not owns_session():
+                return {
+                    "status": "FAIL",
+                    "effect_state": "completed",
+                    "verified": False,
+                    "reason": "provider_session_changed",
+                }
+            return result
+        except asyncio.CancelledError:
+            if operation.dispatched:
+                operation.outcome = provider_text.unknown()
+            else:
+                self._release_provider_text(operation)
+                task.cancel()
+            raise
 
     def _create_session_state(self, state: DebugState = DebugState.IDLE) -> SessionState:
         session_state = SessionState(state=state)
@@ -392,6 +672,7 @@ class SessionManager:
         lifecycle_state: DebugState | None = None,
     ) -> None:
         """Replace per-debuggee state before a new adapter or debuggee generation."""
+        self._clear_provider_target()
         next_lifecycle_state = self._state.state if lifecycle_state is None else lifecycle_state
         self._state = self._create_session_state(next_lifecycle_state)
         self._output_bytes = 0
@@ -706,6 +987,9 @@ class SessionManager:
 
     def _set_state(self, new_state: DebugState) -> None:
         """Update state and notify listeners."""
+        if new_state in (DebugState.IDLE, DebugState.TERMINATED):
+            self._reap_provider_operations()
+            self._clear_provider_target()
         old_state = self._state.state
         self._state.state = new_state
         if old_state != new_state:
@@ -909,7 +1193,10 @@ class SessionManager:
         self._client.on_event(Events.EXITED, self._on_exited)
         self._client.on_event(Events.OUTPUT, self._on_output)
         self._client.on_event(Events.THREAD, self._on_thread)
-        self._client.on_event(Events.PROCESS, self._on_process)
+        self._client.on_event(
+            Events.PROCESS,
+            lambda event: self._on_process(event) if self._client is bound_client else None,
+        )
         self._client.on_event(Events.BREAKPOINT, self._on_breakpoint)
         self._client.on_event(Events.MODULE, self._on_module)
         self._client.on_event(Events.CAPABILITIES, self._on_capabilities)
@@ -1333,6 +1620,8 @@ class SessionManager:
         so this handler cannot race EOF or process exit into a second outcome.
         """
 
+        if self._provider_launch is not None:
+            self._clear_provider_target()
         body = TerminatedEventBody.from_dict(event.body)
         if body.restart is not None:
             logger.info("Debug session reported termination with restart data")
@@ -1342,6 +1631,8 @@ class SessionManager:
     def _on_exited(self, event: DAPEvent) -> None:
         """Retain the DAP debuggee exit code as a distinct protocol fact."""
 
+        if self._provider_launch is not None:
+            self._clear_provider_target()
         body = ExitedEventBody.from_dict(event.body)
         self._state.exit_code = body.exit_code
         self._publish_resource_updates(STATE_URI)
@@ -1401,6 +1692,19 @@ class SessionManager:
 
     def _on_process(self, event: DAPEvent) -> None:
         """Handle process event."""
+        launch = self._provider_launch
+        if launch is not None:
+            raw = event.body if isinstance(event.body, dict) else {}
+            pid = raw.get("systemProcessId")
+            if (
+                launch.pid is not None or type(pid) is not int or pid <= 0
+                or not isinstance(raw.get("name"), str) or not raw["name"]
+                or raw.get("startMethod") != "launch"
+                or raw.get("isLocalProcess") is not True
+            ):
+                self._clear_provider_target()
+            else:
+                launch.pid = pid
         body = ProcessEventBody.from_dict(event.body)
         pid = body.system_process_id
         name = body.name
@@ -2412,6 +2716,7 @@ class SessionManager:
 
         # Launch program with justMyCode=False to show all stack frames
         self._begin_debuggee_epoch()
+        provider_launch = self._start_provider_launch(dap_generation)
         response = await self._client.launch(
             program=program,
             cwd=cwd,
@@ -2421,6 +2726,10 @@ class SessionManager:
             just_my_code=False,
         )
 
+        if provider_launch is not None and (
+            response.success is not True or response.command != Commands.LAUNCH
+        ):
+            self._clear_provider_target()
         if not response.success:
             raise RuntimeError(f"Launch failed: {response.message}")
         self._require_live_dap_generation(dap_generation, "launch")
@@ -2460,6 +2769,11 @@ class SessionManager:
             "stealth_mode": stealth_mode,
         }
 
+        if provider_launch is not None and self._provider_launch is provider_launch:
+            if response.success is True and response.command == Commands.CONFIGURATION_DONE:
+                provider_launch.ready = True
+            else:
+                self._clear_provider_target()
         result: dict[str, Any] = {"success": True, "program": program}
         if version_warning:
             result["warning"] = version_warning
@@ -2467,8 +2781,18 @@ class SessionManager:
 
     async def attach(self, process_id: int) -> dict[str, Any]:
         """Attach to a running process under the lifecycle serialization gate."""
-        async with self._lifecycle_lock:
-            return await self._attach_locked(process_id)
+        binding = self._capture_provider_target(process_id)
+        try:
+            async with self._lifecycle_lock:
+                result = await self._attach_locked(process_id)
+                if binding is not None:
+                    self._clear_provider_target()
+                    self._provider_target = (self._state.activity_epoch, binding)
+                    binding = None
+                return result
+        finally:
+            if binding is not None:
+                self._close_provider_target(binding)
 
     async def _attach_locked(self, process_id: int) -> dict[str, Any]:
         """Complete attach while the caller holds the lifecycle serialization gate."""
@@ -2549,6 +2873,7 @@ class SessionManager:
             # publication. Join foreground work inside the `try` so cancellation
             # cannot strand that marker and misclassify a delayed finalizer result.
             await self._cancel_stealth_foreground_restore_task()
+            self._clear_provider_target()
             if (self._debuggee_mode == (stopping_generation, "attach")
                     and not self._client.attach_may_have_dispatched(stopping_generation)):
                 await self._client.restore_pre_attach(stopping_generation)
@@ -2692,6 +3017,7 @@ class SessionManager:
                 self._breakpoint_sync_unknown.clear()
             if self._stopping_dap_run == stopping_generation:
                 self._stopping_dap_run = None
+            self._reap_provider_operations()
 
     async def restart(self, rebuild: bool = True) -> dict[str, Any]:
         """Restart debug session with same configuration.

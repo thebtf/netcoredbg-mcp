@@ -8,13 +8,15 @@ an observation carried in ``OwnedProcessRef``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal, Protocol
@@ -32,6 +34,11 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _CREATE_SUSPENDED = 0x00000004
 _CREATE_UNICODE_ENVIRONMENT = 0x00000400
 _RESUME_FAILED = 0xFFFFFFFF
+# SHA-256 of the extracted x64 netcoredbg.exe, not of its release archive.
+_STOCK_PROVIDER_IMAGES = frozenset({
+    "f5ee03e1f279f96ee64b9c9d53840f04a09f746301589026e9b5a1de2e6a5d3d",  # 3.1.3-1062
+    "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",  # 3.2.0-1092
+})
 
 
 logger = logging.getLogger(__name__)
@@ -170,6 +177,10 @@ class _WindowsApi(Protocol):
 
     def active_processes(self, job_handle: int) -> int: ...
 
+    def job_counts(self, job_handle: int) -> tuple[int, int]: ...
+
+    def process_id(self, process_handle: int) -> int: ...
+
     def resume_thread(self, thread_handle: int) -> int: ...
 
     def terminate_job(self, job_handle: int) -> None: ...
@@ -272,6 +283,9 @@ class _Kernel32:
         self._wait_for_single_object = kernel32.WaitForSingleObject
         self._wait_for_single_object.argtypes = (handle, dword)
         self._wait_for_single_object.restype = dword
+        self._get_process_id = kernel32.GetProcessId
+        self._get_process_id.argtypes = (handle,)
+        self._get_process_id.restype = dword
         self._get_exit_code = kernel32.GetExitCodeProcess
         self._get_exit_code.argtypes = (handle, ctypes.POINTER(dword))
         self._get_exit_code.restype = bool_
@@ -337,7 +351,16 @@ class _Kernel32:
             raise self._error(AdmissionStage.VERIFY)
         return bool(result.value)
 
+    def process_id(self, process_handle: int) -> int:
+        pid = self._get_process_id(process_handle)
+        if not pid:
+            raise self._error(AdmissionStage.VERIFY)
+        return int(pid)
+
     def active_processes(self, job_handle: int) -> int:
+        return self.job_counts(job_handle)[1]
+
+    def job_counts(self, job_handle: int) -> tuple[int, int]:
         info = self._basic_accounting_information()
         if not self._query_information(
             job_handle,
@@ -347,7 +370,7 @@ class _Kernel32:
             None,
         ):
             raise self._error(AdmissionStage.VERIFY)
-        return int(info.ActiveProcesses)
+        return int(info.TotalProcesses), int(info.ActiveProcesses)
 
     def resume_thread(self, thread_handle: int) -> int:
         result = int(self._resume_thread(thread_handle))
@@ -734,6 +757,39 @@ def _resolve_application_name(
     return os.path.abspath(resolved)
 
 
+@contextmanager
+def _pinned_provider_adapter(
+    executable: str, environment: Mapping[str, str] | None,
+) -> Iterator[str | None]:
+    import _winapi
+    import msvcrt
+
+    qualified = None
+    with ExitStack() as stack:
+        try:
+            path = os.path.realpath(_resolve_application_name(executable, environment), strict=True)
+            # Keep the hashed executable open without write or delete sharing through creation.
+            handle = _winapi.CreateFile(
+                path, _winapi.GENERIC_READ, 1, 0, _winapi.OPEN_EXISTING, 0, 0,
+            )
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            except OSError:
+                _winapi.CloseHandle(handle)
+                raise
+            image = stack.enter_context(os.fdopen(fd, "rb"))
+            digest = hashlib.sha256()
+            for block in iter(lambda: image.read(128 * 1024), b""):
+                digest.update(block)
+            if digest.hexdigest() in _STOCK_PROVIDER_IMAGES:
+                qualified = path
+        except (OSError, _Win32CallError):
+            pass
+        if qualified is None:
+            stack.close()
+        yield qualified
+
+
 def _create_suspended_process(
     *,
     argv: Sequence[str],
@@ -804,6 +860,7 @@ class WindowsOwnedProcess:
         self._drain_receipt: OwnerDrainReceipt | None = None
         self._closed = False
         self._attach_safe = False
+        self._stock_provider_adapter = False
 
     @property
     def pid(self) -> int:
@@ -819,6 +876,50 @@ class WindowsOwnedProcess:
             return None
         return self._returncode
 
+    def observe_liveness(self) -> bool | None:
+        """Return live/dead, or None if the retained handle cannot be observed."""
+        if self._returncode is not None:
+            return False
+        if self._process_handle is None:
+            return None
+        try:
+            code = self._api.exit_code(self._process_handle)
+        except _Win32CallError:
+            return None
+        if code is None:
+            return True
+        self._returncode = code
+        return False
+
+    def _provider_job_live(self) -> bool:
+        return (
+            self._stock_provider_adapter and not self._closed and not self._attach_safe
+            and self._drain_task is None and self._drain_receipt is None
+            and self._job_handle is not None and self._process_handle is not None
+            and self._api.is_process_in_job(self._process_handle, self._job_handle)
+            and not self._api.wait_for_process(self._process_handle, 0)
+        )
+
+    def has_provider_launch_baseline(self) -> bool:
+        try:
+            return (self._job_handle is not None and self._provider_job_live()
+                    and self._api.job_counts(self._job_handle) == (1, 1))
+        except (OSError, _Win32CallError):
+            return False
+
+    def matches_only_launched_process(self, pid: int, handle: int) -> bool:
+        try:
+            return (
+                self._job_handle is not None and self._provider_job_live()
+                and type(pid) is int and pid > 0 and pid != self.pid
+                and self._api.process_id(handle) == pid
+                and self._api.is_process_in_job(handle, self._job_handle)
+                and self._api.job_counts(self._job_handle) == (2, 2)
+                and not self._api.wait_for_process(handle, 0)
+            )
+        except (OSError, _Win32CallError):
+            return False
+
     @classmethod
     async def launch(
         cls,
@@ -829,22 +930,27 @@ class WindowsOwnedProcess:
         env: Mapping[str, str] | None,
         stdin_mode: Literal["pipe", "devnull"],
         stdout_limit: int | None = None,
+        qualify_provider_adapter: bool = False,
     ) -> WindowsOwnedProcess:
         """Create a suspended child and return only after Job admission succeeds."""
 
         if os.name != "nt":
             raise RuntimeError("WindowsOwnedProcess is available only on Windows")
-        return await cls._launch_with(
-            generation=generation,
-            argv=argv,
-            cwd=cwd,
-            env=env,
-            stdin_mode=stdin_mode,
-            stdout_limit=stdout_limit,
-            api=_Kernel32(),
-            pipe_ends=None,
-            process_creator=_create_suspended_process,
-        )
+        pin = _pinned_provider_adapter(argv[0], env) if qualify_provider_adapter else nullcontext()
+        with pin as stock_path:
+            owner = await cls._launch_with(
+                generation=generation,
+                argv=(stock_path, *argv[1:]) if stock_path is not None else argv,
+                cwd=cwd,
+                env=env,
+                stdin_mode=stdin_mode,
+                stdout_limit=stdout_limit,
+                api=_Kernel32(),
+                pipe_ends=None,
+                process_creator=_create_suspended_process,
+            )
+            owner._stock_provider_adapter = stock_path is not None
+        return owner
 
     @classmethod
     async def _launch_with(
@@ -977,23 +1083,6 @@ class WindowsOwnedProcess:
             raise _Win32CallError(AdmissionStage.DRAIN, None)
         return self._api.active_processes(self._job_handle)
 
-    def _root_is_active_before_force(self) -> bool | None:
-        """Observe whether the retained root is still active before Job force."""
-
-        if self._returncode is not None:
-            return False
-        handle = self._process_handle
-        if handle is None:
-            return None
-        try:
-            returncode = self._api.exit_code(handle)
-        except _Win32CallError:
-            return None
-        if returncode is None:
-            return True
-        self._returncode = returncode
-        return False
-
     async def prepare_attach_safe(self) -> None:
         if self._closed or self._job_handle is None or self._drain_task is not None:
             raise RuntimeError("adapter owner is already closing")
@@ -1074,7 +1163,7 @@ class WindowsOwnedProcess:
             )
             self._drain_receipt = receipt
             return receipt
-        root_was_forced = self._root_is_active_before_force()
+        root_was_forced = self.observe_liveness()
         try:
             self._api.terminate_job(self._job_handle)
         except _Win32CallError as error:

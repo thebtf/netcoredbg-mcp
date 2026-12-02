@@ -258,6 +258,7 @@ class _DapRun:
     attach_safe: bool = False
     attach_preparation: asyncio.Task[None] | None = None
     attach_dispatched: bool = False
+    detach_request_seq: int | None = None
     attach_restoring: bool = False
     attach_policy_uncertain: bool = False
     attach_restoration_done: asyncio.Event | None = None
@@ -477,6 +478,38 @@ class DAPClient:
         run = self._run
         return (run.owner or run.posix_owner) if run is not None else None
 
+    def _active_run_for_generation(self, generation: object | None) -> _DapRun | None:
+        """Return the current run only while its requested generation is active."""
+        run = self._run
+        if (
+            generation is None
+            or run is None
+            or run.process is not self._process
+            or run.generation != generation
+            or run.phase is not _RunPhase.ACTIVE
+        ):
+            return None
+        try:
+            if run.owner is not None:
+                if run.owner is not run.process or run.owner.observe_liveness() is not True:
+                    return None
+            elif run.posix_owner is not None:
+                if (
+                    run.posix_owner is not run.process
+                    or run.posix_owner.returncode is not None
+                    or run.posix_owner._control_failed
+                    or run.posix_owner._control_eof
+                    or run.posix_owner._closed
+                ):
+                    return None
+            elif isinstance(run.process, (WindowsOwnedProcess, PosixOwnedProcess)):
+                return None
+            elif run.process.returncode is not None:
+                return None
+        except Exception:
+            return None
+        return run
+
     @property
     def adapter_cleanup_result(self) -> OwnerDrainReceipt | PosixCleanupResult | None:
         """Return native finalizer evidence without converting group results to Job facts."""
@@ -639,6 +672,7 @@ class DAPClient:
             # Windows must never launch an executing asyncio child and then try
             # to admit it. The private boundary returns only after admission.
             owner = await WindowsOwnedProcess.launch(
+                qualify_provider_adapter=True,
                 generation=generation,
                 argv=(adapter_argv0, "--interpreter=vscode"),
                 cwd=None,
@@ -830,7 +864,17 @@ class DAPClient:
     async def _finalize_run(self, run: _DapRun) -> DapTransportTerminal:
         """Settle work, join bounded observations, clean up, and publish once."""
 
+        drain_stdout = run.first_trigger in {
+            DapTerminalTrigger.PROCESS_EXIT,
+            DapTerminalTrigger.DAP_TERMINATED,
+        }
+        detach_seq = run.detach_request_seq if drain_stdout else None
+        detach = run.pending.pop(detach_seq, None) if detach_seq is not None else None
         self._settle_pending(run.pending)
+        if detach is not None and detach_seq is not None:
+            # Only a real attached disconnect reply can survive the process-exit
+            # race. All unrelated requests still fail at generation finalization.
+            run.pending[detach_seq] = detach
         if run.attach_preparation is not None:
             try:
                 await asyncio.shield(run.attach_preparation)
@@ -880,11 +924,10 @@ class DAPClient:
         # A process exit or DAP termination can precede buffered stdout EOF.
         # Let the reader contribute those facts within a fixed bound. Raw EOF
         # and reader-failure finalizers never await their own observer.
-        if run.first_trigger in {
-            DapTerminalTrigger.PROCESS_EXIT,
-            DapTerminalTrigger.DAP_TERMINATED,
-        }:
+        if drain_stdout:
             await self._join_observer(run.stdout_task, STREAM_DRAIN_TIMEOUT)
+        if detach is not None:
+            self._settle_pending(run.pending)
         await self._join_observer(run.stderr_task, STREAM_DRAIN_TIMEOUT)
 
         if run.stderr_task is not None and not run.stderr_task.done():
@@ -1034,6 +1077,11 @@ class DAPClient:
                 seq = self._seq
                 future = asyncio.get_running_loop().create_future()
                 run.pending[seq] = future
+                if (
+                    run.attach_safe and command == Commands.DISCONNECT
+                    and arguments is not None and arguments.get("terminateDebuggee") is False
+                ):
+                    run.detach_request_seq = seq
                 if on_response is not None:
                     run.response_observers[seq] = (command, on_response)
                     future.add_done_callback(lambda _future: run.response_observers.pop(seq, None))
@@ -1175,9 +1223,15 @@ class DAPClient:
                 )
                 if future and not future.done():
                     try:
-                        if observer is not None and observer[0] != message.command:
+                        expected = observer[0] if observer is not None else None
+                        if (
+                            response_run is not None
+                            and message.request_seq == response_run.detach_request_seq
+                        ):
+                            expected = Commands.DISCONNECT
+                        if expected is not None and expected != message.command:
                             raise RuntimeError(
-                                f"DAP response command mismatch: expected {observer[0]}, "
+                                f"DAP response command mismatch: expected {expected}, "
                                 f"received {message.command}"
                             )
                         if (observer is not None and response_run is not None
