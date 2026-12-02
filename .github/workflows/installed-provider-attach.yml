@@ -48,8 +48,6 @@ jobs:
           $fixtureDir = Join-Path $scratch 'fixture'
           dotnet publish bridge/FlaUIBridge.csproj -c Release -o $bridgeDir
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixtureDir
-          $probeDir = Join-Path $scratch 'probe'
-          dotnet publish tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Debug -o $probeDir
           python -m pip install uv==0.13.5
           $wheelDir = Join-Path $scratch 'wheel'
           uv build --wheel --out-dir $wheelDir
@@ -63,7 +61,7 @@ jobs:
           $consumer = Join-Path $env:GITHUB_WORKSPACE 'tests\provider_attach_consumer.py'
           Push-Location $scratch
           try {
-            & $consumerPython -I $consumer --sha $sha --wheel $wheel[0].FullName --bridge (Join-Path $bridgeDir 'FlaUIBridge.exe') --fixture (Join-Path $fixtureDir 'ProviderAttachFixture.exe') --debugger $debugger[0].FullName --root (Join-Path $scratch 'oracle') --probe (Join-Path $probeDir 'ProviderTextBridgeTests.exe')
+            & $consumerPython -I $consumer --sha $sha --wheel $wheel[0].FullName --bridge (Join-Path $bridgeDir 'FlaUIBridge.exe') --fixture (Join-Path $fixtureDir 'ProviderAttachFixture.exe') --debugger $debugger[0].FullName --root (Join-Path $scratch 'oracle')
           } finally {
             Pop-Location
           }

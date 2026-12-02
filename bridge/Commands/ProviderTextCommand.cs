@@ -288,8 +288,7 @@ internal static class ProviderTextCommand
         var snapshot = element.Read();
         if (snapshot.Pid != pid)
             throw new ProviderTextRefusal("target_changed");
-        if (snapshot.RuntimeId is not { Length: >= 1 and <= 64 } ||
-            snapshot.AutomationId is null || snapshot.Name is null || snapshot.ControlType is null)
+        if (snapshot.RuntimeId is not { Length: >= 1 and <= 64 })
             throw new ProviderTextRefusal("target_unreadable");
         return snapshot;
     }
@@ -340,7 +339,7 @@ internal abstract class ProviderTextNode
     internal abstract IProviderTextValue? GetValue();
 }
 
-internal sealed record ProviderTextSnapshot(int Pid, int[] RuntimeId, nint Hwnd, string AutomationId, string Name, string ControlType);
+internal sealed record ProviderTextSnapshot(int Pid, int[] RuntimeId, nint Hwnd, string? AutomationId, string? Name, string? ControlType);
 
 internal interface IProviderTextValue
 {
@@ -477,12 +476,14 @@ internal sealed class NativeProviderTextNode(AutomationElement element, ITreeWal
     internal override ProviderTextSnapshot Read()
     {
         var properties = element.Properties;
-        if (!properties.ProcessId.TryGetValue(out var pid) || !properties.RuntimeId.TryGetValue(out var runtimeId) ||
-            !properties.NativeWindowHandle.TryGetValue(out var hwnd) || !properties.AutomationId.TryGetValue(out var automationId) ||
-            !properties.Name.TryGetValue(out var name) || !properties.ControlType.TryGetValue(out var controlType) ||
-            runtimeId is null || automationId is null || name is null)
+        if (!properties.ProcessId.TryGetValue(out var pid) ||
+            !properties.RuntimeId.TryGetValue(out var runtimeId) || runtimeId is null)
             throw new ProviderTextRefusal("target_unreadable");
-        return new(pid, runtimeId, hwnd, automationId, name, controlType.ToString());
+        // Windowless and unlabeled descendants are valid UIA nodes. Root binding still
+        // requires its native HWND, and an unsupported property cannot match a selector.
+        return new(pid, runtimeId, properties.NativeWindowHandle.ValueOrDefault,
+            properties.AutomationId.ValueOrDefault, properties.Name.ValueOrDefault,
+            properties.ControlType.TryGetValue(out var controlType) ? controlType.ToString() : null);
     }
 
     internal override ProviderTextNode? FirstChild() => Wrap(walker.GetFirstChild(element));

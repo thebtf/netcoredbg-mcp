@@ -109,12 +109,6 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 written = await call(mcp, "ui_text", {
                     **target, "text": text, "replacement_mode": "provider_value",
                 })
-                if written["data"]["reason"] == "target_unreadable":
-                    await asyncio.to_thread(
-                        subprocess.run,
-                        [str(args.probe), "--inspect-owned-fixture", str(fixture.pid)],
-                        timeout=20, check=False,
-                    )
                 assert written["data"] == {
                     "status": "PASS", "effect_state": "completed", "verified": True,
                     "reason": "verified",
@@ -164,7 +158,7 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True)
-    for name in ("wheel", "bridge", "fixture", "debugger", "root", "probe"):
+    for name in ("wheel", "bridge", "fixture", "debugger", "root"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     proof = asyncio.run(main(parser.parse_args()))
     print("PROVIDER_ATTACH_INSTALLED_PASS " + json.dumps(proof, sort_keys=True))

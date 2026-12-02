@@ -3,12 +3,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
 
-if (args is ["--inspect-owned-fixture", var probePid])
-{
-    ProviderReadProbe.Inspect(int.Parse(probePid));
-    return;
-}
-
 var passed = 0;
 void Check(string name, Action action)
 {
@@ -181,6 +175,22 @@ Check("matching window appears during preflight", () =>
     Outcome(result, "BLOCKED", "not_started", false);
     Require(result["reason"]!.GetValue<string>() == "target_ambiguous" &&
         session.Field.Value.SetCalls == 0 && added.Value.SetCalls == 0);
+});
+Check("unsupported selector metadata cannot hide a real match", () =>
+{
+    var session = new FakeSession();
+    session.Root.Add(new FakeNode(3, null, null, "Pane"));
+    session.Field.Name = null;
+    var request = Request();
+    request["params"]!["selector"] = new JsonObject { ["automation_id"] = "field" };
+    Outcome(Run(request, session), "PASS", "completed", true);
+    Require(session.Field.Value.SetCalls == 1);
+});
+Check("root HWND remains required with windowless descendants", () =>
+{
+    var session = new FakeSession();
+    session.Root.Hwnd = 0;
+    Blocked(session, "target_changed");
 });
 Check("unreadable nonmatching node", () =>
 {
@@ -380,11 +390,11 @@ sealed class FakeSession : IProviderTextSession
     public ProviderTextNode GetRoot(nint hwnd) => _roots[hwnd];
     public void Dispose() { Disposed = true; if (ThrowOnDispose) throw new InvalidOperationException("private provider exception"); }
 }
-sealed class FakeNode(int id, string automationId, string name, string controlType) : ProviderTextNode
+sealed class FakeNode(int id, string? automationId, string? name, string controlType) : ProviderTextNode
 {
     public int Id = id, Pid = 42;
     public nint Hwnd;
-    public string Name = name;
+    public string? Name = name;
     public bool Enabled = true, Password, Supported = true, Unreadable, ThrowOnChildren;
     public FakeNode? Parent;
     public List<FakeNode> Children = new();
