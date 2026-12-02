@@ -14,20 +14,28 @@ internal sealed class NativeCalibrationWindow : IDisposable
     private const uint WsPopup = 0x80000000;
     private const uint WsVisible = 0x10000000;
     private const uint CalibrationMarkerColorRef = 0x00DEC012;
+    private const uint SecondMarkerColorRef = 0x00C012DE;
+    private const int WmSetMarkerState = 0x802A;
+    private const int WmCloseCalibration = 0x802B;
 
     private static readonly WindowProcedure Procedure = Dispatch;
     private static NativeCalibrationWindow? _active;
 
     private readonly bool _drawMarker;
+    private readonly bool _compositorMarker;
+    private readonly bool _protectCapture;
+    private bool _secondMarkerState;
     private readonly string _className = $"WpfSmokeApp.Calibration.{Environment.ProcessId}";
     private readonly IntPtr _instance = GetModuleHandle(null);
     private bool _classRegistered;
     private bool _disposed;
     private IntPtr _hwnd;
 
-    public NativeCalibrationWindow(bool drawMarker)
+    public NativeCalibrationWindow(bool drawMarker, bool compositorMarker, bool protectCapture)
     {
         _drawMarker = drawMarker;
+        _compositorMarker = compositorMarker;
+        _protectCapture = protectCapture;
         var windowClass = new WindowClass
         {
             cbSize = checked((uint)Marshal.SizeOf<WindowClass>()),
@@ -63,7 +71,20 @@ internal sealed class NativeCalibrationWindow : IDisposable
         _active = this;
     }
 
-    public void Show() => ShowWindow(_hwnd, SwShow);
+    public void Show()
+    {
+        if (_protectCapture && !SetWindowDisplayAffinity(_hwnd, 0x11))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        ShowWindow(_hwnd, SwShow);
+        if (_compositorMarker)
+            Repaint(_hwnd);
+    }
+
+    private static void Repaint(IntPtr hwnd)
+    {
+        if (!InvalidateRect(hwnd, IntPtr.Zero, false) || !UpdateWindow(hwnd))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
 
     public void Dispose()
     {
@@ -92,6 +113,16 @@ internal sealed class NativeCalibrationWindow : IDisposable
 
     private IntPtr HandleMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam)
     {
+        if (_compositorMarker && hwnd == _hwnd && message == WmCloseCalibration)
+            return DestroyWindow(hwnd) ? new IntPtr(1) : IntPtr.Zero;
+        if (_compositorMarker && hwnd == _hwnd && message == WmSetMarkerState)
+        {
+            if (wParam != IntPtr.Zero && wParam != new IntPtr(1))
+                return IntPtr.Zero;
+            _secondMarkerState = wParam != IntPtr.Zero;
+            Repaint(hwnd);
+            return new IntPtr(1);
+        }
         if (message == WmEraseBackground)
             return new IntPtr(1);
         if (message == WmPaint)
@@ -126,7 +157,7 @@ internal sealed class NativeCalibrationWindow : IDisposable
 
             FillRect(hdc, ref clientRect, GetStockObject(WhiteBrush));
             var marker = new NativeRect { Left = 20, Top = 20, Right = 60, Bottom = 60 };
-            var markerBrush = CreateSolidBrush(CalibrationMarkerColorRef);
+            var markerBrush = CreateSolidBrush(_secondMarkerState ? SecondMarkerColorRef : CalibrationMarkerColorRef);
             try
             {
                 FillRect(hdc, ref marker, markerBrush);
@@ -197,6 +228,15 @@ internal sealed class NativeCalibrationWindow : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetClientRect(IntPtr hwnd, out NativeRect rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UpdateWindow(IntPtr hwnd);
 
     [DllImport("user32.dll")]
     private static extern int FillRect(IntPtr hdc, ref NativeRect rect, IntPtr brush);

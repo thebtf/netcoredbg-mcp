@@ -29,6 +29,13 @@
   <ItemGroup>
     <ProjectReference Include="Fixtures\ControlledDapAdapter\ControlledDapAdapter.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="Fixtures\NativeSceneProbe.WpfFixture\NativeSceneProbe.WpfFixture.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" />
+    <!-- CompositorFallbackContractTests reflect over the built FlaUIBridge assembly, so the
+         test project builds it. The bridge targets net8.0-windows, hence a build-only
+         reference with its own target framework, like the WPF fixture above. No
+         AdditionalProperties here: the bridge keeps the exact global properties of a
+         standalone production build, so this reference cannot leave different
+         intermediate outputs behind. -->
+    <ProjectReference Include="..\..\bridge\FlaUIBridge.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" />
     <ProjectReference Include="..\NetCoreDbg.Mcp.Stateless\NetCoreDbg.Mcp.Stateless.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\tools\enc_compiler\EncCompiler.csproj" />
     <ProjectReference Include="..\..\tests\fixtures\NativePauseApp\NativePauseApp.csproj" ReferenceOutputAssembly="false" />

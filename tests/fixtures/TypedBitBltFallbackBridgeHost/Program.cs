@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FlaUIBridge;
@@ -78,6 +79,8 @@ internal static class Program
             Environment.GetEnvironmentVariable("NETCOREDBG_TYPED_BITBLT_SNAPSHOT_PROCESS"),
             "foreign",
             StringComparison.Ordinal);
+        private readonly string? _compositorMode =
+            Environment.GetEnvironmentVariable("NETCOREDBG_TEST_COMPOSITOR_MODE");
         private readonly NativeScreenshotCaptureTransport _native = new();
         private readonly string _traceFile = Path.GetFullPath(traceFile);
         private int _foregroundSequence;
@@ -96,11 +99,14 @@ internal static class Program
 
         public Bitmap? CapturePrintWindow(IntPtr hwnd, int width, int height)
         {
+            if (_compositorMode is not null)
+                AppendTrace("primary");
             using var actual = _native.CapturePrintWindow(hwnd, width, height);
             if (actual is null)
                 return null;
 
-            AppendTrace("primary");
+            if (_compositorMode is null)
+                AppendTrace("primary");
             var black = new Bitmap(_shortPrimary ? 1 : width, _shortPrimary ? 1 : height);
             using var graphics = Graphics.FromImage(black);
             graphics.Clear(Color.Black);
@@ -114,6 +120,46 @@ internal static class Program
             AppendTrace("alternate");
             return actual;
         }
+
+        public uint ReadCaptureAffinity(IntPtr hwnd)
+        {
+            if (_compositorMode == "unknown")
+            {
+                AppendTrace("policy-unknown");
+                throw new InvalidOperationException("Controlled capture policy observation unavailable.");
+            }
+            var affinity = _native.ReadCaptureAffinity(hwnd);
+            if (affinity != 0)
+                AppendTrace("policy-protected");
+            return affinity;
+        }
+
+        public CompositorCapture CaptureCompositorWindow(
+            IntPtr hwnd, CaptureSnapshot expected, CancellationToken cancellationToken)
+        {
+            AppendTrace("compositor");
+            return _compositorMode == "close"
+                ? CompositorWindowCapture.Capture(hwnd, expected, this, cancellationToken, CloseForAcceptance)
+                : _native.CaptureCompositorWindow(hwnd, expected, cancellationToken);
+        }
+
+        private void CloseForAcceptance(IntPtr hwnd, Func<bool> observedClosed)
+        {
+            if (SendMessageTimeout(hwnd, 0x802B, IntPtr.Zero, IntPtr.Zero, 3, 1000, out var result) == IntPtr.Zero
+                || result != new IntPtr(1))
+                throw new InvalidOperationException("Owned calibration window did not acknowledge close.");
+            var wait = Stopwatch.StartNew();
+            while (!observedClosed() && wait.ElapsedMilliseconds < 2000)
+                Thread.Sleep(10);
+            if (!observedClosed())
+                throw new InvalidOperationException("The real compositor Closed event was not observed.");
+            AppendTrace("closed-observed");
+        }
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout,
+            out IntPtr result);
 
         public IntPtr GetForegroundWindow() =>
             ObserveNative("GetForegroundWindow", null, _native.GetForegroundWindow);
