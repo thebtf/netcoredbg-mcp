@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,8 @@ from ...runtime_smoke_correlation import (
     UNBOUNDED_DIAGNOSTIC_SOURCE,
     action_sample_provenance,
     attach_sample_correlation,
-    diagnostic_boundary_ns,
+    diagnostic_baseline,
+    record_diagnostic_baseline,
     redact_raw_correlation,
 )
 from ...runtime_smoke_schema import DIAGNOSTIC_SCHEMA_VERSION
@@ -78,6 +80,7 @@ async def handle_app_diagnostics(
             probe,
             context,
             bound=False,
+            raw_correlation=acquired_correlation,
         )
 
     observations = [
@@ -134,45 +137,55 @@ async def handle_app_diagnostics(
         output,
         probe,
         context,
-        bound=_diagnostic_read_is_bounded(probe, acquisition, context),
+        bound=acquisition is not None and acquisition.get("observed_after_action") is True,
         raw_correlation=acquired_correlation,
     )
 
 
-def _diagnostic_read_is_bounded(
-    probe: dict[str, Any],
-    acquisition: dict[str, Any] | None,
-    context: Any,
-) -> bool:
-    """Decide whether the acquired bytes are pinned to an observed boundary.
+def _app_diagnostic_baseline_key(path: Path, pattern: str | None) -> str:
+    return json.dumps((str(path), pattern or "*.json"))
 
-    A polling timeout is not freshness: an existing file that predates the run
-    must stay NOT_COMPARABLE even when the wait is positive. The only accepted
-    boundaries are an explicit ``since`` cursor or a file written after the
-    transition boundary captured before the action.
-    """
-    if acquisition is None:
-        return True
-    wait_json = probe.get("wait_json")
-    if not isinstance(wait_json, dict):
-        wait_json = probe.get("poll")
-    declared_since = isinstance(wait_json, dict) and isinstance(
-        wait_json.get("since"), dict
-    )
-    if declared_since:
-        return True
-    # Independently observed boundary: the file must have been written after the
-    # transition began. The acquisition cursor carries the matched file's mtime.
-    boundary_ns = diagnostic_boundary_ns(getattr(context, "action_context", context))
-    if boundary_ns is None:
-        return False
-    cursor = acquisition.get("cursor")
-    if not isinstance(cursor, dict):
-        return False
-    mtime_ns = cursor.get("mtime_ns")
-    if isinstance(mtime_ns, bool) or not isinstance(mtime_ns, int):
-        return False
-    return mtime_ns >= boundary_ns
+
+def _file_version(stat: os.stat_result) -> tuple[int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _snapshot_diagnostic_versions(path: Path, pattern: str | None, context: Any) -> dict[str, Any]:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {}
+    if not path.is_dir():
+        return {str(path): _file_version(stat)}
+    return {
+        str(candidate): _file_version(candidate.stat())
+        for entry in path.glob(pattern or "*.json")
+        if entry.is_file()
+        for candidate in (_resolve_matched_candidate_path(entry, context),)
+    }
+
+
+async def capture_app_diagnostic_baselines(
+    probes: Iterable[dict[str, Any]], action_context: Any
+) -> None:
+    if not getattr(action_context, "correlation_enabled", False):
+        return
+    state = getattr(action_context, "correlation_state", None)
+    for probe in probes:
+        if probe.get("kind") != "app_diagnostics" or not probe.get("correlation_source"):
+            continue
+        _, source = _diagnostic_json_source(probe, action_context)
+        if source is None or not isinstance(raw_path := source.get("path"), str) or not raw_path:
+            continue
+        try:
+            path = _resolve_wait_json_path(raw_path, action_context)
+            pattern = _diagnostic_pattern(source)
+            versions = await asyncio.to_thread(
+                _snapshot_diagnostic_versions, path, pattern, action_context
+            )
+        except (OSError, ValueError):
+            continue
+        record_diagnostic_baseline(state, _app_diagnostic_baseline_key(path, pattern), versions)
 
 
 def _correlate_diagnostic(
@@ -188,7 +201,7 @@ def _correlate_diagnostic(
         return output
     enriched = attach_sample_correlation(
         output,
-        raw_correlation if bound else None,
+        raw_correlation,
         provenance=action_sample_provenance(context.action_context),
         source_label=str(probe.get("correlation_source") or "") or None,
         boundary_source=None if bound else UNBOUNDED_DIAGNOSTIC_SOURCE,
@@ -366,6 +379,11 @@ async def _probe_with_diagnostic_json(
         source,
         context,
         progress_reporter=progress_reporter,
+        require_observed_boundary=(
+            phase == "after"
+            and bool(probe.get("correlation_source"))
+            and getattr(context.action_context, "correlation_enabled", False)
+        ),
     )
     if acquired is None:
         return probe, metadata, field, None
@@ -498,6 +516,7 @@ async def _read_wait_json(
     context: Any,
     *,
     progress_reporter: Callable[[dict[str, Any]], Any] | None = None,
+    require_observed_boundary: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     raw_path = str(wait_json.get("path") or "")
     timeout_ms = _bounded_int(wait_json.get("timeout_ms"), default=0)
@@ -526,7 +545,16 @@ async def _read_wait_json(
         metadata["validation_error"] = str(exc)
         return None, metadata
 
-    clock = context.action_context.clock
+    action_context = context.action_context
+    versions = (
+        diagnostic_baseline(
+            getattr(action_context, "correlation_state", None),
+            _app_diagnostic_baseline_key(path, pattern),
+        )
+        if require_observed_boundary
+        else None
+    )
+    clock = action_context.clock
     deadline = clock() + (timeout_ms / 1000)
     last_progress_fingerprint: str | None = None
     while True:
@@ -537,7 +565,12 @@ async def _read_wait_json(
                 path,
                 pattern,
                 since_cursor,
+                versions,
             )
+            if candidate_entry is None and versions is not None and clock() >= deadline:
+                candidate_entry = await asyncio.to_thread(
+                    _first_diagnostic_candidate, path, pattern, since_cursor
+                )
             file_text = None
             if candidate_entry is not None:
                 candidate, cursor = candidate_entry
@@ -545,7 +578,15 @@ async def _read_wait_json(
                 candidate = _resolve_matched_candidate_path(candidate, context)
                 metadata["matched_path"] = str(candidate)
                 metadata["cursor"] = _diagnostic_cursor_payload(cursor)
-                file_text = await asyncio.to_thread(_read_file_if_present, candidate)
+                if versions is None:
+                    file_text = await asyncio.to_thread(_read_file_if_present, candidate)
+                else:
+                    file_text, version = await asyncio.to_thread(_read_versioned_file, candidate)
+                    metadata["observed_after_action"] = (
+                        version is not None and versions.get(str(candidate)) != version
+                    )
+                    if not metadata["observed_after_action"] and clock() < deadline:
+                        file_text = None
         except ValueError as exc:
             metadata["reason"] = "matched diagnostic JSON path is invalid"
             metadata["validation_error"] = str(exc)
@@ -713,6 +754,15 @@ def _read_file_if_present(path: Path) -> str | None:
     return path.read_text(encoding="utf-8")
 
 
+def _read_versioned_file(path: Path) -> tuple[str | None, tuple[int, int, int, int] | None]:
+    with path.open(encoding="utf-8") as file:
+        version = _file_version(os.fstat(file.fileno()))
+        text = file.read()
+        if _file_version(os.fstat(file.fileno())) != version:
+            return None, None
+    return text, version
+
+
 def _resolve_matched_candidate_path(path: Path, context: Any) -> Path:
     session = getattr(context, "session", None)
     validate_path = getattr(session, "validate_path", None)
@@ -821,18 +871,29 @@ def _first_diagnostic_candidate(
     path: Path,
     pattern: str | None,
     since: tuple[int, str] | None = None,
+    prior_versions: Mapping[str, Any] | None = None,
 ) -> tuple[Path, tuple[int, str]] | None:
+    def eligible(candidate: Path) -> tuple[int, str] | None:
+        stat = candidate.stat()
+        if (
+            prior_versions is not None
+            and prior_versions.get(str(candidate.resolve())) == _file_version(stat)
+        ):
+            return None
+        key = stat.st_mtime_ns, candidate.name
+        return key if _diagnostic_candidate_is_after(key, since) else None
+
     if path.is_file():
-        key = _diagnostic_candidate_sort_key(path)
-        return (path, key) if _diagnostic_candidate_is_after(key, since) else None
+        key = eligible(path)
+        return (path, key) if key is not None else None
     if not path.is_dir():
         return None
     matches: list[tuple[tuple[int, str], Path]] = []
     for candidate in path.glob(pattern or "*.json"):
         if not candidate.is_file():
             continue
-        key = _diagnostic_candidate_sort_key(candidate)
-        if _diagnostic_candidate_is_after(key, since):
+        key = eligible(candidate)
+        if key is not None:
             matches.append((key, candidate))
     if not matches:
         return None

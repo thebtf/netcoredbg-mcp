@@ -134,10 +134,19 @@ def attach_sample_correlation(
     provenance: Mapping[str, Any],
     source_label: str | None = None,
     boundary_source: str | None = None,
+    correlate: bool = True,
 ) -> dict[str, Any]:
-    """Redact raw identity from ``result`` and attach its sample envelope."""
+    """Redact raw identity from ``result`` and attach its sample envelope.
+
+    ``correlate=False`` keeps a failed sample out of the comparison while still
+    redacting the identity the probe just read, so a failing assertion can never
+    echo raw identity back to the caller.
+    """
     raw_values = _raw_media_identity_values(raw_correlation)
     media_identity, reason = _media_identity(raw_correlation)
+    if not correlate:
+        media_identity = None
+        reason = "sample is not eligible for correlation"
     if media_identity is not None and boundary_source is not None:
         if boundary_source not in TRUSTED_BOUNDARY_SOURCES:
             media_identity = None
@@ -272,15 +281,17 @@ def parse_receipt_correlation(raw_text: str) -> tuple[dict[str, Any] | None, dic
 
 
 def capture_transition_boundary(context: Any) -> None:
-    """Bind one debuggee generation and output cursor for an entire transition.
+    """Bind one live debuggee generation for a transition.
 
-    Sampling the live output cursor per sample would make ordinary logging
-    between the action and an after-probe look like a different debuggee. The
-    boundary is captured once, before the action, and every sample of the
-    transition reuses it.
+    The correlation state is owned by the runner and therefore shared by every
+    transition of a plan. The boundary is replaced here, at the start of each
+    transition, and then stays fixed across that transition's samples: ordinary
+    logging between the action and an after-probe must not look like a different
+    debuggee, and a later transition must not inherit an earlier action's
+    boundary.
     """
     state = getattr(context, "correlation_state", None)
-    if not isinstance(state, dict) or "provenance_boundary" in state:
+    if not isinstance(state, dict):
         return
     session = getattr(context, "session", None)
     session_state = getattr(session, "state", None)
@@ -292,10 +303,17 @@ def capture_transition_boundary(context: Any) -> None:
         # Object identity is stable for one debuggee epoch and changes when the
         # manager replaces per-debuggee state.
         "generation": None if epoch is None else _sha256(str(id(epoch)))[:16],
+        "epoch": epoch,
     }
-    # Wall-clock boundary for diagnostic files: any file must be written after
-    # this instant to belong to the current action.
-    state["diagnostic_boundary_ns"] = time.time_ns()
+    # The pre-action file baseline belongs to one path for one transition.
+    state["diagnostic_baselines"] = {}
+    state.pop("trace_boundary_monotonic", None)
+
+
+def mark_action_boundary(context: Any) -> None:
+    state = getattr(context, "correlation_state", None)
+    if isinstance(state, dict):
+        state["trace_boundary_monotonic"] = time.monotonic()
 
 
 def transition_provenance_boundary(context: Any) -> Mapping[str, Any] | None:
@@ -306,11 +324,47 @@ def transition_provenance_boundary(context: Any) -> Mapping[str, Any] | None:
     return boundary if isinstance(boundary, Mapping) else None
 
 
-def diagnostic_boundary_ns(context: Any) -> int | None:
+def trace_boundary_monotonic(context: Any) -> float | None:
+    """Return the instant before this transition's action, in monotonic seconds."""
     state = getattr(context, "correlation_state", None)
     if not isinstance(state, dict):
         return None
-    return _int_or_none(state.get("diagnostic_boundary_ns"))
+    value = state.get("trace_boundary_monotonic")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def record_diagnostic_baseline(
+    state: Mapping[str, Any] | None,
+    path_key: str,
+    baseline: Mapping[str, Any],
+) -> None:
+    """Record the pre-action state of one diagnostics file for this transition.
+
+    ``present=False`` is a real observation: the file did not exist before the
+    action, so any later file at that path was produced by this transition.
+    """
+    if not isinstance(state, dict) or not path_key:
+        return
+    baselines = state.setdefault("diagnostic_baselines", {})
+    if not isinstance(baselines, dict):
+        return
+    baselines[path_key] = dict(baseline)
+
+
+def diagnostic_baseline(
+    state: Mapping[str, Any] | None,
+    path_key: str,
+) -> Mapping[str, Any] | None:
+    """Return one path's pre-action baseline, or ``None`` when it was not observed."""
+    if not isinstance(state, dict) or not path_key:
+        return None
+    baselines = state.get("diagnostic_baselines")
+    if not isinstance(baselines, dict):
+        return None
+    entry = baselines.get(path_key)
+    return entry if isinstance(entry, Mapping) else None
 
 
 def record_receipt_baseline(
@@ -361,34 +415,96 @@ def advance_receipt_sequence(
     selector_key: str,
     sequence: int,
 ) -> int | None:
-    """Record an accepted receipt sequence and return the previous one."""
+    """Record an accepted receipt sequence and return the highest one so far.
+
+    The store only ever moves forward. A lower sequence read after a higher one
+    is a stale snapshot, so it must not lower the floor that the next read is
+    compared against.
+    """
     if not isinstance(state, dict):
         return None
     store = state.setdefault("receipt_sequences", {})
     if not isinstance(store, dict):
         return None
     previous = store.get(selector_key)
-    store[selector_key] = sequence
-    return previous if isinstance(previous, int) and not isinstance(previous, bool) else None
+    highest = previous if isinstance(previous, int) and not isinstance(previous, bool) else None
+    if highest is None or sequence > highest:
+        store[selector_key] = sequence
+    return highest
 
 
 
 def debug_identity_spec(payload: Mapping[str, Any]) -> dict[str, str] | None:
-    """Return the declared read-only identity expressions of a debug probe."""
+    """Return the declared read-only identity expressions of a debug probe.
+
+    A ``composite_expression`` plus ``separator`` reads both ids in one evaluate
+    window, which is the only safe shape for a running target. The separate
+    engine/instance expressions stay valid for a stopped target, where an
+    evaluate does not resume the program.
+    """
     identity = payload.get("identity")
     if not isinstance(identity, Mapping):
         return None
     engine = _text_or_none(identity.get("engine_expression"))
     instance = _text_or_none(identity.get("instance_expression"))
+    composite = _text_or_none(identity.get("composite_expression"))
+    separator = _text_or_none(identity.get("separator"))
+    if composite is not None and separator is not None:
+        spec = {"composite_expression": composite, "separator": separator}
+        if engine is not None and instance is not None:
+            spec["engine_expression"] = engine
+            spec["instance_expression"] = instance
+        return spec
     if engine is None or instance is None:
         return None
     return {"engine_expression": engine, "instance_expression": instance}
 
 
+def split_composite_identity(
+    value: Any,
+    *,
+    separator: str,
+) -> dict[str, Any] | None:
+    """Split one debuggee-read composite value into a raw correlation.
+
+    The value is first decoded from its DAP scalar form, so a JSON-quoted string
+    read from the product compares equal to the same unquoted identity written by
+    an application handler.
+    """
+    decoded = decode_dap_string_value(value)
+    if not isinstance(decoded, str) or not separator:
+        return None
+    engine, found, instance = decoded.partition(separator)
+    if not found:
+        return None
+    return raw_correlation_from_values(engine, instance)
+
+
+def decode_dap_string_value(value: Any) -> Any:
+    """Decode a JSON-quoted string scalar, and only that.
+
+    ``"a|b"`` becomes ``a|b``; a plain ``a|b`` and any non-string are returned
+    unchanged, so an identity that legitimately starts with a quote is untouched
+    unless it is also a well-formed, fully-quoted JSON string.
+    """
+    text = _text_or_none(value)
+    if text is None or len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return value
+    try:
+        decoded = json.loads(text)
+    except json.JSONDecodeError:
+        return value
+    return decoded if isinstance(decoded, str) else value
+
+
 def raw_correlation_from_values(engine: Any, instance: Any) -> dict[str, Any] | None:
-    """Build a raw correlation from two debuggee-read values."""
-    engine_text = _text_or_none(engine)
-    instance_text = _text_or_none(instance)
+    """Build a raw correlation from two debuggee-read values.
+
+    Both values are decoded from their DAP scalar form first, so a quoted
+    product value and an unquoted one compare equal.
+    """
+    engine_text = _text_or_none(decode_dap_string_value(engine))
+    instance_text = _text_or_none(decode_dap_string_value(instance))
     if engine_text is None or instance_text is None:
         return None
     return {
@@ -525,20 +641,27 @@ def _bound_or_live_debuggee(context: Any, state: Any) -> dict[str, Any]:
 
     The captured boundary is what makes ordinary DAP output between the action
     and an after-probe irrelevant: every sample of one transition reports the
-    same pid/generation/sequence even though ``output_sequence`` advanced.
+    same pid/generation even though the live output cursor advanced.
     """
     live = {
         "pid": _int_or_none(getattr(state, "process_id", None)),
-        "sequence": _int_or_none(getattr(state, "output_sequence", None)),
         "generation": _debuggee_generation(state),
     }
     boundary = transition_provenance_boundary(context)
     if boundary is None:
-        return live
+        return {**live, "generation_state": "live"}
+    session = getattr(context, "session", None)
+    if (
+        boundary.get("session_id") != _text_or_none(getattr(session, "session_id", None))
+        or boundary.get("pid") != live["pid"]
+        or boundary.get("epoch") is not getattr(state, "activity_epoch", None)
+    ):
+        return {}
     return {
-        "pid": _int_or_none(boundary.get("pid")),
+        "pid": live["pid"],
         "sequence": _int_or_none(boundary.get("sequence")),
-        "generation": _text_or_none(boundary.get("generation")) or live["generation"],
+        "generation": _text_or_none(boundary.get("generation")),
+        "generation_state": "bound",
     }
 
 
@@ -552,6 +675,9 @@ def _copy_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
             "pid": _int_or_none(debuggee.get("pid") if isinstance(debuggee, Mapping) else None),
             "sequence": _int_or_none(
                 debuggee.get("sequence") if isinstance(debuggee, Mapping) else None
+            ),
+            "generation": _text_or_none(
+                debuggee.get("generation") if isinstance(debuggee, Mapping) else None
             ),
         },
         "run": {
@@ -597,16 +723,19 @@ def _same_core_provenance(provenance: Sequence[Mapping[str, Any]]) -> bool:
 
 def _core_provenance_tuple(
     value: Mapping[str, Any],
-) -> tuple[str, int, int, str, str, str, int, str, str] | None:
+) -> tuple[str, int, str, str, str, str, int, str, str] | None:
     debuggee = value.get("debuggee")
     run = value.get("run")
     action = run.get("action") if isinstance(run, Mapping) else None
     if value.get("invalid_optional_fields"):
         return None
+    # The debuggee is identified by process plus generation. The output cursor is
+    # deliberately absent: ordinary logging advances it without changing which
+    # process produced the sample.
     fields = (
         _text_or_none(value.get("session_id")),
         _int_or_none(debuggee.get("pid") if isinstance(debuggee, Mapping) else None),
-        _int_or_none(debuggee.get("sequence") if isinstance(debuggee, Mapping) else None),
+        _text_or_none(debuggee.get("generation") if isinstance(debuggee, Mapping) else None),
         _text_or_none(run.get("id") if isinstance(run, Mapping) else None),
         _text_or_none(run.get("case_id") if isinstance(run, Mapping) else None),
         _text_or_none(run.get("transition_id") if isinstance(run, Mapping) else None),

@@ -11,7 +11,7 @@ from ..runtime_smoke_correlation import (
     transition_correlation,
     transition_correlation_policy,
 )
-from .actions import ActionContext, dispatch_action
+from .actions import ActionContext, action_id_fallback, dispatch_action
 from .diff import compute_diff
 from .evidence import blocked_details_from_record
 from .metrics import capture_metric_snapshot, finish_transition_metrics
@@ -21,6 +21,7 @@ from .probe_dispatcher import (
     probe_path,
     probe_runs_in_phase,
 )
+from .probes.app_diagnostics import capture_app_diagnostic_baselines
 from .run_confidence import (
     INPUT_MONITOR_ADAPTER,
     blocked_details_for_confidence,
@@ -98,7 +99,7 @@ async def _run_transition(
         action_context,
         transition_id=str(transition.get("id") or "") or None,
         action_kind=str(action_for_context.get("kind") or "") or None,
-        action_id=str(action_for_context.get("id") or "") or None,
+        action_id=action_id_fallback(action_for_context),
     )
     # One debuggee generation and clock boundary for the whole transition, so
     # later logging cannot make samples look like a different process.
@@ -144,8 +145,16 @@ async def _run_transition(
     action_result: dict[str, Any] | None = None
     if action_for_context:
         try:
+            if transition_correlation_policy(transition) is not None:
+                await _with_remaining_timeout(
+                    lambda: capture_app_diagnostic_baselines(after_probes, action_context),
+                    deadline=deadline,
+                    context=action_context,
+                )
             action_result = await _with_remaining_timeout(
-                lambda: dispatch_action(dict(action_for_context), action_context),
+                lambda: dispatch_action(
+                    dict(action_for_context), action_context, receipt_deadline=deadline
+                ),
                 deadline=deadline,
                 context=action_context,
             )

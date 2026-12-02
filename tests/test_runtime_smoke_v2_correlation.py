@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -43,6 +44,7 @@ class CorrelatedSession:
         self.session_id = "debug-session-01"
         self.state = SimpleNamespace(
             process_id=404,
+            activity_epoch=object(),
             output_sequence=21,
             current_thread_id=17,
             current_frame_id=31,
@@ -83,7 +85,7 @@ class CorrelatedSession:
         return {
             "status": "PASS",
             "hit_count": 1,
-            "logs": [{"value": self._trace_value}],
+            "logs": [{"value": self._trace_value, "timestamp": time.monotonic()}],
         }
 
 
@@ -670,26 +672,75 @@ async def test_positive_timeout_does_not_turn_a_stale_file_into_evidence(
 
 
 @pytest.mark.asyncio
-async def test_declared_since_cursor_is_accepted_as_a_real_boundary(
+async def test_diagnostic_poll_waits_for_replacement_and_does_not_reuse_it(
     tmp_path: Path,
 ) -> None:
-    """Finding 1 companion: an explicit since cursor remains a valid boundary.
-
-    Asserted at the probe seam because the public ``wait_json`` schema does not
-    accept a caller-supplied ``since`` cursor for this probe shape. An explicit
-    cursor is still a real boundary and must not be rejected.
-    """
-    from types import SimpleNamespace
-
-    from netcoredbg_mcp.session.runtime_smoke_v2.probes.app_diagnostics import (
-        _diagnostic_read_is_bounded,
+    path = tmp_path / "app.json"
+    plan = _plan(
+        required_sources=["app-state"],
+        diagnostics_source=_diagnostics_probe(path, timeout_ms=200, poll_interval_ms=5),
     )
+    transitions = plan["cases"][0]["transitions"]
+    transitions.append({**transitions[0], "id": "play-again"})
+    replacement_tasks: list[asyncio.Task[None]] = []
 
-    probe = {"wait_json": {"path": str(tmp_path / "a.json"), "since": {"mtime_ns": 1}}}
-    acquisition = {"observed": True, "cursor": {"mtime_ns": 0, "name": "a.json"}}
-    context = SimpleNamespace(action_context=SimpleNamespace(correlation_state={}))
+    async def replace_report() -> None:
+        await asyncio.sleep(0.03)
+        replacement = path.with_suffix(".tmp")
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
 
-    assert _diagnostic_read_is_bounded(probe, acquisition, context) is True
+    class DiagnosticSession(CorrelatedSession):
+        async def invoke(self, **kwargs: Any) -> dict[str, Any]:
+            if not self.invoked:
+                replacement_tasks.append(asyncio.create_task(replace_report()))
+            return await super().invoke(**kwargs)
+
+    try:
+        result = await _runner(DiagnosticSession(receipts=[_receipt(1), _receipt(2)])).run(plan)
+    finally:
+        await asyncio.gather(*replacement_tasks)
+
+    first, second = result["cases"][0]["transitions"]
+    assert first["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE", first
+    assert second["correlation"]["comparison"] == "NOT_COMPARABLE", second
+    assert "engine-01" not in str(result)
+    assert "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_replaced_debuggee_epoch_cannot_inherit_bound_provenance() -> None:
+    class ReplacedSession(CorrelatedSession):
+        async def invoke(self, **kwargs: Any) -> dict[str, Any]:
+            result = await super().invoke(**kwargs)
+            self.state.activity_epoch = object()
+            return result
+
+    result = await _runner(ReplacedSession(receipts=[_receipt(1)])).run(
+        _plan(required_sources=["play-action", "engine-state"])
+    )
+    transition = result["cases"][0]["transitions"][0]
+    assert transition["correlation"]["comparison"] == "NOT_COMPARABLE", transition
+
+
+@pytest.mark.asyncio
+async def test_trace_before_action_cannot_certify_after_action_or_leak_identity() -> None:
+    class OldTraceSession(CorrelatedSession):
+        hit: dict[str, Any] | None = None
+
+        async def tracepoint(self, **_: Any) -> dict[str, Any]:
+            if self.hit is None:
+                self.hit = {"value": '"engine-01|media-01"', "timestamp": time.monotonic()}
+            return {"status": "PASS", "hit_count": 1, "logs": [self.hit]}
+
+    plan = _plan(required_sources=["play-handler"])
+    trace = plan["cases"][0]["transitions"][0]["probes"][1]
+    trace["phase"] = "both"
+    result = await _runner(OldTraceSession(receipts=[_receipt(1)])).run(plan)
+    transition = result["cases"][0]["transitions"][0]
+    assert transition["correlation"]["comparison"] == "NOT_COMPARABLE", transition
+    assert "engine-01" not in str(result)
+    assert "media-01" not in str(result)
 
 
 @pytest.mark.asyncio

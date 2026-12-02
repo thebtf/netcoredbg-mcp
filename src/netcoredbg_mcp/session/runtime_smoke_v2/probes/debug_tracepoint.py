@@ -5,7 +5,9 @@ from typing import Any
 from ...runtime_smoke_correlation import (
     action_sample_provenance,
     attach_sample_correlation,
-    raw_correlation_from_values,
+    redact_raw_correlation,
+    split_composite_identity,
+    trace_boundary_monotonic,
 )
 from ...tracepoint_policy import (
     SAFE_TRACEPOINT_EXPRESSION_GUIDANCE,
@@ -150,9 +152,22 @@ def _correlate(
     """Attach a sample whose identity came from the delivered trace log."""
     if not getattr(context.action_context, "correlation_enabled", False):
         return output
-    raw_correlation = _raw_correlation_from_logs(probe, logs)
+    identity = probe.get("identity")
+    separator = identity.get("separator") if isinstance(identity, dict) else None
+    tokens: set[str] = set()
+    if isinstance(separator, str) and separator:
+        for entry in logs or []:
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("value")
+            if isinstance(value, str) and value:
+                tokens.add(value)
+            raw = split_composite_identity(value, separator=separator)
+            if raw is not None:
+                tokens.update((raw["media_engine_id"], raw["media_instance_id"]))
+    raw_correlation = _raw_correlation_from_logs(probe, logs, context)
     enriched = attach_sample_correlation(
-        output,
+        redact_raw_correlation(output, sensitive_values=frozenset(tokens)),
         raw_correlation,
         provenance=action_sample_provenance(
             context.action_context,
@@ -168,22 +183,48 @@ def _correlate(
 def _raw_correlation_from_logs(
     probe: dict[str, Any],
     logs: list[Any] | None,
+    context: Any,
 ) -> dict[str, Any] | None:
-    """Split the newest delivered trace value into engine and instance identity."""
+    """Split the newest trace value delivered after this transition's action.
+
+    The trace buffer holds every hit for the tracepoint, so without a boundary a
+    transition that produced no hit of its own would inherit the previous
+    transition's identity while labelling it with the current action.
+    """
     identity = probe.get("identity")
     if not isinstance(identity, dict) or not isinstance(logs, list) or not logs:
         return None
     separator = identity.get("separator")
     if not isinstance(separator, str) or not separator:
         return None
-    newest = logs[-1]
-    value = newest.get("value") if isinstance(newest, dict) else None
-    if not isinstance(value, str):
+    boundary = trace_boundary_monotonic(getattr(context, "action_context", context))
+    if boundary is None:
         return None
-    engine, found, instance = value.partition(separator)
-    if not found:
+    newest = _newest_log_after_boundary(logs, boundary)
+    if newest is None:
         return None
-    return raw_correlation_from_values(engine, instance)
+    return split_composite_identity(newest.get("value"), separator=separator)
+
+
+def _newest_log_after_boundary(
+    logs: list[Any],
+    boundary: float,
+) -> dict[str, Any] | None:
+    """Return the newest log entry stamped after ``boundary``, if any.
+
+    Entries are stamped with ``time.monotonic`` by the client-side tracepoint
+    manager in this same process, so the comparison is clock-skew free and a
+    wrapped buffer cannot resurrect an earlier transition's hit.
+    """
+    for entry in reversed(logs):
+        if not isinstance(entry, dict):
+            continue
+        timestamp = entry.get("timestamp")
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            continue
+        if float(timestamp) > boundary:
+            return entry
+    return None
 
 
 

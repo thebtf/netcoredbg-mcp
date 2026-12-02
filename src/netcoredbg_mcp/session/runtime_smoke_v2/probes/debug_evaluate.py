@@ -8,6 +8,7 @@ from ...runtime_smoke_correlation import (
     attach_sample_correlation,
     debug_identity_spec,
     raw_correlation_from_values,
+    split_composite_identity,
 )
 
 KIND = "debug.evaluate"
@@ -45,8 +46,10 @@ async def handle_debug_evaluate(
     if (
         getattr(context.action_context, "correlation_enabled", False)
         and identity_spec is not None
-        and status == "PASS"
     ):
+        # Read the identity regardless of the assertion outcome so a failing
+        # sample still has its raw value redacted. Eligibility below decides
+        # only whether the sample may count in the comparison.
         raw_correlation = await _read_debug_identity(context, identity_spec)
     if not getattr(context.action_context, "correlation_enabled", False):
         return output
@@ -58,6 +61,7 @@ async def handle_debug_evaluate(
             raw_result=result,
         ),
         source_label=str(probe.get("correlation_source") or "") or None,
+        correlate=status == "PASS",
     )
     if probe.get("correlation_source"):
         envelope_output["correlation_source"] = str(probe["correlation_source"])
@@ -70,9 +74,25 @@ async def _read_debug_identity(
 ) -> dict[str, Any] | None:
     """Read engine and instance identity from the debuggee, not from the plan.
 
-    Each value comes back through its own evaluate call, so a running target
-    exercises ``quick_evaluate`` and a stopped target exercises ``evaluate``.
+    A composite expression is evaluated once, so both ids come from one pause
+    window even while the target runs. The separate expressions are only used
+    for a stopped target, where ``evaluate`` does not resume the program; on a
+    running target without a composite expression no identity is claimed, rather
+    than splicing a pair from two independent pauses.
     """
+    separator = identity_spec.get("separator")
+    composite = identity_spec.get("composite_expression")
+    if composite is not None and separator is not None:
+        result = _normalize_evaluate_result(
+            await _evaluate_probe_expression(context, composite)
+        )
+        if result.get("status") != "PASS":
+            return None
+        return split_composite_identity(result.get("value"), separator=separator)
+    if separator is None and composite is None and _target_is_running(context):
+        # Two reads would each pause and resume the target, so the pair could
+        # describe two different program states.
+        return None
     engine = await _evaluate_probe_expression(context, identity_spec["engine_expression"])
     instance = await _evaluate_probe_expression(
         context, identity_spec["instance_expression"]
@@ -85,6 +105,14 @@ async def _read_debug_identity(
         engine_value.get("value"),
         instance_value.get("value"),
     )
+
+
+def _target_is_running(context: Any) -> bool:
+    """Return whether the debuggee is running, i.e. an evaluate would resume it."""
+    session = getattr(context, "session", None)
+    state = getattr(session, "state", None)
+    raw_state = getattr(state, "state", None)
+    return str(getattr(raw_state, "value", raw_state) or "").lower() == "running"
 
 
 async def _evaluate_probe_expression(context: Any, expression: str) -> Any:
