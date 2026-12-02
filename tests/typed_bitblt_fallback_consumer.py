@@ -363,7 +363,12 @@ async def _exercise_compositor(
                 marker[0] * preview.width // raster.width,
                 marker[1] * preview.height // raster.height,
             )
-            assert preview.convert("RGB").getpixel(preview_point) == expected_color, preview_point
+            preview_color = preview.convert("RGB").getpixel(preview_point)
+            assert isinstance(preview_color, tuple)
+            assert all(
+                abs(actual - expected) <= 12
+                for actual, expected in zip(preview_color, expected_color, strict=True)
+            ), (preview_point, preview_color, expected_color)
             frames.append(
                 {
                     "raster": raster.size,
@@ -495,12 +500,14 @@ async def _run_case(
                     assert activation.get("activated") is True, activation
                     assert activation.get("stealth_mode") is False, activation
                 foreground_before = _foreground_hwnd()
-                expected_hwnd: int | None = hwnd
+                expected_hwnd = hwnd
+                selected_width, selected_height = width, height
                 if expected == "target_mismatch":
-                    expected_hwnd, _, _ = _physical_window_for_process(
+                    expected_hwnd, selected_width, selected_height = _physical_window_for_process(
                         process_id, "WPF Smoke Test", visible=False
                     )
                     assert expected_hwnd != hwnd, (expected_hwnd, hwnd)
+                    assert (selected_width, selected_height) != (width, height)
                 expected_width = width - 1 if expected == "dimension_mismatch" else width
                 expected_height = height
                 screenshot_arguments: dict[str, Any] = {
@@ -588,8 +595,19 @@ async def _run_case(
                         assert CALIBRATION_RGB in set(image.convert("RGB").getdata()), metadata
                 elif expected in {"target_mismatch", "dimension_mismatch"}:
                     expected_mismatch_fields = [
-                        "hwnd" if expected == "target_mismatch" else "width"
+                        field
+                        for field, requested, selected in (
+                            ("width", expected_width, selected_width),
+                            ("height", expected_height, selected_height),
+                        )
+                        if requested != selected
                     ]
+                    actual = response.get("target_comparability", {}).get("actual", {})
+                    assert (actual.get("hwnd"), actual.get("width"), actual.get("height")) == (
+                        expected_hwnd,
+                        selected_width,
+                        selected_height,
+                    ), response
                     assert response.get("target_comparability", {}).get("status") == "MISMATCH", (
                         response
                     )

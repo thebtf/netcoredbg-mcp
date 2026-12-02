@@ -2507,7 +2507,11 @@ def register_ui_tools(
                 raw_width <= 0
                 or raw_height <= 0
                 or not isinstance(capture_metadata, dict)
-                or (capture_metadata.get("method") != "PrintWindow" and not typed_bitblt_fallback)
+                or (
+                    capture_metadata.get("method") != "PrintWindow"
+                    and not typed_bitblt_fallback
+                    and not compositor_capture
+                )
                 or not {
                     "method",
                     "hwnd",
@@ -2602,7 +2606,9 @@ def register_ui_tools(
                 "preview_width": preview_w,
                 "format": safe_format,
                 "evidence_grade": (
-                    "typed_bitblt_fallback"
+                    "compositor_window_raster"
+                    if persist_evidence and compositor_capture
+                    else "typed_bitblt_fallback"
                     if persist_evidence and typed_bitblt_fallback
                     else "lossless_raster"
                     if persist_evidence
@@ -2616,6 +2622,10 @@ def register_ui_tools(
                 mode = _stealth_response_mode(bridge_screenshot)
                 if mode:
                     metadata["mode"] = mode
+                if compositor_fallback:
+                    metadata["capture_policy"] = bridge_screenshot["capture_policy"]
+                    if compositor_capture:
+                        metadata["compositor"] = bridge_screenshot["compositor"]
                 for key in (
                     "method",
                     "hwnd",

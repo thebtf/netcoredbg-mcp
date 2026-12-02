@@ -328,7 +328,7 @@ internal static class CompositorWindowCapture
             if (device == IntPtr.Zero)
                 throw new InvalidOperationException("D3D11 did not return a device.");
             var interfaceId = DxgiDeviceId;
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(device, ref interfaceId, out dxgi));
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(device, in interfaceId, out dxgi));
             if (dxgi == IntPtr.Zero)
                 throw new InvalidOperationException("D3D11 did not expose its DXGI device.");
             Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out projected));
@@ -461,7 +461,7 @@ internal static class CompositorWindowCapture
         try
         {
             Marshal.ThrowExceptionForHR(Marshal.QueryInterface(
-                ((IWinRTObject)reference).NativeObject.ThisPtr, ref interfaceId, out access));
+                ((IWinRTObject)reference).NativeObject.ThisPtr, in interfaceId, out access));
             if (access == IntPtr.Zero)
                 throw new InvalidOperationException("Compositor readback byte access is unavailable.");
             byte* pixels = null;

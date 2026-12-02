@@ -27,9 +27,11 @@ def _png(color: tuple[int, int, int], size: tuple[int, int] = (64, 64)) -> bytes
     return buffer.getvalue()
 
 
-@pytest.mark.parametrize("method", ["BitBlt", "WindowsGraphicsCapture"])
+@pytest.mark.parametrize("case", ["bitblt", "unverified_compositor", "verified_compositor"])
 @pytest.mark.asyncio
-async def test_selected_compositor_rejects_unverified_raster(capturing_mcp, monkeypatch, method):
+async def test_selected_compositor_only_publishes_verified_raster(
+    capturing_mcp, monkeypatch, tmp_path, case
+):
     import base64
     from unittest.mock import AsyncMock, Mock, patch
 
@@ -37,24 +39,79 @@ async def test_selected_compositor_rejects_unverified_raster(capturing_mcp, monk
     from netcoredbg_mcp.tools.ui import register_ui_tools
     from netcoredbg_mcp.ui.flaui_client import FlaUIBackend
 
-    bridge_call = AsyncMock(
-        return_value={
-            "method": method,
-            "base64": base64.b64encode(_png((255, 255, 255))).decode(),
-            "width": 64,
-            "height": 64,
+    raw = _png((255, 255, 255))
+    receipt = {
+        "method": "BitBlt" if case == "bitblt" else "WindowsGraphicsCapture",
+        "base64": base64.b64encode(raw).decode(),
+        "width": 64,
+        "height": 64,
+    }
+    if case == "verified_compositor":
+        snapshot = {
+            "hwnd": 123,
+            "process_id": 42,
+            "dpi": 96,
+            "client_rect": {
+                "left": 0,
+                "top": 0,
+                "right": 64,
+                "bottom": 64,
+                "unit": "physical_px",
+                "coordinate_space": "client",
+                "source_api": "GetClientRect",
+            },
+            "window_bounds": {
+                "left": 20,
+                "top": 20,
+                "right": 100,
+                "bottom": 100,
+                "unit": "physical_px",
+                "coordinate_space": "screen",
+                "source_api": "GetWindowRect",
+            },
         }
-    )
+        affinity = {"source_api": "GetWindowDisplayAffinity", "status": "ALLOWED", "affinity": 0}
+        receipt.update(
+            snapshot,
+            evidence_grade="compositor_window_raster",
+            source_api="GraphicsCaptureItem.CreateForWindow",
+            capture_authority="hwnd_compositor_frame",
+            alternate_attempts=1,
+            fallback_reason="printwindow_failed",
+            capture_stability={"before": snapshot, "after": snapshot},
+            foreground={"mutation_attempted": False},
+            capture_policy=affinity,
+            bridge_assembly={"path": "FlaUIBridge.dll", "sha256": "1" * 64},
+            compositor={
+                "frame_time_ticks": 42,
+                "window_closed": False,
+                "policy": affinity,
+                "item_size": {"width": 64, "height": 64},
+                "frame_content_size": {"width": 64, "height": 64},
+                "process_identity": {
+                    "process_id": 42,
+                    "connected_process_id": 42,
+                    "owner": "retained_connected_process",
+                },
+            },
+        )
+    bridge_call = AsyncMock(return_value=receipt)
     backend = FlaUIBackend.__new__(FlaUIBackend)
     backend._process_id = 42
     backend._client = SimpleNamespace(call=bridge_call, is_running=True)
-    save = Mock()
+
+    def save_raw(_sid, data, filename, _crop, _crop_name):
+        path = tmp_path / filename
+        path.write_bytes(data)
+        return path, None
+
+    save = Mock(side_effect=save_raw)
     session = SimpleNamespace(
         process_registry=None,
         state=SimpleNamespace(state=DebugState.RUNNING, process_id=42),
         stealth_mode=True,
         session_id="capture-session",
-        temp_manager=SimpleNamespace(save_screenshot_bundle=save, save_screenshot=save),
+        temp_manager=SimpleNamespace(save_screenshot_bundle=save, save_screenshot=Mock()),
     )
     desktop_capture = Mock(side_effect=AssertionError("unexpected desktop capture"))
     monkeypatch.setattr("netcoredbg_mcp.ui.screenshot.get_hwnd_for_pid", desktop_capture)
@@ -64,12 +121,19 @@ async def test_selected_compositor_rejects_unverified_raster(capturing_mcp, monk
             SimpleNamespace(), evidence=True, compositor_fallback=True
         )
 
-    assert response["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
     bridge_call.assert_awaited_once_with(
         "screenshot", {"evidence": True, "compositor_fallback": True, "expected_process_id": 42}
     )
     desktop_capture.assert_not_called()
-    save.assert_not_called()
+    if case == "verified_compositor":
+        metadata = json.loads(response[-1].text)
+        assert metadata["evidence_grade"] == "compositor_window_raster"
+        assert metadata["compositor"]["frame_time_ticks"] == 42
+        assert [path.read_bytes() for path in tmp_path.iterdir()] == [raw]
+    else:
+        assert response["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
+        save.assert_not_called()
+        session.temp_manager.save_screenshot.assert_not_called()
 
 
 def test_analyze_screenshot_frame_distinguishes_near_black_from_uniform_nonblack() -> None:
