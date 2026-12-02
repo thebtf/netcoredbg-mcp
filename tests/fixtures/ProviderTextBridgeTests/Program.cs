@@ -243,6 +243,42 @@ Check("original window no longer bound", () =>
     var session = new FakeSession(); session.Field.Value.OnPreflight = () => session.WindowBound = false;
     Blocked(session, "target_changed");
 });
+Check("vanished HWND restarts the full enumeration once", () =>
+{
+    var session = new FakeSession(); session.WindowErrors.Enqueue(1400);
+    Outcome(Run(Request(), session), "PASS", "completed", true);
+    Require(session.Field.Value.SetCalls == 1);
+});
+Check("repeated window loss refuses instead of using a partial enumeration", () =>
+{
+    var session = new FakeSession(); session.WindowErrors.Enqueue(1400); session.WindowErrors.Enqueue(1400);
+    Blocked(session, "target_unreadable");
+});
+Check("unobservable window owner is not a vanished HWND", () =>
+{
+    var session = new FakeSession(); session.WindowErrors.Enqueue(5);
+    Blocked(session, "target_unreadable");
+});
+Check("read only during revalidation traversal", () =>
+{
+    var session = new FakeSession(); session.OnRevalidation = () => session.Field.Value.IsReadOnly = true;
+    Blocked(session, "value_read_only");
+});
+Check("password during revalidation traversal", () =>
+{
+    var session = new FakeSession(); session.OnRevalidation = () => session.Field.Password = true;
+    Blocked(session, "target_password");
+});
+Check("disabled during revalidation traversal", () =>
+{
+    var session = new FakeSession(); session.OnRevalidation = () => session.Field.Enabled = false;
+    Blocked(session, "target_disabled");
+});
+Check("provider dropped during revalidation traversal", () =>
+{
+    var session = new FakeSession(); session.OnRevalidation = () => session.Field.Supported = false;
+    Blocked(session, "value_unsupported");
+});
 Check("completed mismatch", () =>
 {
     var session = new FakeSession(); session.Field.Value.KeepOriginal = true;
@@ -377,7 +413,9 @@ sealed class FakeSession : IProviderTextSession
     public readonly FakeNode Field = new(2, "field", "Exact field", "Edit");
     private readonly Dictionary<nint, FakeNode> _roots = new();
     public bool Current = true, WindowBound = true, Disposed, ThrowOnDispose;
-    public int OpenCalls;
+    public int OpenCalls, WindowEnumerations;
+    public Action? OnRevalidation;
+    public readonly Queue<int> WindowErrors = new();
     public FakeSession() { Root.Add(Field); _roots.Add(100, Root); }
     public void AddWindow(nint hwnd, FakeNode field)
     {
@@ -385,7 +423,13 @@ sealed class FakeSession : IProviderTextSession
         root.Add(field); _roots.Add(hwnd, root);
     }
     public bool IsCurrent() => Current;
-    public IReadOnlyList<nint> GetWindows() => _roots.Keys.ToArray();
+    public IReadOnlyList<nint> GetWindows()
+    {
+        // Run() settles the initial resolve first; the second enumeration opens the revalidation traversal.
+        if (++WindowEnumerations == 2) OnRevalidation?.Invoke();
+        if (WindowErrors.TryDequeue(out var error)) throw new System.ComponentModel.Win32Exception(error);
+        return _roots.Keys.ToArray();
+    }
     public bool IsWindowBound(nint hwnd) => WindowBound && _roots.ContainsKey(hwnd);
     public ProviderTextNode GetRoot(nint hwnd) => _roots[hwnd];
     public void Dispose() { Disposed = true; if (ThrowOnDispose) throw new InvalidOperationException("private provider exception"); }

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -152,14 +153,7 @@ internal static class ProviderTextCommand
             if (!session.IsCurrent())
                 throw new ProviderTextRefusal("process_changed");
             var target = Resolve(session, request);
-            EnsureEditable(target.Element);
-            var value = target.Element.GetValue() ?? throw new ProviderTextRefusal("value_unsupported");
-            if (value.IsReadOnly)
-                throw new ProviderTextRefusal("value_read_only");
-            _ = value.Read(); // Refuse an unreadable provider before any mutation; never retain or emit this text.
-            EnsureEditable(target.Element);
-            if (value.IsReadOnly)
-                throw new ProviderTextRefusal("value_read_only");
+            _ = EditableValue(target.Element).Read();
             // Re-observe uniqueness after preflight; this is not an atomic UIA snapshot.
             ProviderTextTarget currentTarget;
             try
@@ -174,7 +168,8 @@ internal static class ProviderTextCommand
                 !currentTarget.RootRuntimeId.SequenceEqual(target.RootRuntimeId) ||
                 !currentTarget.ElementRuntimeId.SequenceEqual(target.ElementRuntimeId))
                 throw new ProviderTextRefusal("target_changed");
-            EnsureCurrentTarget(session, request, target);
+            EnsureCurrentTarget(session, request, currentTarget);
+            var value = EditableValue(currentTarget.Element);
             // The retained process handle is checked last, immediately before the sole provider mutation.
             if (!session.IsCurrent())
                 throw new ProviderTextRefusal("process_changed");
@@ -207,7 +202,12 @@ internal static class ProviderTextCommand
 
     private static ProviderTextTarget Resolve(IProviderTextSession session, ProviderTextRequest request)
     {
-        var windows = session.GetWindows();
+        IReadOnlyList<nint> windows;
+        try { windows = session.GetWindows(); }
+        catch (Win32Exception error) when (error.NativeErrorCode == 1400) // ERROR_INVALID_WINDOW_HANDLE
+        {
+            windows = session.GetWindows();
+        }
         if (windows.Count > MaximumNodes)
             throw new ProviderTextRefusal("tree_limit_exceeded");
         var discovered = 0;
@@ -297,6 +297,15 @@ internal static class ProviderTextCommand
         (selector.AutomationId is null || string.Equals(snapshot.AutomationId, selector.AutomationId, StringComparison.Ordinal)) &&
         (selector.Name is null || string.Equals(snapshot.Name, selector.Name, StringComparison.Ordinal)) &&
         (selector.ControlType is null || string.Equals(snapshot.ControlType, selector.ControlType, StringComparison.Ordinal));
+
+    private static IProviderTextValue EditableValue(ProviderTextNode element)
+    {
+        EnsureEditable(element);
+        var value = element.GetValue() ?? throw new ProviderTextRefusal("value_unsupported");
+        if (value.IsReadOnly)
+            throw new ProviderTextRefusal("value_read_only");
+        return value;
+    }
 
     private static void EnsureEditable(ProviderTextNode element)
     {
@@ -414,6 +423,7 @@ internal sealed class NativeProviderTextSession : IProviderTextSession
     {
         var windows = new List<nint>();
         var visited = 0;
+        var ownerLookupError = 0;
         string? refusal = null;
         var complete = EnumWindows((hwnd, _) =>
         {
@@ -424,13 +434,15 @@ internal sealed class NativeProviderTextSession : IProviderTextSession
             }
             if (GetWindowThreadProcessId(hwnd, out var pid) == 0)
             {
-                refusal = "target_unreadable";
+                ownerLookupError = Marshal.GetLastWin32Error();
                 return false;
             }
             if (pid == (uint)_pid)
                 windows.Add(hwnd);
             return true;
         }, 0);
+        if (!complete && ownerLookupError != 0)
+            throw new Win32Exception(ownerLookupError);
         if (!complete)
             throw new ProviderTextRefusal(refusal ?? "target_unreadable");
         return windows;
@@ -462,7 +474,7 @@ internal sealed class NativeProviderTextSession : IProviderTextSession
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EnumWindows(EnumWindowsCallback callback, nint parameter);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetWindowThreadProcessId(nint hwnd, out uint processId);
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
