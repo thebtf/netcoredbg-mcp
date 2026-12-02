@@ -240,7 +240,7 @@ class RuntimeStateOracleRunner:
         terminal_reason = "runtime smoke v2 scenario passed"
         blocked_payload: dict[str, Any] | None = None
 
-        for case in cases:
+        for case_index, case in enumerate(cases):
             if budgets["max_actions"] is not None and action_count >= budgets["max_actions"]:
                 terminal_status = "IMPASSE"
                 terminal_reason = "action budget exhausted"
@@ -259,9 +259,10 @@ class RuntimeStateOracleRunner:
                 else int(max_actions_budget) - action_count
             )
             try:
-                case_result, executed_actions = await _execute_case_with_budget(
+                case_result, executed_actions = await execute_case(
                     case,
                     context,
+                    case_index=case_index,
                     metrics_thresholds=metrics_thresholds,
                     timeout_seconds=remaining,
                     max_actions=remaining_actions,
@@ -613,23 +614,6 @@ def _budgets_from_plan(plan: dict[str, Any]) -> dict[str, int | float | None]:
         "max_actions": max_actions,
         "max_elapsed_seconds": max_elapsed_seconds,
     }
-
-
-async def _execute_case_with_budget(
-    case: dict[str, Any],
-    context: ActionContext,
-    *,
-    metrics_thresholds: dict[str, Any] | None,
-    timeout_seconds: float | None,
-    max_actions: int | None,
-) -> tuple[dict[str, Any], int]:
-    return await execute_case(
-        case,
-        context,
-        metrics_thresholds=metrics_thresholds,
-        max_actions=max_actions,
-        timeout_seconds=timeout_seconds,
-    )
 
 
 def _timeout_case_result(

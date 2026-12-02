@@ -10,6 +10,7 @@ from ..runtime_smoke_correlation import (
     correlation_samples,
     correlation_source,
     redact_raw_correlation,
+    redact_sensitive_tokens,
     transition_correlation,
     transition_correlation_policy,
 )
@@ -73,17 +74,19 @@ def _apply_transition_correlation(
     envelope = transition_correlation(policy, samples)
     if envelope is None:
         return result
-    hidden_labels = {
-        label
-        for phase in ("before", "after")
+    hidden_labels: set[str] = set()
+    for phase in ("before", "after"):
         for probe, observed in zip(
             _probes_for_phase(transition.get("probes", []), phase),
             probes.get(phase, []) if isinstance(probes, dict) else [],
             strict=False,
-        )
-        if (label := correlation_source(probe, fallback=probe_path(probe)))
-        and observed.get("correlation_source") not in (None, label)
-    }
+        ):
+            label = correlation_source(probe, fallback=probe_path(probe))
+            if observed.get("correlation_source") not in (None, label):
+                hidden_labels.add(label)
+            name = probe.get("name")
+            if name and "correlation" in observed and observed.get("name") != name:
+                hidden_labels.add(name)
     action = transition.get("action")
     if isinstance(action, dict) and actions:
         label = correlation_source(action, fallback="")
@@ -105,6 +108,13 @@ def _apply_transition_correlation(
         }
     if hidden_labels:
         sensitive_values = frozenset(hidden_labels)
+        if isinstance(probes, dict):
+            for records in probes.values():
+                for record in records:
+                    for field in ("name", "path"):
+                        value = record.get(field)
+                        if isinstance(value, str):
+                            record[field] = redact_sensitive_tokens(value, sensitive_values)
         for field in ("correlation", "blocked", "before", "after", "diff"):
             if field in enriched:
                 enriched[field] = redact_raw_correlation(

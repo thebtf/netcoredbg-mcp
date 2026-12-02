@@ -750,6 +750,7 @@ async def test_diagnostic_poll_waits_for_replacement_and_does_not_reuse_it(
         required_sources=["app_diagnostics.app-state"],
         diagnostics_source=_diagnostics_probe(path, timeout_ms=200, poll_interval_ms=5),
     )
+    plan["cases"][0].pop("id")
     transitions = plan["cases"][0]["transitions"]
     transitions[0].pop("id")
     diagnostics = transitions[0]["probes"][-1]
@@ -786,6 +787,23 @@ async def test_diagnostic_poll_waits_for_replacement_and_does_not_reuse_it(
     assert session.text_reads == 4
     assert "engine-01" not in str(result)
     assert "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_correlated_probe_name_is_redacted_in_records_and_aggregate_paths() -> None:
+    plan = _plan(required_sources=["play-action", "engine-state"])
+    plan["cases"][0]["transitions"][0]["probes"][0]["name"] = "sample-media-01"
+
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1)])).run(plan)
+
+    case = result["cases"][0]
+    transition = case["transitions"][0]
+    assert transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE"
+    assert "media-01" not in str(result)
+    for phase in ("before", "after"):
+        probe = transition["probes"][phase][0]
+        assert probe["path"] in case[phase]
+    assert transition["probes"]["before"][0]["path"] == transition["probes"]["after"][0]["path"]
 
 
 @pytest.mark.asyncio
