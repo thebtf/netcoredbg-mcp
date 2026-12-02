@@ -2,7 +2,7 @@ name: Installed WPF submenu
 
 on:
   push:
-    branches: [task/NCD-020]
+    branches: [task/NCD-025]
   workflow_dispatch:
 
 permissions:
@@ -13,6 +13,10 @@ jobs:
     if: github.repository == 'thebtf/netcoredbg-mcp'
     runs-on: windows-latest
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        journey: [submenu, combined]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,15 +47,18 @@ jobs:
           $debugger = @(Get-ChildItem -LiteralPath $output -Filter netcoredbg.exe -Recurse -File)
           if ($debugger.Count -ne 1) { throw 'Expected exactly one verified debugger executable.' }
           "NETCOREDBG_PATH=$($debugger[0].FullName)" >> $env:GITHUB_ENV
-      - name: Run two fresh installed submenu trials
+      - name: Run fresh installed WPF trials
         shell: pwsh
+        env:
+          WPF_JOURNEY: ${{ matrix.journey }}
         run: |
           $ErrorActionPreference = 'Stop'
           $env:PYTHONDONTWRITEBYTECODE = '1'
-          foreach ($trial in 1..2) {
+          $trials = if ($env:WPF_JOURNEY -eq 'submenu') { 1..2 } else { 1 }
+          foreach ($trial in $trials) {
             $scratch = Join-Path $env:RUNNER_TEMP "wpf-submenu-$trial"
             $receipt = "$scratch.xml"
-            uv run --locked --extra dev pytest -vv -s -p no:cacheprovider -m gui_regression --basetemp $scratch --junitxml $receipt 'tests/test_wpf_runtime_workflow_fixture.py::test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it[submenu]'
+            uv run --locked --extra dev pytest -vv -s -p no:cacheprovider -m gui_regression --basetemp $scratch --junitxml $receipt "tests/test_wpf_runtime_workflow_fixture.py::test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it[$env:WPF_JOURNEY]"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $report = [xml](Get-Content -LiteralPath $receipt -Raw)
             if ($report.testsuites.testsuite.tests -ne '1' -or $report.testsuites.testsuite.skipped -ne '0') {
