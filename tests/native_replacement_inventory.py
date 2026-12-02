@@ -794,7 +794,7 @@ def _field_differences(
     if isinstance(expected, Mapping) and isinstance(actual, Mapping):
         found: list[dict] = []
         for key in sorted(set(expected) | set(actual)):
-            child = f"{pointer}/{key}"
+            child = _child(pointer, key)
             if key not in expected:
                 found.append(_difference(child, ABSENT, actual[key], owner))
             elif key not in actual:
@@ -830,13 +830,69 @@ def _difference(pointer: str, expected: Any, actual: Any, owner: str) -> dict:
     }
     return {
         **payload,
-        "presentation": _presentational(pointer),
+        "presentation": _presentation_change(pointer, expected, actual),
         "fieldFingerprint": _sha(payload),
     }
 
 
-def _presentational(pointer: str) -> bool:
-    return any(segment in PRESENTATION_KEYS for segment in pointer.split("/"))
+def _child(pointer: str, key: str) -> str:
+    return pointer + "/" + key.replace("~", "~0").replace("/", "~1")
+
+
+def _schema_context(pointer: str) -> str:
+    parts = pointer.split("/")[1:]
+    context = "entry"
+    for part in parts:
+        if context == "presentation":
+            return context
+        if context in ("entry", "schema", "argument") and part in PRESENTATION_KEYS:
+            context = "presentation"
+        elif context == "entry" and part in ("inputSchema", "outputSchema"):
+            context = "schema"
+        elif context == "entry" and part == "arguments":
+            context = "arguments"
+        elif context == "arguments":
+            context = "argument"
+        elif context == "schemas":
+            context = "schema"
+        elif context == "schema" and part in (
+            *UNION_KEYS,
+            "prefixItems",
+            "properties",
+            "patternProperties",
+            "definitions",
+            "$defs",
+            "dependentSchemas",
+        ):
+            context = "schemas"
+        elif context == "schema" and part in (
+            "items",
+            "additionalProperties",
+            "contains",
+            "if",
+            "then",
+            "else",
+            "not",
+            "propertyNames",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+        ):
+            context = "schema"
+        else:
+            context = "literal"
+    return context
+
+
+def _presentation_change(pointer: str, expected: Any, actual: Any) -> bool:
+    if _schema_context(pointer) == "presentation":
+        return True
+    if pointer.rsplit("/", 1)[-1] not in UNION_KEYS or _schema_context(pointer) != "schemas":
+        return False
+    if not isinstance(expected, list) or not isinstance(actual, list):
+        return False
+    return _canonical(_comparable(pointer, expected, True)) == _canonical(
+        _comparable(pointer, actual, True)
+    )
 
 
 def _profile_slot(family: str, name: str, pointer: str) -> str:
@@ -857,15 +913,23 @@ def _profile_slot(family: str, name: str, pointer: str) -> str:
 def _sorted_key(pointer: str) -> bool:
     """Lists whose order carries no meaning: union members, enums and required names."""
     last = pointer.rsplit("/", 1)[-1]
-    return last in UNION_KEYS or last in ("enum", "required")
+    return (last in UNION_KEYS or last in ("enum", "required")) and _schema_context(
+        pointer.rpartition("/")[0]
+    ) == "schema"
 
 
-def _comparable(pointer: str, value: Any) -> Any:
+def _comparable(pointer: str, value: Any, semantic: bool = False) -> Any:
     """Normalize order-insensitive lists so a reordering is not a contract change."""
     if isinstance(value, Mapping):
-        return {key: _comparable(f"{pointer}/{key}", item) for key, item in value.items()}
+        return {
+            key: _comparable(_child(pointer, key), item, semantic)
+            for key, item in value.items()
+            if not semantic or _schema_context(_child(pointer, key)) != "presentation"
+        }
     if isinstance(value, list):
-        items = [_comparable(pointer, item) for item in value]
+        items = [
+            _comparable(f"{pointer}/{index}", item, semantic) for index, item in enumerate(value)
+        ]
         if _sorted_key(pointer):
             return sorted(_canonical(item) for item in items)
         return items

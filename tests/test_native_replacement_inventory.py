@@ -200,6 +200,31 @@ def test_inventory_distinguishes_booleans_from_numbers(before, after) -> None:
     )
 
 
+def test_property_named_title_is_a_real_argument_and_default_is_literal():
+    reference = _catalog()
+    candidate = copy.deepcopy(reference)
+    props = candidate["tools"]["find_code_symbol"]["inputSchema"]["properties"]
+    props["title"] = {"type": "string"}
+    rows = _cases(inventory(reference, candidate), "schema")
+    assert [(row["pointer"], row["verdict"]) for row in rows] == [
+        ("/inputSchema/properties/title", "DIFFERENT")
+    ]
+
+
+def test_union_member_prose_and_reordering_do_not_change_accepted_values():
+    reference = _catalog()
+    candidate = copy.deepcopy(reference)
+    branches = candidate["tools"]["get_variables"]["inputSchema"]["properties"]["count"]["anyOf"]
+    branches[0]["description"] = "Updated documentation"
+    branches.reverse()
+    rows = _cases(inventory(reference, candidate), "schema")
+    assert [row["verdict"] for row in rows] == ["EQUIVALENT"]
+    branches[0]["type"] = "array"
+    assert [row["verdict"] for row in _cases(inventory(reference, candidate), "schema")] == [
+        "DIFFERENT"
+    ]
+
+
 def test_inventory_default_change_is_different() -> None:
     reference = _catalog()
     candidate = copy.deepcopy(reference)
