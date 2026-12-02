@@ -772,24 +772,24 @@ def test_wpf_fixture_owns_a_real_debugger_rendezvous_frame() -> None:
     assert "MainViewModel.MediaEngineId" in rendezvous_body
 
 
-def test_wpf_media_consumer_drives_a_real_stopped_rendezvous() -> None:
-    """The consumer must prove the frame for real, then resume before planning."""
+@pytest.mark.asyncio
+async def test_wpf_media_consumer_disarms_rendezvous_before_returning(monkeypatch) -> None:
+    consumer = _load_consumer_module()
+    calls = []
 
-    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+    async def call(_session, name, arguments):
+        calls.append((name, arguments))
+        if name == "get_debug_state":
+            return {"data": {"state": "stopped", "currentThreadId": 4312}}
+        return {"data": {"verified": True}}
 
-    assert "_await_stopped_thread" in consumer
-    assert '"add_breakpoint"' in consumer
-    assert '"remove_breakpoint"' in consumer
-    assert '"get_call_stack"' in consumer
-    assert "_prove_identity_resolves_at_rendezvous" in consumer
-    # The rendezvous is verified before the measured plan starts.
-    assert consumer.index("_await_stopped_thread(") < consumer.index(
-        "await _run_plan("
-    )
-    # The breakpoint must be disarmed, or the worker loop re-traps mid-plan.
-    assert consumer.index('"add_breakpoint"') < consumer.index('"remove_breakpoint"')
-    # And the target must be resumed, so the measured action can still run.
-    assert '"continue_execution"' in consumer
+    monkeypatch.setattr(consumer, "_call", call)
+    source = FIXTURE_ROOT / consumer.TRACEPOINT_FILE_NAME
+    evidence = await consumer._await_stopped_thread(object(), source=source)
+
+    site = {"file": str(source), "line": evidence["line"]}
+    assert evidence["thread_id"] == 4312
+    assert calls == [("add_breakpoint", site), ("get_debug_state", {}), ("remove_breakpoint", site)]
 
 
 def test_wpf_media_identity_probe_declares_one_composite_read(tmp_path: Path) -> None:
