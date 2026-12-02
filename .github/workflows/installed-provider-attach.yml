@@ -3,6 +3,11 @@ name: Installed provider attach
 on:
   push:
     branches: [task/NCD-026]
+  workflow_call:
+    inputs:
+      verify_launch:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,6 +39,7 @@ jobs:
       - name: Exercise exact installed provider attach
         shell: pwsh
         env:
+          VERIFY_LAUNCH: ${{ inputs.verify_launch }}
           ADAPTER_RELEASE: ${{ matrix.adapter }}
           ADAPTER_ARCHIVE_SHA256: ${{ matrix.digest }}
         run: |
@@ -74,6 +80,9 @@ jobs:
           Push-Location $scratch
           try {
             & $consumerPython -I $consumer --sha $sha --wheel $wheel[0].FullName --bridge (Join-Path $bridgeDir 'FlaUIBridge.exe') --fixture (Join-Path $fixtureDir 'ProviderAttachFixture.exe') --debugger $debugger[0].FullName --root (Join-Path $scratch 'oracle')
+            if ($env:VERIFY_LAUNCH -eq 'true') {
+              & $consumerPython -I $consumer --launch --source (Join-Path $env:GITHUB_WORKSPACE 'tests/fixtures/ProviderAttachFixture/MainWindow.xaml.cs') --sha $sha --wheel $wheel[0].FullName --bridge (Join-Path $bridgeDir 'FlaUIBridge.exe') --fixture (Join-Path $fixtureDir 'ProviderAttachFixture.exe') --debugger $debugger[0].FullName --root (Join-Path $scratch 'launch-oracle')
+            }
           } finally {
             Pop-Location
           }

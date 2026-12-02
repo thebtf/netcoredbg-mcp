@@ -1,0 +1,15 @@
+name: Installed provider launch
+
+on:
+  push:
+    branches: [task/NCD-017, work/fix-ui-text-input-safety-537]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    uses: ./.github/workflows/installed-provider-attach.yml
+    with:
+      verify_launch: true

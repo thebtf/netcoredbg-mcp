@@ -10,12 +10,26 @@ public partial class MainWindow : Window
     private readonly string _root;
     private readonly DispatcherTimer _timer;
     private long _sequence;
+    private readonly int? _exitedHelperPid;
 
     public MainWindow()
     {
         InitializeComponent();
         _root = Environment.GetEnvironmentVariable("PROVIDER_ATTACH_ORACLE_DIR")
             ?? throw new InvalidOperationException("Missing fixture oracle directory.");
+        if (File.Exists(Path.Combine(_root, "helper.request")))
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(
+                Path.Combine(AppContext.BaseDirectory, "ProviderAttachFixture.exe"), "--provider-proof-child")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var child = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException();
+            if (!child.WaitForExit(10_000) || child.ExitCode != 0)
+                throw new InvalidOperationException("Owned proof child did not exit successfully.");
+            _exitedHelperPid = child.Id;
+        }
         TargetBox.Text = "initial target";
         SiblingBox.Text = "initial sibling";
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
@@ -36,6 +50,7 @@ public partial class MainWindow : Window
             target = TargetBox.Text,
             sibling = SiblingBox.Text,
             exiting = exit,
+            exitedHelperPid = _exitedHelperPid,
             lifecycle,
         });
         var temporary = Path.Combine(_root, "app.tmp");
