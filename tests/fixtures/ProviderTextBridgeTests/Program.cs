@@ -3,6 +3,12 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
 
+if (args is ["--inspect-owned-fixture", var probePid])
+{
+    ProviderReadProbe.Inspect(int.Parse(probePid));
+    return;
+}
+
 var passed = 0;
 void Check(string name, Action action)
 {
@@ -12,10 +18,13 @@ void Check(string name, Action action)
 void Require(bool value) { if (!value) throw new InvalidOperationException(); }
 JsonObject Request(string text = "replacement") => new()
 {
-    ["jsonrpc"] = "2.0", ["id"] = "test-correlation", ["method"] = "provider_text.set",
+    ["jsonrpc"] = "2.0",
+    ["id"] = "test-correlation",
+    ["method"] = "provider_text.set",
     ["params"] = new JsonObject
     {
-        ["pid"] = 42, ["creation_time"] = "133700000000000000",
+        ["pid"] = 42,
+        ["creation_time"] = "133700000000000000",
         ["selector"] = new JsonObject { ["automation_id"] = "field", ["name"] = "Exact field", ["control_type"] = "TextBox" },
         ["text"] = text,
     },
