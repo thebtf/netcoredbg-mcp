@@ -99,33 +99,43 @@ public partial class MainWindow : Window
         public Rect Bounds { get; }
     }
 
+    private IntPtr _keyObservationHwnd;
+
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-        HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(ObserveKeyMessages);
+        _keyObservationHwnd = new WindowInteropHelper(this).Handle;
+        ComponentDispatcher.ThreadFilterMessage += ObserveKeyMessages;
     }
 
-    private IntPtr ObserveKeyMessages(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    protected override void OnClosed(EventArgs e)
     {
-        if (msg is not (0x0100 or 0x0101 or 0x0104 or 0x0105))
+        ComponentDispatcher.ThreadFilterMessage -= ObserveKeyMessages;
+        _keyObservationHwnd = IntPtr.Zero;
+        base.OnClosed(e);
+    }
+
+    private void ObserveKeyMessages(ref MSG message, ref bool handled)
+    {
+        if (handled || message.hwnd != _keyObservationHwnd ||
+            message.message is not (0x0100 or 0x0101 or 0x0104 or 0x0105))
         {
-            return IntPtr.Zero;
+            return;
         }
 
-        var bits = lParam.ToInt64();
+        var bits = message.lParam.ToInt64();
         _keyEvents.Add(new
         {
-            vk = wParam.ToInt64(),
+            vk = message.wParam.ToInt64(),
             scan = (bits >> 16) & 0xFF,
             extended = (bits & (1L << 24)) != 0,
-            down = msg is 0x0100 or 0x0104,
+            down = message.message is 0x0100 or 0x0104,
         });
         if (_keyEvents.Count > 32)
         {
             _keyEvents.RemoveAt(0);
         }
         _viewModel.KeyEventStatusText = JsonSerializer.Serialize(_keyEvents);
-        return IntPtr.Zero;
     }
 
     public MainWindow()
