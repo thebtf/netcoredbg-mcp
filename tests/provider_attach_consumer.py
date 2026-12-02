@@ -13,6 +13,7 @@ import sysconfig
 from pathlib import Path
 from typing import Any
 
+import psutil
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -95,6 +96,14 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                     await mcp.initialize()
                 attached = await call(mcp, "attach_debug", {"process_id": fixture.pid})
                 assert attached["data"] == {"success": True, "processId": fixture.pid}, attached
+                observed = await call(mcp, "cleanup_processes", {"force": False})
+                adapters = [
+                    entry["pid"] for entry in observed["data"]["processes"]
+                    if entry["role"] == "netcoredbg" and entry["alive"] is True
+                ]
+                assert len(adapters) == 1 and adapters[0] != fixture.pid, observed
+                adapter = psutil.Process(adapters[0])
+                assert Path(adapter.exe()).samefile(args.debugger), adapter
                 before = await observe(args.root, fixture, after=initial["sequence"])
                 assert values(before) == values(initial), before
                 target = {"action": "set_text", "automation_id": "providerAttachTarget"}
@@ -125,6 +134,8 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 acknowledged = "disconnect acknowledged;" in refusal
                 print(f"PROVIDER_ATTACH_DISCONNECT {refusal}", flush=True)
                 after_disconnect = await observe(args.root, fixture, after=changed["sequence"])
+        await asyncio.to_thread(adapter.wait, 8)
+        assert not adapter.is_running(), adapter
         survived = await observe(args.root, fixture, after=after_disconnect["sequence"])
         assert values(survived) == values(changed), survived
         (args.root / "exit.request").touch()
@@ -135,6 +146,7 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
             "attach_target_survived_mcp_close": True,
             "owned_target_exited": True,
             "disconnect_acknowledged": acknowledged,
+            "owned_adapter_exited": True,
         }), flush=True)
         assert acknowledged, stopped
         return {
@@ -150,6 +162,7 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
             "detached_target_alive": True,
             "clr_detach_confirmed": False,
             "owned_target_exited": True,
+            "owned_adapter_exited": True,
             "owner_pid": fixture.pid,
             "after_disconnect_sequence": survived["sequence"],
         }
