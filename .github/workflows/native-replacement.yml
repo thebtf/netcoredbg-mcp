@@ -61,10 +61,10 @@ jobs:
             8.0.x
             10.0.x
 
-      - name: Set up Python
+      - name: Set up Python for the external proof driver
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12.12"
+          python-version: "3.12"
 
       - name: Install the repository Python runner
         shell: pwsh
