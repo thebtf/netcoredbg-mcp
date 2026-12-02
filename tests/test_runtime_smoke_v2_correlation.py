@@ -865,6 +865,38 @@ async def test_unnamed_case_provenance_cannot_alias_an_explicit_case_id() -> Non
 
 
 @pytest.mark.asyncio
+async def test_case_paths_use_identities_observed_after_the_first_transition() -> None:
+    plan = _plan(required_sources=["play-action"])
+    transitions = plan["cases"][0]["transitions"]
+    transitions[0]["probes"][0]["name"] = "sample-media-02"
+    transitions.append({**transitions[0], "id": "again"})
+    session = CorrelatedSession(receipts=[_receipt(1), _receipt(2, media="media-02")])
+    result = await _runner(session).run(plan)
+    assert result["status"] == "PASS", result
+    assert "media-02" not in str(result)
+    case = result["cases"][0]
+    paths = [transition["probes"]["after"][0]["path"] for transition in case["transitions"]]
+    assert paths[0] == paths[1] and paths[0] in case["after"]
+
+
+@pytest.mark.asyncio
+async def test_redacted_case_ids_do_not_alias_in_public_provenance() -> None:
+    plan = _plan(required_sources=["play-action"])
+    case = plan["cases"][0]
+    case["id"] = "case-engine-01"
+    plan["cases"].append({**case, "id": "case-media-01"})
+    result = await _runner(CorrelatedSession(receipts=[_receipt(1), _receipt(2)])).run(plan)
+    assert result["status"] == "PASS", result
+    ids = [record["id"] for record in result["cases"]]
+    assert ids[0] != ids[1]
+    assert ids == [record["case_id"] for record in result["correlations"]]
+    for record, safe_id in zip(result["cases"], ids, strict=True):
+        assert record["cleanup"]["case_id"] == safe_id
+        assert record["actions"][0]["correlation"]["provenance"]["run"]["case_id"] == safe_id
+    assert "engine-01" not in str(result) and "media-01" not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_public_case_id_does_not_emit_observed_raw_identity() -> None:
     plan = _plan(required_sources=["play-action", "engine-state"])
     plan["cases"][0]["id"] = "case-media-01"

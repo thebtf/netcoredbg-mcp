@@ -8,7 +8,7 @@ from .actions import ActionContext
 from .cleanup import cleanup_steps_from_case, run_cleanup
 from .metrics import evaluate_metric_thresholds, merge_case_metrics
 from .run_confidence import aggregate_transition_confidence
-from .transition_executor import CaseCorrelationEvidence, execute_transition
+from .transition_executor import execute_transition, project_case_correlation
 
 
 async def execute_case(
@@ -16,11 +16,12 @@ async def execute_case(
     context: ActionContext,
     *,
     case_id: str,
+    used_case_ids: set[str],
     metrics_thresholds: dict[str, Any] | None = None,
     max_actions: int | None = None,
     timeout_seconds: float | None = None,
 ) -> tuple[dict[str, Any], int]:
-    case_evidence = CaseCorrelationEvidence()
+    case_identity_tokens: set[str] = set()
     transitions: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
     before: dict[str, Any] = {}
@@ -53,7 +54,7 @@ async def execute_case(
             dict(transition),
             transition_context,
             timeout_seconds=remaining,
-            case_evidence=case_evidence,
+            case_identity_tokens=case_identity_tokens,
         )
         action_count += transition_actions
         transitions.append(transition_result)
@@ -61,9 +62,6 @@ async def execute_case(
         transition_metrics = transition_result.get("metrics")
         if isinstance(transition_metrics, dict):
             metrics_records.append(transition_metrics)
-        before.update(transition_result.get("before", {}))
-        after.update(transition_result.get("after", {}))
-        diff.update(transition_result.get("diff", {}))
         if transition_result["status"] == "FAIL":
             status = "FAIL"
             reason = str(transition_result.get("reason") or "transition failed")
@@ -86,9 +84,17 @@ async def execute_case(
         reason = "metric threshold exceeded"
 
     public_case_id = case.get("id")
-    if case_evidence.identity_tokens:
-        safe_case_id = redact_sensitive_tokens(case_id, frozenset(case_evidence.identity_tokens))
+    if case_identity_tokens:
+        identities = frozenset(case_identity_tokens)
+        project_case_correlation(transitions, identities)
+        safe_case_id = redact_sensitive_tokens(case_id, identities)
         if safe_case_id != case_id:
+            redacted_base = safe_case_id
+            suffix = 2
+            while safe_case_id in used_case_ids:
+                safe_case_id = f"{redacted_base}#{suffix}"
+                suffix += 1
+            used_case_ids.add(safe_case_id)
             if public_case_id is not None:
                 public_case_id = safe_case_id
             for transition in transitions:
@@ -97,6 +103,11 @@ async def execute_case(
                         run = record.get("correlation", {}).get("provenance", {}).get("run")
                         if isinstance(run, dict):
                             run["case_id"] = safe_case_id
+
+    for transition in transitions:
+        before.update(transition.get("before", {}))
+        after.update(transition.get("after", {}))
+        diff.update(transition.get("diff", {}))
 
     cleanup = await run_cleanup(
         cleanup_steps_from_case(case),

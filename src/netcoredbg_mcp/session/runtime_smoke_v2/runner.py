@@ -269,6 +269,7 @@ class RuntimeStateOracleRunner:
                     case,
                     context,
                     case_id=case_id,
+                    used_case_ids=used_case_ids,
                     metrics_thresholds=metrics_thresholds,
                     timeout_seconds=remaining,
                     max_actions=remaining_actions,

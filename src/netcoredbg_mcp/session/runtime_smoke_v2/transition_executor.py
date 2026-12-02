@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import Any
 
 from ..runtime_smoke_correlation import (
@@ -38,19 +38,12 @@ DEFAULT_TRACEPOINT_TIMEOUT_MS = 2000
 TRACEPOINT_POLL_MS = 50
 
 
-@dataclass
-class CaseCorrelationEvidence:
-    identity_tokens: set[str] = field(default_factory=set)
-    probe_paths: dict[str, str] = field(default_factory=dict)
-    used_probe_paths: set[str] = field(default_factory=set)
-
-
 async def execute_transition(
     transition: dict[str, Any],
     action_context: ActionContext,
     *,
     timeout_seconds: float | None = None,
-    case_evidence: CaseCorrelationEvidence,
+    case_identity_tokens: set[str],
 ) -> tuple[dict[str, Any], int]:
     """Execute one transition and attach its opt-in correlation envelope."""
     policy = transition_correlation_policy(transition)
@@ -62,19 +55,15 @@ async def execute_transition(
     if policy is None:
         return result, action_count
     state = action_context.correlation_state
-    sensitive_values = frozenset(
-        state.pop("transition_sensitive_values", ()) if state is not None else ()
-    )
-    case_evidence.identity_tokens.update(sensitive_values)
-    enriched = _apply_transition_correlation(result, policy, sensitive_values, case_evidence)
+    if state is not None:
+        case_identity_tokens.update(state.pop("transition_sensitive_values", ()))
+    enriched = _apply_transition_correlation(result, policy)
     return enriched, action_count
 
 
 def _apply_transition_correlation(
     result: dict[str, Any],
     policy: dict[str, Any],
-    sensitive_values: frozenset[str],
-    case_evidence: CaseCorrelationEvidence,
 ) -> dict[str, Any]:
     """Attach the transition envelope and fail closed on a non-comparable run.
 
@@ -103,21 +92,43 @@ def _apply_transition_correlation(
                 "inside one run, debuggee and action window."
             ),
         }
-    if case_evidence.identity_tokens:
-        paths = case_evidence.probe_paths
-        used_paths = case_evidence.used_probe_paths
-        for phase in ("before", "after", "diff"):
-            for path in enriched.get(phase, {}):
-                if path not in paths:
+    return enriched
+
+
+def project_case_correlation(
+    transitions: list[dict[str, Any]], sensitive_values: frozenset[str]
+) -> None:
+    """Project evidence once, after the last source has been observed."""
+    fields = ("before", "after", "diff")
+    path_bases: dict[str, str] = {}
+    used_paths: set[str] = set()
+    for transition in transitions:
+        for phase in fields:
+            for path in transition.get(phase, {}):
+                if "correlation" not in transition:
+                    used_paths.add(path)
+                elif path not in path_bases:
                     base = redact_sensitive_tokens(path, sensitive_values)
+                    path_bases[path] = base
+                    if base == path:
+                        used_paths.add(path)
+    paths: dict[str, str] = {}
+    for transition in transitions:
+        envelope = transition.get("correlation")
+        if envelope is None:
+            continue
+        for phase in fields:
+            for path in transition.get(phase, {}):
+                if path not in paths:
+                    base = path_bases[path]
                     unique = base
                     suffix = 2
-                    while unique in used_paths:
+                    while unique in used_paths and unique != path:
                         unique = f"{base}#{suffix}"
                         suffix += 1
                     paths[path] = unique
                     used_paths.add(unique)
-        for records in (actions, *(probes.values() if isinstance(probes, dict) else ())):
+        for records in (transition["actions"], *transition["probes"].values()):
             for record in records:
                 sample = record.get("correlation")
                 if isinstance(sample, dict) and isinstance(sample.get("provenance"), dict):
@@ -131,24 +142,22 @@ def _apply_transition_correlation(
                         record[field] = redact_raw_correlation(
                             record[field], sensitive_values=sensitive_values
                         )
-        if isinstance(enriched.get("id"), str):
-            enriched["id"] = redact_sensitive_tokens(enriched["id"], sensitive_values)
-        for field in ("before", "after", "diff"):
-            if field in enriched:
-                enriched[field] = {
+        if isinstance(transition.get("id"), str):
+            transition["id"] = redact_sensitive_tokens(transition["id"], sensitive_values)
+        for phase in fields:
+            if phase in transition:
+                transition[phase] = {
                     paths[path]: redact_raw_correlation(value, sensitive_values=sensitive_values)
-                    for path, value in enriched[field].items()
+                    for path, value in transition[phase].items()
                 }
         for key in ("sources", "missing_sources", "invalid_sources", "ambiguous_sources"):
             if key in envelope:
                 envelope[key] = [
                     redact_sensitive_tokens(label, sensitive_values) for label in envelope[key]
                 ]
-        if enriched.get("status") == "BLOCKED":
-            requested = enriched.get("blocked", {}).get("requested", {})
-            if "sources" in requested:
-                requested["sources"] = envelope["sources"]
-    return enriched
+        requested = transition.get("blocked", {}).get("requested", {})
+        if "sources" in requested:
+            requested["sources"] = envelope["sources"]
 
 
 async def _run_transition(
