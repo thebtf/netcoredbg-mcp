@@ -556,10 +556,7 @@ public partial class MainWindow : Window
     /// </summary>
     private static void MediaIdentityRendezvous()
     {
-        // Yield so the worker does not peg a core for the whole session. The wait
-        // is inside this method on purpose: whenever this thread is paused, its
-        // top frame is still owned by this assembly, so a paused evaluation can
-        // resolve the media identity there.
+        // Keep the application frame below the runtime wait frame without pegging a core.
         _ = MainViewModel.MediaEngineId.Length;
         Thread.Sleep(50);
     }
@@ -1368,6 +1365,9 @@ public class MainViewModel : INotifyPropertyChanged
     /// <summary>Media instance identity, unique to this process launch.</summary>
     public static string MediaInstanceId { get; } =
         $"wpf-smoke-media-{Guid.NewGuid():N}";
+
+    // A debugger can read this field without calling property getters or String.Concat.
+    public static readonly string MediaIdentityPair = $"{MediaEngineId}|{MediaInstanceId}";
 
     /// <summary>Media state, readable from any frame as a static member.</summary>
     public static string MediaState { get; private set; } = "Paused";

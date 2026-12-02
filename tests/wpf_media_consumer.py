@@ -264,7 +264,7 @@ ENGINE_EXPRESSION = f"{VM}.MediaEngineId"
 INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"
 # One composite expression: a single pause window yields both ids, exactly the
 # adapter's composite contract. The separator never appears inside either id.
-COMPOSITE_EXPRESSION = f'{ENGINE_EXPRESSION} + "|" + {INSTANCE_EXPRESSION}'
+COMPOSITE_EXPRESSION = f"{VM}.MediaIdentityPair"
 TRACEPOINT_EXPRESSION = COMPOSITE_EXPRESSION
 
 

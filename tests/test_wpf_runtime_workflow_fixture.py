@@ -370,9 +370,8 @@ def test_wpf_media_identity_is_resolvable_from_any_frame() -> None:
     assert 'VM = "WpfSmokeApp.MainViewModel"' in consumer
     assert 'ENGINE_EXPRESSION = f"{VM}.MediaEngineId"' in consumer
     assert 'INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"' in consumer
-    assert _load_consumer_module().COMPOSITE_EXPRESSION.startswith(
-        "WpfSmokeApp.MainViewModel.MediaEngineId + "
-    )
+    expected_field = "WpfSmokeApp.MainViewModel.MediaIdentityPair"
+    assert _load_consumer_module().COMPOSITE_EXPRESSION == expected_field
     assert "TRACEPOINT_EXPRESSION = COMPOSITE_EXPRESSION" in consumer
     # No unqualified instance-property reads remain in evaluated expressions.
     assert '"expression": "MediaEngineId"' not in consumer
