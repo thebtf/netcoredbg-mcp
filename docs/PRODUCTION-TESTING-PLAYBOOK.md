@@ -134,6 +134,18 @@ Supporting contract check; this source-tree test is mandatory but does not produ
 uv run --locked --extra dev pytest tests/critical/test_release_critical.py -m critical
 ```
 
+#### Frozen Python reference for .NET migration
+
+On Windows x64, with Git (including the `v0.23.17` release), uv, CPython 3.12.12 and `NETCOREDBG_PATH` pointing to an installed debugger, run from the repository root:
+
+```powershell
+python tests/installed_python_reference.py --verify
+```
+
+This networked reference check downloads the hash-pinned PyPI wheel and uses the release lock for dependencies. Two disposable installations launch their public CLI from separate empty project directories. The client records the advertised catalogs, an idle resource read, a prompt, an error, a roots callback, a correlated cancellation, a later successful symbol lookup and natural EOF. Both captures must match the [catalog and observations](../tests/fixtures/installed_python_0.23.17/) and the comparator must locate both synthetic changes. The debugger is available for discovery only; this recipe does not launch a debuggee or send desktop input.
+
+Use the published behavior as the comparison point, with reviewed changes since the release listed separately. For example, the published `ui_text` schema has no `replacement_mode`; the merged #391 behavior is a separate safety requirement, not a feature of this wheel. The reference does not qualify native .NET, any GUI operation, another MCP client or another platform.
+
 ### 3. Supporting Protocol Check — Launch Environment Metadata Safety
 
 Command:

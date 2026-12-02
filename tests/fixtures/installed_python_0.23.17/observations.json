@@ -1,0 +1,113 @@
+{
+  "observations": {
+    "cancellation": {
+      "correlated_error": {
+        "code": 0,
+        "message": "Request cancelled"
+      },
+      "while_waiting_for": "roots/list"
+    },
+    "catalog_pages": {
+      "prompts": [
+        8
+      ],
+      "resourceTemplates": [
+        0
+      ],
+      "resources": [
+        4
+      ],
+      "tools": [
+        135
+      ]
+    },
+    "debug_prompt": {
+      "roles": [
+        "user"
+      ],
+      "text_sha256": [
+        "873dbf51f85fc5d816b528b61f75a632e62779f33b5846d881e6dbdc3bf50bf7"
+      ]
+    },
+    "eof": {
+      "exit_code": 0,
+      "forced": false,
+      "remaining_observed_processes": 0
+    },
+    "initialize": "2025-11-25",
+    "read_resource": {
+      "mimeType": "application/json",
+      "state": "idle",
+      "uri": "debug://state"
+    },
+    "roots_and_recovery": {
+      "match": {
+        "context": "public class ReferenceMarker {}",
+        "file": "Marker.cs",
+        "kind": "class",
+        "line": 1,
+        "name": "ReferenceMarker"
+      },
+      "returned_client_root": true,
+      "tool": "find_code_symbol"
+    },
+    "unknown_tool": {
+      "isError": true,
+      "text": "Unknown tool: reference_unknown_tool"
+    }
+  },
+  "source": {
+    "architecture": "AMD64",
+    "client": {
+      "name": "installed-reference",
+      "version": "1"
+    },
+    "dependencies": {
+      "PyJWT": "2.10.1",
+      "PyYAML": "6.0.3",
+      "annotated-types": "0.7.0",
+      "anyio": "4.12.1",
+      "attrs": "25.4.0",
+      "certifi": "2026.1.4",
+      "cffi": "2.0.0",
+      "click": "8.3.1",
+      "colorama": "0.4.6",
+      "comtypes": "1.4.14",
+      "cryptography": "46.0.3",
+      "h11": "0.16.0",
+      "httpcore": "1.0.9",
+      "httpx": "0.28.1",
+      "httpx-sse": "0.4.3",
+      "idna": "3.11",
+      "jsonpath-ng": "1.8.0",
+      "jsonschema": "4.26.0",
+      "jsonschema-specifications": "2025.9.1",
+      "mcp": "1.25.0",
+      "netcoredbg-mcp": "0.23.17",
+      "pillow": "12.2.0",
+      "psutil": "7.2.2",
+      "pycparser": "2.23",
+      "pydantic": "2.12.5",
+      "pydantic-settings": "2.12.0",
+      "pydantic_core": "2.41.5",
+      "python-dotenv": "1.2.1",
+      "python-multipart": "0.0.21",
+      "pywin32": "311",
+      "pywinauto": "0.6.9",
+      "referencing": "0.37.0",
+      "rpds-py": "0.30.0",
+      "six": "1.17.0",
+      "sse-starlette": "3.1.2",
+      "starlette": "0.50.0",
+      "typing-inspection": "0.4.2",
+      "typing_extensions": "4.15.0",
+      "uvicorn": "0.40.0"
+    },
+    "mcp_sdk": "1.25.0",
+    "platform": "win32",
+    "python": "3.12.12",
+    "sha256": "84f2623d8b641247bb981a61c7458519330cd197390e37790ddf4eb218114cb2",
+    "version": "0.23.17",
+    "wheel": "netcoredbg_mcp-0.23.17-py3-none-any.whl"
+  }
+}
