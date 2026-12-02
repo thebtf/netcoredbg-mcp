@@ -370,7 +370,9 @@ def test_wpf_media_identity_is_resolvable_from_any_frame() -> None:
     assert 'VM = "WpfSmokeApp.MainViewModel"' in consumer
     assert 'ENGINE_EXPRESSION = f"{VM}.MediaEngineId"' in consumer
     assert 'INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"' in consumer
-    assert 'COMPOSITE_EXPRESSION = f"{ENGINE_EXPRESSION}' in consumer
+    assert _load_consumer_module().COMPOSITE_EXPRESSION.startswith(
+        "WpfSmokeApp.MainViewModel.MediaEngineId + "
+    )
     assert "TRACEPOINT_EXPRESSION = COMPOSITE_EXPRESSION" in consumer
     # No unqualified instance-property reads remain in evaluated expressions.
     assert '"expression": "MediaEngineId"' not in consumer
@@ -791,18 +793,21 @@ def test_wpf_media_consumer_drives_a_real_stopped_rendezvous() -> None:
     assert '"continue_execution"' in consumer
 
 
-def test_wpf_media_identity_probe_declares_one_composite_read() -> None:
-    """A running identity probe must not splice two pause windows."""
-
-    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
-
-    assert consumer.count('"composite_expression": COMPOSITE_EXPRESSION') == 2
-    assert consumer.count('"separator": "|"') >= 2
-    # The composite is one expression, joined with the same separator the
-    # tracepoint identity uses.
-    assert 'COMPOSITE_EXPRESSION = f"{ENGINE_EXPRESSION} + \\"|\\" + {INSTANCE_EXPRESSION}"' in (
-        consumer
+def test_wpf_media_identity_probe_declares_one_composite_read(tmp_path: Path) -> None:
+    """A running identity probe selects the observed worker and reads one pair."""
+    consumer_module = _load_consumer_module()
+    plan = consumer_module._plan(
+        diagnostics_path=tmp_path / "app.json",
+        diagnostics_timeout_ms=100,
+        tracepoint_file=tmp_path / "MainWindow.xaml.cs",
+        tracepoint_line=37,
+        worker_thread=4312,
     )
+    probe = plan["cases"][0]["transitions"][0]["probes"][0]
+    assert probe["thread_id"] == 4312
+    assert probe["identity"]["composite_expression"] == consumer_module.COMPOSITE_EXPRESSION
+
+    assert probe["identity"]["separator"] == "|"
 
 
 def test_wpf_media_consumer_decodes_one_dap_string_scalar() -> None:

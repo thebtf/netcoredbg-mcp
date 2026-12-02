@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import psutil
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult
@@ -156,6 +157,7 @@ def _plan(
     diagnostics_timeout_ms: int,
     tracepoint_file: Path,
     tracepoint_line: int,
+    worker_thread: int,
     include_action: bool = True,
 ) -> dict[str, Any]:
     transition: dict[str, Any] = {
@@ -171,6 +173,7 @@ def _plan(
                 "name": "engine-state",
                 "phase": "after",
                 "expression": STATE_EXPRESSION,
+                "thread_id": worker_thread,
                 "correlation_source": "engine-state",
                 "identity": {
                     # One pause window for both ids: the adapter forbids splicing
@@ -260,20 +263,18 @@ INSTANCE_EXPRESSION = f"{VM}.MediaInstanceId"
 STATE_EXPRESSION = f"{VM}.MediaState"
 # One composite expression: a single pause window yields both ids, exactly the
 # adapter's composite contract. The separator never appears inside either id.
-COMPOSITE_EXPRESSION = f"{ENGINE_EXPRESSION} + \"|\" + {INSTANCE_EXPRESSION}"
+COMPOSITE_EXPRESSION = f'{ENGINE_EXPRESSION} + "|" + {INSTANCE_EXPRESSION}'
 TRACEPOINT_EXPRESSION = COMPOSITE_EXPRESSION
+
+
 def rendezvous_line_for(source: Path) -> int:
     """Resolve the unique app-owned worker line used as a debugger rendezvous."""
     lines = source.read_text(encoding="utf-8").splitlines()
     matches = [
-        index
-        for index, line in enumerate(lines, start=1)
-        if line.strip() == RENDEZVOUS_STATEMENT
+        index for index, line in enumerate(lines, start=1) if line.strip() == RENDEZVOUS_STATEMENT
     ]
     if len(matches) != 1:
-        raise AssertionError(
-            f"expected exactly one rendezvous statement, found {len(matches)}"
-        )
+        raise AssertionError(f"expected exactly one rendezvous statement, found {len(matches)}")
     return matches[0]
 
 
@@ -285,19 +286,12 @@ def tracepoint_line_for(source: Path) -> int:
     the shared producer directly and never passes through it.
     """
     lines = source.read_text(encoding="utf-8").splitlines()
-    start = next(
-        index
-        for index, line in enumerate(lines, start=1)
-        if TRACEPOINT_HANDLER in line
-    )
+    start = next(index for index, line in enumerate(lines, start=1) if TRACEPOINT_HANDLER in line)
     end = next(
-        index for index in range(start + 1, len(lines) + 1)
-        if lines[index - 1].strip() == "}"
+        index for index in range(start + 1, len(lines) + 1) if lines[index - 1].strip() == "}"
     )
     matches = [
-        index
-        for index in range(start + 1, end)
-        if lines[index - 1].strip() == TRACEPOINT_STATEMENT
+        index for index in range(start + 1, end) if lines[index - 1].strip() == TRACEPOINT_STATEMENT
     ]
     if len(matches) != 1:
         raise AssertionError(
@@ -496,33 +490,9 @@ def _require_fixture_frame_identity(
         f"reason={probe.get('reason')!r} "
         f"probe_thread_id={provenance.get('thread_id')!r} "
         f"probe_frame_id={provenance.get('frame_id')!r} "
-        f"selected_thread_after_continue={evidence.get('selected_thread_after_continue')!r} "
         f"worker_thread={evidence.get('worker_thread')!r} "
         f"rendezvous={evidence.get('rendezvous_identity')!r}"
     )
-
-
-async def _await_worker_thread_selected(
-    session: ClientSession,
-    worker_thread: int,
-) -> bool:
-    """Wait until the session's pause target is the fixture worker thread."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + RENDEZVOUS_TIMEOUT_SECONDS
-    last: Any = None
-    while True:
-        state = _data(await _call(session, "get_debug_state", {}))
-        last = state.get("currentThreadId")
-        if last == worker_thread:
-            return True
-        if loop.time() >= deadline:
-            raise AssertionError(
-                "the session did not keep the fixture worker as its pause target; "
-                f"currentThreadId={last!r} worker_thread={worker_thread!r}. "
-                "The running identity probe would pause a frame that cannot "
-                "resolve WpfSmokeApp types."
-            )
-        await asyncio.sleep(RENDEZVOUS_POLL_SECONDS)
 
 
 def _decode_string_scalar(value: str) -> str:
@@ -550,7 +520,10 @@ async def _media_identity_stopped(session: ClientSession) -> tuple[str, str]:
     evaluate_media = _data(
         await _call(session, "evaluate_expression", {"expression": INSTANCE_EXPRESSION})
     )
-    return str(_result_value(evaluate_engine)), str(_result_value(evaluate_media))
+    return (
+        _decode_string_scalar(str(_result_value(evaluate_engine))),
+        _decode_string_scalar(str(_result_value(evaluate_media))),
+    )
 
 
 def _result_value(payload: dict[str, Any]) -> Any:
@@ -622,9 +595,7 @@ async def main() -> None:
             # The startup seed ran the real handler once outside any measured
             # transition, so the app had already published its own identity and
             # a baseline artifact before the first measurement began.
-            await _wait_for_path(
-                baseline_path, timeout_seconds=APP_ARTIFACT_TIMEOUT_SECONDS
-            )
+            await _wait_for_path(baseline_path, timeout_seconds=APP_ARTIFACT_TIMEOUT_SECONDS)
             engine, media = await _media_identity_from_receipt(session)
             raw_tokens = [engine, media]
             evidence["identity_observed"] = {
@@ -654,14 +625,6 @@ async def main() -> None:
             evidence["worker_thread"] = worker_thread
             evidence["resumed"] = (await _await_running_state(session)).get("state")
 
-            # The running probe pauses whatever thread the session has selected.
-            # Prove that is the fixture worker, so the pause lands in the fixture
-            # assembly instead of an arbitrary thread. A silent fallback to another
-            # thread is what made the identity probe unreadable before.
-            evidence["selected_worker_thread"] = await _await_worker_thread_selected(
-                session, worker_thread
-            )
-
             # Positive: the measured action rewrites the app's own diagnostics
             # file, so the file read after the action was written after the
             # captured boundary. All four declared sources then agree.
@@ -672,6 +635,7 @@ async def main() -> None:
                     diagnostics_timeout_ms=5000,
                     tracepoint_file=tracepoint_file,
                     tracepoint_line=tracepoint_line,
+                    worker_thread=worker_thread,
                 ),
             )
             _assert_no_raw_identity(positive, raw_tokens)
@@ -701,6 +665,7 @@ async def main() -> None:
                     diagnostics_timeout_ms=5000,
                     tracepoint_file=tracepoint_file,
                     tracepoint_line=tracepoint_line,
+                    worker_thread=worker_thread,
                 ),
             )
             _assert_no_raw_identity(negative_conflict, raw_tokens)
@@ -721,6 +686,7 @@ async def main() -> None:
                         diagnostics_timeout_ms=timeout_ms,
                         tracepoint_file=tracepoint_file,
                         tracepoint_line=tracepoint_line,
+                        worker_thread=worker_thread,
                     ),
                 )
                 _assert_no_raw_identity(stale, raw_tokens)
@@ -743,6 +709,7 @@ async def main() -> None:
                 diagnostics_timeout_ms=5000,
                 tracepoint_file=tracepoint_file,
                 tracepoint_line=tracepoint_line,
+                worker_thread=worker_thread,
             )
             missing["cases"][0]["transitions"][0]["correlation"]["required_sources"].append(
                 "absent-source"
@@ -764,6 +731,7 @@ async def main() -> None:
                 diagnostics_timeout_ms=5000,
                 tracepoint_file=tracepoint_file,
                 tracepoint_line=tracepoint_line,
+                worker_thread=worker_thread,
                 include_action=True,
             )
             del control["cases"][0]["transitions"][0]["correlation"]
@@ -783,14 +751,13 @@ async def main() -> None:
             # stopped-frame `evaluate` path rather than `quick_evaluate`.
             # A bare pause returns immediately, so wait for the real STOPPED
             # state before scheduling any evaluate probe.
-            paused = _data(await _call(session, "pause_execution", {}))
+            paused = _data(await _call(session, "pause_execution", {"thread_id": worker_thread}))
+            assert paused.get("success") is True, paused
             evidence["pause_execution"] = paused.get("success", paused.get("status"))
             evidence["stopped_state"] = await _await_stopped_state(session)
-            # Same requirement as the running route: the stopped frame must be the
-            # fixture worker, or the stopped evaluate cannot resolve its types.
-            evidence["stopped_worker_thread"] = await _await_worker_thread_selected(
-                session, worker_thread
-            )
+            stopped_state = _data(await _call(session, "get_debug_state", {}))
+            assert stopped_state.get("currentThreadId") == worker_thread, stopped_state
+            evidence["stopped_worker_thread"] = worker_thread
             stopped_plan = {
                 "schema": "netcoredbg.runtime_smoke.v2",
                 "name": "installed media correlation stopped evaluate",
@@ -840,9 +807,9 @@ async def main() -> None:
             stopped = await _run_plan(session, stopped_plan)
             _assert_no_raw_identity(stopped, raw_tokens)
             stopped_transition = _transition(stopped)
-            assert (
-                stopped_transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE"
-            ), stopped_transition
+            assert stopped_transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE", (
+                stopped_transition
+            )
             assert (
                 stopped_transition["probes"]["after"][0]["correlation"]["status"] == "OBSERVED"
             ), stopped_transition["probes"]["after"][0]
@@ -854,8 +821,20 @@ async def main() -> None:
             # The debuggee is deliberately left stopped: stopping the debug session
             # next would otherwise race a blocking `continue_execution` wait that a
             # long-lived WPF app never satisfies.
-            timeline = await _call(session, "debug_stop", {"mode": "graceful"})
-            evidence["debug_stop"] = _data(timeline).get("status")
+            status = _data(await _call(session, "cleanup_processes", {"force": False}))
+            owned = {
+                process["role"]: psutil.Process(process["pid"])
+                for process in status.get("processes", [])
+                if process.get("alive") is True
+                and process.get("role") in {"debuggee", "netcoredbg", "flaui_bridge"}
+            }
+            assert set(owned) == {"debuggee", "netcoredbg", "flaui_bridge"}, status
+            await _call(session, "stop_debug", {})
+            state = _data(await _call(session, "get_debug_state", {}))
+            assert state.get("state") == "idle", state
+            _, alive = await asyncio.to_thread(psutil.wait_procs, owned.values(), timeout=5)
+            assert not alive, [process.pid for process in alive]
+            evidence["debug_stop"] = {"state": "idle", "remaining_owned_processes": 0}
 
     print("WPF installed media correlation evidence:")
     print(json.dumps(evidence, indent=2, sort_keys=True))
