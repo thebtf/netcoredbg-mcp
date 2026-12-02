@@ -38,6 +38,7 @@ async def observe(
     after: int = 0,
     exiting: bool = False,
     target: str | None = None,
+    lifecycle: str | None = None,
 ) -> dict[str, Any]:
     deadline = asyncio.get_running_loop().time() + 15
     while asyncio.get_running_loop().time() < deadline:
@@ -48,6 +49,7 @@ async def observe(
         if (
             report and report["sequence"] > after and report["exiting"] is exiting
             and (target is None or report["target"] == target)
+            and (lifecycle is None or report["lifecycle"] == lifecycle)
         ):
             assert report["pid"] == fixture.pid, report
             if not exiting:
@@ -133,10 +135,16 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 assert refusal.startswith("CLR detach unconfirmed ("), stopped
                 acknowledged = "disconnect acknowledged;" in refusal
                 print(f"PROVIDER_ATTACH_DISCONNECT {refusal}", flush=True)
-                after_disconnect = await observe(args.root, fixture, after=changed["sequence"])
+                (args.root / "post-disconnect.marker").touch()
+                after_disconnect = await observe(
+                    args.root, fixture, after=changed["sequence"], lifecycle="post-disconnect",
+                )
         await asyncio.to_thread(adapter.wait, 8)
         assert not adapter.is_running(), adapter
-        survived = await observe(args.root, fixture, after=after_disconnect["sequence"])
+        (args.root / "post-close.marker").touch()
+        survived = await observe(
+            args.root, fixture, after=after_disconnect["sequence"], lifecycle="post-close",
+        )
         assert values(survived) == values(changed), survived
         (args.root / "exit.request").touch()
         await observe(args.root, fixture, after=survived["sequence"], exiting=True)
@@ -164,7 +172,8 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
             "owned_target_exited": True,
             "owned_adapter_exited": True,
             "owner_pid": fixture.pid,
-            "after_disconnect_sequence": survived["sequence"],
+            "after_disconnect_sequence": after_disconnect["sequence"],
+            "after_close_sequence": survived["sequence"],
         }
     finally:
         if fixture.poll() is None:

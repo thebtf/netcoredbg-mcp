@@ -27,6 +27,8 @@ public partial class MainWindow : Window
     private void Observe(object? sender, EventArgs e)
     {
         var exit = File.Exists(Path.Combine(_root, "exit.request"));
+        var lifecycle = File.Exists(Path.Combine(_root, "post-close.marker")) ? "post-close" :
+            File.Exists(Path.Combine(_root, "post-disconnect.marker")) ? "post-disconnect" : "active";
         var receipt = JsonSerializer.Serialize(new
         {
             pid = Environment.ProcessId,
@@ -34,6 +36,7 @@ public partial class MainWindow : Window
             target = TargetBox.Text,
             sibling = SiblingBox.Text,
             exiting = exit,
+            lifecycle,
         });
         var temporary = Path.Combine(_root, "app.tmp");
         File.WriteAllText(temporary, receipt);
