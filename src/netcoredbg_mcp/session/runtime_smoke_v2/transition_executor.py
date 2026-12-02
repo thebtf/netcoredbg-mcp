@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from ..runtime_smoke_correlation import (
+    capture_transition_boundary,
     correlation_samples,
     transition_correlation,
     transition_correlation_policy,
@@ -99,6 +100,9 @@ async def _run_transition(
         action_kind=str(action_for_context.get("kind") or "") or None,
         action_id=str(action_for_context.get("id") or "") or None,
     )
+    # One debuggee generation and clock boundary for the whole transition, so
+    # later logging cannot make samples look like a different process.
+    capture_transition_boundary(action_context)
     probe_context = ProbeContext(action_context=action_context)
     before_probes = _probes_for_phase(probes, "before")
     after_probes = _probes_for_phase(probes, "after")

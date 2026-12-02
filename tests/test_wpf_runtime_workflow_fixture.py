@@ -307,7 +307,7 @@ def test_wpf_media_consumer_gates_on_real_owned_ui_readiness() -> None:
     assert '"mediaPlayPause"' in consumer
     # Readiness must be observed before any identity read.
     assert consumer.index("_await_owned_ui_ready(session)") < consumer.index(
-        "await _media_identity(session)"
+        "await _media_identity_from_receipt(session)"
     )
 
 
@@ -636,3 +636,21 @@ def test_wpf_installed_media_correlation_proves_same_media_and_negatives(
     assert "WPF installed media correlation evidence:" in consumer.stdout
     assert '"comparison": "SAME_MEDIA_INSTANCE"' in consumer.stdout
     assert '"missing_source"' in consumer.stdout
+
+
+def test_wpf_media_consumer_uses_a_pauseless_independent_expectation() -> None:
+    """The initial expectation must not depend on a running pause succeeding."""
+
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    assert "_media_identity_from_receipt" in consumer
+    # The receipt oracle is a read-only UIA text read.
+    assert '"ui_text"' in consumer
+    assert '"mediaReceipt"' in consumer
+    # The stopped route still exercises a real debug probe, not the receipt.
+    assert "_media_identity_stopped" in consumer
+    assert '"evaluate_expression"' in consumer
+    # The independent expectation must be read before the first plan runs.
+    assert consumer.index("_media_identity_from_receipt(session)") < consumer.index(
+        "await _run_plan("
+    )

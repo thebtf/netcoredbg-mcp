@@ -47,23 +47,26 @@ class CorrelatedSession:
             current_thread_id=17,
             current_frame_id=31,
         )
-        self._receipts = list(receipts or [])
         self._engine_value = engine_value
         self._media_value = media_value
         self._trace_value = trace_value
         self.invoked: list[dict[str, Any]] = []
         self.evaluated: list[str] = []
         self.text_reads = 0
+        # The receipt is a property of the application: the handler rewrites it.
+        # An empty string means "no receipt has been written yet".
+        self.current_receipt = ""
+        self._receipts = list(receipts or [])
 
     async def invoke(self, **kwargs: Any) -> dict[str, Any]:
         self.invoked.append(dict(kwargs))
+        if self._receipts:
+            self.current_receipt = self._receipts.pop(0)
         return {"status": "PASS", "invoked": True}
 
     async def read_text(self, **_: Any) -> dict[str, Any]:
         self.text_reads += 1
-        if not self._receipts:
-            return {"status": "PASS", "text": ""}
-        return {"status": "PASS", "text": self._receipts.pop(0)}
+        return {"status": "PASS", "text": self.current_receipt}
 
     async def evaluate(self, expression: str) -> dict[str, Any]:
         self.evaluated.append(expression)
@@ -218,8 +221,9 @@ async def test_receipt_is_read_only_after_the_action_dispatches() -> None:
     assert result["cases"][0]["transitions"][0]["correlation"]["comparison"] == (
         "SAME_MEDIA_INSTANCE"
     )
-    # The receipt must be observed after the handler ran, never before.
-    assert events.index("invoke") < events.index("read"), events
+    # One baseline read before the action, one observation after it. The accepted
+    # sample must come from the post-action read, never from the baseline.
+    assert events == ["read", "invoke", "read"], events
 
 
 @pytest.mark.asyncio
@@ -464,19 +468,55 @@ async def test_unbounded_diagnostic_file_is_not_comparable(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_bounded_diagnostic_file_supplies_a_comparable_source(tmp_path: Path) -> None:
+async def test_fresh_diagnostic_file_written_after_boundary_is_comparable(
+    tmp_path: Path,
+) -> None:
+    """A file produced after the action's boundary is genuinely fresh evidence."""
+
     diagnostic_path = tmp_path / "app-diagnostics.json"
     session = CorrelatedSession(receipts=[_receipt(1)])
-    result = await _runner(session).run(
-        _plan(
-            required_sources=["app-state"],
-            diagnostics_source=_diagnostics_probe(
-                diagnostic_path,
-                timeout_ms=2000,
-                poll_interval_ms=1,
-            ),
-        )
+    plan = _plan(
+        required_sources=["app-state"],
+        diagnostics_source=_diagnostics_probe(
+            diagnostic_path,
+            timeout_ms=5000,
+            poll_interval_ms=5,
+        ),
     )
+
+    async def write_after_boundary(**kwargs: Any) -> dict[str, Any]:
+        # Emulate the real product: the handler writes the diagnostics file, so
+        # it appears after the transition boundary and while the probe waits.
+        await asyncio.to_thread(
+            diagnostic_path.write_text,
+            json.dumps(
+                {
+                    **_diagnostics_shape(),
+                    "correlation": {
+                        "schema": _CORRELATION_SCHEMA,
+                        "media_engine_id": "engine-01",
+                        "media_instance_id": "media-01",
+                    },
+                }
+            ),
+            "utf-8",
+        )
+        return await CorrelatedSession.invoke(session, **kwargs)
+
+    async def delayed_invoke(**kwargs: Any) -> dict[str, Any]:
+        await asyncio.sleep(0.15)
+        return await write_after_boundary(**kwargs)
+
+    runner = RuntimeSmokeRunner(
+        session,
+        service_adapters={
+            "ui.invoke": delayed_invoke,
+            "ui.text.read": session.read_text,
+            "debug.evaluate": session.evaluate,
+            "debug.tracepoint": session.tracepoint,
+        },
+    )
+    result = await runner.run(plan)
 
     transition = result["cases"][0]["transitions"][0]
     probe = transition["probes"]["after"][-1]
@@ -579,3 +619,228 @@ async def test_receipt_without_monotonic_sequence_is_not_comparable() -> None:
     assert transition["correlation"]["comparison"] == "NOT_COMPARABLE"
     assert transition["correlation"]["invalid_sources"] == ["play-action"]
     assert "leak-engine-token" not in str(result)
+
+
+# --- Codex review findings: focused regressions -------------------------------
+
+
+@pytest.mark.asyncio
+async def test_positive_timeout_does_not_turn_a_stale_file_into_evidence(
+    tmp_path: Path,
+) -> None:
+    """Finding 1: a polling timeout is not a freshness boundary.
+
+    The file is written before the run. Raising ``timeout_ms`` from 0 to 5000
+    must not upgrade it to SAME_MEDIA_INSTANCE.
+    """
+    diagnostic_path = tmp_path / "app-diagnostics.json"
+    diagnostic_path.write_text(
+        json.dumps(
+            {
+                **_diagnostics_shape(),
+                "correlation": {
+                    "schema": _CORRELATION_SCHEMA,
+                    "media_engine_id": "engine-01",
+                    "media_instance_id": "media-01",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    session = CorrelatedSession(receipts=[_receipt(1)])
+    result = await _runner(session).run(
+        _plan(
+            required_sources=["app-state"],
+            diagnostics_source=_diagnostics_probe(
+                diagnostic_path,
+                timeout_ms=5000,
+                poll_interval_ms=1,
+            ),
+        )
+    )
+
+    probe = result["cases"][0]["transitions"][0]["probes"]["after"][-1]
+
+    assert probe["correlation"]["status"] == "NOT_COMPARABLE", probe
+    assert result["cases"][0]["transitions"][0]["correlation"]["comparison"] == (
+        "NOT_COMPARABLE"
+    )
+    # The rejection must be about freshness, not about a missing read.
+    assert probe["value"]["wait_json"]["observed"] is True
+
+
+@pytest.mark.asyncio
+async def test_declared_since_cursor_is_accepted_as_a_real_boundary(
+    tmp_path: Path,
+) -> None:
+    """Finding 1 companion: an explicit since cursor remains a valid boundary.
+
+    Asserted at the probe seam because the public ``wait_json`` schema does not
+    accept a caller-supplied ``since`` cursor for this probe shape. An explicit
+    cursor is still a real boundary and must not be rejected.
+    """
+    from types import SimpleNamespace
+
+    from netcoredbg_mcp.session.runtime_smoke_v2.probes.app_diagnostics import (
+        _diagnostic_read_is_bounded,
+    )
+
+    probe = {"wait_json": {"path": str(tmp_path / "a.json"), "since": {"mtime_ns": 1}}}
+    acquisition = {"observed": True, "cursor": {"mtime_ns": 0, "name": "a.json"}}
+    context = SimpleNamespace(action_context=SimpleNamespace(correlation_state={}))
+
+    assert _diagnostic_read_is_bounded(probe, acquisition, context) is True
+
+
+@pytest.mark.asyncio
+async def test_output_logging_between_action_and_probe_keeps_same_media() -> None:
+    """Finding 2: ordinary DAP output must not invalidate one transition.
+
+    Every sample of a transition shares the boundary captured before the action,
+    so a moving ``output_sequence`` cannot split identical media into
+    NOT_COMPARABLE.
+    """
+
+    session = CorrelatedSession(receipts=[_receipt(1)])
+
+    original_invoke = session.invoke
+
+    async def invoke_with_logging(**kwargs: Any) -> dict[str, Any]:
+        result = await original_invoke(**kwargs)
+        # The application logs something, advancing the output cursor.
+        session.state.output_sequence += 7
+        return result
+
+    original_evaluate = session.evaluate
+
+    async def evaluate_with_logging(expression: str) -> dict[str, Any]:
+        result = await original_evaluate(expression)
+        session.state.output_sequence += 3
+        return result
+
+    runner = RuntimeSmokeRunner(
+        session,
+        service_adapters={
+            "ui.invoke": invoke_with_logging,
+            "ui.text.read": session.read_text,
+            "debug.evaluate": evaluate_with_logging,
+            "debug.tracepoint": session.tracepoint,
+        },
+    )
+    result = await runner.run(
+        _plan(required_sources=["play-action", "engine-state", "play-handler"])
+    )
+
+    transition = result["cases"][0]["transitions"][0]
+
+    assert transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE"
+    sequences = {
+        sample["correlation"]["provenance"]["debuggee"]["sequence"]
+        for sample in [
+            transition["actions"][0],
+            *transition["probes"]["after"],
+        ]
+    }
+    # One bound sequence even though the live cursor advanced between samples.
+    assert len(sequences) == 1, sequences
+
+
+@pytest.mark.asyncio
+async def test_first_run_preexisting_receipt_cannot_certify_the_action() -> None:
+    """Finding 3: the first action of a run needs a real pre-action baseline."""
+
+    session = CorrelatedSession()
+    # The application already holds a receipt from an earlier run.
+    session.current_receipt = _receipt(5)
+    plan = _plan(required_sources=["play-action"])
+    # The handler never rewrites the receipt for this request.
+    session._receipts = []
+
+    result = await _runner(session).run(plan)
+
+    transition = result["cases"][0]["transitions"][0]
+    evidence = transition["actions"][0]["receipt"]
+
+    assert transition["correlation"]["comparison"] == "NOT_COMPARABLE", transition
+    assert evidence["receipt"] == "stale_sequence", evidence
+
+
+@pytest.mark.asyncio
+async def test_empty_first_run_receipt_is_a_valid_baseline() -> None:
+    """Finding 3 companion: an empty pre-action read is a real observation."""
+
+    session = CorrelatedSession(receipts=[_receipt(1)])
+    result = await _runner(session).run(_plan(required_sources=["play-action"]))
+
+    transition = result["cases"][0]["transitions"][0]
+
+    assert transition["actions"][0]["receipt"]["baseline_sequence"] is None
+    assert transition["actions"][0]["correlation"]["status"] == "OBSERVED"
+    assert transition["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE"
+
+
+@pytest.mark.asyncio
+async def test_stale_receipt_keeps_polling_until_the_fresh_one_arrives() -> None:
+    """Finding 4: a stale first read must not end the configured wait."""
+
+    session = CorrelatedSession()
+    session.current_receipt = _receipt(2)
+    plan = _plan(required_sources=["play-action"])
+    transition = plan["cases"][0]["transitions"][0]
+    transition["action"]["receipt"]["timeout_ms"] = 3000
+    transition["action"]["receipt"]["poll_interval_ms"] = 10
+
+    original_invoke = session.invoke
+
+    async def invoke_then_publish_late(**kwargs: Any) -> dict[str, Any]:
+        result = await original_invoke(**kwargs)
+        # The receipt is still the old one when the first post-action read lands.
+        session._receipts = []
+        session.current_receipt = _receipt(2)
+
+        async def publish() -> None:
+            await asyncio.sleep(0.2)
+            session.current_receipt = _receipt(3)
+
+        session._late_publish = asyncio.get_running_loop().create_task(publish())
+        return result
+
+    runner = RuntimeSmokeRunner(
+        session,
+        service_adapters={
+            "ui.invoke": invoke_then_publish_late,
+            "ui.text.read": session.read_text,
+            "debug.evaluate": session.evaluate,
+            "debug.tracepoint": session.tracepoint,
+        },
+    )
+    result = await runner.run(plan)
+    await session._late_publish
+
+    observed = result["cases"][0]["transitions"][0]
+
+    assert observed["actions"][0]["receipt"]["observable"] is True
+    assert observed["actions"][0]["receipt"]["sequence"] == 3
+    assert observed["correlation"]["comparison"] == "SAME_MEDIA_INSTANCE"
+
+
+@pytest.mark.asyncio
+async def test_stale_receipt_stops_at_the_configured_deadline() -> None:
+    """Finding 4 companion: polling is bounded, not infinite."""
+
+    session = CorrelatedSession()
+    session.current_receipt = _receipt(2)
+    plan = _plan(required_sources=["play-action"])
+    transition = plan["cases"][0]["transitions"][0]
+    transition["action"]["receipt"]["timeout_ms"] = 200
+    transition["action"]["receipt"]["poll_interval_ms"] = 10
+    session._receipts = []
+
+    result = await _runner(session).run(plan)
+
+    evidence = result["cases"][0]["transitions"][0]["actions"][0]["receipt"]
+
+    assert evidence["receipt"] == "stale_sequence"
+    assert result["cases"][0]["transitions"][0]["correlation"]["comparison"] == (
+        "NOT_COMPARABLE"
+    )

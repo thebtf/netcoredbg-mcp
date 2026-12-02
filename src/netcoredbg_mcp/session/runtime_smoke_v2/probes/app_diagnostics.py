@@ -12,6 +12,7 @@ from ...runtime_smoke_correlation import (
     UNBOUNDED_DIAGNOSTIC_SOURCE,
     action_sample_provenance,
     attach_sample_correlation,
+    diagnostic_boundary_ns,
     redact_raw_correlation,
 )
 from ...runtime_smoke_schema import DIAGNOSTIC_SCHEMA_VERSION
@@ -133,7 +134,7 @@ async def handle_app_diagnostics(
         output,
         probe,
         context,
-        bound=_diagnostic_read_is_bounded(probe, acquisition),
+        bound=_diagnostic_read_is_bounded(probe, acquisition, context),
         raw_correlation=acquired_correlation,
     )
 
@@ -141,25 +142,37 @@ async def handle_app_diagnostics(
 def _diagnostic_read_is_bounded(
     probe: dict[str, Any],
     acquisition: dict[str, Any] | None,
+    context: Any,
 ) -> bool:
     """Decide whether the acquired bytes are pinned to an observed boundary.
 
-    A file read is bounded only when the probe declared a positive wait or an
-    explicit ``since`` cursor. Without one, an existing file could have been
-    written by an earlier run, so its identity cannot certify this transition.
+    A polling timeout is not freshness: an existing file that predates the run
+    must stay NOT_COMPARABLE even when the wait is positive. The only accepted
+    boundaries are an explicit ``since`` cursor or a file written after the
+    transition boundary captured before the action.
     """
     if acquisition is None:
         return True
     wait_json = probe.get("wait_json")
     if not isinstance(wait_json, dict):
         wait_json = probe.get("poll")
-    if not isinstance(wait_json, dict):
-        return False
-    timeout_ms = wait_json.get("timeout_ms")
-    bounded_timeout = isinstance(timeout_ms, int) and not isinstance(timeout_ms, bool) and (
-        timeout_ms > 0
+    declared_since = isinstance(wait_json, dict) and isinstance(
+        wait_json.get("since"), dict
     )
-    return bounded_timeout or isinstance(wait_json.get("since"), dict)
+    if declared_since:
+        return True
+    # Independently observed boundary: the file must have been written after the
+    # transition began. The acquisition cursor carries the matched file's mtime.
+    boundary_ns = diagnostic_boundary_ns(getattr(context, "action_context", context))
+    if boundary_ns is None:
+        return False
+    cursor = acquisition.get("cursor")
+    if not isinstance(cursor, dict):
+        return False
+    mtime_ns = cursor.get("mtime_ns")
+    if isinstance(mtime_ns, bool) or not isinstance(mtime_ns, int):
+        return False
+    return mtime_ns >= boundary_ns
 
 
 def _correlate_diagnostic(

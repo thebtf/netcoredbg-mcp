@@ -276,30 +276,43 @@ async def _run_plan(session: ClientSession, plan: dict[str, Any]) -> dict[str, A
     return _data(await _call(session, "run_runtime_smoke", {"plan": plan}))
 
 
-async def _media_identity(session: ClientSession) -> tuple[str, str]:
-    """Read media identity from the running debuggee.
+async def _media_identity_from_receipt(session: ClientSession) -> tuple[str, str]:
+    """Read the live identity from the app's own handler receipt.
 
-    Callers must first observe real owned-UI readiness, so the app's message pump
-    is up before ``quick_evaluate`` pauses it. That readiness gate is what removes
-    the module-loading race; the pause window itself is unchanged.
+    This is the cheap independent expectation: the fixture writes its identity
+    into the receipt control, so a read-only UIA text read needs no pause at all.
+    The receipt content is application output, not a plan-supplied value.
+    """
+    payload = _data(
+        await _call(session, "ui_text", {"action": "read", "automation_id": "mediaReceipt"})
+    )
+    text = str(payload.get("text") or "")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        raise AssertionError(f"media receipt is not JSON: {text[:120]!r}")
+    engine = parsed.get("media_engine_id")
+    media = parsed.get("media_instance_id")
+    if not engine or not media:
+        raise AssertionError(f"media receipt has no identity: {text[:120]!r}")
+    return str(engine), str(media)
+
+
+async def _media_identity_stopped(session: ClientSession) -> tuple[str, str]:
+    """Read identity from a real stopped frame via ``evaluate_expression``.
+
+    The caller pauses and waits for an observed STOPPED state first, so this is a
+    genuine stopped-frame read rather than a guess against module loading.
     """
     evaluate_engine = _data(
-        await _call(
-            session,
-            "quick_evaluate",
-            {"expression": ENGINE_EXPRESSION},
-        )
+        await _call(session, "evaluate_expression", {"expression": ENGINE_EXPRESSION})
     )
     evaluate_media = _data(
-        await _call(
-            session,
-            "quick_evaluate",
-            {"expression": INSTANCE_EXPRESSION},
-        )
+        await _call(session, "evaluate_expression", {"expression": INSTANCE_EXPRESSION})
     )
-    engine = _result_value(evaluate_engine)
-    media = _result_value(evaluate_media)
-    return str(engine), str(media)
+    return str(_result_value(evaluate_engine)), str(_result_value(evaluate_media))
 
 
 def _result_value(payload: dict[str, Any]) -> Any:
@@ -353,11 +366,15 @@ async def main() -> None:
             # button to exist in the live UIA tree before touching debug state.
             evidence["ui_readiness"] = await _await_owned_ui_ready(session)
 
-            engine, media = await _media_identity(session)
+            # Independent expectation from the application's own handler output.
+            # A read-only receipt read needs no pause, so it cannot be defeated by
+            # a debug-transport pause hiccup before the real probes run.
+            engine, media = await _media_identity_from_receipt(session)
             raw_tokens = [engine, media]
             evidence["identity_observed"] = {
                 "engine_chars": len(engine),
                 "media_chars": len(media),
+                "source": "handler_receipt",
             }
             assert engine and media, "debuggee did not expose a media identity"
 
@@ -522,6 +539,13 @@ async def main() -> None:
                     }
                 ],
             }
+            # Independent corroboration: the real stopped frame must report the
+            # same media instance the handler receipt reported.
+            stopped_engine, stopped_media = await _media_identity_stopped(session)
+            assert (stopped_engine, stopped_media) == (engine, media), (
+                "stopped-frame identity disagrees with the handler receipt"
+            )
+            evidence["stopped_vs_receipt_identity_agree"] = True
             stopped = await _run_plan(session, stopped_plan)
             _assert_no_raw_identity(stopped, raw_tokens)
             stopped_transition = _transition(stopped)

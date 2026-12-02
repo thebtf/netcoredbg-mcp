@@ -13,6 +13,8 @@ from ...runtime_smoke_correlation import (
     advance_receipt_sequence,
     attach_sample_correlation,
     parse_receipt_correlation,
+    receipt_baseline,
+    record_receipt_baseline,
 )
 from ..blocked import build_blocked
 from ..timing import sleep_ms
@@ -161,13 +163,17 @@ async def dispatch_action(
             input_policy=input_policy,
             input_classification=input_classification,
         )
-    result = await handler(action, context)
     if not getattr(context, "correlation_enabled", False):
+        result = await handler(action, context)
         return _attach_input_policy_evidence(
             result,
             input_policy=input_policy,
             input_classification=input_classification,
         )
+    # Pre-action baseline first, so a receipt left over from an earlier run can
+    # never certify this action.
+    await _capture_receipt_baseline(action, context)
+    result = await handler(action, context)
     receipt = await _observe_handler_receipt(action, context)
     return _attach_input_policy_evidence(
         await _attach_action_correlation(
@@ -188,45 +194,108 @@ def _int_or_none(value: Any) -> int | None:
     return value
 
 
+async def _read_receipt_sequence(
+    context: ActionContext,
+    selector: dict[str, Any],
+) -> tuple[bool, int | None]:
+    """One bounded read of a receipt's sequence. ``(observed, sequence)``."""
+    result = await context.call_adapter("ui.text.read", selector=selector)
+    raw_correlation, evidence = parse_receipt_correlation(str(result.get("text") or ""))
+    if raw_correlation is None:
+        # An empty or unavailable receipt is a valid observation: it means the
+        # application has no receipt yet, which is the honest baseline.
+        return True, None
+    return True, int(evidence["sequence"])
+
+
+def _receipt_settings(spec: dict[str, Any]) -> tuple[dict[str, Any], str, float, int]:
+    raw_selector = spec.get("selector")
+    selector = dict(raw_selector) if isinstance(raw_selector, Mapping) else {}
+    selector_key = json.dumps(selector, sort_keys=True)
+    timeout_seconds = (_int_or_none(spec.get("timeout_ms")) or 0) / 1000
+    poll_ms = max(0, _int_or_none(spec.get("poll_interval_ms")) or 0)
+    return selector, selector_key, timeout_seconds, poll_ms
+
+
+def _receipt_spec(action: dict[str, Any]) -> dict[str, Any] | None:
+    receipt = action.get("receipt")
+    return dict(receipt) if isinstance(receipt, Mapping) else None
+
+
+async def _capture_receipt_baseline(
+    action: dict[str, Any],
+    context: ActionContext,
+) -> None:
+    """Observe the pre-action receipt sequence before the handler can run.
+
+    The baseline is taken from the application itself, including on the first
+    action of a run. An empty or unavailable read records "no receipt yet", which
+    is a real observation; a receipt that already exists is recorded as the
+    baseline so the post-action read must strictly advance past it.
+    """
+    spec = _receipt_spec(action)
+    if spec is None:
+        return
+    _, selector_key, _, _ = _receipt_settings(spec)
+    raw_selector = spec.get("selector")
+    selector = dict(raw_selector) if isinstance(raw_selector, Mapping) else {}
+    observed, sequence = await _read_receipt_sequence(context, selector)
+    record_receipt_baseline(
+        context.correlation_state,
+        selector_key,
+        sequence,
+        observed=observed,
+    )
+
+
 async def _observe_handler_receipt(
     action: dict[str, Any],
     context: ActionContext,
 ) -> dict[str, Any]:
     """Read the controlled handler's receipt text for this action.
 
-    The plan supplies the read target and a bounded wait; the receipt bytes come
-    from the application. A receipt whose own sequence does not advance past the
-    last value observed for the same target is treated as stale.
+    The receipt must strictly advance past the pre-action baseline captured for
+    the same selector. A stale receipt is not accepted, and the loop keeps
+    polling until an advancing receipt appears or the configured timeout ends.
     """
-    receipt = action.get("receipt")
-    if not isinstance(receipt, Mapping):
+    spec = _receipt_spec(action)
+    if spec is None:
         return {}
-    spec = dict(receipt)
-    raw_selector = spec.get("selector")
-    selector = dict(raw_selector) if isinstance(raw_selector, Mapping) else {}
-    selector_key = json.dumps(selector, sort_keys=True)
-
-    deadline = context.clock() + (_int_or_none(spec.get("timeout_ms")) or 0) / 1000
-    poll_seconds = max(0, _int_or_none(spec.get("poll_interval_ms")) or 0) / 1000
+    selector, selector_key, timeout_seconds, poll_ms = _receipt_settings(spec)
+    deadline = context.clock() + timeout_seconds
+    baseline_observed, baseline_sequence = receipt_baseline(
+        context.correlation_state, selector_key
+    )
     evidence: dict[str, Any] = {"receipt": "unreadable"}
+    raw_correlation: dict[str, Any] | None = None
     while True:
         result = await context.call_adapter("ui.text.read", selector=selector)
         raw_correlation, evidence = parse_receipt_correlation(str(result.get("text") or ""))
         if raw_correlation is not None:
-            previous = advance_receipt_sequence(
-                context.correlation_state,
-                selector_key,
-                int(evidence["sequence"]),
-            )
-            if previous is not None and int(evidence["sequence"]) <= previous:
+            sequence = int(evidence["sequence"])
+            if not baseline_observed:
+                # No pre-action boundary: a pre-existing receipt cannot certify
+                # that this action executed its handler.
+                evidence["receipt"] = "no_baseline"
+                raw_correlation = None
+                break
+            floor = baseline_sequence or 0
+            if sequence <= floor:
+                # Stale receipt: the handler has not rewritten it yet.
                 evidence["receipt"] = "stale_sequence"
                 raw_correlation = None
+                if context.clock() >= deadline:
+                    break
+                await sleep_ms(context.clock, poll_ms)
+                continue
+            advance_receipt_sequence(context.correlation_state, selector_key, sequence)
             break
         if context.clock() >= deadline:
             break
-        await sleep_ms(context.clock, int(poll_seconds * 1000))
+        await sleep_ms(context.clock, poll_ms)
     if raw_correlation is not None:
         evidence["observable"] = True
+        evidence["baseline_sequence"] = baseline_sequence
     return {"raw_correlation": raw_correlation, "evidence": evidence}
 
 

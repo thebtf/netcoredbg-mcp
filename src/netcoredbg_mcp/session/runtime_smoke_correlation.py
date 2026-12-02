@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -107,10 +108,7 @@ def action_sample_provenance(
         invalid_optional_fields.append("frame_id")
     provenance: dict[str, Any] = {
         "session_id": _text_or_none(getattr(session, "session_id", None)),
-        "debuggee": {
-            "pid": _int_or_none(getattr(state, "process_id", None)),
-            "sequence": _int_or_none(getattr(state, "output_sequence", None)),
-        },
+        "debuggee": _bound_or_live_debuggee(context, state),
         "run": {
             "id": _text_or_none(getattr(context, "run_id", None)),
             "case_id": _text_or_none(getattr(context, "case_id", None)),
@@ -273,12 +271,97 @@ def parse_receipt_correlation(raw_text: str) -> tuple[dict[str, Any] | None, dic
     }, evidence
 
 
+def capture_transition_boundary(context: Any) -> None:
+    """Bind one debuggee generation and output cursor for an entire transition.
+
+    Sampling the live output cursor per sample would make ordinary logging
+    between the action and an after-probe look like a different debuggee. The
+    boundary is captured once, before the action, and every sample of the
+    transition reuses it.
+    """
+    state = getattr(context, "correlation_state", None)
+    if not isinstance(state, dict) or "provenance_boundary" in state:
+        return
+    session = getattr(context, "session", None)
+    session_state = getattr(session, "state", None)
+    epoch = getattr(session_state, "activity_epoch", None)
+    state["provenance_boundary"] = {
+        "session_id": _text_or_none(getattr(session, "session_id", None)),
+        "pid": _int_or_none(getattr(session_state, "process_id", None)),
+        "sequence": _int_or_none(getattr(session_state, "output_sequence", None)),
+        # Object identity is stable for one debuggee epoch and changes when the
+        # manager replaces per-debuggee state.
+        "generation": None if epoch is None else _sha256(str(id(epoch)))[:16],
+    }
+    # Wall-clock boundary for diagnostic files: any file must be written after
+    # this instant to belong to the current action.
+    state["diagnostic_boundary_ns"] = time.time_ns()
+
+
+def transition_provenance_boundary(context: Any) -> Mapping[str, Any] | None:
+    state = getattr(context, "correlation_state", None)
+    if not isinstance(state, dict):
+        return None
+    boundary = state.get("provenance_boundary")
+    return boundary if isinstance(boundary, Mapping) else None
+
+
+def diagnostic_boundary_ns(context: Any) -> int | None:
+    state = getattr(context, "correlation_state", None)
+    if not isinstance(state, dict):
+        return None
+    return _int_or_none(state.get("diagnostic_boundary_ns"))
+
+
+def record_receipt_baseline(
+    state: Mapping[str, Any] | None,
+    selector_key: str,
+    sequence: int | None,
+    *,
+    observed: bool,
+) -> None:
+    """Record the pre-action receipt baseline for one selector.
+
+    ``observed=False`` means the read itself failed, so nothing can be certified.
+    ``observed=True`` with ``sequence=None`` is a real observation: the app had
+    no receipt yet, which is the honest first-run baseline.
+    """
+    if not isinstance(state, dict):
+        return
+    baselines = state.setdefault("receipt_baselines", {})
+    if not isinstance(baselines, dict):
+        return
+    baselines[selector_key] = {
+        "observed": bool(observed),
+        "sequence": _int_or_none(sequence),
+    }
+
+
+def receipt_baseline(
+    state: Mapping[str, Any] | None,
+    selector_key: str,
+) -> tuple[bool, int | None]:
+    """Return ``(observed, sequence)`` for one selector's pre-action baseline."""
+    if not isinstance(state, dict):
+        return False, None
+    baselines = state.get("receipt_baselines")
+    if not isinstance(baselines, dict):
+        return False, None
+    entry = baselines.get(selector_key)
+    if not isinstance(entry, Mapping) or entry.get("observed") is not True:
+        return False, None
+    sequence = entry.get("sequence")
+    if isinstance(sequence, int) and not isinstance(sequence, bool):
+        return True, sequence
+    return True, None
+
+
 def advance_receipt_sequence(
     state: Mapping[str, Any] | None,
     selector_key: str,
     sequence: int,
 ) -> int | None:
-    """Record a receipt sequence and return the previous one for this key."""
+    """Record an accepted receipt sequence and return the previous one."""
     if not isinstance(state, dict):
         return None
     store = state.setdefault("receipt_sequences", {})
@@ -287,6 +370,7 @@ def advance_receipt_sequence(
     previous = store.get(selector_key)
     store[selector_key] = sequence
     return previous if isinstance(previous, int) and not isinstance(previous, bool) else None
+
 
 
 def debug_identity_spec(payload: Mapping[str, Any]) -> dict[str, str] | None:
@@ -421,6 +505,41 @@ def _media_identity(value: Any) -> tuple[dict[str, str] | None, str | None]:
         "media_engine_sha256": _sha256(engine),
         "media_instance_sha256": _sha256(media),
     }, None
+
+
+def _debuggee_generation(state: Any) -> str | None:
+    """Return a stable per-debuggee-generation token.
+
+    The manager replaces per-debuggee state on each new adapter/debuggee, so the
+    identity of that state object is stable for one process generation. Deriving
+    a short digest keeps the token opaque while making it comparable.
+    """
+    epoch = getattr(state, "activity_epoch", None)
+    if epoch is None:
+        return None
+    return _sha256(str(id(epoch)))[:16]
+
+
+def _bound_or_live_debuggee(context: Any, state: Any) -> dict[str, Any]:
+    """Return the transition's captured debuggee identity, else the live one.
+
+    The captured boundary is what makes ordinary DAP output between the action
+    and an after-probe irrelevant: every sample of one transition reports the
+    same pid/generation/sequence even though ``output_sequence`` advanced.
+    """
+    live = {
+        "pid": _int_or_none(getattr(state, "process_id", None)),
+        "sequence": _int_or_none(getattr(state, "output_sequence", None)),
+        "generation": _debuggee_generation(state),
+    }
+    boundary = transition_provenance_boundary(context)
+    if boundary is None:
+        return live
+    return {
+        "pid": _int_or_none(boundary.get("pid")),
+        "sequence": _int_or_none(boundary.get("sequence")),
+        "generation": _text_or_none(boundary.get("generation")) or live["generation"],
+    }
 
 
 def _copy_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
