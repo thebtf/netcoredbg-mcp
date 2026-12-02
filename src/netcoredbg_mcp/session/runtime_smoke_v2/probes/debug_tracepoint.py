@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...runtime_smoke_correlation import (
+    action_sample_provenance,
+    attach_sample_correlation,
+    raw_correlation_from_values,
+)
 from ...tracepoint_policy import (
     SAFE_TRACEPOINT_EXPRESSION_GUIDANCE,
     classify_tracepoint_logs,
@@ -24,34 +29,49 @@ async def handle_debug_tracepoint(
 ) -> dict[str, Any]:
     kind = "debug.tracepoint"
     if not service_available(context, kind):
-        return blocked_probe(
+        return _correlate(
+            blocked_probe(
+                probe,
+                kind=kind,
+                requested={
+                    "file": probe.get("file"),
+                    "line": probe.get("line"),
+                    "expression": probe.get("expression"),
+                },
+                next_step="Attach a tracepoint-capable debug adapter before running this probe.",
+            ),
             probe,
-            kind=kind,
-            requested={
-                "file": probe.get("file"),
-                "line": probe.get("line"),
-                "expression": probe.get("expression"),
-            },
-            next_step="Attach a tracepoint-capable debug adapter before running this probe.",
+            context,
+            logs=None,
         )
 
     line, line_error = _optional_int(probe.get("line"), field_name="line")
     if line_error is not None:
-        return _invalid_numeric_probe(probe, kind=kind, reason=line_error)
+        return _correlate(
+            _invalid_numeric_probe(probe, kind=kind, reason=line_error),
+            probe,
+            context,
+            logs=None,
+        )
     expression = str(probe.get("expression") or "")
     policy_error = tracepoint_expression_policy_error(expression)
     if policy_error is not None:
-        return {
-            "name": probe_name(probe, kind),
-            "kind": kind,
-            "status": "FAIL",
-            "classification": "UNSAFE_EXPRESSION",
-            "reason": "unsafe tracepoint expression",
-            "value": None,
-            "accepted": {
-                "expression": SAFE_TRACEPOINT_EXPRESSION_GUIDANCE,
+        return _correlate(
+            {
+                "name": probe_name(probe, kind),
+                "kind": kind,
+                "status": "FAIL",
+                "classification": "UNSAFE_EXPRESSION",
+                "reason": "unsafe tracepoint expression",
+                "value": None,
+                "accepted": {
+                    "expression": SAFE_TRACEPOINT_EXPRESSION_GUIDANCE,
+                },
             },
-        }
+            probe,
+            context,
+            logs=None,
+        )
 
     result = await context.call_adapter(
         kind,
@@ -61,9 +81,10 @@ async def handle_debug_tracepoint(
         phase=phase,
     )
     status = str(result.get("status", "PASS"))
+    logs: list[Any] = list(result.get("logs") or [])
     value = {
         "hit_count": _coerce_int(result.get("hit_count"), default=0),
-        "logs": list(result.get("logs") or []),
+        "logs": logs,
     }
     output = {
         "name": probe_name(probe, kind),
@@ -81,7 +102,7 @@ async def handle_debug_tracepoint(
         output["status"] = "BLOCKED"
         output["classification"] = classification
         output["reason"] = classification_reason
-        return output
+        return _correlate(output, probe, context, logs=None)
     if "expected_hit_count" in probe:
         expected, expected_error = _required_int(
             probe["expected_hit_count"],
@@ -90,7 +111,7 @@ async def handle_debug_tracepoint(
         if expected_error is not None:
             output["status"] = "FAIL"
             output["reason"] = expected_error
-            return output
+            return _correlate(output, probe, context, logs=None)
         expected_payload: dict[str, Any] = {"hit_count": expected}
         if probe.get("expected_route"):
             expected_payload["route"] = str(probe["expected_route"])
@@ -106,12 +127,64 @@ async def handle_debug_tracepoint(
             output["classification"] = "NO_ROUTE_HIT"
             output["reason"] = "expected tracepoint route was not hit"
             output["next_step"] = "Verify handler routing before blaming the debugger."
-            return output
+            return _correlate(output, probe, context, logs=None)
         if phase == "after" and status == "PASS" and value["hit_count"] != expected:
             output["status"] = "FAIL"
             output["reason"] = "tracepoint hit count did not match"
+        return _correlate(output, probe, context, logs=logs)
+    return _correlate(
+        attach_expected_and_status(output, probe=probe, phase=phase, value=value),
+        probe,
+        context,
+        logs=logs,
+    )
+
+
+def _correlate(
+    output: dict[str, Any],
+    probe: dict[str, Any],
+    context: Any,
+    *,
+    logs: list[Any] | None,
+) -> dict[str, Any]:
+    """Attach a sample whose identity came from the delivered trace log."""
+    if not getattr(context.action_context, "correlation_enabled", False):
         return output
-    return attach_expected_and_status(output, probe=probe, phase=phase, value=value)
+    raw_correlation = _raw_correlation_from_logs(probe, logs)
+    enriched = attach_sample_correlation(
+        output,
+        raw_correlation,
+        provenance=action_sample_provenance(
+            context.action_context,
+            raw_result={"thread_id": None, "frame_id": None},
+        ),
+        source_label=str(probe.get("correlation_source") or "") or None,
+    )
+    if probe.get("correlation_source"):
+        enriched["correlation_source"] = str(probe["correlation_source"])
+    return enriched
+
+
+def _raw_correlation_from_logs(
+    probe: dict[str, Any],
+    logs: list[Any] | None,
+) -> dict[str, Any] | None:
+    """Split the newest delivered trace value into engine and instance identity."""
+    identity = probe.get("identity")
+    if not isinstance(identity, dict) or not isinstance(logs, list) or not logs:
+        return None
+    separator = identity.get("separator")
+    if not isinstance(separator, str) or not separator:
+        return None
+    newest = logs[-1]
+    value = newest.get("value") if isinstance(newest, dict) else None
+    if not isinstance(value, str):
+        return None
+    engine, found, instance = value.partition(separator)
+    if not found:
+        return None
+    return raw_correlation_from_values(engine, instance)
+
 
 
 def _optional_int(value: Any, *, field_name: str) -> tuple[int, str | None]:

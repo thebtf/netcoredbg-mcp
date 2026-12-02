@@ -484,6 +484,19 @@ public partial class MainWindow : Window
         _viewModel.StatusText = $"Invoked {_viewModel.InvokeCount}x";
     }
 
+    /// <summary>
+    /// Owned media handler. It toggles playback and publishes its own monotonically
+    /// numbered receipt so a consumer can observe media identity from the app
+    /// rather than trusting the request that asked for it.
+    /// </summary>
+    private void MediaPlayPause_Click(object sender, RoutedEventArgs e)
+    {
+        _viewModel.ToggleMedia();
+        _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
+        _viewModel.StatusText = $"WpfWorkflow Media route=Handler state={_viewModel.MediaState}";
+        Console.WriteLine(_viewModel.StatusText);
+    }
+
     private void BtnScoped_Click(object sender, RoutedEventArgs e)
     {
         _viewModel.StatusText = "Scoped button clicked";
@@ -1221,9 +1234,49 @@ public class MainViewModel : INotifyPropertyChanged
     private string _guardedChildStatusText = string.Empty;
     private string _galleryStatusText = string.Empty;
     private string _keyEventStatusText = string.Empty;
+    private string _mediaReceiptText = string.Empty;
     private bool _isFeatureEnabled;
     private int _invokeCount;
     private int _selectorSafetyCount;
+    private int _mediaReceiptSequence;
+
+    /// <summary>Media engine identity published by this fixture instance.</summary>
+    public string MediaEngineId { get; } = "wpf-smoke-engine";
+
+    /// <summary>Media instance identity, unique to this process launch.</summary>
+    public string MediaInstanceId { get; } =
+        $"wpf-smoke-media-{Guid.NewGuid():N}";
+
+    public string MediaState { get; private set; } = "Paused";
+
+    public string MediaReceiptText
+    {
+        get => _mediaReceiptText;
+        set { _mediaReceiptText = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>Advance the media state as the owned handler would.</summary>
+    public void ToggleMedia()
+    {
+        MediaState = MediaState == "Playing" ? "Paused" : "Playing";
+        _mediaReceiptSequence++;
+    }
+
+    /// <summary>
+    /// Serialize the handler's own receipt. The sequence is monotonic per process,
+    /// so a consumer can prove it read a receipt written after the request.
+    /// </summary>
+    public string FormatMediaReceipt()
+    {
+        return JsonSerializer.Serialize(new
+        {
+            schema = "netcoredbg.runtime_smoke.correlation.v1",
+            sequence = _mediaReceiptSequence,
+            media_engine_id = MediaEngineId,
+            media_instance_id = MediaInstanceId,
+            state = MediaState,
+        });
+    }
 
     public MainViewModel()
     {
@@ -1307,6 +1360,9 @@ public class MainViewModel : INotifyPropertyChanged
         GuardedChildStatusText = string.Empty;
         GalleryStatusText = string.Empty;
         KeyEventStatusText = string.Empty;
+        MediaReceiptText = string.Empty;
+        MediaState = "Paused";
+        _mediaReceiptSequence = 0;
         IsFeatureEnabled = false;
         InvokeCount = 0;
         SelectorSafetyCount = 0;

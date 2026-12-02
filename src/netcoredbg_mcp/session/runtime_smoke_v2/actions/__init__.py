@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from ....ui.hover import HOVER_SUCCESS_FIELDS, validate_hover_evidence, validate_hover_timeout
+from ...runtime_smoke_correlation import (
+    action_sample_provenance,
+    advance_receipt_sequence,
+    attach_sample_correlation,
+    parse_receipt_correlation,
+)
 from ..blocked import build_blocked
 from ..timing import sleep_ms
 from .ui_drag import handle_ui_drag
@@ -71,6 +78,12 @@ class ActionContext:
     run_confidence: dict[str, Any] | None = None
     transition_index: int | None = None
     app_diagnostics_progress_notifier: Callable[[dict[str, Any]], Any] | None = None
+    run_id: str | None = None
+    transition_id: str | None = None
+    action_id: str | None = None
+    action_kind: str | None = None
+    correlation_state: dict[str, Any] | None = None
+    correlation_enabled: bool = False
 
     async def call_adapter(self, name: str, **kwargs: Any) -> dict[str, Any]:
         adapter = self.service_adapters.get(name)
@@ -125,7 +138,11 @@ async def dispatch_action(
             accepted={"action_kinds": accepted_action_kinds()},
             next_step="Use one of the accepted action kinds.",
         )
-        return {"status": "BLOCKED", **blocked}
+        return await _attach_action_correlation(
+            {"status": "BLOCKED", **blocked},
+            action,
+            context,
+        )
     input_policy = _effective_input_policy(action, context)
     input_classification = _input_classification_for_action(action)
     # UNSUPPORTED_BY_PROVIDER reaches this branch only for registered but
@@ -134,17 +151,113 @@ async def dispatch_action(
         _INPUT_CLASSIFICATION_REQUIRES_GLOBAL,
         _INPUT_CLASSIFICATION_UNSUPPORTED,
     }:
-        return _no_global_input_blocked_action(
+        blocked_result = _no_global_input_blocked_action(
             action,
             input_policy=input_policy,
             input_classification=input_classification,
         )
+        return _attach_input_policy_evidence(
+            await _attach_action_correlation(blocked_result, action, context),
+            input_policy=input_policy,
+            input_classification=input_classification,
+        )
     result = await handler(action, context)
+    if not getattr(context, "correlation_enabled", False):
+        return _attach_input_policy_evidence(
+            result,
+            input_policy=input_policy,
+            input_classification=input_classification,
+        )
+    receipt = await _observe_handler_receipt(action, context)
     return _attach_input_policy_evidence(
-        result,
+        await _attach_action_correlation(
+            result,
+            action,
+            context,
+            raw_correlation=receipt.get("raw_correlation"),
+            receipt_evidence=receipt.get("evidence"),
+        ),
         input_policy=input_policy,
         input_classification=input_classification,
     )
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+async def _observe_handler_receipt(
+    action: dict[str, Any],
+    context: ActionContext,
+) -> dict[str, Any]:
+    """Read the controlled handler's receipt text for this action.
+
+    The plan supplies the read target and a bounded wait; the receipt bytes come
+    from the application. A receipt whose own sequence does not advance past the
+    last value observed for the same target is treated as stale.
+    """
+    receipt = action.get("receipt")
+    if not isinstance(receipt, Mapping):
+        return {}
+    spec = dict(receipt)
+    raw_selector = spec.get("selector")
+    selector = dict(raw_selector) if isinstance(raw_selector, Mapping) else {}
+    selector_key = json.dumps(selector, sort_keys=True)
+
+    deadline = context.clock() + (_int_or_none(spec.get("timeout_ms")) or 0) / 1000
+    poll_seconds = max(0, _int_or_none(spec.get("poll_interval_ms")) or 0) / 1000
+    evidence: dict[str, Any] = {"receipt": "unreadable"}
+    while True:
+        result = await context.call_adapter("ui.text.read", selector=selector)
+        raw_correlation, evidence = parse_receipt_correlation(str(result.get("text") or ""))
+        if raw_correlation is not None:
+            previous = advance_receipt_sequence(
+                context.correlation_state,
+                selector_key,
+                int(evidence["sequence"]),
+            )
+            if previous is not None and int(evidence["sequence"]) <= previous:
+                evidence["receipt"] = "stale_sequence"
+                raw_correlation = None
+            break
+        if context.clock() >= deadline:
+            break
+        await sleep_ms(context.clock, int(poll_seconds * 1000))
+    if raw_correlation is not None:
+        evidence["observable"] = True
+    return {"raw_correlation": raw_correlation, "evidence": evidence}
+
+
+async def _attach_action_correlation(
+    result: dict[str, Any],
+    action: dict[str, Any],
+    context: ActionContext,
+    *,
+    raw_correlation: Any = None,
+    receipt_evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach this action's correlation sample envelope."""
+    provenance = action_sample_provenance(
+        replace(
+            context,
+            action_id=str(action.get("id") or str(action.get("kind") or "")),
+            action_kind=str(action.get("kind") or ""),
+        ),
+        raw_result={"thread_id": None, "frame_id": None},
+    )
+    output = attach_sample_correlation(
+        result,
+        raw_correlation,
+        provenance=provenance,
+        source_label=str(action.get("correlation_source") or "") or None,
+    )
+    if receipt_evidence:
+        output["receipt"] = receipt_evidence
+    if action.get("correlation_source"):
+        output["correlation_source"] = str(action["correlation_source"])
+    return output
 
 
 def _effective_input_policy(

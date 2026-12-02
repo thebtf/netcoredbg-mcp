@@ -12,6 +12,7 @@ import pytest
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "WpfSmokeApp"
 SUBMENU_CONSUMER_PROOF = Path(__file__).with_name("wpf_submenu_consumer.py")
+MEDIA_CONSUMER_PROOF = Path(__file__).with_name("wpf_media_consumer.py")
 
 
 def test_wpf_fixture_exposes_cue_grid_character_list_and_undo_contract() -> None:
@@ -238,6 +239,61 @@ def test_wpf_submenu_fixture_uses_native_menu_keyboard_behavior() -> None:
     assert "SubmenuParent_PreviewKeyDown" not in code
 
 
+def test_wpf_fixture_exposes_opt_in_media_correlation_surface() -> None:
+    xaml = (FIXTURE_ROOT / "MainWindow.xaml").read_text(encoding="utf-8")
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+
+    assert 'AutomationProperties.AutomationId="mediaPlayPause"' in xaml
+    assert 'AutomationProperties.AutomationId="mediaReceipt"' in xaml
+    assert 'Click="MediaPlayPause_Click"' in xaml
+    assert "MediaEngineId" in code
+    assert "MediaInstanceId" in code
+    assert "FormatMediaReceipt" in code
+
+
+def test_wpf_media_handler_writes_its_own_numbered_receipt() -> None:
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+
+    handler = code[code.index("private void MediaPlayPause_Click") :]
+    handler_body = handler[: handler.index("\n    }\n")]
+    # The handler must advance its own sequence, not echo a requested identity.
+    assert "_viewModel.ToggleMedia();" in handler_body
+    assert "_viewModel.FormatMediaReceipt()" in handler_body
+    assert "requested_media" not in handler_body
+    assert "_mediaReceiptSequence++" in code
+    assert "sequence = _mediaReceiptSequence" in code
+
+
+def test_wpf_fixture_media_identity_changes_per_process() -> None:
+    code = (FIXTURE_ROOT / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+
+    # Instance identity must be generated, so two launches are never the same media.
+    assert "Guid.NewGuid():N" in code
+    assert "wpf-smoke-engine" in code
+
+
+def test_wpf_media_consumer_proves_positive_negatives_and_control() -> None:
+    consumer = MEDIA_CONSUMER_PROOF.read_text(encoding="utf-8")
+
+    for required in (
+        "run_runtime_smoke",
+        "evaluate_expression",
+        "quick_evaluate",
+        "SAME_MEDIA_INSTANCE",
+        "NOT_COMPARABLE",
+        "unbounded_file",
+        "missing_source",
+        "conflicting_identity",
+        "no_opt_in_control",
+        "pause_execution",
+        "stopped_evaluate",
+    ):
+        assert required in consumer, required
+    # The negative controls must be asserted, not merely reported.
+    assert consumer.count("_assert_no_raw_identity") >= 4
+    assert '"correlation" not in control_transition' in consumer
+
+
 @pytest.mark.gui_regression
 @pytest.mark.parametrize("submenu_only", [False, True], ids=["combined", "submenu"])
 def test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it(
@@ -359,3 +415,132 @@ def test_wpf_submenu_parent_native_enter_rediscovers_popup_child_and_invokes_it(
     print(consumer.stdout, end="")
     assert consumer.returncode == 0, consumer.stdout + consumer.stderr
     assert "WPF installed submenu evidence:" in consumer.stdout
+
+
+def _build_installed_consumer(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Build the wheel and install it into an isolated consumer environment."""
+    wheel_dir = tmp_path / "wheel"
+    wheel_build = subprocess.run(
+        ["uv", "build", "--wheel", "--out-dir", str(wheel_dir)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert wheel_build.returncode == 0, wheel_build.stdout + wheel_build.stderr
+    wheels = sorted(wheel_dir.glob("netcoredbg_mcp-*.whl"))
+    assert len(wheels) == 1, f"expected one wheel, found: {wheels}"
+
+    consumer_root = tmp_path / "consumer"
+    create_consumer = subprocess.run(
+        ["uv", "venv", "--python", sys.executable, str(consumer_root)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert create_consumer.returncode == 0, create_consumer.stdout + create_consumer.stderr
+
+    scripts_dir = consumer_root / "Scripts"
+    consumer_python = scripts_dir / "python.exe"
+    consumer_cli = scripts_dir / "netcoredbg-mcp.exe"
+    install_wheel = subprocess.run(
+        ["uv", "pip", "install", "--python", str(consumer_python), str(wheels[0])],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert install_wheel.returncode == 0, install_wheel.stdout + install_wheel.stderr
+    assert consumer_cli.is_file(), f"wheel did not install CLI: {consumer_cli}"
+    return consumer_python, consumer_cli, consumer_root
+
+
+def _publish_installed_bridge(tmp_path: Path, consumer_root: Path) -> Path:
+    installed_bridge_project = (
+        consumer_root / "Lib" / "site-packages" / "netcoredbg_mcp" / "bridge" / "FlaUIBridge.csproj"
+    )
+    assert installed_bridge_project.is_file(), (
+        f"wheel did not install bridge source: {installed_bridge_project}"
+    )
+    bridge_output = tmp_path / "installed-wheel-bridge"
+    framework_dependent = os.environ.get("NETCOREDBG_MCP_TEST_BRIDGE_FRAMEWORK_DEPENDENT") == "1"
+    publish_options = (
+        ["--self-contained", "false", "-p:BridgeTestHost=true"]
+        if framework_dependent
+        else ["--self-contained"]
+    )
+    bridge_publish = subprocess.run(
+        [
+            "dotnet",
+            "publish",
+            str(installed_bridge_project),
+            "-c",
+            "Release",
+            "-r",
+            "win-x64",
+            *publish_options,
+            "-o",
+            str(bridge_output),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert bridge_publish.returncode == 0, (
+        f"bridge publish failed: {bridge_publish.stdout}{bridge_publish.stderr}"
+    )
+    bridge_path = bridge_output / "FlaUIBridge.exe"
+    assert bridge_path.is_file(), f"packaged bridge publish did not produce: {bridge_path}"
+    return bridge_path
+
+
+@pytest.mark.gui_regression
+def test_wpf_installed_media_correlation_proves_same_media_and_negatives(
+    tmp_path: Path,
+) -> None:
+    """Prove opt-in media correlation through the installed wheel's real tools."""
+
+    if sys.platform != "win32":
+        pytest.skip("installed media correlation proof requires Windows")
+
+    debugger_path = os.environ.get("NETCOREDBG_PATH")
+    if not debugger_path or not Path(debugger_path).is_file():
+        pytest.skip("installed media correlation proof requires NETCOREDBG_PATH")
+
+    fixture_build = subprocess.run(
+        ["dotnet", "build", str(FIXTURE_ROOT), "-c", "Debug"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert fixture_build.returncode == 0, fixture_build.stdout + fixture_build.stderr
+
+    consumer_python, consumer_cli, consumer_root = _build_installed_consumer(tmp_path)
+    bridge_path = _publish_installed_bridge(tmp_path, consumer_root)
+
+    consumer_env = dict(os.environ)
+    consumer_env.pop("PYTHONPATH", None)
+    consumer_env.update(
+        {
+            "NETCOREDBG_MCP_CONSUMER_CLI": str(consumer_cli),
+            "NETCOREDBG_MCP_WPF_ROOT": str(FIXTURE_ROOT),
+            "FLAUI_BRIDGE_PATH": str(bridge_path),
+        }
+    )
+    consumer = subprocess.run(
+        [str(consumer_python), str(MEDIA_CONSUMER_PROOF)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=consumer_env,
+        timeout=300,
+        check=False,
+    )
+    print(consumer.stdout, end="")
+    assert consumer.returncode == 0, consumer.stdout + consumer.stderr
+    assert "WPF installed media correlation evidence:" in consumer.stdout
+    assert '"comparison": "SAME_MEDIA_INSTANCE"' in consumer.stdout
+    assert '"missing_source"' in consumer.stdout

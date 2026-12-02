@@ -2,8 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any
 
+from ..runtime_smoke_correlation import (
+    correlation_samples,
+    transition_correlation,
+    transition_correlation_policy,
+)
 from .actions import ActionContext, dispatch_action
 from .diff import compute_diff
 from .evidence import blocked_details_from_record
@@ -33,7 +39,66 @@ async def execute_transition(
     *,
     timeout_seconds: float | None = None,
 ) -> tuple[dict[str, Any], int]:
+    """Execute one transition and attach its opt-in correlation envelope."""
+    policy = transition_correlation_policy(transition)
+    result, action_count = await _run_transition(
+        transition,
+        action_context,
+        timeout_seconds=timeout_seconds,
+    )
+    if policy is None:
+        return result, action_count
+    return _apply_transition_correlation(result, policy), action_count
+
+
+def _apply_transition_correlation(
+    result: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach the transition envelope and fail closed on a non-comparable run.
+
+    Only current-action samples count: the action itself plus probes that ran in
+    the ``after`` phase. A ``before`` probe describes pre-action state and cannot
+    certify what the action did.
+    """
+    probes = result.get("probes")
+    after_results = probes.get("after", []) if isinstance(probes, dict) else []
+    samples = correlation_samples(result.get("actions", []), after_results)
+    envelope = transition_correlation(policy, samples)
+    if envelope is None:
+        return result
+    enriched = dict(result)
+    enriched["correlation"] = envelope
+    if envelope.get("comparison") != "SAME_MEDIA_INSTANCE" and enriched.get("status") == "PASS":
+        enriched["status"] = "BLOCKED"
+        enriched["reason"] = "media correlation is not comparable"
+        enriched["blocked"] = {
+            "reason": str(envelope.get("reason") or "media correlation is not comparable"),
+            "requested": {"scope": envelope.get("scope"), "sources": envelope.get("sources")},
+            "accepted": {"comparison": "SAME_MEDIA_INSTANCE"},
+            "next_step": (
+                "Observe each required source from independent product evidence "
+                "inside one run, debuggee and action window."
+            ),
+        }
+    return enriched
+
+
+async def _run_transition(
+    transition: dict[str, Any],
+    action_context: ActionContext,
+    *,
+    timeout_seconds: float | None = None,
+) -> tuple[dict[str, Any], int]:
     probes = [dict(probe) for probe in transition.get("probes", [])]
+    raw_action = transition.get("action")
+    action_for_context = dict(raw_action) if isinstance(raw_action, dict) else {}
+    action_context = replace(
+        action_context,
+        transition_id=str(transition.get("id") or "") or None,
+        action_kind=str(action_for_context.get("kind") or "") or None,
+        action_id=str(action_for_context.get("id") or "") or None,
+    )
     probe_context = ProbeContext(action_context=action_context)
     before_probes = _probes_for_phase(probes, "before")
     after_probes = _probes_for_phase(probes, "after")
@@ -70,14 +135,13 @@ async def execute_transition(
     before = _probe_value_map(before_probes, before_results)
 
     metrics_started = capture_metric_snapshot(action_context)
-    raw_action = transition.get("action")
     action_count = 0
     actions: list[dict[str, Any]] = []
     action_result: dict[str, Any] | None = None
-    if raw_action is not None:
+    if action_for_context:
         try:
             action_result = await _with_remaining_timeout(
-                lambda: dispatch_action(dict(raw_action), action_context),
+                lambda: dispatch_action(dict(action_for_context), action_context),
                 deadline=deadline,
                 context=action_context,
             )
@@ -97,7 +161,7 @@ async def execute_transition(
         if action_result.get("status") != "PASS":
             status = _status_from_records([action_result])
             reason = str(action_result.get("reason") or "action failed")
-            if _action_status_expected(dict(raw_action), status):
+            if _action_status_expected(action_for_context, status):
                 try:
                     settle = await _with_remaining_timeout(
                         lambda: _settle(

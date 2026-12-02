@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from ...freshness import DebugFreshnessVerifier
+from ...runtime_smoke_correlation import (
+    UNBOUNDED_DIAGNOSTIC_SOURCE,
+    action_sample_provenance,
+    attach_sample_correlation,
+    redact_raw_correlation,
+)
 from ...runtime_smoke_schema import DIAGNOSTIC_SCHEMA_VERSION
 from ..blocked import build_blocked
 from ..evidence_manifest import (
@@ -42,23 +48,36 @@ async def handle_app_diagnostics(
     kind = "app_diagnostics"
     base_errors = diagnostic_validation_errors(probe, kind=kind)
     if base_errors:
-        return invalid_diagnostic_probe(probe, kind=kind, errors=base_errors)
+        return _correlate_diagnostic(
+            invalid_diagnostic_probe(probe, kind=kind, errors=base_errors),
+            probe,
+            context,
+            bound=False,
+        )
 
-    probe, acquisition, acquisition_field = await _probe_with_diagnostic_json(
-        probe,
-        context,
-        phase=phase,
+    probe, acquisition, acquisition_field, acquired_correlation = (
+        await _probe_with_diagnostic_json(probe, context, phase=phase)
     )
     if acquisition is not None and acquisition.get("observed") is not True:
-        return _blocked_diagnostic_json_probe(
+        return _correlate_diagnostic(
+            _blocked_diagnostic_json_probe(
+                probe,
+                acquisition,
+                field=acquisition_field or "wait_json",
+            ),
             probe,
-            acquisition,
-            field=acquisition_field or "wait_json",
+            context,
+            bound=False,
         )
 
     merged_errors = diagnostic_validation_errors(probe, kind=kind)
     if merged_errors:
-        return invalid_diagnostic_probe(probe, kind=kind, errors=merged_errors)
+        return _correlate_diagnostic(
+            invalid_diagnostic_probe(probe, kind=kind, errors=merged_errors),
+            probe,
+            context,
+            bound=False,
+        )
 
     observations = [
         dict(observation)
@@ -110,7 +129,60 @@ async def handle_app_diagnostics(
         output["reason"] = "app diagnostics freshness mismatch"
     elif status == "FAIL":
         output["reason"] = "app diagnostics reported FAIL"
-    return output
+    return _correlate_diagnostic(
+        output,
+        probe,
+        context,
+        bound=_diagnostic_read_is_bounded(probe, acquisition),
+        raw_correlation=acquired_correlation,
+    )
+
+
+def _diagnostic_read_is_bounded(
+    probe: dict[str, Any],
+    acquisition: dict[str, Any] | None,
+) -> bool:
+    """Decide whether the acquired bytes are pinned to an observed boundary.
+
+    A file read is bounded only when the probe declared a positive wait or an
+    explicit ``since`` cursor. Without one, an existing file could have been
+    written by an earlier run, so its identity cannot certify this transition.
+    """
+    if acquisition is None:
+        return True
+    wait_json = probe.get("wait_json")
+    if not isinstance(wait_json, dict):
+        wait_json = probe.get("poll")
+    if not isinstance(wait_json, dict):
+        return False
+    timeout_ms = wait_json.get("timeout_ms")
+    bounded_timeout = isinstance(timeout_ms, int) and not isinstance(timeout_ms, bool) and (
+        timeout_ms > 0
+    )
+    return bounded_timeout or isinstance(wait_json.get("since"), dict)
+
+
+def _correlate_diagnostic(
+    output: dict[str, Any],
+    probe: dict[str, Any],
+    context: Any,
+    *,
+    bound: bool,
+    raw_correlation: Any = None,
+) -> dict[str, Any]:
+    """Attach a diagnostic sample, only honouring an independently bounded read."""
+    if not getattr(context.action_context, "correlation_enabled", False):
+        return output
+    enriched = attach_sample_correlation(
+        output,
+        raw_correlation if bound else None,
+        provenance=action_sample_provenance(context.action_context),
+        source_label=str(probe.get("correlation_source") or "") or None,
+        boundary_source=None if bound else UNBOUNDED_DIAGNOSTIC_SOURCE,
+    )
+    if probe.get("correlation_source"):
+        enriched["correlation_source"] = str(probe["correlation_source"])
+    return enriched
 
 
 def _verify_declared_freshness(probe: dict[str, Any], context: Any) -> dict[str, Any] | None:
@@ -263,10 +335,10 @@ async def _probe_with_diagnostic_json(
     context: Any,
     *,
     phase: str,
-) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any], dict[str, Any] | None, str | None, Any]:
     field, source = _diagnostic_json_source(probe, context)
     if source is None:
-        return probe, None, None
+        return probe, None, None, None
 
     async def progress_reporter(metadata: dict[str, Any]) -> None:
         await _publish_app_diagnostics_progress(
@@ -283,10 +355,12 @@ async def _probe_with_diagnostic_json(
         progress_reporter=progress_reporter,
     )
     if acquired is None:
-        return probe, metadata, field
+        return probe, metadata, field, None
     merged = _merge_diagnostic_payload(probe, acquired)
     merged[field] = source
-    return merged, metadata, field
+    # Identity comes only from bytes this read parsed; a plan-declared value is
+    # never evidence that the running product reported that identity.
+    return merged, metadata, field, acquired.get("correlation")
 
 
 def _merge_diagnostic_payload(
@@ -552,7 +626,7 @@ async def _maybe_report_diagnostic_progress(
     if not _metadata_has_progress_signal(metadata):
         return previous_fingerprint
     try:
-        progress_payload = compact_value(metadata)
+        progress_payload = compact_value(redact_raw_correlation(metadata))
         fingerprint = json.dumps(
             _diagnostic_progress_fingerprint_payload(progress_payload),
             sort_keys=True,
@@ -602,7 +676,9 @@ async def _publish_app_diagnostics_progress(
             "reason": str(metadata.get("reason") or f"waiting for app_diagnostics.{field}"),
             "progress": {
                 "field": field,
-                "metadata": compact_value(metadata),
+                "metadata": compact_value(
+                    redact_raw_correlation(metadata, redact_condition_values=True)
+                ),
             },
             "evidence_ref": f"diagnostic:app_diagnostics:{app.get('name') or 'app'}",
         }

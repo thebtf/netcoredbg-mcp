@@ -7,6 +7,11 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from ..runtime_smoke_correlation import (
+    transition_correlation_policy,
+    validate_correlation_payload,
+    validate_correlation_source,
+)
 from ..runtime_smoke_schema import (
     ACCEPTED_SCHEMA_VALUES,
     ACCEPTED_TOP_LEVEL_KEYS_V2,
@@ -52,6 +57,8 @@ def compact_v2_result(result: dict[str, Any]) -> dict[str, Any]:
         compact["run_confidence"] = compact_value(result["run_confidence"])
     if "operator_isolated" in result:
         compact["operator_isolated"] = result["operator_isolated"]
+    if isinstance(result.get("correlations"), list):
+        compact["correlations"] = compact_value(result["correlations"])
     return compact
 
 
@@ -92,6 +99,7 @@ class RuntimeStateOracleRunner:
         clock: Callable[[], float] = time.monotonic,
         case_progress_notifier: Callable[[dict[str, Any]], Any] | None = None,
         app_diagnostics_progress_notifier: Callable[[dict[str, Any]], Any] | None = None,
+        run_id: str | None = None,
     ) -> None:
         self._session = session
         self._service_adapters = dict(service_adapters or {})
@@ -101,6 +109,9 @@ class RuntimeStateOracleRunner:
         self._input_policy = normalize_input_policy(None)
         self._run_confidence = normalize_run_confidence(None)
         self._app_diagnostics_progress_notifier = app_diagnostics_progress_notifier
+        self._run_id = run_id
+        self._correlation_state: dict[str, Any] = {}
+        self._correlation_enabled = False
 
     async def run(self, plan: dict[str, Any]) -> dict[str, Any]:
         started = self._clock()
@@ -157,6 +168,9 @@ class RuntimeStateOracleRunner:
             input_policy=self._input_policy,
             run_confidence=self._run_confidence,
             app_diagnostics_progress_notifier=self._app_diagnostics_progress_notifier,
+            run_id=self._run_id,
+            correlation_state=self._correlation_state,
+            correlation_enabled=self._correlation_enabled,
         )
         try:
             budgets = _budgets_from_plan(plan)
@@ -214,6 +228,9 @@ class RuntimeStateOracleRunner:
                 input_policy=self._input_policy,
                 run_confidence=self._run_confidence,
                 app_diagnostics_progress_notifier=self._app_diagnostics_progress_notifier,
+                run_id=self._run_id,
+                correlation_state=self._correlation_state,
+                correlation_enabled=self._correlation_enabled,
             )
 
         case_results: list[dict[str, Any]] = []
@@ -308,6 +325,10 @@ class RuntimeStateOracleRunner:
             if run_confidence.get("product_verdict_allowed") is False:
                 result_extra["operator_isolated"] = False
 
+        correlations = _collect_transition_correlations(case_results)
+        if correlations:
+            result_extra["correlations"] = correlations
+
         return self._finalize(
             status=terminal_status,
             reason=terminal_reason,
@@ -329,6 +350,7 @@ class RuntimeStateOracleRunner:
         self._diagnostic_launch = _diagnostic_launch_from_plan(plan)
         self._input_policy = normalize_input_policy(plan.get("input_policy"))
         self._run_confidence = normalize_run_confidence(plan.get("run_confidence"))
+        self._correlation_enabled = _plan_requests_correlation(plan)
 
     def _finalize(
         self,
@@ -452,6 +474,13 @@ def _validate_v2_plan(
                         action["input_policy"],
                         errors,
                     )
+                validate_correlation_source(action_path, action, errors)
+            transition_path = f"cases[{case_index}].transitions[{transition_index}]"
+            validate_correlation_payload(
+                transition_path,
+                transition.get("correlation"),
+                errors,
+            )
             probes = transition.get("probes", [])
             if not isinstance(probes, list):
                 errors.append(
@@ -636,6 +665,45 @@ def _diagnostic_launch_from_baseline_result(
                     normalized["_launch_boundary_since"] = dict(boundary_since)
             return normalized
     return None
+
+
+def _plan_requests_correlation(plan: dict[str, Any]) -> bool:
+    """Return True only when some transition opts into media correlation."""
+    cases = plan.get("cases")
+    if not isinstance(cases, list):
+        return False
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        transitions = case.get("transitions")
+        if not isinstance(transitions, list):
+            continue
+        for transition in transitions:
+            if isinstance(transition, dict) and transition_correlation_policy(transition):
+                return True
+    return False
+
+
+def _collect_transition_correlations(
+    cases: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return one bounded correlation record per opted-in transition."""
+    correlations: list[dict[str, Any]] = []
+    for case in cases:
+        case_id = case.get("id")
+        for transition_index, transition in enumerate(case.get("transitions", [])):
+            envelope = transition.get("correlation")
+            if not isinstance(envelope, dict):
+                continue
+            correlations.append(
+                {
+                    "case_id": case_id,
+                    "transition_id": transition.get("id"),
+                    "transition_index": transition_index,
+                    **dict(envelope),
+                }
+            )
+    return correlations
 
 
 def _collect_v2_evidence_refs(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
