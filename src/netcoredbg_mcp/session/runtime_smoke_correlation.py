@@ -161,7 +161,9 @@ def attach_sample_correlation(
     envelope: dict[str, Any] = {
         "schema": CORRELATION_SCHEMA,
         "status": "OBSERVED" if media_identity is not None else NOT_COMPARABLE,
-        "provenance": _copy_provenance(provenance),
+        "provenance": redact_raw_correlation(
+            _copy_provenance(provenance), sensitive_values=raw_values
+        ),
         "media_identity": media_identity,
     }
     if reason is not None:
@@ -477,7 +479,10 @@ def split_composite_identity(
     engine, found, instance = decoded.partition(separator)
     if not found:
         return None
-    return raw_correlation_from_values(engine, instance)
+    # The composite scalar was decoded once already: decoding its components a
+    # second time would strip quotes that are part of a real identity, so the
+    # same product identity would hash differently from its receipt.
+    return _raw_correlation_from_decoded(engine, instance)
 
 
 def decode_dap_string_value(value: Any) -> Any:
@@ -503,8 +508,16 @@ def raw_correlation_from_values(engine: Any, instance: Any) -> dict[str, Any] | 
     Both values are decoded from their DAP scalar form first, so a quoted
     product value and an unquoted one compare equal.
     """
-    engine_text = _text_or_none(decode_dap_string_value(engine))
-    instance_text = _text_or_none(decode_dap_string_value(instance))
+    return _raw_correlation_from_decoded(
+        decode_dap_string_value(engine),
+        decode_dap_string_value(instance),
+    )
+
+
+def _raw_correlation_from_decoded(engine: Any, instance: Any) -> dict[str, Any] | None:
+    """Build a raw correlation from components a caller already decoded."""
+    engine_text = _text_or_none(engine)
+    instance_text = _text_or_none(instance)
     if engine_text is None or instance_text is None:
         return None
     return {
@@ -526,16 +539,13 @@ def redact_raw_correlation(
         condition_values_are_sensitive = is_condition_metadata and (
             redact_condition_values or _condition_targets_raw_media_identity(value)
         )
-        redacted = {
-            key: redact_raw_correlation(
-                item,
-                sensitive_values=sensitive_values,
-                redact_condition_values=redact_condition_values,
-            )
+        kept = [
+            (key, item)
             for key, item in value.items()
             if not _is_raw_media_identity_field(key, item)
             and not (condition_values_are_sensitive and key in {"expected", "value"})
-        }
+        ]
+        redacted = _redacted_mapping(kept, sensitive_values, redact_condition_values)
         if condition_values_are_sensitive and any(key in value for key in {"expected", "value"}):
             redacted["redacted_fields"] = [key for key in ("expected", "value") if key in value]
         return redacted
@@ -571,6 +581,47 @@ def redact_sensitive_tokens(value: str, sensitive_values: frozenset[str]) -> str
         pattern = rf"(?<![A-Za-z0-9_]){re.escape(candidate)}(?![A-Za-z0-9_])"
         redacted = re.sub(pattern, _REDACTED, redacted)
     return redacted
+
+
+def redacted_correlation_label(label: str, raw_correlation: Any) -> str:
+    """Return a correlation label with any observed raw identity removed.
+
+    A caller that writes its own ``correlation_source`` after the sample was
+    attached bypasses the sample redaction, so the label has to be sanitized
+    with the same observed values the sample used.
+    """
+    return redact_sensitive_tokens(label, _raw_media_identity_values(raw_correlation))
+
+
+def _redacted_mapping(
+    entries: list[tuple[Any, Any]],
+    sensitive_values: frozenset[str],
+    redact_condition_values: bool,
+) -> dict[Any, Any]:
+    """Redact mapping keys and values without dropping or merging entries."""
+    redacted: dict[Any, Any] = {}
+    for key, item in entries:
+        safe_key: Any = key
+        if isinstance(key, str):
+            safe_key = redact_sensitive_tokens(key, sensitive_values)
+            if safe_key != key or safe_key in redacted:
+                safe_key = _unambiguous_key(safe_key, redacted)
+        redacted[safe_key] = redact_raw_correlation(
+            item,
+            sensitive_values=sensitive_values,
+            redact_condition_values=redact_condition_values,
+        )
+    return redacted
+
+
+def _unambiguous_key(key: str, taken: Mapping[Any, Any]) -> str:
+    """Return ``key``, suffixed only as far as needed to stay distinct."""
+    if key not in taken:
+        return key
+    index = 2
+    while f"{key}#{index}" in taken:
+        index += 1
+    return f"{key}#{index}"
 
 
 def _is_raw_media_identity_field(key: str, value: Any) -> bool:

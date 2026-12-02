@@ -17,6 +17,7 @@ from ...runtime_smoke_correlation import (
     parse_receipt_correlation,
     receipt_baseline,
     record_receipt_baseline,
+    redacted_correlation_label,
 )
 from ..blocked import build_blocked
 from ..timing import sleep_ms
@@ -359,8 +360,13 @@ async def _observe_handler_receipt(
     if not baseline_observed:
         evidence["receipt"] = "no_baseline"
         return {"raw_correlation": None, "evidence": evidence}
+    first_attempt = True
     while True:
-        remaining = max(0.0, deadline - context.clock())
+        remaining = deadline - context.clock()
+        if remaining <= 0 and (timeout_seconds > 0 or not first_attempt):
+            evidence["timed_out"] = True
+            break
+        first_attempt = False
         read = await _read_receipt(
             context, selector,
             timeout_ms=_receipt_read_timeout_ms(remaining, budget_seconds),
@@ -426,7 +432,9 @@ async def _attach_action_correlation(
     if receipt_evidence:
         output["receipt"] = receipt_evidence
     if action.get("correlation_source"):
-        output["correlation_source"] = str(action["correlation_source"])
+        output["correlation_source"] = redacted_correlation_label(
+            str(action["correlation_source"]), raw_correlation
+        )
     return output
 
 

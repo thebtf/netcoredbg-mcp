@@ -7,7 +7,9 @@ from ...runtime_smoke_correlation import (
     action_sample_provenance,
     attach_sample_correlation,
     debug_identity_spec,
+    decode_dap_string_value,
     raw_correlation_from_values,
+    redacted_correlation_label,
     split_composite_identity,
 )
 
@@ -31,6 +33,18 @@ async def handle_debug_evaluate(
             "reason": thread_error,
         }
     frame_name = probe.get("frame_name")
+    correlation_enabled = getattr(context.action_context, "correlation_enabled", False)
+    identity_spec = debug_identity_spec(probe) if correlation_enabled else None
+    if (
+        identity_spec is not None
+        and _target_is_running(context)
+        and identity_spec.get("composite_expression") != expression
+    ):
+        return {
+            "name": str(probe.get("name") or KIND), "kind": KIND, "status": "BLOCKED",
+            "reason": "running identity requires the same composite as the probe expression",
+            "value": None,
+        }
     result = await _evaluate_probe_expression(
         context, expression, thread_id=thread_id, frame_name=frame_name
     )
@@ -55,19 +69,16 @@ async def handle_debug_evaluate(
 
     raw_correlation = None
     identity_metadata: dict[str, Any] = {}
-    identity_spec = debug_identity_spec(probe)
-    if (
-        getattr(context.action_context, "correlation_enabled", False)
-        and identity_spec is not None
-    ):
+    if identity_spec is not None:
         # Read the identity regardless of the assertion outcome so a failing
         # sample still has its raw value redacted. Eligibility below decides
         # only whether the sample may count in the comparison.
         composite = identity_spec.get("composite_expression")
         separator = identity_spec.get("separator")
-        if composite == expression and separator is not None and result.get("status") == "PASS":
-            raw_correlation = split_composite_identity(value, separator=separator)
-            identity_metadata = _observed_probe_metadata(result)
+        if composite == expression and separator is not None:
+            if result.get("status") == "PASS":
+                raw_correlation = split_composite_identity(value, separator=separator)
+                identity_metadata = _observed_probe_metadata(result)
         else:
             raw_correlation, identity_metadata = await _read_debug_identity(
                 context,
@@ -90,7 +101,9 @@ async def handle_debug_evaluate(
         correlate=status == "PASS",
     )
     if probe.get("correlation_source"):
-        envelope_output["correlation_source"] = str(probe["correlation_source"])
+        envelope_output["correlation_source"] = redacted_correlation_label(
+            str(probe["correlation_source"]), raw_correlation
+        )
     return envelope_output
 
 
@@ -163,7 +176,14 @@ async def _read_debug_identity(
     engine_value = _normalize_evaluate_result(engine)
     instance_value = _normalize_evaluate_result(instance)
     if engine_value.get("status") != "PASS" or instance_value.get("status") != "PASS":
-        return None, {}
+        observed = {
+            field: decode_dap_string_value(read.get("value"))
+            for field, read in (
+                ("media_engine_id", engine_value), ("media_instance_id", instance_value)
+            )
+            if read.get("status") == "PASS"
+        }
+        return observed, {}
     # Both reads share the one stopped frame, so the engine read is authoritative
     # and the instance read only fills a field the engine read did not report.
     metadata = _observed_probe_metadata(engine_value)
@@ -202,6 +222,11 @@ async def _evaluate_probe_expression(
         return await context.call_adapter(
             KIND, expression=expression, thread_id=thread_id, frame_name=frame_name
         )
+    if thread_id is not None or frame_name is not None:
+        return {
+            "status": "BLOCKED", "reason": "debug frame selection requires an evaluate adapter",
+            "value": None,
+        }
     evaluate = getattr(context.session, "evaluate_expression", None)
     if evaluate is None:
         return {

@@ -230,6 +230,31 @@ async def test_debug_probe_reads_composite_identity_once_and_redacts_it(
 
 
 @pytest.mark.asyncio
+async def test_running_identity_rejects_a_separate_assertion_expression() -> None:
+    session = CorrelatedSession()
+    session.state.state = "running"
+    plan = _plan(required_sources=["engine-state"])
+    result = await _runner(session).run(plan)
+    transition = result["cases"][0]["transitions"][0]
+    assert transition["correlation"]["comparison"] == "NOT_COMPARABLE"
+    assert session.evaluated == []
+
+
+@pytest.mark.asyncio
+async def test_partial_stopped_identity_is_redacted_without_certifying() -> None:
+    class PartialSession(CorrelatedSession):
+        async def evaluate(self, expression: str) -> dict[str, Any]:
+            if expression == "mediaEngine.InstanceId":
+                return {"error": "instance field unavailable"}
+            return await super().evaluate(expression)
+
+    result = await _runner(PartialSession()).run(_plan(required_sources=["engine-state"]))
+    transition = result["cases"][0]["transitions"][0]
+    assert transition["correlation"]["comparison"] == "NOT_COMPARABLE"
+    assert "engine-01" not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_receipt_is_read_only_after_the_action_dispatches() -> None:
     events: list[str] = []
 
