@@ -116,6 +116,12 @@ class _ProviderTextOperation:
     binding_closed: bool = False
     outcome: dict[str, Any] | None = None
 
+    def target_exited(self) -> bool:
+        try:
+            return self.binding.is_signaled() is True
+        except Exception:
+            return False
+
 
 class _ResourceOutputBuffer(deque[OutputEntry]):
     """Output deque that reports externally visible clears through its owner."""
@@ -269,11 +275,20 @@ class SessionManager:
             self._close_provider_target(binding)
         self._clear_provider_target()
 
+    def _reap_provider_operations(self) -> None:
+        for retired in tuple(self._provider_text_close_pending):
+            self._release_provider_text(retired)
+        for previous in tuple(self._provider_text_operations.values()):
+            if previous.target_exited():
+                self._release_provider_text(previous)
+
     def _release_provider_text(self, operation: _ProviderTextOperation) -> None:
         identity = operation.binding.identity
         if self._provider_text_operations.get(identity) is operation:
             self._provider_text_operations.pop(identity)
         operation.released = True
+        if operation.task is not None and not operation.task.done():
+            return
         if not operation.binding_closed:
             try:
                 operation.binding.close()
@@ -296,7 +311,8 @@ class SessionManager:
                 if operation.dispatched
                 else provider_text.blocked("provider_unavailable")
             )
-        if not operation.dispatched or operation.outcome["effect_state"] != "unknown":
+        if (operation.released or not operation.dispatched
+                or operation.outcome["effect_state"] != "unknown" or operation.target_exited()):
             self._release_provider_text(operation)
 
     async def replace_text_provider(self, selector: dict[str, Any], text: str) -> dict[str, Any]:
@@ -333,18 +349,9 @@ class SessionManager:
                 return provider_text.blocked("process_identity_unavailable")
         except Exception:
             return provider_text.blocked("process_identity_unavailable")
-        for retired in tuple(self._provider_text_close_pending):
-            self._release_provider_text(retired)
-
-        for previous in tuple(self._provider_text_operations.values()):
-            try:
-                signaled = previous.binding.is_signaled() is True
-            except Exception:
-                signaled = False
-            if signaled:
-                self._release_provider_text(previous)
-            elif previous.binding.identity[0] == pid:
-                return provider_text.blocked("provider_operation_unresolved")
+        self._reap_provider_operations()
+        if any(identity[0] == pid for identity in self._provider_text_operations):
+            return provider_text.blocked("provider_operation_unresolved")
         binding = None
         try:
             binding = provider_text.capture_process(pid)
@@ -981,6 +988,7 @@ class SessionManager:
     def _set_state(self, new_state: DebugState) -> None:
         """Update state and notify listeners."""
         if new_state in (DebugState.IDLE, DebugState.TERMINATED):
+            self._reap_provider_operations()
             self._clear_provider_target()
         old_state = self._state.state
         self._state.state = new_state
@@ -2859,13 +2867,13 @@ class SessionManager:
         owner = self._client.adapter_owner
         joined_and_drained = False
         cancelled = False
-        self._clear_provider_target()
         self._stopping_dap_run = stopping_generation
         try:
             # The explicit-stop marker suppresses only this generation's terminal
             # publication. Join foreground work inside the `try` so cancellation
             # cannot strand that marker and misclassify a delayed finalizer result.
             await self._cancel_stealth_foreground_restore_task()
+            self._clear_provider_target()
             if (self._debuggee_mode == (stopping_generation, "attach")
                     and not self._client.attach_may_have_dispatched(stopping_generation)):
                 await self._client.restore_pre_attach(stopping_generation)
@@ -3009,6 +3017,7 @@ class SessionManager:
                 self._breakpoint_sync_unknown.clear()
             if self._stopping_dap_run == stopping_generation:
                 self._stopping_dap_run = None
+            self._reap_provider_operations()
 
     async def restart(self, rebuild: bool = True) -> dict[str, Any]:
         """Restart debug session with same configuration.

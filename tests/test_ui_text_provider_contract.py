@@ -1211,21 +1211,70 @@ async def test_cancellation_before_possible_dispatch_does_not_fabricate_unknown_
 
 
 @pytest.mark.asyncio
-async def test_failed_original_process_wait_does_not_clear_unknown_fence(harness):
+@pytest.mark.parametrize("liveness", ["exited", "live", "unobservable"])
+async def test_terminal_cleanup_reaps_only_confirmed_exited_unknown_operation(harness, liveness):
+    harness.runner.operations.append(ControlledOperation(outcome("FAIL", "unknown", False)))
+    assert (await harness.replace())["effect_state"] == "unknown"
+    old = harness.runner.effects[0]["binding"]
+    harness.process.exited = liveness == "exited"
+    harness.process.observation_error = liveness == "unobservable"
+    harness.session._set_state(DebugState.TERMINATED)
+    assert old.closed == (liveness == "exited")
+    assert (old.identity in harness.session._provider_text_operations) == (not old.closed)
+
+
+@pytest.mark.asyncio
+async def test_original_exit_during_unfinished_receiver_releases_after_completion(harness):
+    operation = ControlledOperation(outcome("FAIL", "unknown", False), pause_after_dispatch=True)
+    harness.runner.operations.append(operation)
+    call = asyncio.create_task(harness.replace())
+    try:
+        await asyncio.wait_for(operation.dispatched.wait(), 1)
+        old = harness.runner.effects[0]["binding"]
+        harness.process.exited = True
+        harness.session._set_state(DebugState.TERMINATED)
+        assert not old.closed
+        await harness.runner.finish(operation)
+        assert (await call)["effect_state"] == "unknown"
+        assert old.closed and old.identity not in harness.session._provider_text_operations
+    finally:
+        operation.release.set()
+        await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_before_disconnect_preserves_authority(harness, monkeypatch):
+    async def cancel_before_disconnect():
+        assert (await harness.replace())["reason"] == "no_active_session"
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(
+        harness.session, "_cancel_stealth_foreground_restore_task", cancel_before_disconnect,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await harness.session.stop()
+    assert (await harness.replace())["effect_state"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_failed_original_process_wait_does_not_clear_unknown_fence(harness, monkeypatch):
     harness.runner.operations.append(ControlledOperation(outcome("FAIL", "unknown", False)))
     first = await harness.replace()
     assert_semantics(first, status="FAIL", effect_state="unknown", verified=False)
-    harness.process.observation_error = True
+    old = harness.runner.effects[0]["binding"]
+    monkeypatch.setattr(old, "is_signaled", MagicMock(side_effect=OSError("failed wait")))
     harness.reconnect_same_process()
     second = await harness.replace(boundary="adapter")
     assert_semantics(second, status="BLOCKED", effect_state="not_started", verified=False)
+    assert second["reason"] == "provider_operation_unresolved"
     assert len(harness.runner.effects) == 1
     assert not harness.process.exited
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("condition", [
-    "ordinary", "late-event", "helper-before-bind", "no-baseline", "no-event",
+    "ordinary", "late-event", "helper-before-bind", "helper-after-bind", "reused-pid",
+    "no-baseline", "no-event",
     "remote", "attach-event", "missing-name", "duplicate", "duplicate-after-bind",
     "config-failed", "wrong-launch-reply", "wrong-config-reply", "nonboolean-success", "old-epoch",
 ])
@@ -1241,7 +1290,9 @@ async def test_launch_provider_write_requires_single_current_stock_job_target(
     owner.returncode = None
     owner.observe_liveness.return_value = True
     owner.has_provider_launch_baseline = MagicMock(return_value=condition != "no-baseline")
-    owner.matches_only_launched_process = MagicMock(return_value=condition != "helper-before-bind")
+    owner.matches_only_launched_process = MagicMock(
+        return_value=condition not in ("helper-before-bind", "reused-pid")
+    )
     run.owner = run.process = client._process = owner
     session._register_event_handlers()
     session._initialized_event.set()
@@ -1262,7 +1313,7 @@ async def test_launch_provider_write_requires_single_current_stock_job_target(
         client._handle_message({"type": "event", "seq": 1, "event": "process", "body": body}, run)
 
     async def launch(**_):
-        if condition not in ("no-event", "late-event"):
+        if condition not in ("no-event", "late-event", "reused-pid"):
             process_event()
         if condition == "duplicate":
             process_event()
@@ -1285,14 +1336,36 @@ async def test_launch_provider_write_requires_single_current_stock_job_target(
             await session.launch("fixture.dll")
     else:
         await session.launch("fixture.dll")
-    if condition == "late-event":
+    if condition == "reused-pid":
+        original = harness.process
+        original.exited = True
+        harness.process = FakeProcess(creation_time=original.creation_time + 1)
+        process_event()
+    elif condition == "late-event":
         process_event()
     elif condition == "old-epoch":
         session._begin_debuggee_epoch(lifecycle_state=DebugState.RUNNING)
         process_event()
 
-    result = await harness.replace()
-    allowed = condition in ("ordinary", "late-event", "duplicate-after-bind")
+    if condition == "helper-after-bind":
+        operation = ControlledOperation(pause_before_dispatch=True)
+        harness.runner.operations.append(operation)
+        caller = asyncio.create_task(harness.replace())
+        try:
+            await asyncio.wait_for(operation.entered.wait(), 1)
+            owner.matches_only_launched_process.return_value = False
+        finally:
+            operation.allow_dispatch.set()
+            result = await caller
+        assert harness.runner.effects[0]["binding"].process is harness.process
+        owner.matches_only_launched_process.assert_called_once()
+    else:
+        result = await harness.replace()
+    if condition == "reused-pid":
+        candidate = harness.handles[-1]
+        owner.matches_only_launched_process.assert_called_once_with(original.pid, candidate)
+        assert candidate.process is harness.process and candidate.closed
+    allowed = condition in ("ordinary", "late-event", "duplicate-after-bind", "helper-after-bind")
     assert result["effect_state"] == ("completed" if allowed else "not_started"), result
     assert len(harness.runner.effects) == int(allowed)
     if condition == "duplicate-after-bind":
