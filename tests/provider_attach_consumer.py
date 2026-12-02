@@ -31,6 +31,40 @@ async def call(session: ClientSession, name: str, arguments: dict[str, Any]) -> 
     return body.get("result", body)
 
 
+async def await_attached_fixture(
+    session: ClientSession, root: Path, fixture: subprocess.Popen, *, after: int,
+) -> dict[str, Any]:
+    deadline = asyncio.get_running_loop().time() + 15
+    after = max(after, read_app_report(root).get("sequence", after))
+    resumed = False
+    while asyncio.get_running_loop().time() < deadline:
+        state = await call(session, "get_debug_state", {})
+        assert state["data"]["processId"] == fixture.pid, state
+        if state["state"] == "stopped":
+            assert not resumed and state["data"].get("stopReason") != "exception", state
+            resumed = True
+            after = read_app_report(root).get("sequence", after)
+            print(f"PROVIDER_ATTACH_INITIAL_STOP {state['data'].get('stopReason')}", flush=True)
+            continued = await call(session, "continue_execution", {})
+            assert "error" not in continued and continued["state"] == "running", continued
+            deadline = asyncio.get_running_loop().time() + 15
+        else:
+            assert state["state"] == "running", state
+        report = read_app_report(root)
+        if report and report["sequence"] > after + 4:
+            assert report["pid"] == fixture.pid and fixture.poll() is None, report
+            return report
+        await asyncio.sleep(0.10)
+    raise AssertionError("attached fixture did not leave its initial debug stop")
+
+
+def read_app_report(root: Path) -> dict[str, Any]:
+    try:
+        return json.loads((root / "app.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, PermissionError):
+        return {}
+
+
 async def observe(
     root: Path,
     fixture: subprocess.Popen,
@@ -42,10 +76,7 @@ async def observe(
 ) -> dict[str, Any]:
     deadline = asyncio.get_running_loop().time() + 15
     while asyncio.get_running_loop().time() < deadline:
-        try:
-            report = json.loads((root / "app.json").read_text(encoding="utf-8"))
-        except (FileNotFoundError, PermissionError):
-            report = {}
+        report = read_app_report(root)
         if (
             report and report["sequence"] > after and report["exiting"] is exiting
             and (target is None or report["target"] == target)
@@ -106,7 +137,9 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 assert len(adapters) == 1 and adapters[0] != fixture.pid, observed
                 adapter = psutil.Process(adapters[0])
                 assert Path(adapter.exe()).samefile(args.debugger), adapter
-                before = await observe(args.root, fixture, after=initial["sequence"])
+                before = await await_attached_fixture(
+                    mcp, args.root, fixture, after=initial["sequence"],
+                )
                 assert values(before) == values(initial), before
                 target = {"action": "set_text", "automation_id": "providerAttachTarget"}
                 refusal = await call(mcp, "ui_text", {**target, "text": "must not be written"})
