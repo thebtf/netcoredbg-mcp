@@ -77,13 +77,13 @@ async def dispatch_probe(
     *,
     phase: str,
 ) -> dict[str, Any]:
-    result = await _dispatch_probe_kind(probe, context, phase=phase)
     if not getattr(context.action_context, "correlation_enabled", False):
-        return result
-    result["correlation_source"] = correlation_source(
-        probe,
-        fallback=probe_path(probe),
+        return await _dispatch_probe_kind(probe, context, phase=phase)
+    source = correlation_source(probe, fallback=probe_path(probe))
+    result = await _dispatch_probe_kind(
+        {**probe, "correlation_source": source}, context, phase=phase
     )
+    result.setdefault("correlation_source", source)
     return result
 
 

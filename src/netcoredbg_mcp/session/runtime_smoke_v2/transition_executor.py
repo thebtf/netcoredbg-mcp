@@ -8,6 +8,8 @@ from typing import Any
 from ..runtime_smoke_correlation import (
     capture_transition_boundary,
     correlation_samples,
+    correlation_source,
+    redact_raw_correlation,
     transition_correlation,
     transition_correlation_policy,
 )
@@ -50,12 +52,13 @@ async def execute_transition(
     )
     if policy is None:
         return result, action_count
-    return _apply_transition_correlation(result, policy), action_count
+    return _apply_transition_correlation(result, policy, transition), action_count
 
 
 def _apply_transition_correlation(
     result: dict[str, Any],
     policy: dict[str, Any],
+    transition: dict[str, Any],
 ) -> dict[str, Any]:
     """Attach the transition envelope and fail closed on a non-comparable run.
 
@@ -65,10 +68,27 @@ def _apply_transition_correlation(
     """
     probes = result.get("probes")
     after_results = probes.get("after", []) if isinstance(probes, dict) else []
-    samples = correlation_samples(result.get("actions", []), after_results)
+    actions = result.get("actions", [])
+    samples = correlation_samples(actions, after_results)
     envelope = transition_correlation(policy, samples)
     if envelope is None:
         return result
+    hidden_labels = {
+        label
+        for phase in ("before", "after")
+        for probe, observed in zip(
+            _probes_for_phase(transition.get("probes", []), phase),
+            probes.get(phase, []) if isinstance(probes, dict) else [],
+            strict=False,
+        )
+        if (label := correlation_source(probe, fallback=probe_path(probe)))
+        and observed.get("correlation_source") not in (None, label)
+    }
+    action = transition.get("action")
+    if isinstance(action, dict) and actions:
+        label = correlation_source(action, fallback="")
+        if label and actions[0].get("correlation_source") not in (None, label):
+            hidden_labels.add(label)
     enriched = dict(result)
     enriched["correlation"] = envelope
     if envelope.get("comparison") != "SAME_MEDIA_INSTANCE" and enriched.get("status") == "PASS":
@@ -83,6 +103,13 @@ def _apply_transition_correlation(
                 "inside one run, debuggee and action window."
             ),
         }
+    if hidden_labels:
+        sensitive_values = frozenset(hidden_labels)
+        for field in ("correlation", "blocked", "before", "after", "diff"):
+            if field in enriched:
+                enriched[field] = redact_raw_correlation(
+                    enriched[field], sensitive_values=sensitive_values
+                )
     return enriched
 
 

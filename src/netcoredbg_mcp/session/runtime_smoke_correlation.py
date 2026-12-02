@@ -534,53 +534,59 @@ def redact_raw_correlation(
     redact_condition_values: bool = False,
 ) -> Any:
     """Recursively remove raw media identity fields and literals."""
+    return _redact(value, _sensitive_pattern(sensitive_values), redact_condition_values)
+
+
+def _redact(value: Any, pattern: re.Pattern[str] | None, redact_condition_values: bool) -> Any:
     if isinstance(value, dict):
         is_condition_metadata = isinstance(value.get("jsonpath"), str)
         condition_values_are_sensitive = is_condition_metadata and (
             redact_condition_values or _condition_targets_raw_media_identity(value)
         )
-        kept = [
-            (key, item)
-            for key, item in value.items()
-            if not _is_raw_media_identity_field(key, item)
-            and not (condition_values_are_sensitive and key in {"expected", "value"})
-        ]
-        redacted = _redacted_mapping(kept, sensitive_values, redact_condition_values)
+        redacted: dict[Any, Any] = {}
+        for key, item in value.items():
+            if _is_raw_media_identity_field(key, item) or (
+                condition_values_are_sensitive and key in {"expected", "value"}
+            ):
+                continue
+            if pattern is not None and isinstance(key, str):
+                key = _unambiguous_key(pattern.sub(_REDACTED, key), redacted)
+            redacted[key] = _redact(item, pattern, redact_condition_values)
         if condition_values_are_sensitive and any(key in value for key in {"expected", "value"}):
             redacted["redacted_fields"] = [key for key in ("expected", "value") if key in value]
         return redacted
     if isinstance(value, list):
-        return [
-            redact_raw_correlation(
-                item,
-                sensitive_values=sensitive_values,
-                redact_condition_values=redact_condition_values,
-            )
-            for item in value
-        ]
+        return [_redact(item, pattern, redact_condition_values) for item in value]
     if isinstance(value, tuple):
-        return tuple(
-            redact_raw_correlation(
-                item,
-                sensitive_values=sensitive_values,
-                redact_condition_values=redact_condition_values,
-            )
-            for item in value
-        )
-    if isinstance(value, str):
-        return redact_sensitive_tokens(value, sensitive_values)
+        return tuple(_redact(item, pattern, redact_condition_values) for item in value)
+    if isinstance(value, str) and pattern is not None:
+        return pattern.sub(_REDACTED, value)
     return value
 
 
 def redact_sensitive_tokens(value: str, sensitive_values: frozenset[str]) -> str:
     """Replace whole-token occurrences of raw identity text."""
-    redacted = value
-    for candidate in sorted(sensitive_values, key=len, reverse=True):
-        if not candidate:
-            continue
-        pattern = rf"(?<![A-Za-z0-9_]){re.escape(candidate)}(?![A-Za-z0-9_])"
-        redacted = re.sub(pattern, _REDACTED, redacted)
-    return redacted
+    pattern = _sensitive_pattern(sensitive_values)
+    return value if pattern is None else pattern.sub(_REDACTED, value)
+
+
+def _sensitive_pattern(sensitive_values: frozenset[str]) -> re.Pattern[str] | None:
+    if not sensitive_values:
+        return None
+    variants = {
+        variant
+        for candidate in sensitive_values
+        if candidate
+        for variant in (
+            candidate,
+            json.dumps(candidate, ensure_ascii=True)[1:-1],
+            json.dumps(candidate, ensure_ascii=False)[1:-1],
+        )
+    }
+    if not variants:
+        return None
+    alternatives = "|".join(re.escape(item) for item in sorted(variants, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])")
 
 
 def redacted_correlation_label(label: str, raw_correlation: Any) -> str:
@@ -591,27 +597,6 @@ def redacted_correlation_label(label: str, raw_correlation: Any) -> str:
     with the same observed values the sample used.
     """
     return redact_sensitive_tokens(label, _raw_media_identity_values(raw_correlation))
-
-
-def _redacted_mapping(
-    entries: list[tuple[Any, Any]],
-    sensitive_values: frozenset[str],
-    redact_condition_values: bool,
-) -> dict[Any, Any]:
-    """Redact mapping keys and values without dropping or merging entries."""
-    redacted: dict[Any, Any] = {}
-    for key, item in entries:
-        safe_key: Any = key
-        if isinstance(key, str):
-            safe_key = redact_sensitive_tokens(key, sensitive_values)
-            if safe_key != key or safe_key in redacted:
-                safe_key = _unambiguous_key(safe_key, redacted)
-        redacted[safe_key] = redact_raw_correlation(
-            item,
-            sensitive_values=sensitive_values,
-            redact_condition_values=redact_condition_values,
-        )
-    return redacted
 
 
 def _unambiguous_key(key: str, taken: Mapping[Any, Any]) -> str:

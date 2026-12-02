@@ -230,6 +230,26 @@ async def test_debug_probe_reads_composite_identity_once_and_redacts_it(
 
 
 @pytest.mark.asyncio
+async def test_escaped_identity_and_conflicting_source_label_do_not_leak() -> None:
+    engine = "private-engine"
+    media = r"private\media"
+    expression = 'mediaEngine.EngineId + "|" + mediaEngine.InstanceId'
+    session = CorrelatedSession(trace_value=json.dumps(f"{engine}|{media}"))
+    plan = _plan(required_sources=[engine])
+    probe = plan["cases"][0]["transitions"][0]["probes"][0]
+    probe.update(
+        phase="after", expression=expression, correlation_source=engine,
+        identity={"composite_expression": expression, "separator": "|"},
+    )
+    result = await _runner(session).run(plan)
+    transition = result["cases"][0]["transitions"][0]
+    assert transition["correlation"]["comparison"] == "NOT_COMPARABLE"
+    assert engine not in str(result)
+    assert media not in str(result)
+    assert json.dumps(media)[1:-1] not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_running_identity_rejects_a_separate_assertion_expression() -> None:
     session = CorrelatedSession()
     session.state.state = "running"
