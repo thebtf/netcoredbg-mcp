@@ -34,6 +34,17 @@ public sealed class LegacyDiscoveryContractTests
     }
 
     [Fact]
+    public void UnconfirmedSwitchCannotAuthorizeAWindow()
+    {
+        var request = new JsonObject { ["tool"] = "ui_switch_window", ["arguments"] = new JsonObject { ["automation_id"] = "Dialog" } };
+        var data = new JsonObject { ["switched"] = false, ["automationId"] = "Dialog", ["title"] = "Settings" };
+        var result = new JsonObject { ["kind"] = "legacy_discovery", ["window"] = Window("102", 5), ["data"] = data };
+        Assert.False(Accept(result, request));
+        data["switched"] = true;
+        Assert.True(Accept(result, request));
+    }
+
+    [Fact]
     public void AFindResultCannotSupplyAnActionTargetFromADifferentRootOrProcess()
     {
         var request = new JsonObject { ["tool"] = "ui_find_element" };

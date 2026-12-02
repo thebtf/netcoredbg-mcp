@@ -100,9 +100,13 @@ internal static class NativeUiDiscoveryContract
             return false;
         if (result.ContainsKey("error"))
             return !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
-        if (result["data"] is not JsonObject || result["window"] is not JsonObject window || !IsWindowIdentity(window))
+        if (result["data"] is not JsonObject data || result["window"] is not JsonObject window || !IsWindowIdentity(window))
             return false;
-        if (Text(request, "tool") != "ui_switch_window")
+        if (Text(request, "tool") == "ui_switch_window")
+        {
+            if (!Boolean(data["switched"], out var switched) || !switched) return false;
+        }
+        else
         {
             if (request["selectedWindow"] is JsonObject selected ? !JsonNode.DeepEquals(window, selected) :
                 Text(window, "hwnd") != mainHwnd.ToString(CultureInfo.InvariantCulture)) return false;
