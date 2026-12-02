@@ -689,7 +689,7 @@ def test_wpf_media_consumer_uses_a_pauseless_independent_expectation() -> None:
     assert '"ui_text"' in consumer
     assert '"mediaReceipt"' in consumer
     # The stopped route still exercises a real debug probe, not the receipt.
-    assert "_media_identity_stopped" in consumer
+    assert "stopped_frame_identity" in consumer
     assert '"evaluate_expression"' in consumer
     # The independent expectation must be read before the first plan runs.
     assert consumer.index("_media_identity_from_receipt(session)") < consumer.index(
@@ -805,6 +805,7 @@ def test_wpf_media_identity_probe_declares_one_composite_read(tmp_path: Path) ->
     )
     probe = plan["cases"][0]["transitions"][0]["probes"][0]
     assert probe["thread_id"] == 4312
+    assert probe["frame_name"] == consumer_module.WORKER_FRAME_NAME
     assert probe["identity"]["composite_expression"] == consumer_module.COMPOSITE_EXPRESSION
 
     assert probe["identity"]["separator"] == "|"

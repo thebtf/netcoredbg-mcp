@@ -30,7 +30,10 @@ async def handle_debug_evaluate(
             "value": None,
             "reason": thread_error,
         }
-    result = await _evaluate_probe_expression(context, expression, thread_id=thread_id)
+    frame_name = probe.get("frame_name")
+    result = await _evaluate_probe_expression(
+        context, expression, thread_id=thread_id, frame_name=frame_name
+    )
     result = _normalize_evaluate_result(result)
     status = str(result.get("status", "PASS"))
     value = result.get("value")
@@ -64,12 +67,12 @@ async def handle_debug_evaluate(
             context,
             identity_spec,
             thread_id=thread_id,
+            frame_name=frame_name,
         )
     if not getattr(context.action_context, "correlation_enabled", False):
         return output
     observed = _observed_probe_metadata(result)
-    for field, observed_value in identity_metadata.items():
-        observed.setdefault(field, observed_value)
+    observed.update(identity_metadata)
     envelope_output = attach_sample_correlation(
         output,
         raw_correlation,
@@ -113,6 +116,7 @@ async def _read_debug_identity(
     identity_spec: dict[str, str],
     *,
     thread_id: int | None = None,
+    frame_name: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Read engine and instance identity from the debuggee, not from the plan.
 
@@ -130,7 +134,9 @@ async def _read_debug_identity(
     composite = identity_spec.get("composite_expression")
     if composite is not None and separator is not None:
         result = _normalize_evaluate_result(
-            await _evaluate_probe_expression(context, composite, thread_id=thread_id)
+            await _evaluate_probe_expression(
+                context, composite, thread_id=thread_id, frame_name=frame_name
+            )
         )
         if result.get("status") != "PASS":
             return None, {}
@@ -143,10 +149,10 @@ async def _read_debug_identity(
         # describe two different program states.
         return None, {}
     engine = await _evaluate_probe_expression(
-        context, identity_spec["engine_expression"], thread_id=thread_id
+        context, identity_spec["engine_expression"], thread_id=thread_id, frame_name=frame_name
     )
     instance = await _evaluate_probe_expression(
-        context, identity_spec["instance_expression"], thread_id=thread_id
+        context, identity_spec["instance_expression"], thread_id=thread_id, frame_name=frame_name
     )
     engine_value = _normalize_evaluate_result(engine)
     instance_value = _normalize_evaluate_result(instance)
@@ -179,12 +185,17 @@ async def _evaluate_probe_expression(
     expression: str,
     *,
     thread_id: int | None = None,
+    frame_name: str | None = None,
 ) -> Any:
     adapters = context.action_context.service_adapters
     if KIND in adapters:
         if thread_id is None:
             return await context.call_adapter(KIND, expression=expression)
-        return await context.call_adapter(KIND, expression=expression, thread_id=thread_id)
+        if frame_name is None:
+            return await context.call_adapter(KIND, expression=expression, thread_id=thread_id)
+        return await context.call_adapter(
+            KIND, expression=expression, thread_id=thread_id, frame_name=frame_name
+        )
     evaluate = getattr(context.session, "evaluate_expression", None)
     if evaluate is None:
         return {

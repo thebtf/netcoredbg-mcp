@@ -1165,6 +1165,13 @@ def _session_operation_adapters(session: Any) -> OperationAdapterMap:
                 **_adapter_blocked("debug.evaluate", thread_error),
                 "value": None,
             }
+        frame_name = args.get("frame_name")
+        if frame_name is not None and (
+            not isinstance(frame_name, str) or not frame_name.strip() or requested_thread is None
+        ):
+            return _adapter_blocked(
+                "debug.evaluate", "frame_name requires a named frame and thread_id"
+            )
         quick_evaluate = getattr(session, "quick_evaluate", None)
         evaluate = getattr(session, "evaluate", None)
         state = getattr(getattr(session, "state", None), "state", None)
@@ -1178,15 +1185,25 @@ def _session_operation_adapters(session: Any) -> OperationAdapterMap:
                 # sessions and doubles keep their call shape.
                 if requested_thread is None:
                     result = await quick_evaluate(expression)
-                else:
+                elif frame_name is None:
                     result = await quick_evaluate(expression, thread_id=requested_thread)
+                else:
+                    result = await quick_evaluate(
+                        expression, thread_id=requested_thread, frame_name=frame_name
+                    )
             else:
                 if evaluate is None:
                     return _adapter_blocked(
                         "debug.evaluate",
                         "debug evaluation service unavailable",
                     )
-                result = await evaluate(expression)
+                if frame_name is None:
+                    result = await evaluate(expression)
+                else:
+                    frame_id = await session.resolve_evaluation_frame(requested_thread, frame_name)
+                    result = await evaluate(expression, frame_id=frame_id)
+                    if isinstance(result, dict) and "error" not in result:
+                        result = {**result, "thread_id": requested_thread, "frame_id": frame_id}
         except Exception as exc:
             return {
                 **_adapter_blocked("debug.evaluate", str(exc)),

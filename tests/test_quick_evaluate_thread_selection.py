@@ -162,8 +162,8 @@ async def test_quick_evaluate_still_uses_observed_current_thread() -> None:
 
 
 @pytest.mark.asyncio
-async def test_quick_evaluate_pauses_the_requested_worker_thread() -> None:
-    """An explicit live thread wins over the first adapter thread."""
+@pytest.mark.parametrize("frame_name", ["Worker", "Missing"])
+async def test_quick_evaluate_uses_only_a_confirmed_named_frame(frame_name: str) -> None:
 
     manager = _manager()
     manager._state.state = DebugState.RUNNING
@@ -180,7 +180,10 @@ async def test_quick_evaluate_pauses_the_requested_worker_thread() -> None:
         ]
     )
     manager.get_stack_trace = AsyncMock(
-        return_value=[StackFrame(id=77, name="Worker", source="t.cs", line=9, column=1)]
+        return_value=[
+            StackFrame(id=7, name="Thread.Sleep", source="runtime.cs", line=1, column=1),
+            StackFrame(id=77, name="Worker", source="t.cs", line=9, column=1),
+        ]
     )
 
     async def pause_worker(thread_id: int) -> DAPResponse:
@@ -190,11 +193,18 @@ async def test_quick_evaluate_pauses_the_requested_worker_thread() -> None:
         return _ok(1, "pause")
 
     manager._client.pause.side_effect = pause_worker
-    result = await manager.quick_evaluate("WpfSmokeApp.MainViewModel.MediaState", thread_id=9001)
+    result = await manager.quick_evaluate(
+        "WpfSmokeApp.MainViewModel.MediaState", thread_id=9001, frame_name=frame_name
+    )
 
     assert manager._client.pause.await_args.args[0] == 9001
     # The frame comes from the requested thread, not from the first one.
-    manager.get_stack_trace.assert_awaited_once_with(thread_id=9001, levels=1)
+    manager.get_stack_trace.assert_awaited_once_with(thread_id=9001, levels=32)
+    if frame_name == "Missing":
+        assert "found 0" in result["error"]
+        manager._client.evaluate.assert_not_called()
+        manager._client.continue_execution.assert_awaited_once_with(9001)
+        return
     manager._client.evaluate.assert_awaited_once_with("WpfSmokeApp.MainViewModel.MediaState", 77)
     manager._client.continue_execution.assert_awaited_once_with(9001)
     assert result["thread_id"] == 9001

@@ -174,6 +174,7 @@ def _plan(
                 "phase": "after",
                 "expression": STATE_EXPRESSION,
                 "thread_id": worker_thread,
+                "frame_name": WORKER_FRAME_NAME,
                 "correlation_source": "engine-state",
                 "identity": {
                     # One pause window for both ids: the adapter forbids splicing
@@ -253,6 +254,7 @@ TRACEPOINT_STATEMENT = "PerformMediaAction();"
 # The app-owned worker rendezvous: a line the debugger can stop on where the
 # paused frame belongs to the fixture assembly, so identity resolves there.
 RENDEZVOUS_STATEMENT = "_ = MainViewModel.MediaEngineId.Length;"
+WORKER_FRAME_NAME = "WpfSmokeApp.MainWindow.MediaIdentityRendezvous()"
 RENDEZVOUS_TIMEOUT_SECONDS = 45.0
 RENDEZVOUS_POLL_SECONDS = 0.2
 # Type-qualified static members resolve in any paused frame, unlike instance
@@ -419,11 +421,12 @@ async def _prove_identity_resolves_at_rendezvous(
     expected: tuple[str, str],
 ) -> dict[str, Any]:
     """Prove the paused rendezvous frame can evaluate the composite identity."""
-    stack = _data(await _call(session, "get_call_stack", {"levels": 1}))
-    frames = stack.get("frames") or []
-    if not frames:
-        raise AssertionError("rendezvous stop has no stack frame")
-    top = frames[0]
+    stack = _data(await _call(session, "get_call_stack", {"levels": 32}))
+    matches = [
+        frame for frame in stack.get("frames", []) if frame.get("name") == WORKER_FRAME_NAME
+    ]
+    assert len(matches) == 1, "the worker stack does not have a unique rendezvous frame"
+    top = matches[0]
     evaluated = _data(
         await _call(
             session,
@@ -434,13 +437,9 @@ async def _prove_identity_resolves_at_rendezvous(
     raw = str(_result_value(evaluated) or "")
     decoded = _decode_string_scalar(raw)
     engine, found, media = decoded.partition("|")
-    if not found:
-        raise AssertionError(f"composite identity did not split: {decoded[:120]!r}")
-    if (engine, media) != expected:
-        raise AssertionError(
-            "the rendezvous frame reported a different media identity than the "
-            f"application receipt: {decoded[:120]!r}"
-        )
+    assert found and (engine, media) == expected, (
+        "the rendezvous frame did not report the identity in the application receipt"
+    )
     return {
         "frame_name": top.get("name"),
         "frame_source": Path(str(top.get("source") or "")).name,
@@ -506,24 +505,6 @@ def _decode_string_scalar(value: str) -> str:
         if isinstance(decoded, str):
             return decoded
     return text
-
-
-async def _media_identity_stopped(session: ClientSession) -> tuple[str, str]:
-    """Read identity from a real stopped frame via ``evaluate_expression``.
-
-    The caller pauses and waits for an observed STOPPED state first, so this is a
-    genuine stopped-frame read rather than a guess against module loading.
-    """
-    evaluate_engine = _data(
-        await _call(session, "evaluate_expression", {"expression": ENGINE_EXPRESSION})
-    )
-    evaluate_media = _data(
-        await _call(session, "evaluate_expression", {"expression": INSTANCE_EXPRESSION})
-    )
-    return (
-        _decode_string_scalar(str(_result_value(evaluate_engine))),
-        _decode_string_scalar(str(_result_value(evaluate_media))),
-    )
 
 
 def _result_value(payload: dict[str, Any]) -> Any:
@@ -783,6 +764,8 @@ async def main() -> None:
                                         "name": "engine-state",
                                         "phase": "after",
                                         "expression": STATE_EXPRESSION,
+                                        "thread_id": worker_thread,
+                                        "frame_name": WORKER_FRAME_NAME,
                                         "correlation_source": "engine-state",
                                         "identity": {
                                             "composite_expression": COMPOSITE_EXPRESSION,
@@ -799,11 +782,9 @@ async def main() -> None:
             }
             # Independent corroboration: the real stopped frame must report the
             # same media instance the handler receipt reported.
-            stopped_engine, stopped_media = await _media_identity_stopped(session)
-            assert (stopped_engine, stopped_media) == (engine, media), (
-                "stopped-frame identity disagrees with the handler receipt"
+            evidence["stopped_frame_identity"] = await _prove_identity_resolves_at_rendezvous(
+                session, expected=(engine, media)
             )
-            evidence["stopped_vs_receipt_identity_agree"] = True
             stopped = await _run_plan(session, stopped_plan)
             _assert_no_raw_identity(stopped, raw_tokens)
             stopped_transition = _transition(stopped)

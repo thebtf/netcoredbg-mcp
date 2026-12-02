@@ -80,6 +80,7 @@ async def test_debug_evaluate_probe_forwards_an_explicit_thread_id() -> None:
                 "phase": "after",
                 "expression": "WpfSmokeApp.MainViewModel.MediaState",
                 "thread_id": 9001,
+                "frame_name": "Worker",
             }
         )
     )
@@ -88,6 +89,7 @@ async def test_debug_evaluate_probe_forwards_an_explicit_thread_id() -> None:
     assert session.thread_calls == [
         ("WpfSmokeApp.MainViewModel.MediaState", 9001),
     ]
+    assert session.evaluate_kwargs == [{"thread_id": 9001, "frame_name": "Worker"}]
 
 
 @pytest.mark.asyncio

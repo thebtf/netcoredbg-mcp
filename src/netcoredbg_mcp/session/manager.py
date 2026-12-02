@@ -1796,11 +1796,23 @@ class SessionManager:
             return threads[0].id
         raise RuntimeError("No threads available to pause. The program may not be running.")
 
+    async def resolve_evaluation_frame(self, thread_id: int, frame_name: str) -> int:
+        frames = await self.get_stack_trace(thread_id=thread_id, levels=32)
+        matches = [frame.id for frame in frames if frame.name == frame_name]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"Expected one frame named {frame_name!r} on thread {thread_id}; "
+                f"found {len(matches)} in the first 32 frames"
+            )
+        return matches[0]
+
     async def quick_evaluate(
         self,
         expression: str,
         frame_id: int | None = None,
         thread_id: int | None = None,
+        *,
+        frame_name: str | None = None,
     ) -> dict[str, Any]:
         """Pause → evaluate → resume atomically. For use while program is running.
 
@@ -1855,7 +1867,9 @@ class SessionManager:
             try:
                 # Evaluate
                 fid = frame_id
-                if fid is None:
+                if frame_name is not None:
+                    fid = await self.resolve_evaluation_frame(tid, frame_name)
+                elif fid is None:
                     frames = await self.get_stack_trace(thread_id=tid, levels=1)
                     if frames:
                         fid = frames[0].id
