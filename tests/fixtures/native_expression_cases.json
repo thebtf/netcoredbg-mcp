@@ -1,0 +1,266 @@
+{
+  "regex": [
+    {
+      "id": "plain",
+      "pattern": "token",
+      "text": "two token values"
+    },
+    {
+      "id": "case-sensitive",
+      "pattern": "token",
+      "text": "TOKEN"
+    },
+    {
+      "id": "ignore-case-ascii",
+      "pattern": "token",
+      "text": "TOKEN",
+      "ignoreCase": true
+    },
+    {
+      "id": "unicode-ignore-case",
+      "pattern": "[a-z]+",
+      "text": "İıſK",
+      "ignoreCase": true
+    },
+    {
+      "id": "python-named-group-backref",
+      "pattern": "(?P<word>\\w+)=(?P=word)",
+      "text": "🛰 alpha=alpha"
+    },
+    {
+      "id": "unmatched-optional-group",
+      "pattern": "(?P<a>a)?b",
+      "text": "b"
+    },
+    {
+      "id": "unicode-name",
+      "pattern": "\\N{SNOWMAN}",
+      "text": "☃"
+    },
+    {
+      "id": "unicode-name-alias",
+      "pattern": "a\\N{LF}b",
+      "text": "a\nb"
+    },
+    {
+      "id": "algorithmic-cjk",
+      "pattern": "\\N{CJK UNIFIED IDEOGRAPH-20000}",
+      "text": "x𠀀y"
+    },
+    {
+      "id": "algorithmic-hangul",
+      "pattern": "\\N{HANGUL SYLLABLE GAG}",
+      "text": "각"
+    },
+    {
+      "id": "unknown-unicode-name",
+      "pattern": "\\N{NONEXISTENT PARITY CHARACTER}",
+      "text": ""
+    },
+    {
+      "id": "astral-dot-one-scalar",
+      "pattern": "^.$",
+      "text": "🛰"
+    },
+    {
+      "id": "astral-capture-offsets",
+      "pattern": "(?P<name>🛰+)z",
+      "text": "🍏🛰🛰z"
+    },
+    {
+      "id": "surrogate-literal",
+      "pattern": "\\ud800",
+      "text": "x\ud800y"
+    },
+    {
+      "id": "surrogate-not-astral",
+      "pattern": "\\ud83d",
+      "text": "🛰"
+    },
+    {
+      "id": "ascii-word-mode",
+      "pattern": "(?a:\\w+)",
+      "text": "é_42"
+    },
+    {
+      "id": "word-boundary",
+      "pattern": "\\bword\\b",
+      "text": "sword word!"
+    },
+    {
+      "id": "lookbehind",
+      "pattern": "(?<=tag:)\\d+",
+      "text": "tag:42"
+    },
+    {
+      "id": "fixed-lookbehind-rejection",
+      "pattern": "(?<=x+)y",
+      "text": "xxy"
+    },
+    {
+      "id": "python-anchor-end",
+      "pattern": "end\\Z",
+      "text": "end\n"
+    },
+    {
+      "id": "possessive-repeat",
+      "pattern": "a++a",
+      "text": "aaa"
+    },
+    {
+      "id": "atomic-group",
+      "pattern": "(?>a|ab)c",
+      "text": "abc"
+    },
+    {
+      "id": "first-empty-match",
+      "pattern": "(?=a)",
+      "text": "ba"
+    },
+    {
+      "id": "unclosed-group",
+      "pattern": "(",
+      "text": "x"
+    }
+  ],
+  "jsonpath": [
+    {
+      "id": "root",
+      "expression": "$",
+      "document": {
+        "a": 1
+      }
+    },
+    {
+      "id": "dotted",
+      "expression": "$.child.name",
+      "document": {
+        "child": {
+          "name": "ok"
+        }
+      }
+    },
+    {
+      "id": "quoted-dot-key",
+      "expression": "$['a.b']",
+      "document": {
+        "a.b": "☃",
+        "a": {
+          "b": false
+        }
+      }
+    },
+    {
+      "id": "field-union",
+      "expression": "$['b','a']",
+      "document": {
+        "a": 1,
+        "b": 2
+      }
+    },
+    {
+      "id": "index",
+      "expression": "$.items[1]",
+      "document": {
+        "items": [
+          0,
+          2
+        ]
+      }
+    },
+    {
+      "id": "negative-index",
+      "expression": "$[-1]",
+      "document": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "id": "slice",
+      "expression": "$[1:3]",
+      "document": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "id": "wildcard",
+      "expression": "$.items[*].name",
+      "document": {
+        "items": [
+          {
+            "name": "🛰"
+          },
+          {
+            "name": "other"
+          }
+        ]
+      }
+    },
+    {
+      "id": "recursive-descent",
+      "expression": "$..x",
+      "document": {
+        "x": 1,
+        "inner": [
+          {
+            "x": 2
+          },
+          {
+            "x": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "missing",
+      "expression": "$.absent",
+      "document": {
+        "a": null
+      }
+    },
+    {
+      "id": "matched-null",
+      "expression": "$.a",
+      "document": {
+        "a": null
+      }
+    },
+    {
+      "id": "surrogate-value",
+      "expression": "$.text",
+      "document": {
+        "text": "\udfff"
+      }
+    },
+    {
+      "id": "surrogate-key",
+      "expression": "$['\ud800']",
+      "document": {
+        "\ud800": 7
+      }
+    },
+    {
+      "id": "filter-dialect",
+      "expression": "$.items[?(@.active)]",
+      "document": {
+        "items": [
+          {
+            "active": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "invalid-bracket",
+      "expression": "$[",
+      "document": [
+        1
+      ]
+    }
+  ]
+}
