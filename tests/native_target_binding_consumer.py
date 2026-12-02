@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import subprocess
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psutil
@@ -92,6 +93,29 @@ async def stop(wire: Wire, session: str, fixture: psutil.Process) -> None:
     await asyncio.to_thread(fixture.wait, 10)
 
 
+@asynccontextmanager
+async def unbound_witness(fixture: Path, root: Path):
+    root.mkdir()
+    process = await asyncio.create_subprocess_exec(str(fixture.with_suffix(".exe")), cwd=root,
+        env={**os.environ, "PROVIDER_ATTACH_ORACLE_DIR": str(root)}, creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        initial = await observation(root)
+        require(initial["pid"] == process.pid and initial["invokeCount"] == 0, "wrong unbound witness")
+        yield initial
+        watermark = await observation(root, initial["sequence"])
+        fresh = await observation(root, watermark["sequence"])
+        require(state(fresh) == state(initial) and process.returncode is None, "unbound fixture changed")
+    finally:
+        (root / "exit.request").touch()
+        try:
+            await asyncio.wait_for(process.wait(), 10)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise
+    require(process.returncode == 0, f"unbound fixture exit {process.returncode}")
+
+
 async def qualify(args: argparse.Namespace) -> dict:
     require_runner(args.sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
@@ -125,15 +149,18 @@ async def qualify(args: argparse.Namespace) -> dict:
                     and target["processIdentity"] != new_target["processIdentity"]
                     and Path(original.exe()).samefile(replacement.exe()), "expected two live distinct same-image windows")
             require(any(Path(p.exe()) == args.debugger for p in seen if p.is_running()), "stock adapter not observed")
-            await stop(wire, old_session, original)
-            before = await observation(new_root, current["sequence"])
-            refusal = await call(wire, "ui_invoke_observed", {"debugSessionId": new_session,
-                                 "target": target, "expectedAutomationId": ACTION}, refused=True)
-            require(refusal.get("code") == "UI_INVOKE_TARGET_CHANGED" and refusal.get("outcome") == "not_invoked", str(refusal))
-            watermark = await observation(new_root, before["sequence"])
-            after = await observation(new_root, watermark["sequence"])
-            require(state(before) == state(after) == state(current) and replacement.is_running(), "refusal changed the live replacement")
-            await stop(wire, new_session, replacement)
+            async with unbound_witness(args.fixture, root / "unbound") as witness:
+                require(witness["pid"] not in (original.pid, replacement.pid) and
+                        witness["hwnd"] not in (old["hwnd"], current["hwnd"]), "unbound fixture not distinct")
+                await stop(wire, old_session, original)
+                before = await observation(new_root, current["sequence"])
+                refusal = await call(wire, "ui_invoke_observed", {"debugSessionId": new_session,
+                                     "target": target, "expectedAutomationId": ACTION}, refused=True)
+                require(refusal.get("code") == "UI_INVOKE_TARGET_CHANGED" and refusal.get("outcome") == "not_invoked", str(refusal))
+                watermark = await observation(new_root, before["sequence"])
+                after = await observation(new_root, watermark["sequence"])
+                require(state(before) == state(after) == state(current) and replacement.is_running(), "refusal changed the live replacement")
+                await stop(wire, new_session, replacement)
         finally:
             host.stdin.close()
             try:
@@ -149,7 +176,7 @@ async def qualify(args: argparse.Namespace) -> dict:
         print(stderr.read_text(encoding="utf-8", errors="replace")[-4000:], flush=True)
         raise
     return {"sha": args.sha, "original_bound": True, "replacement_bound": True, "stale_refused": True,
-            "unchanged_after_refusal": True, "owned_cleanup": True, "original": target["processIdentity"],
+            "unchanged_after_refusal": True, "unbound_unchanged": True, "owned_cleanup": True, "original": target["processIdentity"],
             "replacement": new_target["processIdentity"], "original_hwnd": old["hwnd"], "replacement_hwnd": current["hwnd"],
             **{key + "_sha256": digest(getattr(args, key)) for key in ("host", "bridge", "fixture", "debugger")}}
 
