@@ -52,6 +52,7 @@ def _source_identity() -> str:
         REPO_ROOT / "bridge" / "JsonRpcHandler.cs",
         REPO_ROOT / "bridge" / "Commands" / "ScreenshotCommands.cs",
         REPO_ROOT / "bridge" / "Commands" / "ScreenshotCaptureTransport.cs",
+        REPO_ROOT / "bridge" / "Commands" / "CompositorWindowCapture.cs",
         REPO_ROOT / "bridge" / "BridgeTestInternals.cs",
         HOST_PROJECT,
         HOST_ROOT / "Program.cs",
@@ -148,7 +149,9 @@ def _open_scenario_scratch(tmp_path: Path, *, extended_gui: bool) -> tuple[Path,
     return scratch, scratch.parent
 
 
-def run_two_application_verification(tmp_path: Path, *, extended_gui: bool = False) -> dict:
+def run_two_application_verification(
+    tmp_path: Path, *, extended_gui: bool = False, compositor_gui: bool = False
+) -> dict:
     """Install one wheel, prove the journeys, retire only this run's scratch on success."""
     if sys.platform != "win32":
         pytest.fail("installed two-application GUI proof requires Windows")
@@ -157,11 +160,15 @@ def run_two_application_verification(tmp_path: Path, *, extended_gui: bool = Fal
     assert debugger_path and Path(debugger_path).is_file(), (
         "installed two-application GUI proof requires NETCOREDBG_PATH or netcoredbg on PATH"
     )
+    extended_gui = extended_gui or compositor_gui
     scratch, owned_base = _open_scenario_scratch(tmp_path, extended_gui=extended_gui)
     try:
         identity = scratch.lstat()
         evidence = _run_two_application_verification(
-            scratch, debugger_path=debugger_path, extended_gui=extended_gui
+            scratch,
+            debugger_path=debugger_path,
+            extended_gui=extended_gui,
+            compositor_gui=compositor_gui,
         )
         if owned_base is None:
             return {**evidence, "durable_evidence": str(scratch)}
@@ -174,7 +181,7 @@ def run_two_application_verification(tmp_path: Path, *, extended_gui: bool = Fal
 
 
 def _run_two_application_verification(
-    tmp_path: Path, *, debugger_path: str, extended_gui: bool
+    tmp_path: Path, *, debugger_path: str, extended_gui: bool, compositor_gui: bool
 ) -> dict:
     source_identity = _source_identity() if extended_gui else None
 
@@ -272,7 +279,9 @@ def _run_two_application_verification(
             "NETCOREDBG_MCP_CONSUMER_CLI": str(consumer_cli),
             "NETCOREDBG_MCP_WPF_ROOT": str(FIXTURE_ROOT),
             "NETCOREDBG_MCP_WPF_PROGRAM": str(FIXTURE_DLL),
-            "NETCOREDBG_GUI_SCOPE": "regression" if extended_gui else "core",
+            "NETCOREDBG_GUI_SCOPE": "compositor"
+            if compositor_gui
+            else ("regression" if extended_gui else "core"),
             "NETCOREDBG_GUI_AVALONIA_PROGRAM": str(AVALONIA_DLL),
             "NETCOREDBG_TYPED_BITBLT_PRODUCTION_BRIDGE_PATH": str(production_bridge),
             "NETCOREDBG_TYPED_BITBLT_PRODUCTION_BRIDGE_SHA256": _sha256(production_bridge),
@@ -320,7 +329,16 @@ def _run_two_application_verification(
     assert len(records) == 1, consumer.stdout
     if extended_gui:
         captures = json.loads(records[0])
-        assert len(captures) == 9, captures
+        if compositor_gui:
+            assert [case["case"] for case in captures] == [
+                "compositor_decorated",
+                "compositor_size_mismatch",
+                "compositor_protected",
+                "compositor_unknown",
+                "compositor_closed",
+            ], captures
+        else:
+            assert len(captures) == 9, captures
         evidence = {"mode": "regression", "status": "PASS", "capture_cases": captures}
     else:
         evidence = json.loads(records[0])
@@ -344,6 +362,12 @@ def _run_two_application_verification(
 def test_installed_public_strict_bitblt_fallback_has_real_transport_proof(tmp_path: Path) -> None:
     evidence = run_two_application_verification(tmp_path, extended_gui=True)
     assert len(evidence["capture_cases"]) == 9
+    assert evidence["status"] == "PASS"
+
+
+@pytest.mark.gui_regression
+def test_installed_public_guarded_compositor_has_real_transport_proof(tmp_path: Path) -> None:
+    evidence = run_two_application_verification(tmp_path, compositor_gui=True)
     assert evidence["status"] == "PASS"
 
 
@@ -686,6 +710,7 @@ def test_core_screenshot_decodes_real_image_without_retaining_payload(tmp_path: 
 
     from mcp.types import CallToolResult, ImageContent, TextContent
     from PIL import Image
+
     from tests import typed_bitblt_fallback_consumer as consumer
 
     encoded = io.BytesIO()
@@ -717,6 +742,7 @@ def test_core_screenshot_rejects_non_image_bytes(tmp_path: Path) -> None:
 
     from mcp.types import CallToolResult, ImageContent, TextContent
     from PIL import UnidentifiedImageError
+
     from tests import typed_bitblt_fallback_consumer as consumer
 
     result = CallToolResult(

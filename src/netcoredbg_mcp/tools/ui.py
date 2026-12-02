@@ -176,6 +176,9 @@ def register_ui_tools(
             "rop",
             "alternate_attempts",
             "foreground",
+            "capture_policy",
+            "capture_stability",
+            "compositor",
         ):
             if key in source:
                 diagnostics[key] = source[key]
@@ -189,9 +192,11 @@ def register_ui_tools(
                 "variance": source.get("printwindow_variance"),
             }
         if frame_analysis is not None:
-            diagnostics["fallback_analysis" if method == "BitBlt" else "raster_analysis"] = (
-                frame_analysis
-            )
+            diagnostics[
+                "fallback_analysis"
+                if method in ("BitBlt", "WindowsGraphicsCapture")
+                else "raster_analysis"
+            ] = frame_analysis
         return diagnostics
 
     def _capture_provenance_unavailable_response(
@@ -557,6 +562,255 @@ def register_ui_tools(
                 and restoration["process_id"] > 0
             )
         return not restoration["set_foreground_returned"] and restoration["foreground_hwnd"] == 0
+
+    def _is_verified_compositor_capture(
+        result: dict[str, Any], process_id: int, expected_hwnd: int | None
+    ) -> bool:
+        """Accept only a receipt the bridge can prove for this exact window."""
+
+        def contains_nonfinite_number(value: Any) -> bool:
+            if type(value) is float:
+                return not math.isfinite(value)
+            if isinstance(value, dict):
+                return any(contains_nonfinite_number(item) for item in value.values())
+            if isinstance(value, list):
+                return any(contains_nonfinite_number(item) for item in value)
+            return False
+
+        def valid_bounds(bounds: Any, space: str, source: str) -> bool:
+            return (
+                isinstance(bounds, dict)
+                and all(type(bounds.get(key)) is int for key in ("left", "top", "right", "bottom"))
+                and bounds["right"] > bounds["left"]
+                and bounds["bottom"] > bounds["top"]
+                and bounds.get("unit") == "physical_px"
+                and bounds.get("coordinate_space") == space
+                and bounds.get("source_api") == source
+            )
+
+        def allowed_policy(policy: Any) -> bool:
+            return (
+                isinstance(policy, dict)
+                and policy.get("status") == "ALLOWED"
+                and policy.get("source_api") == "GetWindowDisplayAffinity"
+                and type(policy.get("affinity")) is int
+                and policy["affinity"] == 0
+            )
+
+        def matching_identity(identity: Any) -> bool:
+            return (
+                isinstance(identity, dict)
+                and identity.get("owner") == "retained_connected_process"
+                and all(
+                    type(identity.get(key)) is int and identity[key] == process_id
+                    for key in ("process_id", "connected_process_id")
+                )
+            )
+
+        if contains_nonfinite_number(result):
+            return False
+        if (
+            result.get("fallback") == "flash-focus"
+            or result.get("method") == "flash-focus"
+            or "flash_ms" in result
+            or result.get("evidence_grade") == "typed_bitblt_fallback"
+        ):
+            return False
+        method = result.get("method")
+        hwnd = result.get("hwnd")
+        dpi = result.get("dpi")
+        width, height = result.get("width"), result.get("height")
+        if (
+            type(method) is not str
+            or method not in {"PrintWindow", "WindowsGraphicsCapture"}
+            or type(hwnd) is not int
+            or hwnd == 0
+            or (expected_hwnd is not None and hwnd != expected_hwnd)
+            or type(result.get("process_id")) is not int
+            or result["process_id"] != process_id
+            or type(dpi) is not int
+            or dpi <= 0
+            or type(width) is not int
+            or width <= 0
+            or type(height) is not int
+            or height <= 0
+            or result.get("foreground") != {"mutation_attempted": False}
+            or not allowed_policy(result.get("capture_policy"))
+        ):
+            return False
+        client_rect = result.get("client_rect")
+        window_bounds = result.get("window_bounds")
+        if not valid_bounds(client_rect, "client", "GetClientRect"):
+            return False
+        if not valid_bounds(window_bounds, "screen", "GetWindowRect"):
+            return False
+        stability = result.get("capture_stability")
+        if not isinstance(stability, dict):
+            return False
+        before, after = stability.get("before"), stability.get("after")
+        if not isinstance(before, dict) or not isinstance(after, dict) or before != after:
+            return False
+        for snapshot in (before, after):
+            for key, value in (("hwnd", hwnd), ("process_id", process_id), ("dpi", dpi)):
+                if type(snapshot.get(key)) is not int or snapshot[key] != value:
+                    return False
+            if snapshot.get("client_rect") != client_rect:
+                return False
+            if snapshot.get("window_bounds") != window_bounds:
+                return False
+        bridge_assembly = result.get("bridge_assembly")
+        if (
+            not isinstance(bridge_assembly, dict)
+            or not isinstance(bridge_assembly.get("path"), str)
+            or not bridge_assembly["path"]
+            or not isinstance(bridge_assembly.get("sha256"), str)
+            or len(bridge_assembly["sha256"]) != 64
+            or any(character not in "0123456789abcdef" for character in bridge_assembly["sha256"])
+        ):
+            return False
+        if method == "PrintWindow":
+            return (
+                type(result.get("flags")) is int
+                and result["flags"] == 2
+                and result.get("evidence_grade") in (None, "lossless_raster")
+                and not {
+                    "compositor",
+                    "source_api",
+                    "capture_authority",
+                    "fallback_reason",
+                }.intersection(result)
+                and (
+                    window_bounds["right"] - window_bounds["left"],
+                    window_bounds["bottom"] - window_bounds["top"],
+                )
+                == (width, height)
+            )
+
+        if (
+            result.get("source_api") != "GraphicsCaptureItem.CreateForWindow"
+            or result.get("capture_authority") != "hwnd_compositor_frame"
+            or result.get("evidence_grade") != "compositor_window_raster"
+            or type(result.get("alternate_attempts")) is not int
+            or result["alternate_attempts"] != 1
+        ):
+            return False
+        reason = result.get("fallback_reason")
+        if reason == "probable_black_printwindow":
+            if (
+                result.get("printwindow_classification") != "probable_black_discarded"
+                or not isinstance(result.get("printwindow_analysis"), dict)
+                or result["printwindow_analysis"].get("classification") != "PROBABLE_BLACK_FRAME"
+                or type(result.get("printwindow_variance")) not in (int, float)
+            ):
+                return False
+        elif reason == "printwindow_failed":
+            if any(
+                key in result
+                for key in (
+                    "printwindow_classification",
+                    "printwindow_analysis",
+                    "printwindow_variance",
+                )
+            ):
+                return False
+        else:
+            return False
+        compositor = result.get("compositor")
+        if (
+            not isinstance(compositor, dict)
+            or type(compositor.get("frame_time_ticks")) is not int
+            or compositor["frame_time_ticks"] <= 0
+            or compositor.get("window_closed") is not False
+            or not allowed_policy(compositor.get("policy"))
+        ):
+            return False
+        for key in ("item_size", "frame_content_size"):
+            size = compositor.get(key)
+            if (
+                not isinstance(size, dict)
+                or type(size.get("width")) is not int
+                or type(size.get("height")) is not int
+                or (size["width"], size["height"]) != (width, height)
+            ):
+                return False
+        return matching_identity(compositor.get("process_identity"))
+
+    async def _capture_selected_compositor(
+        pid: int,
+        strict_target: dict[str, int | str] | None,
+    ) -> tuple[dict[str, Any], bytes, int, int]:
+        """Request the guarded WGC route and accept only a verified receipt."""
+        import base64
+        import io
+
+        from PIL import Image
+
+        from ..ui.flaui_client import FlaUIBackend
+
+        def refuse(message: str) -> _PhysicalCaptureProvenanceUnavailableError:
+            return _PhysicalCaptureProvenanceUnavailableError(message)
+
+        ui = await _ensure_ui_connected(observation=True)
+        if not isinstance(ui, FlaUIBackend) or not _has_live_flaui_connection(ui, pid):
+            raise refuse(
+                "Compositor capture requires a live FlaUI bridge connected to the debuggee"
+            )
+
+        bridge_request: dict[str, bool | int] = {
+            "evidence": True,
+            "compositor_fallback": True,
+            "expected_process_id": pid,
+        }
+        if strict_target is not None:
+            bridge_request.update(
+                {
+                    "hwnd": cast(int, strict_target["hwnd"]),
+                    "expected_hwnd": cast(int, strict_target["hwnd"]),
+                    "expected_physical_width": cast(int, strict_target["width"]),
+                    "expected_physical_height": cast(int, strict_target["height"]),
+                }
+            )
+
+        try:
+            bridge_result = await ui.client.call("screenshot", bridge_request)
+        except RuntimeError as error:
+            raise refuse(f"Compositor capture was refused: {error}") from error
+
+        if not isinstance(bridge_result, dict) or not isinstance(bridge_result.get("base64"), str):
+            raise refuse("Compositor capture requires valid bridge screenshot provenance")
+        if (
+            bridge_result.get("fallback") == "flash-focus"
+            or bridge_result.get("method") == "flash-focus"
+            or "flash_ms" in bridge_result
+        ):
+            raise refuse("Compositor capture was refused: unexpected foreground flash")
+        if (
+            bridge_result.get("method") == "BitBlt"
+            or bridge_result.get("evidence_grade") == "typed_bitblt_fallback"
+        ):
+            raise refuse("Compositor capture was refused: unexpected typed BitBlt raster")
+
+        try:
+            png_bytes = base64.b64decode(bridge_result["base64"], validate=True)
+            with Image.open(io.BytesIO(png_bytes)) as raw_png:
+                if raw_png.format != "PNG":
+                    raise ValueError("raw capture is not PNG")
+                raw_png.load()
+                decoded_size = raw_png.size
+        except Exception as error:
+            raise refuse(BRIDGE_RAW_PNG_INVALID_DIAGNOSTIC) from error
+
+        width, height = bridge_result.get("width"), bridge_result.get("height")
+        if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+            raise refuse("Bridge screenshot requires positive integer dimensions")
+        if decoded_size != (width, height):
+            raise refuse("Bridge screenshot dimensions do not match decoded PNG dimensions")
+        if session.state.process_id != pid:
+            raise refuse("Compositor capture target changed during acquisition")
+        expected_hwnd = cast(int, strict_target["hwnd"]) if strict_target is not None else None
+        if not _is_verified_compositor_capture(bridge_result, pid, expected_hwnd):
+            raise refuse("Compositor capture requires valid bridge screenshot provenance")
+        return bridge_result, png_bytes, width, height
 
     async def _find_ui_element(
         automation_id: str | None = None,
@@ -1654,6 +1908,7 @@ def register_ui_tools(
         expected_hwnd: int | None = None,
         expected_physical_width: int | None = None,
         expected_physical_height: int | None = None,
+        compositor_fallback: bool = False,
     ) -> Any:
         """Take a screenshot of the debugged application's window.
 
@@ -1666,6 +1921,12 @@ def register_ui_tools(
         distinct capture authority; strict physical assertions separately validate the
         caller-supplied target. Crop coordinates require evidence mode and are applied
         to the accepted raw PNG.
+
+        Set ``compositor_fallback`` with evidence to select the guarded Windows Graphics
+        Capture route instead: the live FlaUI bridge keeps PrintWindow primary and may
+        return one compositor frame for the same HWND, which is accepted only with a
+        ``compositor_window_raster`` receipt. A refused or untrusted receipt yields no
+        pixels and persists nothing. Omission keeps every older capture route as it was.
 
         Args:
             max_width: Maximum image width. Default 1280; max useful is 1568.
@@ -1681,6 +1942,7 @@ def register_ui_tools(
                 expected_hwnd.
             expected_physical_height: Required raw raster height in physical pixels with
                 expected_hwnd.
+            compositor_fallback: Require the guarded WGC evidence route; requires evidence.
         """
 
         valid_formats = {"webp", "jpeg", "png"}
@@ -1755,12 +2017,18 @@ def register_ui_tools(
                     "coordinate_space": "raw_raster",
                 }
 
+            if type(compositor_fallback) is not bool:
+                raise ValueError("compositor_fallback must be a boolean")
+            if compositor_fallback and not evidence:
+                raise ValueError("compositor_fallback requires evidence=True")
+
             # Validate format against allow-list
             safe_format = format if format in valid_formats else "webp"
             bridge_screenshot: dict[str, Any] | None = None
             capture_metadata: dict[str, Any] | None = None
             foreground_mutation_attempted = False
             typed_bitblt_fallback = False
+            compositor_capture = False
             png_bytes = b""
             raw_width = 0
             raw_height = 0
@@ -1785,6 +2053,95 @@ def register_ui_tools(
             loop = asyncio.get_running_loop()
             restore_joined = False
 
+            if compositor_fallback:
+                (
+                    bridge_result,
+                    png_bytes,
+                    raw_width,
+                    raw_height,
+                ) = await _capture_selected_compositor(pid, strict_target)
+                bridge_screenshot = bridge_result
+                method = cast(str, bridge_result["method"])
+                bridge_hwnd = cast(int, bridge_result["hwnd"])
+                bridge_dpi = cast(int, bridge_result["dpi"])
+                bridge_client_rect = cast(dict[str, int], bridge_result["client_rect"])
+                if method == "WindowsGraphicsCapture":
+                    compositor_capture = True
+                capture_metadata = await loop.run_in_executor(
+                    None,
+                    lambda: build_capture_metadata(
+                        bridge_hwnd,
+                        raw_width,
+                        raw_height,
+                        method,
+                        client_rect=bridge_client_rect,
+                        dpi=bridge_dpi,
+                    ),
+                )
+                capture_metadata_values = cast(dict[str, Any], capture_metadata)
+                for key in (
+                    "fallback",
+                    "fallback_reason",
+                    "capture_authority",
+                    "source_api",
+                    "alternate_attempts",
+                    "printwindow_classification",
+                    "printwindow_variance",
+                    "printwindow_analysis",
+                    "process_id",
+                    "capture_policy",
+                    "window_bounds",
+                    "capture_stability",
+                    "foreground",
+                    "bridge_assembly",
+                    "compositor",
+                ):
+                    if key in bridge_result:
+                        capture_metadata_values[key] = bridge_result[key]
+                if compositor_capture:
+                    capture_metadata_values["evidence_grade"] = "compositor_window_raster"
+                if strict_target is not None:
+                    actual_target = {
+                        "hwnd": bridge_hwnd,
+                        "width": raw_width,
+                        "height": raw_height,
+                        "unit": "physical_px",
+                        "coordinate_space": "raw_raster" if compositor_capture else "window",
+                        "bounds_source": "compositor_frame_content"
+                        if compositor_capture
+                        else "GetWindowRect",
+                    }
+                    mismatch_fields = [
+                        field
+                        for field in ("hwnd", "width", "height")
+                        if actual_target[field] != strict_target[field]
+                    ]
+                    physical_target = {
+                        "status": "matched" if not mismatch_fields else "mismatch",
+                        **({"code": "PHYSICAL_CAPTURE_MISMATCH"} if mismatch_fields else {}),
+                        "expected": strict_target,
+                        "actual": actual_target,
+                        "mismatch_fields": mismatch_fields,
+                    }
+                    target_comparability = {
+                        "status": "MATCHED" if not mismatch_fields else "MISMATCH",
+                        **({"code": "PHYSICAL_CAPTURE_MISMATCH"} if mismatch_fields else {}),
+                        "expected": strict_target,
+                        "actual": actual_target,
+                        "mismatch_fields": mismatch_fields,
+                    }
+                    persist_evidence = not mismatch_fields
+                    capture_metadata_values["raw_raster"] = {
+                        "width": raw_width,
+                        "height": raw_height,
+                        "unit": "physical_px",
+                        "coordinate_space": "raw_raster" if compositor_capture else "window",
+                        "raster_source": method,
+                        "bounds_source": "compositor_frame_content"
+                        if compositor_capture
+                        else "GetWindowRect",
+                    }
+
             bridge_capture_requested = strict_target_requested or getattr(
                 session, "stealth_mode", False
             )
@@ -1792,7 +2149,7 @@ def register_ui_tools(
                 bridge_capture_requested = _has_live_flaui_connection(
                     _backend_holder["instance"], pid
                 )
-            if bridge_capture_requested:
+            if bridge_capture_requested and not compositor_fallback:
                 ui = await _ensure_ui_connected(restore_joined=True)
                 from ..ui.flaui_client import FlaUIBackend
 
@@ -1899,7 +2256,8 @@ def register_ui_tools(
                                 )
                             if evidence:
                                 return _capture_provenance_unavailable_response(
-                                    "Bridge screenshot response requires positive integer width and height",
+                                    "Bridge screenshot response requires positive integer "
+                                    "width and height",
                                     bridge_screenshot=bridge_screenshot,
                                 )
                             raise ValueError(
@@ -2173,7 +2531,10 @@ def register_ui_tools(
                 lambda: analyze_screenshot_frame(png_bytes),
             )
             if frame_analysis["probable_black"] and (
-                typed_bitblt_fallback or physical_target is None or persist_evidence
+                compositor_fallback
+                or typed_bitblt_fallback
+                or physical_target is None
+                or persist_evidence
             ):
                 return _probable_black_frame_response(
                     frame_analysis,
@@ -2209,6 +2570,12 @@ def register_ui_tools(
                 None,
                 lambda: create_preview(png_bytes, max_width=max_width, quality=80),
             )
+            if compositor_fallback and (
+                session.state.process_id != pid or session.session_id != sid
+            ):
+                raise _PhysicalCaptureProvenanceUnavailableError(
+                    "Compositor capture target changed before publication"
+                )
             if persist_evidence:
                 assert sid is not None
                 assert temp_manager is not None

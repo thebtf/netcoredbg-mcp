@@ -156,7 +156,7 @@ public partial class MainWindow : Window
         SetHoverState("closed", surfaceVisible: false);
         UpdateGuardedChildGestureStatus();
         PublishGalleryReadyStatus();
-        if (_captureCalibrationMode is "marker" or "black")
+        if (_captureCalibrationMode is "marker" or "black" or "compositor-marker" or "compositor-protected")
         {
             ContentRendered += OnCalibrationContentRendered;
             Closed += OnCalibrationClosed;
@@ -276,7 +276,9 @@ public partial class MainWindow : Window
         ContentRendered -= OnCalibrationContentRendered;
         Hide();
         _captureCalibrationWindow = new NativeCalibrationWindow(
-            drawMarker: _captureCalibrationMode == "marker");
+            drawMarker: _captureCalibrationMode != "black",
+            compositorMarker: _captureCalibrationMode is "compositor-marker" or "compositor-protected",
+            protectCapture: _captureCalibrationMode == "compositor-protected");
         _captureCalibrationWindow.Show();
     }
 

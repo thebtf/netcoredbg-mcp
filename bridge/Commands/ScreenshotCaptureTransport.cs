@@ -22,6 +22,18 @@ internal readonly record struct CaptureSnapshot(
 
 internal readonly record struct ForegroundTransition(bool SetForegroundReturned, bool Verified);
 
+internal sealed record CompositorCapture(
+    Bitmap Bitmap,
+    long FrameTimeTicks,
+    int ItemWidth,
+    int ItemHeight,
+    int FrameWidth,
+    int FrameHeight,
+    bool WindowClosed) : IDisposable
+{
+    public void Dispose() => Bitmap.Dispose();
+}
+
 internal interface IScreenshotCaptureTransport
 {
     CaptureSnapshot ReadSnapshot(IntPtr hwnd);
@@ -35,6 +47,18 @@ internal interface IScreenshotCaptureTransport
         IntPtr requiredForeground,
         uint requiredForegroundProcessId);
     bool SetForegroundWindow(IntPtr hwnd);
+
+    // Default implementations keep every transport that predates window compositor
+    // capture compiling. Neither member is reached unless the caller explicitly
+    // requests the compositor route.
+    uint ReadCaptureAffinity(IntPtr hwnd) => throw new InvalidOperationException(
+        "This capture transport cannot report window capture affinity.");
+
+    CompositorCapture CaptureCompositorWindow(
+        IntPtr hwnd,
+        CaptureSnapshot expected,
+        CancellationToken cancellationToken) => throw new InvalidOperationException(
+        "This capture transport cannot capture a window compositor frame.");
 }
 
 internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTransport
@@ -42,6 +66,7 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
     private const uint PwRenderFullContent = 0x00000002;
     private const int SwRestore = 9;
     private const int SrcCopy = 0x00CC0020;
+    private const uint GaRoot = 2;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect
@@ -94,6 +119,21 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
     [DllImport("user32.dll", SetLastError = true)]
     private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out uint value, uint size);
+
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern bool BitBlt(
         IntPtr destination,
@@ -132,6 +172,37 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
         return new CaptureSnapshot(
             windowRect.Left, windowRect.Top, windowRect.Right, windowRect.Bottom,
             clientRect.Left, clientRect.Top, clientRect.Right, clientRect.Bottom, dpi, processId);
+    }
+
+    public uint ReadCaptureAffinity(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            throw new ArgumentException("Target HWND must be non-zero.", nameof(hwnd));
+        var targetThread = GetWindowThreadProcessId(hwnd, out var processId);
+        var currentThread = GetCurrentThreadId();
+        if (targetThread == 0 || processId == 0 || currentThread == 0)
+            throw new InvalidOperationException("Capture policy is UNKNOWN: window identity is unavailable.");
+        var currentDesktop = GetThreadDesktop(currentThread);
+        if (currentDesktop == IntPtr.Zero || GetThreadDesktop(targetThread) != currentDesktop)
+            throw new InvalidOperationException("Capture policy is UNKNOWN: the window is not on the bridge desktop.");
+        if (GetAncestor(hwnd, GaRoot) != hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+            throw new InvalidOperationException(
+                "Capture requires a visible, non-minimized top-level window.");
+        using (var target = Process.GetProcessById(checked((int)processId)))
+        using (var current = Process.GetCurrentProcess())
+        {
+            if (target.HasExited || target.SessionId != current.SessionId)
+                throw new InvalidOperationException("Capture target is not in the bridge session.");
+        }
+        Marshal.ThrowExceptionForHR(DwmGetWindowAttribute(hwnd, 14, out var cloaked, sizeof(uint)));
+        if (cloaked != 0)
+            throw new InvalidOperationException("Capture target is cloaked.");
+        if (!GetWindowDisplayAffinity(hwnd, out var affinity))
+            throw new InvalidOperationException(
+                $"Capture policy is UNKNOWN: GetWindowDisplayAffinity failed ({Marshal.GetLastWin32Error()}).");
+        if (affinity != 0)
+            throw new InvalidOperationException($"Capture policy forbids this window (affinity {affinity}).");
+        return affinity;
     }
 
     public Bitmap? CapturePrintWindow(IntPtr hwnd, int width, int height)
@@ -199,6 +270,12 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
             ReleaseDC(hwnd, sourceDc);
         }
     }
+
+    public CompositorCapture CaptureCompositorWindow(
+        IntPtr hwnd,
+        CaptureSnapshot expected,
+        CancellationToken cancellationToken) =>
+        CompositorWindowCapture.Capture(hwnd, expected, this, cancellationToken);
 
     public IntPtr GetForegroundWindow() => NativeGetForegroundWindow();
 

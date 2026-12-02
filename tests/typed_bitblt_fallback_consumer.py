@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import ctypes
 import hashlib
+import io
 import json
 import os
 import time
@@ -276,6 +276,109 @@ def _assert_host_identity(
     }
 
 
+def _repaint_compositor_marker(hwnd: int, process_id: int, state: int) -> tuple[int, int]:
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    owner = wintypes.DWORD()
+    assert user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(owner))
+    assert owner.value == process_id, "calibration HWND no longer belongs to the owned fixture"
+    send = user32.SendMessageTimeoutW
+    send.argtypes = (
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    )
+    send.restype = wintypes.LPARAM
+    acknowledgement = ctypes.c_size_t()
+    assert send(hwnd, 0x802A, state, 0, 3, 1000, ctypes.byref(acknowledgement))
+    assert acknowledgement.value == 1, "fixture did not repaint its calibration marker"
+    client_point = wintypes.POINT(35, 35)
+    assert user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(client_point))
+    bounds = wintypes.RECT()
+    dwm = ctypes.WinDLL("dwmapi")
+    assert (
+        dwm.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), 9, ctypes.byref(bounds), ctypes.sizeof(bounds)
+        )
+        == 0
+    )
+    assert bounds.right > bounds.left and bounds.bottom > bounds.top
+    return client_point.x - bounds.left, client_point.y - bounds.top
+
+
+async def _exercise_compositor(
+    session: ClientSession,
+    *,
+    case: str,
+    hwnd: int,
+    process_id: int,
+    window_size: tuple[int, int],
+    case_root: Path,
+) -> dict[str, Any]:
+    arguments: dict[str, Any] = {"evidence": True, "format": "png", "compositor_fallback": True}
+    if case == "compositor_size_mismatch":
+        arguments.update(
+            expected_hwnd=hwnd,
+            expected_physical_width=1,
+            expected_physical_height=1,
+        )
+    if case != "compositor_decorated":
+        result = await session.call_tool("ui_take_screenshot", arguments)
+        response = _payload(result)
+        _assert_no_persistence(case_root, response)
+        images = [part for part in result.content if isinstance(part, ImageContent)]
+        if case == "compositor_size_mismatch":
+            assert response.get("target_comparability", {}).get("status") == "MISMATCH", response
+            assert len(images) == 1, response
+        else:
+            assert "error" in response and not images, response
+        return {"code": response.get("code"), "preview": bool(images)}
+
+    frames = []
+    raw_paths = []
+    for state, expected_color in enumerate((CALIBRATION_RGB, (222, 18, 192))):
+        marker = _repaint_compositor_marker(hwnd, process_id, state)
+        result = await session.call_tool("ui_take_screenshot", arguments)
+        response = _payload(result)
+        assert response.get("method") == "WindowsGraphicsCapture", response
+        assert response.get("evidence_grade") == "compositor_window_raster", response
+        assert response.get("hwnd") == hwnd and response.get("process_id") == process_id, response
+        assert response.get("alternate_attempts") == 1, response
+        raw_path = Path(response["raw_path"]).resolve()
+        assert raw_path.is_relative_to(case_root.resolve()), raw_path
+        raw_paths.append(raw_path)
+        raw = raw_path.read_bytes()
+        images = [part for part in result.content if isinstance(part, ImageContent)]
+        assert len(images) == 1
+        inline = base64.b64decode(images[0].data, validate=True)
+        with Image.open(io.BytesIO(raw)) as raster, Image.open(io.BytesIO(inline)) as preview:
+            assert raster.size != window_size, (raster.size, window_size)
+            assert raster.convert("RGB").getpixel(marker) == expected_color, (raster.size, marker)
+            preview_point = (
+                marker[0] * preview.width // raster.width,
+                marker[1] * preview.height // raster.height,
+            )
+            assert preview.convert("RGB").getpixel(preview_point) == expected_color, preview_point
+            frames.append(
+                {
+                    "raster": raster.size,
+                    "marker": marker,
+                    "frame_time_ticks": response["compositor"]["frame_time_ticks"],
+                    "process_identity": response["compositor"]["process_identity"],
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            )
+    assert frames[0]["sha256"] != frames[1]["sha256"]
+    assert frames[0]["process_identity"] == frames[1]["process_identity"]
+    assert 0 < frames[0]["frame_time_ticks"] < frames[1]["frame_time_ticks"]
+    return {"window_size": window_size, "frames": frames, "raw_paths": raw_paths}
+
+
 async def _run_case(
     *,
     name: str,
@@ -412,7 +515,19 @@ async def _run_case(
                             "expected_physical_height": expected_height,
                         }
                     )
-                response = await _call(session, "ui_take_screenshot", screenshot_arguments)
+                compositor_case = expected.startswith("compositor_")
+                if compositor_case:
+                    evidence["compositor_result"] = await _exercise_compositor(
+                        session,
+                        case=expected,
+                        hwnd=hwnd,
+                        process_id=process_id,
+                        window_size=(width, height),
+                        case_root=case_root,
+                    )
+                    response = {}
+                else:
+                    response = await _call(session, "ui_take_screenshot", screenshot_arguments)
 
                 if expected in {"control", "fallback", "ordinary_fallback"}:
                     _assert_bridge_artifact_identity(
@@ -508,7 +623,7 @@ async def _run_case(
                             diagnostics.get("foreground", {}).get("restoration", {}).get("verified")
                             is True
                         ), response
-                else:
+                elif not compositor_case:
                     assert response.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE", (
                         response
                     )
@@ -555,6 +670,9 @@ async def _run_case(
 
     if raw_path is not None:
         assert not raw_path.exists(), f"session cleanup retained raw evidence: {raw_path}"
+    if expected.startswith("compositor_"):
+        for image_path in evidence["compositor_result"].pop("raw_paths", []):
+            assert not image_path.exists(), f"session cleanup retained WGC evidence: {image_path}"
     if trace_path is not None:
         evidence["trace"] = _trace(trace_path)
     return evidence
@@ -904,7 +1022,31 @@ async def main() -> None:
             root / "ordinary-final-black.trace",
         ),
     )
-    cases = _select_cases(cases)
+    if os.environ.get("NETCOREDBG_GUI_SCOPE") == "compositor":
+        cases = tuple(
+            (
+                f"compositor_{name}",
+                test_bridge,
+                test_hash,
+                host_bridge_library,
+                host_bridge_library_hash,
+                {
+                    "NETCOREDBG_TEST_CAPTURE_CALIBRATION": fixture_mode,
+                    "NETCOREDBG_TEST_COMPOSITOR_MODE": mode,
+                },
+                f"compositor_{name}",
+                root / f"compositor-{name}.trace",
+            )
+            for name, fixture_mode, mode in (
+                ("decorated", "compositor-marker", "real"),
+                ("size_mismatch", "compositor-marker", "real"),
+                ("protected", "compositor-protected", "real"),
+                ("unknown", "compositor-marker", "unknown"),
+                ("closed", "compositor-marker", "close"),
+            )
+        )
+    else:
+        cases = _select_cases(cases)
     evidence = []
     try:
         for (
@@ -949,6 +1091,15 @@ async def main() -> None:
                 assert result["trace"] == ["primary", "alternate"], result
             elif expected == "reject":
                 assert result["trace"] == ["primary"], result
+            elif expected.startswith("compositor_"):
+                required_trace = {
+                    "compositor_decorated": ["primary", "compositor"] * 2,
+                    "compositor_size_mismatch": ["primary", "compositor"],
+                    "compositor_protected": ["policy-protected"],
+                    "compositor_unknown": ["policy-unknown"],
+                    "compositor_closed": ["primary", "compositor", "closed-observed"],
+                }
+                assert result["trace"] == required_trace[expected], result
             else:
                 assert result["trace"] == [], result
             evidence.append(result)

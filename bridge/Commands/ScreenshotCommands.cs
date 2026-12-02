@@ -100,18 +100,28 @@ public static class ScreenshotCommands
                 expectedHwnd.Value, checked((uint)expectedProcessId.Value));
         }
 
+        var compositorExpectedProcessId = ResolveCompositorFallbackTarget(
+            @params,
+            typedBitBltFallback,
+            evidence);
+
         if (JsonRpcHandler.Stealth)
         {
             var hwnd = ResolveTargetHwnd(hwndValue, mainWindow);
-            return evidence
-                ? CaptureEvidenceWithPrintWindow(hwnd, typedBitBltFallback, strictCaptureTarget)
-                : CaptureWithPrintWindow(hwnd);
+            if (!evidence)
+                return CaptureWithPrintWindow(hwnd);
+
+            return compositorExpectedProcessId is uint stealthCompositorProcessId
+                ? CaptureEvidenceWithCompositorFallback(hwnd, stealthCompositorProcessId)
+                : CaptureEvidenceWithPrintWindow(hwnd, typedBitBltFallback, strictCaptureTarget);
         }
 
         if (evidence)
         {
             var hwnd = ResolveTargetHwnd(hwndValue, mainWindow);
-            return CaptureEvidenceWithPrintWindow(hwnd, typedBitBltFallback, strictCaptureTarget);
+            return compositorExpectedProcessId is uint compositorProcessId
+                ? CaptureEvidenceWithCompositorFallback(hwnd, compositorProcessId)
+                : CaptureEvidenceWithPrintWindow(hwnd, typedBitBltFallback, strictCaptureTarget);
         }
 
         CaptureImage capture;
@@ -177,6 +187,39 @@ public static class ScreenshotCommands
         {
             throw new ArgumentOutOfRangeException(nameof(height));
         }
+    }
+
+    /// <summary>
+    /// Composes the internal compositor-fallback opt-in. Omission of the flag keeps every
+    /// existing route, including typed BitBlt and legacy PrintWindow. The flag is only
+    /// accepted together with evidence=true and a positive expected process ID, and never
+    /// together with typed BitBlt.
+    /// </summary>
+    internal static uint? ResolveCompositorFallbackTarget(
+        JsonNode? @params,
+        bool typedBitBltFallback,
+        bool evidence)
+    {
+        if (!(@params?["compositor_fallback"]?.GetValue<bool>() ?? false))
+            return null;
+
+        if (typedBitBltFallback)
+        {
+            throw new ArgumentException(
+                "Compositor fallback and typed BitBlt fallback are mutually exclusive.");
+        }
+
+        if (!evidence)
+            throw new ArgumentException("Compositor fallback requires evidence=true.");
+
+        var expectedProcessId = @params?["expected_process_id"]?.GetValue<int>();
+        if (expectedProcessId is null or <= 0)
+        {
+            throw new ArgumentException(
+                "Compositor fallback requires a positive expected process ID.");
+        }
+
+        return checked((uint)expectedProcessId.Value);
     }
 
     private static IntPtr ResolveTargetHwnd(long? hwndValue, AutomationElement mainWindow)
@@ -277,6 +320,200 @@ public static class ScreenshotCommands
             hwnd.ToInt64(), connectedProcessId);
         return CaptureEvidenceWithVerifiedBitBltFallback(
             hwnd, fallbackTarget, printWindowAfter, printWindowVariance);
+    }
+
+    private static JsonObject CaptureEvidenceWithCompositorFallback(
+        IntPtr hwnd,
+        uint expectedProcessId)
+    {
+        var connectedProcessId = checked((uint)JsonRpcHandler.RequireOriginalConnectedProcess());
+        if (expectedProcessId != connectedProcessId)
+            throw new InvalidOperationException("Capture target does not belong to the active debuggee process.");
+
+        var before = ReadCaptureSnapshot(hwnd);
+        EnsureSelectedProcess(before, connectedProcessId);
+        // Policy and identity are established before any raster attempt, so an
+        // unauthorized or unknown-affinity window never reaches PrintWindow or the
+        // compositor and never produces a persisted raster.
+        var affinity = CaptureTransport.ReadCaptureAffinity(hwnd);
+        if (affinity != 0)
+            throw new InvalidOperationException("Capture policy forbids this window.");
+
+        double? printWindowVariance = null;
+        var printWindowBitmap = CaptureBitmapWithPrintWindow(hwnd, before.RasterWidth, before.RasterHeight);
+        CaptureSnapshot printWindowAfter;
+        using (printWindowBitmap)
+        {
+            printWindowAfter = ReadCaptureSnapshot(hwnd);
+            EnsureStableCaptureSnapshot(before, printWindowAfter);
+            EnsureSelectedProcess(printWindowAfter, connectedProcessId);
+            EnsureStableCapturePolicy(hwnd, affinity);
+            if (printWindowBitmap is not null)
+            {
+                if (printWindowBitmap.Width != before.RasterWidth ||
+                    printWindowBitmap.Height != before.RasterHeight)
+                {
+                    throw new InvalidOperationException(
+                        "PrintWindow raster dimensions do not match the capture target.");
+                }
+
+                printWindowVariance = NormalizedPixelVariance(printWindowBitmap);
+                if (!IsProbablyBlackFrame(printWindowBitmap))
+                {
+                    var printWindowResult = EncodeBitmap(printWindowBitmap);
+                    // Policy, target identity and the retained connected owner are
+                    // rechecked after the raster is encoded and immediately before the
+                    // result leaves the bridge.
+                    EnsurePostEncodeCaptureAuthority(
+                        hwnd, printWindowAfter, affinity, connectedProcessId);
+                    printWindowResult["method"] = "PrintWindow";
+                    printWindowResult["flags"] = (int)PW_RENDERFULLCONTENT;
+                    printWindowResult["variance"] = printWindowVariance.Value;
+                    AddCompositorRouteCapturePolicy(printWindowResult, affinity);
+                    AddCaptureStability(printWindowResult, hwnd, before, printWindowAfter);
+                    return AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter);
+                }
+            }
+        }
+
+        // Only a null or probable-black PrintWindow raster reaches this point.
+        using var compositor = CaptureTransport.CaptureCompositorWindow(
+            hwnd, printWindowAfter, CancellationToken.None);
+        var compositorAfter = ReadCaptureSnapshot(hwnd);
+        EnsureStableCaptureSnapshot(printWindowAfter, compositorAfter);
+        EnsureSelectedProcess(compositorAfter, connectedProcessId);
+        EnsureStableCapturePolicy(hwnd, affinity);
+        JsonRpcHandler.RequireOriginalConnectedProcess();
+        if (compositor.WindowClosed)
+            throw new InvalidOperationException("Capture target closed during compositor capture.");
+        if (compositor.FrameTimeTicks <= 0)
+            throw new InvalidOperationException("Compositor frame has no positive native timestamp.");
+        if (compositor.FrameWidth != compositor.ItemWidth || compositor.FrameHeight != compositor.ItemHeight)
+        {
+            throw new InvalidOperationException(
+                "Compositor frame content size differs from the capture item size.");
+        }
+
+        // Guard the decoded raster against the frame content pair as well. An injected
+        // transport bypasses the native CopyBitmap checks, so the encoded PNG dimensions
+        // must not be allowed to disagree with the geometry the metadata reports.
+        if (compositor.Bitmap.Width != compositor.FrameWidth ||
+            compositor.Bitmap.Height != compositor.FrameHeight)
+        {
+            throw new InvalidOperationException(
+                "Compositor raster dimensions differ from the frame content size.");
+        }
+
+        // The compositor raster covers the window's rendered content. It is accepted on
+        // its own dimensions, never rescaled to window_bounds, and the physical bounds
+        // stay recorded separately.
+        var result = EncodeBitmap(compositor.Bitmap);
+        EnsurePostEncodeCaptureAuthority(hwnd, compositorAfter, affinity, connectedProcessId);
+        result["method"] = "WindowsGraphicsCapture";
+        result["evidence_grade"] = "compositor_window_raster";
+        result["capture_authority"] = "hwnd_compositor_frame";
+        result["source_api"] = "GraphicsCaptureItem.CreateForWindow";
+        result["alternate_attempts"] = 1;
+        result["fallback_reason"] = printWindowVariance is null
+            ? "printwindow_failed"
+            : "probable_black_printwindow";
+        if (printWindowVariance is not null)
+        {
+            result["printwindow_variance"] = printWindowVariance.Value;
+            result["printwindow_classification"] = "probable_black_discarded";
+            result["printwindow_analysis"] = new JsonObject
+            {
+                ["classification"] = "PROBABLE_BLACK_FRAME",
+                ["variance"] = printWindowVariance.Value,
+            };
+        }
+
+        result["compositor"] = new JsonObject
+        {
+            ["item_size"] = new JsonObject
+            {
+                ["width"] = compositor.ItemWidth,
+                ["height"] = compositor.ItemHeight,
+            },
+            ["frame_content_size"] = new JsonObject
+            {
+                ["width"] = compositor.FrameWidth,
+                ["height"] = compositor.FrameHeight,
+            },
+            ["frame_time_ticks"] = compositor.FrameTimeTicks,
+            ["window_closed"] = compositor.WindowClosed,
+            ["policy"] = new JsonObject
+            {
+                ["status"] = "ALLOWED",
+                ["affinity"] = affinity,
+                ["source_api"] = "GetWindowDisplayAffinity",
+            },
+            ["process_identity"] = new JsonObject
+            {
+                ["process_id"] = checked((int)compositorAfter.ProcessId),
+                ["connected_process_id"] = checked((int)connectedProcessId),
+                ["owner"] = "retained_connected_process",
+            },
+        };
+        AddCompositorRouteCapturePolicy(result, affinity);
+        AddCaptureStability(result, hwnd, printWindowAfter, compositorAfter);
+        return AddCaptureProvenance(result, hwnd, compositorAfter);
+    }
+
+    private static void AddCompositorRouteCapturePolicy(JsonObject result, uint affinity)
+    {
+        result["capture_policy"] = new JsonObject
+        {
+            ["status"] = "ALLOWED",
+            ["affinity"] = affinity,
+            ["source_api"] = "GetWindowDisplayAffinity",
+        };
+    }
+
+    private static void AddCaptureStability(
+        JsonObject result,
+        IntPtr hwnd,
+        CaptureSnapshot before,
+        CaptureSnapshot after)
+    {
+        result["capture_stability"] = new JsonObject
+        {
+            ["before"] = CaptureSnapshotJson(hwnd, before),
+            ["after"] = CaptureSnapshotJson(hwnd, after),
+        };
+        result["foreground"] = new JsonObject { ["mutation_attempted"] = false };
+    }
+
+    private static void EnsureSelectedProcess(CaptureSnapshot snapshot, uint expectedProcessId)
+    {
+        if (snapshot.ProcessId != expectedProcessId)
+            throw new InvalidOperationException("Capture target does not belong to the active debuggee process.");
+    }
+
+    /// <summary>
+    /// Final gate before a compositor-route raster leaves the bridge: the retained
+    /// connected owner must still be the same live process, the selected target must
+    /// still resolve to that owner and the recorded physical geometry, and capture
+    /// policy must be unchanged.
+    /// </summary>
+    private static void EnsurePostEncodeCaptureAuthority(
+        IntPtr hwnd,
+        CaptureSnapshot expected,
+        uint expectedAffinity,
+        uint connectedProcessId)
+    {
+        JsonRpcHandler.RequireOriginalConnectedProcess();
+        if (CaptureTransport.ReadSnapshot(hwnd) != expected)
+            throw new InvalidOperationException("Capture target changed before the raster left the bridge.");
+        EnsureSelectedProcess(expected, connectedProcessId);
+        EnsureStableCapturePolicy(hwnd, expectedAffinity);
+        JsonRpcHandler.RequireOriginalConnectedProcess();
+    }
+
+    private static void EnsureStableCapturePolicy(IntPtr hwnd, uint expected)
+    {
+        if (CaptureTransport.ReadCaptureAffinity(hwnd) != expected)
+            throw new InvalidOperationException("Capture policy changed during raster capture.");
     }
 
     private static JsonObject CaptureEvidenceWithVerifiedBitBltFallback(

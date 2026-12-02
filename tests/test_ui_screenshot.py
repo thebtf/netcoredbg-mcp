@@ -27,6 +27,51 @@ def _png(color: tuple[int, int, int], size: tuple[int, int] = (64, 64)) -> bytes
     return buffer.getvalue()
 
 
+@pytest.mark.parametrize("method", ["BitBlt", "WindowsGraphicsCapture"])
+@pytest.mark.asyncio
+async def test_selected_compositor_rejects_unverified_raster(capturing_mcp, monkeypatch, method):
+    import base64
+    from unittest.mock import AsyncMock, Mock, patch
+
+    from netcoredbg_mcp.session.manager import DebugState
+    from netcoredbg_mcp.tools.ui import register_ui_tools
+    from netcoredbg_mcp.ui.flaui_client import FlaUIBackend
+
+    bridge_call = AsyncMock(
+        return_value={
+            "method": method,
+            "base64": base64.b64encode(_png((255, 255, 255))).decode(),
+            "width": 64,
+            "height": 64,
+        }
+    )
+    backend = FlaUIBackend.__new__(FlaUIBackend)
+    backend._process_id = 42
+    backend._client = SimpleNamespace(call=bridge_call, is_running=True)
+    save = Mock()
+    session = SimpleNamespace(
+        process_registry=None,
+        state=SimpleNamespace(state=DebugState.RUNNING, process_id=42),
+        stealth_mode=True,
+        session_id="capture-session",
+        temp_manager=SimpleNamespace(save_screenshot_bundle=save, save_screenshot=save),
+    )
+    desktop_capture = Mock(side_effect=AssertionError("unexpected desktop capture"))
+    monkeypatch.setattr("netcoredbg_mcp.ui.screenshot.get_hwnd_for_pid", desktop_capture)
+    with patch("netcoredbg_mcp.ui.backend.create_backend", return_value=backend):
+        register_ui_tools(capturing_mcp, session, check_session_access=lambda _ctx: None)
+        response = await capturing_mcp.tools["ui_take_screenshot"](
+            SimpleNamespace(), evidence=True, compositor_fallback=True
+        )
+
+    assert response["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
+    bridge_call.assert_awaited_once_with(
+        "screenshot", {"evidence": True, "compositor_fallback": True, "expected_process_id": 42}
+    )
+    desktop_capture.assert_not_called()
+    save.assert_not_called()
+
+
 def test_analyze_screenshot_frame_distinguishes_near_black_from_uniform_nonblack() -> None:
     from netcoredbg_mcp.ui.screenshot import analyze_screenshot_frame
 
