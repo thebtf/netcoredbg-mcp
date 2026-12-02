@@ -1,0 +1,131 @@
+import json
+
+import pytest
+
+from .native_window_discovery_receipt import (
+    CASES,
+    FRAMEWORKS,
+    profiles,
+    verify_evidence,
+    write_evidence,
+)
+
+
+@pytest.fixture
+def captured(tmp_path):
+    stamp = {
+        "card": "NCD-028",
+        "platform": "windows-x64",
+        "sourceSha": "1" * 40,
+        "packageSha256": "2" * 64,
+        "runId": 9,
+        "attempt": 1,
+        "jobId": 10,
+    }
+    samples = {}
+    frames = []
+    for index, key in enumerate((*CASES, *profiles()), 1):
+        tool, _, arg = key.removeprefix("tool:").partition("/")
+        request = {
+            "jsonrpc": "2.0",
+            "id": index,
+            "method": "tools/call",
+            "params": {
+                "name": tool if key not in CASES else "ui_find_element",
+                "arguments": {arg: "sample"} if arg else {},
+            },
+        }
+        response = {
+            "jsonrpc": "2.0",
+            "id": index,
+            "result": {"structuredContent": {"name": "Modal marker"}},
+        }
+        frames.extend(
+            [
+                {"direction": "sent", "text": json.dumps(request)},
+                {"direction": "received", "text": json.dumps(response)},
+            ]
+        )
+        side = {"calls": [{"request": request, "response": response}], "facts": {"marker": "modal"}}
+        samples[key] = [
+            dict(
+                framework=f,
+                observed=f"Observed modal marker for {key}",
+                request={"calls": [request]},
+                reference=side,
+                actual=side,
+            )
+            for f in FRAMEWORKS
+        ]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for framework in FRAMEWORKS:
+        for role in ("candidate", "reference"):
+            (raw / f"{framework}-{role}-wire.json").write_text(json.dumps(frames), encoding="utf-8")
+    cleanup = {
+        f: {
+            peer: {"exit_code": 0, "forced": False, "remaining_observed_processes": 0}
+            for peer in ("reference", "candidate", "decoy")
+        }
+        for f in FRAMEWORKS
+    }
+    return stamp, samples, cleanup
+
+
+def test_modal_observation_survives_replay_but_not_a_substituted_index(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    write_evidence(tmp_path, stamp, samples, cleanup)
+    summary = verify_evidence(tmp_path, stamp)
+    assert summary["ownedCleanup"] is True and summary["cases"][0]["id"] == "AC-028-1"
+    index = tmp_path / "profiles.json"
+    stored = json.loads(index.read_text(encoding="utf-8"))
+    stored["rows"].pop()
+    index.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(ValueError, match="discovery profile index"):
+        verify_evidence(tmp_path, stamp)
+
+
+def test_replaced_candidate_response_cannot_be_submitted_as_observed(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    wire = tmp_path / "raw" / "wpf-candidate-wire.json"
+    frames = json.loads(wire.read_text(encoding="utf-8"))
+    response = json.loads(frames[1]["text"])
+    response["result"] = {"structuredContent": {"name": "Unexpected window"}}
+    frames[1]["text"] = json.dumps(response)
+    wire.write_text(json.dumps(frames), encoding="utf-8")
+    with pytest.raises(ValueError, match="wire response"):
+        write_evidence(tmp_path, stamp, samples, cleanup)
+
+
+def test_disagreeing_observed_facts_block_receipt(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    row = samples["AC-028-2"][0]
+    row["actual"] = {**row["actual"], "facts": {"marker": "other"}}
+    with pytest.raises(ValueError, match="observed facts"):
+        write_evidence(tmp_path, stamp, samples, cleanup)
+
+
+def test_empty_foreign_decoy_cleanup_cannot_pass(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    cleanup["wpf"]["decoy"]["remaining_observed_processes"] = 1
+    with pytest.raises(ValueError, match="unclean exit for wpf/decoy"):
+        write_evidence(tmp_path, stamp, samples, cleanup)
+
+
+def test_one_frameworks_pass_cannot_cover_another(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    key = "tool:ui_switch_window/name"
+    samples[key] = [s for s in samples[key] if s["framework"] != "avalonia"]
+    with pytest.raises(ValueError, match="incomplete framework coverage"):
+        write_evidence(tmp_path, stamp, samples, cleanup)
+
+
+def test_default_only_call_cannot_cover_supplied_selector(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    for sample in samples["tool:ui_find_element/xpath"]:
+        sample["request"] = {
+            "method": "tools/call",
+            "params": {"name": "ui_find_element", "arguments": {"name": "wrong"}},
+        }
+    with pytest.raises(ValueError, match="no matching public call for tool:ui_find_element/xpath"):
+        write_evidence(tmp_path, stamp, samples, cleanup)
