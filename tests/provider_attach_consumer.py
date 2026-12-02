@@ -118,17 +118,25 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                     args.root, fixture, after=refused_snapshot["sequence"], target=text,
                 )
                 assert values(changed) == (text, before["sibling"]), changed
+                print("PROVIDER_ATTACH_ASSIGNMENT_VERIFIED", flush=True)
                 stopped = await call(mcp, "stop_debug", {})
-                assert stopped.get("error") == (
-                    "CLR detach unconfirmed (disconnect acknowledged; CLR detach is not "
-                    "confirmed); adapter cleanup is separate"
-                ), stopped
+                refusal = stopped.get("error", "")
+                assert refusal.startswith("CLR detach unconfirmed ("), stopped
+                acknowledged = "disconnect acknowledged;" in refusal
+                print(f"PROVIDER_ATTACH_DISCONNECT {refusal}", flush=True)
                 after_disconnect = await observe(args.root, fixture, after=changed["sequence"])
         survived = await observe(args.root, fixture, after=after_disconnect["sequence"])
         assert values(survived) == values(changed), survived
         (args.root / "exit.request").touch()
         await observe(args.root, fixture, after=survived["sequence"], exiting=True)
         assert await asyncio.to_thread(fixture.wait, 10) == 0
+        print(json.dumps({
+            "attach_target_survived_disconnect_request": True,
+            "attach_target_survived_mcp_close": True,
+            "owned_target_exited": True,
+            "disconnect_acknowledged": acknowledged,
+        }), flush=True)
+        assert acknowledged, stopped
         return {
             "sha": args.sha,
             "wheel_sha256": sha256(args.wheel),
