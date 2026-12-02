@@ -268,7 +268,18 @@ public static class ElementCommands
     internal static List<AutomationElement> GetProcessTopLevelWindows(UIA3Automation automation)
     {
         var pid = JsonRpcHandler.RequireOriginalConnectedProcess();
+        var windows = GetProcessTopLevelWindows(automation, pid);
+        JsonRpcHandler.RequireOriginalConnectedProcess();
+        return windows;
+    }
 
+    /// <summary>
+    /// Enumerate live top-level windows for an explicitly bound process without
+    /// touching the retained JSON-RPC connection state. The native helper pipe
+    /// never calls <c>connect</c>, so it cannot use the retained-connection guard.
+    /// </summary>
+    internal static List<AutomationElement> GetProcessTopLevelWindows(UIA3Automation automation, int pid)
+    {
         var result = new List<AutomationElement>();
         var seen = new HashSet<IntPtr>();
         try
@@ -291,8 +302,6 @@ public static class ElementCommands
             throw new InvalidOperationException(
                 $"Unable to enumerate live top-level windows for connected process {pid}.", ex);
         }
-
-        JsonRpcHandler.RequireOriginalConnectedProcess();
 
         return result;
     }
