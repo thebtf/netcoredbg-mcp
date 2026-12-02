@@ -703,6 +703,36 @@ async def test_public_consumer_rejects_live_spawned_role_after_cleanup(
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned_foreground", [True, False])
+async def test_capture_fixture_requires_completed_activation_on_owned_foreground(
+    monkeypatch: pytest.MonkeyPatch,
+    owned_foreground: bool,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from tests import typed_bitblt_fallback_consumer as consumer
+
+    call = AsyncMock(side_effect=[
+        {"data": {
+            "activated": False, "foreground": {"hwnd": 123},
+            "foreground_matches_target": owned_foreground, "stealth_mode": True,
+        }},
+        {"data": {
+            "activated": True, "foreground": {"hwnd": 123},
+            "foreground_matches_target": True, "stealth_mode": False,
+        }},
+    ])
+    monkeypatch.setattr(consumer, "_call", call)
+    if owned_foreground:
+        await consumer._activate_capture_fixture(object())
+        assert call.await_count == 2
+    else:
+        with pytest.raises(AssertionError, match="foreground_matches_target"):
+            await consumer._activate_capture_fixture(object())
+        assert call.await_count == 1
+
+
 def test_core_screenshot_decodes_real_image_without_retaining_payload(tmp_path: Path) -> None:
     import base64
     import hashlib

@@ -158,7 +158,6 @@ def _plan(
     tracepoint_file: Path,
     tracepoint_line: int,
     worker_thread: int,
-    include_action: bool = True,
 ) -> dict[str, Any]:
     transition: dict[str, Any] = {
         "id": "play",
@@ -225,18 +224,17 @@ def _plan(
             },
         ],
     }
-    if include_action:
-        transition["action"] = {
-            "id": "play-action",
-            "kind": "ui.invoke",
-            "selector": {"automation_id": "mediaPlayPause"},
-            "correlation_source": "play-action",
-            "receipt": {
-                "selector": {"automation_id": "mediaReceipt"},
-                "timeout_ms": 2000,
-                "poll_interval_ms": 25,
-            },
-        }
+    transition["action"] = {
+        "id": "play-action",
+        "kind": "ui.invoke",
+        "selector": {"automation_id": "mediaPlayPause"},
+        "correlation_source": "play-action",
+        "receipt": {
+            "selector": {"automation_id": "mediaReceipt"},
+            "timeout_ms": 2000,
+            "poll_interval_ms": 25,
+        },
+    }
     return {
         "schema": "netcoredbg.runtime_smoke.v2",
         "name": "installed media correlation",
@@ -324,8 +322,8 @@ async def _run_plan(session: ClientSession, plan: dict[str, Any]) -> dict[str, A
     return _data(await _call(session, "run_runtime_smoke", {"plan": plan}))
 
 
-async def _media_identity_from_receipt(session: ClientSession) -> tuple[str, str]:
-    """Read the live identity from the app's own handler receipt.
+async def _read_media_receipt(session: ClientSession) -> tuple[str, str, int]:
+    """Read identity and sequence from the app's own handler receipt.
 
     This is the cheap independent expectation: the fixture writes its identity
     into the receipt control, so a read-only UIA text read needs no pause at all.
@@ -358,9 +356,10 @@ async def _media_identity_from_receipt(session: ClientSession) -> tuple[str, str
         raise AssertionError(f"media receipt is not JSON: {text[:120]!r}")
     engine = parsed.get("media_engine_id")
     media = parsed.get("media_instance_id")
-    if not engine or not media:
-        raise AssertionError(f"media receipt has no identity: {text[:120]!r}")
-    return str(engine), str(media)
+    sequence = parsed.get("sequence")
+    if not engine or not media or type(sequence) is not int:
+        raise AssertionError("media receipt lacks identity or an integer sequence")
+    return str(engine), str(media), sequence
 
 
 async def _await_stopped_thread(
@@ -576,7 +575,7 @@ async def main() -> None:
             # transition, so the app had already published its own identity and
             # a baseline artifact before the first measurement began.
             await _wait_for_path(baseline_path, timeout_seconds=APP_ARTIFACT_TIMEOUT_SECONDS)
-            engine, media = await _media_identity_from_receipt(session)
+            engine, media, _ = await _read_media_receipt(session)
             raw_tokens = [engine, media]
             evidence["identity_observed"] = {
                 "engine_chars": len(engine),
@@ -710,25 +709,38 @@ async def main() -> None:
             )
             evidence["missing_source"] = missing_transition["correlation"]["missing_sources"]
 
-            # Control: the same journey without the option keeps its old shape.
-            control = _plan(
-                diagnostics_path=diagnostics_path,
-                diagnostics_timeout_ms=5000,
-                tracepoint_file=tracepoint_file,
-                tracepoint_line=tracepoint_line,
-                worker_thread=worker_thread,
-                include_action=True,
+            # Plain legacy invoke: the same app action must still run exactly
+            # once without any correlation-only plan fields or evidence.
+            _, _, sequence_before = await _read_media_receipt(session)
+            control_result = await _run_plan(
+                session,
+                {
+                    "schema": "netcoredbg.runtime_smoke.v2",
+                    "name": "installed legacy media invoke",
+                    "cases": [{
+                        "id": "plain",
+                        "transitions": [{
+                            "id": "play",
+                            "action": {
+                                "kind": "ui.invoke",
+                                "selector": {"automation_id": "mediaPlayPause"},
+                            },
+                        }],
+                    }],
+                },
             )
-            del control["cases"][0]["transitions"][0]["correlation"]
-            for probe in control["cases"][0]["transitions"][0]["probes"]:
-                probe.pop("correlation_source", None)
-                probe.pop("identity", None)
-            control_result = await _run_plan(session, control)
             control_transition = _transition(control_result)
-            assert "correlation" not in control_transition, control_transition
-            assert "correlations" not in control_result, control_result
+            assert control_result["status"] == "PASS", control_result.get("reason")
+            assert control_transition["status"] == "PASS", control_transition.get("reason")
+            assert control_transition["actions"][0]["status"] == "PASS"
+            assert "correlation" not in control_transition
+            assert "correlation" not in control_transition["actions"][0]
+            assert "correlations" not in control_result
+            _, _, sequence_after = await _read_media_receipt(session)
+            assert sequence_after - sequence_before == 1
             evidence["no_opt_in_control"] = {
-                "status": control_result.get("status"),
+                "status": control_result["status"],
+                "handler_sequence_delta": sequence_after - sequence_before,
                 "transition_has_correlation": False,
             }
 

@@ -211,6 +211,20 @@ async def _wait_for_ui(session: ClientSession, *, compact: bool = False) -> dict
         await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
 
 
+async def _activate_capture_fixture(session: ClientSession) -> None:
+    activation = _data(await _call(session, "ui_bring_to_front", {}))
+    for _ in range(3):
+        if activation.get("activated") is True:
+            break
+        foreground_hwnd = activation.get("foreground", {}).get("hwnd")
+        if foreground_hwnd is not None and activation.get("foreground_matches_target") is not True:
+            break
+        await asyncio.sleep(0.25)
+        activation = _data(await _call(session, "ui_bring_to_front", {}))
+    assert activation.get("activated") is True, activation
+    assert activation.get("stealth_mode") is False, activation
+
+
 def _bridge_processes(processes: Iterable[object]) -> list[dict[str, Any]]:
     return [
         process
@@ -497,16 +511,7 @@ async def _run_case(
                     else None,
                 )
                 if expected in {"ordinary_fallback", "ordinary_final_black"}:
-                    activation = _data(await _call(session, "ui_bring_to_front", {}))
-                    for _ in range(3):
-                        if activation.get("activated") or activation.get("foreground", {}).get(
-                            "hwnd"
-                        ) is not None:
-                            break
-                        await asyncio.sleep(0.25)
-                        activation = _data(await _call(session, "ui_bring_to_front", {}))
-                    assert activation.get("activated") is True, activation
-                    assert activation.get("stealth_mode") is False, activation
+                    await _activate_capture_fixture(session)
                 compositor_case = expected.startswith("compositor_")
                 foreground_before = None if compositor_case else _foreground_hwnd()
                 expected_hwnd = hwnd
