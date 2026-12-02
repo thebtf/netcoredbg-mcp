@@ -289,6 +289,10 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         for root, file in ((oracle, "observation.json"), (decoy, "decoy.json")):
             if (root / file).is_file():
                 shutil.copyfile(root / file, output / f"{label}-{file}")
+            if (root / "witnesses.jsonl").is_file():
+                shutil.copyfile(
+                    root / "witnesses.jsonl", output / f"{label}-{root.name}-witnesses.jsonl"
+                )
         for peer in ("peer", "decoy"):
             error = workspace / (peer + ".stderr")
             if error.is_file():

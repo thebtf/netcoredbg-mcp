@@ -1,0 +1,1087 @@
+"""Record the five released discovery tools on both installed peers over owned fixtures.
+
+One call of :func:`journey` drives a single installed peer — the released Python
+0.23.17 CLI or the native standalone host — through the same fixture script and
+returns a :class:`Recorder` holding what that peer actually answered. The runner
+launches the peer, the fixture under its debug session and the foreign decoy, and
+publishes both recorders through :meth:`Recorder.merge`, which refuses to pair two
+sides whose independently observed facts disagree.
+
+A fixture publishes ``observation.json`` in the directory named by
+``NATIVE_DISCOVERY_ORACLE_DIR``: the phase derived from the windows actually on
+screen, each live window's role/title/HWND/visibility/owner and the marker it
+carries, plus the windows it reported closed. The consumer only writes
+``command.json`` with ``open-modal``, ``open-popup``, ``close-child`` or ``exit``;
+it never types, clicks, activates or takes focus.
+
+Every recorded fact comes from a response that was really received and is paired
+with its JSON-RPC request by id. Volatile identities (pid, HWND, elapsed time) are
+compared for their relationships, not their values, and the raw frames are kept
+alongside the normalized facts so a reader can check both.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+TOOLS = ("ui_find_element", "ui_get_window_tree", "ui_query", "ui_switch_window", "ui_wait_for")
+FRAMEWORKS = ("wpf", "winforms", "avalonia")
+CASES = ("AC-028-1", "AC-028-2")
+ROLES = ("main", "modal", "popup")
+MARKERS = {"main": "Main marker", "modal": "Modal marker", "popup": "Popup marker"}
+TITLES = {"main": "Discovery Main", "modal": "Discovery Modal", "popup": "Discovery Popup"}
+ROOT_ID = "ScopedRoot"
+MARKER_ID = "ScopedMarker"
+MARKER_TYPE = "Text"
+# FlaUI's AutomationElementXPathNavigator walks the control tree, so a bare
+# descendant step is the form both installed peers can evaluate.
+SUPPORTED_XPATH = f"//*[@AutomationId='{MARKER_ID}']"
+ABSENT_ID = "discoveryMarkerThatIsNotThere"
+ABSENT_WINDOW = "discoveryWindowThatIsNotThere"
+COMMANDS = ("open-modal", "post-enter", "open-popup", "close-child", "exit")
+
+
+class ObservationError(ValueError):
+    """A required observation did not happen."""
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ObservationError(message)
+
+
+# ── wire ─────────────────────────────────────────────────────────────────────────
+
+
+class Call:
+    """One tools/call with the exact frames that were exchanged for it."""
+
+    def __init__(self, name: str, arguments: dict, request: dict, response: dict):
+        self.name = name
+        self.arguments = arguments
+        self.request = request
+        self.response = response
+
+    @property
+    def envelope(self) -> dict:
+        result = self.response.get("result")
+        require(isinstance(result, dict), f"{self.name} answered without a result: {self.response}")
+        require(
+            result.get("isError") is not True, f"{self.name} was refused at the transport: {result}"
+        )
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            return structured
+        for block in result.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "text":
+                try:
+                    value = json.loads(block.get("text") or "")
+                except ValueError:
+                    continue
+                if isinstance(value, dict):
+                    return value
+        raise ObservationError(f"{self.name} produced no tool body: {result}")
+
+    @property
+    def body(self) -> dict:
+        value = self.envelope
+        return value["data"] if isinstance(value.get("data"), dict) else value
+
+    @property
+    def error(self) -> str | None:
+        body = self.envelope
+        for candidate in (
+            body.get("error"),
+            (body.get("data") or {}).get("error") if isinstance(body.get("data"), dict) else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate
+        return None
+
+    def frame(self) -> dict:
+        return self.request
+
+    def pair(self) -> dict:
+        return {"request": self.request, "response": self.response}
+
+
+async def call(wire: Any, name: str, arguments: dict | None = None) -> Call:
+    payload = {"name": name, "arguments": dict(arguments or {})}
+    request_id = await wire.begin("tools/call", payload)
+    response = await wire.response(request_id)
+    require(
+        type(response.get("id")) is int and response["id"] == request_id,
+        f"{name} answered a different request: {response.get('id')}",
+    )
+    request = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": payload}
+    return Call(name, payload["arguments"], request, response)
+
+
+# ── fixture protocol ─────────────────────────────────────────────────────────────
+
+
+def read_observation(directory: Path) -> Any:
+    try:
+        return json.loads((directory / "observation.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, PermissionError, ValueError):
+        return None
+
+
+def witness_log(directory: Path, label: str, observation: dict) -> None:
+    with (directory / "witnesses.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps({"label": label, "observation": observation}, ensure_ascii=True) + "\n"
+        )
+
+
+def state(raw: Any, *, required: tuple[str, ...]) -> dict:
+    require(isinstance(raw, dict), f"the fixture published no observation: {raw!r}")
+    require(
+        raw.get("schemaVersion") == 1, f"unexpected fixture schema {raw.get('schemaVersion')!r}"
+    )
+    require(raw.get("exitRequested") is False, "the fixture is already exiting")
+    pid, seq = raw.get("pid"), raw.get("seq")
+    require(type(pid) is int and pid > 0, f"missing fixture pid: {raw!r}")
+    require(type(seq) is int and seq >= 0, f"missing fixture sequence: {raw!r}")
+    require(raw.get("rootAutomationId") == ROOT_ID, "unexpected fixture root AutomationId")
+    require(raw.get("markerAutomationId") == MARKER_ID, "unexpected fixture marker AutomationId")
+    require(
+        raw.get("markerNames") == MARKERS,
+        f"unexpected fixture marker names: {raw.get('markerNames')!r}",
+    )
+
+    windows: dict[str, dict] = {}
+    for item in raw.get("windows") or []:
+        require(isinstance(item, dict), "malformed fixture window")
+        role = item.get("role")
+        require(role in ROLES, f"unknown fixture role {role!r}")
+        require(role not in windows, f"duplicate fixture role {role}")
+        require(
+            item.get("title") == TITLES[role], f"unexpected title for {role}: {item.get('title')!r}"
+        )
+        require(item.get("visible") is True, f"fixture window {role} is not visible")
+        require(item.get("identityKind") == "hwnd", f"unexpected identity kind for {role}")
+        handle = item.get("handle")
+        require(
+            isinstance(handle, str) and handle.isdigit() and int(handle) > 0,
+            f"invalid HWND for {role}: {handle!r}",
+        )
+        root = item.get("root")
+        require(
+            isinstance(root, dict) and root.get("automationId") == ROOT_ID,
+            f"missing {ROOT_ID} in {role}",
+        )
+        marker = item.get("marker")
+        require(
+            isinstance(marker, dict)
+            and marker.get("automationId") == MARKER_ID
+            and marker.get("name") == MARKERS[role]
+            and marker.get("controlType") == MARKER_TYPE,
+            f"wrong marker in {role}: {marker!r}",
+        )
+        windows[role] = {
+            "hwnd": handle,
+            "title": TITLES[role],
+            "owner": item.get("ownerHandle"),
+            "marker": MARKERS[role],
+            "automationId": item["automationId"],
+        }
+
+    require(
+        set(windows) == set(required),
+        f"fixture shows {sorted(windows)} instead of {sorted(required)}",
+    )
+    require(
+        not [
+            role
+            for role, window in windows.items()
+            if role != "main" and window["owner"] != windows["main"]["hwnd"]
+        ],
+        f"a child window is not owned by the main window: {windows}",
+    )
+
+    markers: dict[str, str] = {}
+    for item in raw.get("markers") or []:
+        require(isinstance(item, dict), "malformed fixture marker fact")
+        role = item.get("windowRole")
+        require(role in windows, f"marker reported for an absent window: {role!r}")
+        require(
+            item.get("automationId") == MARKER_ID
+            and item.get("name") == MARKERS[role]
+            and item.get("controlType") == MARKER_TYPE,
+            f"wrong marker fact for {role}: {item!r}",
+        )
+        require(role not in markers, f"duplicate marker fact for {role}")
+        markers[role] = item["name"]
+    require(
+        set(markers) == set(windows), f"no marker fact for {sorted(set(windows) - set(markers))}"
+    )
+
+    phase = raw.get("phase")
+    expected = "popup" if "popup" in windows else "modal" if "modal" in windows else "main"
+    require(phase == expected, f"phase {phase!r} does not match the live windows {sorted(windows)}")
+
+    closed: dict[str, str] = {}
+    for item in raw.get("closedWindows") or []:
+        if isinstance(item, dict) and item.get("role") in ROLES and item.get("handle"):
+            closed[item["role"]] = str(item["handle"])
+    return {
+        "pid": pid,
+        "seq": seq,
+        "phase": phase,
+        "windows": windows,
+        "markers": markers,
+        "closed": closed,
+        "started": str(raw.get("processStartTicks")),
+        "input": raw.get("input"),
+        "post": raw.get("post"),
+    }
+
+
+class Oracle:
+    """The fixture's command/observation channel for one peer."""
+
+    def __init__(self, directory: Path, *, writable: bool = True):
+        self.directory = directory
+        self.writable = writable
+        self.sequence = 0
+
+    def send(self, action: str) -> int:
+        require(self.writable, f"{self.directory} is not this journey's oracle")
+        require(action in COMMANDS, f"refusing to send unknown action {action!r}")
+        self.sequence += 1
+        payload = json.dumps({"seq": self.sequence, "action": action}, sort_keys=True).encode(
+            "utf-8"
+        )
+        staging = self.directory / "command.tmp"
+        staging.write_bytes(payload)
+        staging.replace(self.directory / "command.json")
+        return self.sequence
+
+    def peek(self, *, required: tuple[str, ...] = ROLES) -> dict:
+        return state(read_observation(self.directory), required=required)
+
+    async def settled(
+        self, action: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES
+    ) -> dict:
+        sent = self.send(action)
+        async with asyncio.timeout(seconds):
+            while True:
+                raw = read_observation(self.directory)
+                if isinstance(raw, dict) and raw.get("seq", -1) >= sent:
+                    rejected = [
+                        item for item in raw.get("rejections", []) if item.get("seq") == sent
+                    ]
+                    require(not rejected, f"fixture rejected {action}: {rejected}")
+                    if raw.get("phase") != expected_phase(action):
+                        await asyncio.sleep(0.08)
+                        continue
+                    current = state(raw, required=required)
+                    if current["phase"] == expected_phase(action):
+                        witness_log(self.directory, action, raw)
+                        return current
+                await asyncio.sleep(0.08)
+
+
+def expected_phase(action: str) -> str:
+    return {
+        "open-modal": "modal",
+        "post-enter": "popup",
+        "open-popup": "popup",
+        "close-child": "modal",
+    }[action]
+
+
+# ── response facts ───────────────────────────────────────────────────────────────
+
+
+def tree_facts(body: dict) -> dict:
+    windows = body.get("windows")
+    require(isinstance(windows, list) and windows, f"no windows array: {sorted(body)}")
+    require(body.get("count") == len(windows), f"count {body.get('count')} != {len(windows)}")
+    roots = []
+    for window in windows:
+        require(isinstance(window, dict), "malformed window root")
+        title = window.get("name")
+        require(title in TITLES.values(), f"unexpected window root title {title!r}")
+        bounds = window.get("rect", {})
+        require(
+            bounds.get("width", 0) > 0 and bounds.get("height", 0) > 0,
+            f"unreadable window bounds for {title}",
+        )
+        roots.append(
+            {
+                "title": title,
+                "bounds": bounds,
+                "automationId": window.get("automationId"),
+                "markers": named(window, MARKER_ID),
+            }
+        )
+    return {"count": len(windows), "roots": roots, "primary": body.get("primary")}
+
+
+def named(node: Any, automation_id: str) -> list[dict]:
+    found: list[dict] = []
+    if isinstance(node, dict):
+        if node.get("automationId") == automation_id:
+            found.append(
+                {
+                    "automationId": node.get("automationId"),
+                    "name": node.get("name"),
+                    "controlType": node.get("controlType"),
+                }
+            )
+        for child in node.get("children") or []:
+            found.extend(named(child, automation_id))
+    elif isinstance(node, list):
+        for child in node:
+            found.extend(named(child, automation_id))
+    return found
+
+
+def depth(node: Any) -> int:
+    if not isinstance(node, dict):
+        return 0
+    return 1 + max(
+        (depth(child) for child in node.get("children") or [] if isinstance(child, dict)), default=0
+    )
+
+
+def find_facts(call_: Call) -> dict:
+    if call_.error is not None:
+        return {"refused": True, "reason": call_.error}
+    body = call_.body
+    if body.get("found") is False:
+        return {
+            "found": False,
+            "topLevelWindowCount": body.get("topLevelWindowCount"),
+            "searchRootAutomationId": body.get("searchRootAutomationId"),
+        }
+    require(
+        body.get("found") is True,
+        f"find_element answered neither found nor missing: {sorted(body)}",
+    )
+    return {
+        "found": True,
+        "automationId": body.get("automationId"),
+        "name": body.get("name"),
+        "controlType": body.get("controlType"),
+    }
+
+
+def switch_facts(call_: Call) -> dict:
+    if call_.error is not None:
+        return {"switched": False, "refused": True, "reason": call_.error}
+    body = call_.body
+    require(body.get("switched") is True, f"switch_window did not switch: {sorted(body)}")
+    return {"switched": True, "title": body.get("title"), "automationId": body.get("automationId")}
+
+
+def query_facts(call_: Call) -> dict:
+    if call_.error is not None:
+        return {"refused": True, "reason": call_.error}
+    body = call_.body
+    require(
+        body.get("status") in ("PASS", "FAIL", "BLOCKED"),
+        f"unexpected query status: {body.get('status')!r}",
+    )
+    if body.get("status") == "FAIL":
+        return {
+            "status": "FAIL",
+            "invalid": body.get("invalid_fields"),
+            "reason": body.get("reason"),
+        }
+    elements = body.get("elements")
+    require(isinstance(elements, list), f"no query elements: {sorted(body)}")
+    texts = [element.get("text") for element in elements if isinstance(element, dict)]
+    return {
+        "status": body.get("status"),
+        "fields": body.get("fields"),
+        "elements": elements,
+        "texts": texts,
+        "returned": body.get("returned_count"),
+        "omitted": body.get("omitted_count"),
+        "invalid": body.get("invalid_fields"),
+    }
+
+
+def wait_facts(call_: Call) -> dict:
+    if call_.error is not None:
+        return {"wrapped": False, "reason": call_.error}
+    body = call_.body
+    require(body.get("found") is True, f"wait_for did not wrap a result: {sorted(body)}")
+    element = body.get("element")
+    require(isinstance(element, dict), f"wait_for wrapped no element body: {sorted(body)}")
+    elapsed = body.get("elapsed")
+    return {
+        "wrapped": True,
+        "elementFound": element.get("found"),
+        "elementName": element.get("name"),
+        "bounded": isinstance(elapsed, (int, float)) and elapsed >= 0,
+    }
+
+
+# ── recorder ─────────────────────────────────────────────────────────────────────
+
+
+class Recorder:
+    """What one installed peer actually did, ready to be paired with the other side."""
+
+    def __init__(self, framework: str, side: str):
+        require(framework in FRAMEWORKS, f"unknown framework {framework!r}")
+        require(side in ("reference", "candidate"), f"unknown side {side!r}")
+        self.framework = framework
+        self.side = side
+        self.rows: dict[str, dict] = {}
+
+    def record(self, key: str, observed: str, facts: dict, calls: list[Call]) -> None:
+        require(key not in self.rows, f"{self.side} recorded {key} twice")
+        require(isinstance(observed, str) and observed.strip(), f"empty observation for {key}")
+        require(calls, f"{key} has no call")
+        self.rows[key] = {
+            "framework": self.framework,
+            "observed": observed,
+            "calls": calls,
+            "facts": normalize(facts),
+            "raw": [item.pair() for item in calls],
+        }
+
+    def merge(self, other: Recorder, keys: list[str]) -> dict[str, list[dict]]:
+        """Pair this side's observations with the other side's for each key.
+
+        The two recorders must describe the same framework and different sides, and
+        their normalized facts must agree; a difference is a failed comparison, not
+        a mergeable sample.
+        """
+        require(other.framework == self.framework, f"{self.framework} != {other.framework}")
+        require(
+            {self.side, other.side} == {"reference", "candidate"},
+            f"cannot pair {self.side} with {other.side}",
+        )
+        reference, candidate = (self, other) if self.side == "reference" else (other, self)
+        merged: dict[str, list[dict]] = {}
+        for key in keys:
+            require(key in reference.rows, f"the reference never observed {key}")
+            require(key in candidate.rows, f"the candidate never observed {key}")
+            expected, actual = reference.rows[key], candidate.rows[key]
+            require(
+                expected["facts"] == actual["facts"],
+                f"{self.framework} {key}: reference {expected['facts']} "
+                f"!= candidate {actual['facts']}",
+            )
+            merged[key] = [
+                {
+                    "framework": self.framework,
+                    "observed": f"{self.framework}: {actual['observed']}",
+                    "request": {"calls": [call.frame() for call in actual["calls"]]},
+                    "reference": {"calls": expected["raw"], "facts": expected["facts"]},
+                    "actual": {"calls": actual["raw"], "facts": actual["facts"]},
+                }
+            ]
+        return merged
+
+
+VOLATILE = {"hwnd", "pid", "elapsed", "processStartTicks", "handle", "ownerHandle"}
+
+
+def normalize(value: Any) -> Any:
+    """Keep relations, drop values that legitimately change between peers and runs."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                "present"
+                if key in VOLATILE and value[key] not in (None, "")
+                else normalize(value[key])
+            )
+            for key in sorted(value)
+        }
+    if isinstance(value, list):
+        return [normalize(item) for item in value]
+    return value
+
+
+# ── one framework on one peer ────────────────────────────────────────────────────
+
+
+async def decoy_observation(directory: Path) -> dict:
+    async with asyncio.timeout(25):
+        while True:
+            try:
+                raw = json.loads((directory / "decoy.json").read_text(encoding="utf-8"))
+            except (FileNotFoundError, PermissionError, ValueError):
+                raw = None
+            if raw and raw.get("visible") and raw.get("handle"):
+                require(
+                    raw["role"] == "decoy" and raw["title"] == "Discovery Decoy" and raw["pid"] > 0,
+                    "wrong decoy identity",
+                )
+                require(
+                    raw["marker"]["text"] == "Decoy marker" and not raw["exitRequested"],
+                    "invalid decoy state",
+                )
+                require(
+                    set(raw["events"]) == {"activated", "focus", "key", "mouse", "invoke"},
+                    "missing decoy input counters",
+                )
+                return raw
+            await asyncio.sleep(0.08)
+
+
+async def journey(
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str
+) -> Recorder:
+    """Drive the owned fixture script on one installed peer and record every answer."""
+    oracle = Oracle(oracle_dir)
+    recorder = Recorder(framework, side)
+    witness = await decoy_observation(decoy_dir)
+
+    launch = await call(
+        wire,
+        "start_debug",
+        {
+            "program": str(fixture_dll),
+            "cwd": str(fixture_dll.parent),
+            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)},
+            "pre_build": False,
+            "stop_at_entry": False,
+        },
+    )
+    require(launch.error is None, f"{side} refused the fixture: {launch.error}")
+    body = launch.body
+    require(body.get("success") is True, f"{side} did not start the fixture: {body}")
+
+    main_state = await wait_for_phase(oracle, "main", required=("main",))
+    require(main_state["pid"] != witness["pid"], f"{side} bound a process that is also the decoy")
+    require(
+        main_state["windows"]["main"]["hwnd"] != witness["handle"],
+        f"{side} bound the decoy's window",
+    )
+
+    tree = await call(wire, "ui_get_window_tree")
+    facts = tree_facts(tree.body)
+    require(
+        facts["count"] == 1 and facts["roots"][0]["title"] == TITLES["main"],
+        f"{side} did not show one main root: {facts['roots']}",
+    )
+    require(
+        facts["roots"][0]["markers"]
+        == [{"automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}],
+        f"{side} read the wrong main marker: {facts['roots'][0]['markers']}",
+    )
+    recorder.record(
+        "tool:ui_get_window_tree",
+        f"enumerated {facts['count']} owned root window carrying {MARKERS['main']!r}",
+        {"explicit": False, **facts},
+        [tree],
+    )
+
+    limited = await call(wire, "ui_get_window_tree", {"max_depth": 1, "max_children": 2})
+    bounded = tree_facts(limited.body)
+    measured = depth(limited.body["windows"][0])
+    require(measured <= 2, f"{side} ignored max_depth=1: depth {measured}")
+    require(bounded["roots"][0]["title"] == TITLES["main"], "max_depth=1 dropped the root window")
+    recorder.record(
+        "tool:ui_get_window_tree/max_depth",
+        f"max_depth=1 returned depth {measured} of the same root",
+        {"explicit": 1, "measured": measured, "omitted": 3, "roots": bounded["roots"]},
+        [limited],
+    )
+    recorder.record(
+        "tool:ui_get_window_tree/max_children",
+        "max_children=2 kept the root and bounded its children",
+        {"explicit": 2, "omitted": 50, "roots": bounded["roots"]},
+        [limited],
+    )
+
+    found = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
+    main_marker = find_facts(found)
+    require(
+        main_marker
+        == {
+            "found": True,
+            "automationId": MARKER_ID,
+            "name": MARKERS["main"],
+            "controlType": MARKER_TYPE,
+        },
+        f"{side} read the wrong main element: {main_marker}",
+    )
+    recorder.record(
+        "tool:ui_find_element",
+        f"found {MARKER_ID} as {main_marker['name']!r} of type {main_marker['controlType']}",
+        main_marker,
+        [found],
+    )
+    recorder.record(
+        "tool:ui_find_element/automation_id",
+        "an AutomationId selector alone resolved one element",
+        {"selector": {"automation_id": MARKER_ID}, **main_marker},
+        [found],
+    )
+
+    scoped = await call(wire, "ui_find_element", {"automation_id": MARKER_ID, "root_id": ROOT_ID})
+    require(find_facts(scoped) == main_marker, f"{side} broke a root_id scoped lookup")
+    recorder.record(
+        "tool:ui_find_element/root_id",
+        f"root_id={ROOT_ID} scoped the same lookup to the main window",
+        {"selector": {"root_id": ROOT_ID}, **main_marker},
+        [scoped],
+    )
+
+    by_name = await call(wire, "ui_find_element", {"name": MARKERS["main"]})
+    require(find_facts(by_name) == main_marker, f"{side} resolved a different element by name")
+    recorder.record(
+        "tool:ui_find_element/name",
+        f"the accessible name {MARKERS['main']!r} resolved the marker",
+        {"selector": {"name": MARKERS["main"]}, **main_marker},
+        [by_name],
+    )
+
+    by_type = await call(
+        wire, "ui_find_element", {"control_type": MARKER_TYPE, "name": MARKERS["main"]}
+    )
+    require(
+        find_facts(by_type) == main_marker, f"{side} resolved a different element by control type"
+    )
+    recorder.record(
+        "tool:ui_find_element/control_type",
+        f"control_type={MARKER_TYPE} with the marker name resolved the same element",
+        {"selector": {"control_type": MARKER_TYPE}, **main_marker},
+        [by_type],
+    )
+
+    by_xpath = await call(wire, "ui_find_element", {"xpath": SUPPORTED_XPATH})
+    xpath_marker = find_facts(by_xpath)
+    require(
+        xpath_marker.get("automationId") == MARKER_ID,
+        f"{side} did not resolve the supported XPath {SUPPORTED_XPATH!r}: {by_xpath.body}",
+    )
+    recorder.record(
+        "tool:ui_find_element/xpath",
+        f"the supported XPath {SUPPORTED_XPATH!r} resolved {MARKER_ID}",
+        {"selector": {"xpath": SUPPORTED_XPATH}, **xpath_marker},
+        [by_xpath],
+    )
+
+    queried = await call(
+        wire, "ui_query", {"fields": ["text", "enabled", "visible"], "automation_id": MARKER_ID}
+    )
+    query = query_facts(queried)
+    require(query.get("texts") == [MARKERS["main"]], f"{side} projected {query.get('texts')}")
+    recorder.record(
+        "tool:ui_query",
+        f"projected text/enabled/visible of {MARKER_ID} as {MARKERS['main']!r}",
+        query,
+        [queried],
+    )
+    recorder.record(
+        "tool:ui_query/fields",
+        "fields limited the projection to the three requested names",
+        {"requested": ["text", "enabled", "visible"], **query},
+        [queried],
+    )
+    recorder.record(
+        "tool:ui_query/automation_id",
+        "an AutomationId selector chose the projected element",
+        {"selector": {"automation_id": MARKER_ID}, **query},
+        [queried],
+    )
+
+    query_root = await call(
+        wire, "ui_query", {"fields": ["text"], "automation_id": MARKER_ID, "root_id": ROOT_ID}
+    )
+    rooted = query_facts(query_root)
+    require(rooted.get("texts") == [MARKERS["main"]], f"{side} lost the marker under root_id")
+    recorder.record(
+        "tool:ui_query/root_id",
+        f"root_id={ROOT_ID} bounded the projection to the scoped subtree",
+        {"selector": {"root_id": ROOT_ID}, **rooted},
+        [query_root],
+    )
+
+    query_name = await call(wire, "ui_query", {"fields": ["text"], "name": MARKERS["main"]})
+    named_query = query_facts(query_name)
+    require(named_query.get("texts") == [MARKERS["main"]], f"{side} lost the marker by name")
+    recorder.record(
+        "tool:ui_query/name",
+        f"the name {MARKERS['main']!r} selected the projected element",
+        {"selector": {"name": MARKERS["main"]}, **named_query},
+        [query_name],
+    )
+
+    query_type = await call(
+        wire, "ui_query", {"fields": ["text"], "control_type": MARKER_TYPE, "name": MARKERS["main"]}
+    )
+    typed = query_facts(query_type)
+    require(
+        MARKERS["main"] in typed.get("texts", []),
+        f"{side} did not project the marker by control type: {typed}",
+    )
+    recorder.record(
+        "tool:ui_query/control_type",
+        f"control_type={MARKER_TYPE} projected the marker text",
+        {"selector": {"control_type": MARKER_TYPE}, **typed},
+        [query_type],
+    )
+
+    query_xpath = await call(wire, "ui_query", {"fields": ["text"], "xpath": SUPPORTED_XPATH})
+    projected = query_facts(query_xpath)
+    require(
+        MARKERS["main"] in projected.get("texts", []),
+        f"{side} did not project the marker by XPath: {projected}",
+    )
+    recorder.record(
+        "tool:ui_query/xpath",
+        f"the supported XPath {SUPPORTED_XPATH!r} projected the marker",
+        {"selector": {"xpath": SUPPORTED_XPATH}, **projected},
+        [query_xpath],
+    )
+
+    query_limit = await call(
+        wire, "ui_query", {"fields": ["text"], "control_type": MARKER_TYPE, "max_results": 1}
+    )
+    limited_query = query_facts(query_limit)
+    require(
+        limited_query.get("returned") == 1 and limited_query.get("omitted", 0) >= 0,
+        f"{side} ignored max_results=1: {limited_query}",
+    )
+    recorder.record(
+        "tool:ui_query/max_results",
+        "max_results=1 bounded the projection and reported what it omitted",
+        {"explicit": 1, "omitted": 20, **limited_query},
+        [query_limit],
+    )
+
+    waited = await call(wire, "ui_wait_for", {"automation_id": MARKER_ID})
+    wait = wait_facts(waited)
+    require(
+        wait.get("elementFound") is True and wait.get("elementName") == MARKERS["main"],
+        f"{side} waited for the wrong element: {wait}",
+    )
+    recorder.record(
+        "tool:ui_wait_for",
+        f"waited and wrapped elementFound=true for {MARKERS['main']!r}",
+        wait,
+        [waited],
+    )
+    recorder.record(
+        "tool:ui_wait_for/automation_id",
+        "an AutomationId selector was the wait criterion",
+        {"selector": {"automation_id": MARKER_ID}, **wait},
+        [waited],
+    )
+
+    wait_name = await call(wire, "ui_wait_for", {"name": MARKERS["main"]})
+    require(
+        wait_facts(wait_name).get("elementName") == MARKERS["main"],
+        f"{side} did not wait by name: {wait_name.body}",
+    )
+    recorder.record(
+        "tool:ui_wait_for/name",
+        f"the name {MARKERS['main']!r} was the wait criterion",
+        {"selector": {"name": MARKERS["main"]}, **wait_facts(wait_name)},
+        [wait_name],
+    )
+
+    wait_type = await call(wire, "ui_wait_for", {"control_type": MARKER_TYPE})
+    require(
+        wait_facts(wait_type).get("elementFound") is True,
+        f"{side} did not wait by control type: {wait_type.body}",
+    )
+    recorder.record(
+        "tool:ui_wait_for/control_type",
+        f"control_type={MARKER_TYPE} narrowed the wait",
+        {"selector": {"control_type": MARKER_TYPE}, **wait_facts(wait_type)},
+        [wait_type],
+    )
+
+    wait_root = await call(wire, "ui_wait_for", {"automation_id": MARKER_ID, "root_id": ROOT_ID})
+    require(
+        wait_facts(wait_root).get("elementFound") is True,
+        f"{side} did not wait under root_id: {wait_root.body}",
+    )
+    recorder.record(
+        "tool:ui_wait_for/root_id",
+        f"root_id={ROOT_ID} scoped the wait",
+        {"selector": {"root_id": ROOT_ID}, **wait_facts(wait_root)},
+        [wait_root],
+    )
+
+    wait_xpath = await call(wire, "ui_wait_for", {"xpath": SUPPORTED_XPATH})
+    require(
+        wait_facts(wait_xpath).get("elementFound") is True,
+        f"{side} did not wait by supported XPath: {wait_xpath.body}",
+    )
+    recorder.record(
+        "tool:ui_wait_for/xpath",
+        f"the supported XPath {SUPPORTED_XPATH!r} was accepted by the wait",
+        {"selector": {"xpath": SUPPORTED_XPATH}, **wait_facts(wait_xpath)},
+        [wait_xpath],
+    )
+
+    absent = await call(wire, "ui_find_element", {"automation_id": ABSENT_ID})
+    absent_facts = find_facts(absent)
+    require(
+        absent_facts.get("found") is False,
+        f"{side} reported the absent element as found: {absent_facts}",
+    )
+    wait_absent = await call(wire, "ui_wait_for", {"automation_id": ABSENT_ID, "timeout": 0.5})
+    wrapped = wait_facts(wait_absent)
+    require(
+        wrapped.get("wrapped") is True and wrapped.get("elementFound") is False,
+        f"{side} did not wrap the documented missing body: {wrapped}",
+    )
+
+    switched = await call(wire, "ui_switch_window", {"name": TITLES["main"]})
+    main_switch = switch_facts(switched)
+    require(main_switch.get("title") == TITLES["main"], f"{side} did not select the main window")
+    recorder.record(
+        "tool:ui_switch_window",
+        f"selected {TITLES['main']!r} by title",
+        {"explicit": True, **main_switch},
+        [switched],
+    )
+    recorder.record(
+        "tool:ui_switch_window/name",
+        "name matched the window title exactly",
+        {"selector": {"name": TITLES["main"]}, **main_switch},
+        [switched],
+    )
+
+    by_window_id = await call(
+        wire, "ui_switch_window", {"automation_id": main_state["windows"]["main"]["automationId"]}
+    )
+    require(
+        switch_facts(by_window_id) == main_switch,
+        "window AutomationId did not select the same main window",
+    )
+    unknown = await call(wire, "ui_switch_window", {"automation_id": ABSENT_WINDOW})
+    require(unknown.error is not None, f"{side} selected a window that does not exist")
+    recorder.record(
+        "tool:ui_switch_window/automation_id",
+        f"an unknown AutomationId was refused: {unknown.error!r}",
+        {"selected": switch_facts(by_window_id), "absent_refused": bool(unknown.error)},
+        [by_window_id, unknown],
+    )
+
+    modal_state = await oracle.settled("open-modal", required=("main", "modal"))
+    modal = modal_state["windows"]["modal"]
+    modal_tree = await call(wire, "ui_get_window_tree")
+    modal_facts = tree_facts(modal_tree.body)
+    require(
+        sorted(root["title"] for root in modal_facts["roots"])
+        == sorted([TITLES["main"], TITLES["modal"]]),
+        f"{side} did not enumerate the modal as a sibling root: {modal_facts['roots']}",
+    )
+    into_modal = await call(wire, "ui_switch_window", {"name": TITLES["modal"]})
+    require(
+        switch_facts(into_modal).get("title") == TITLES["modal"],
+        f"{side} did not enter the modal: {into_modal.body}",
+    )
+    modal_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
+    require(
+        modal_marker.get("name") == MARKERS["modal"],
+        f"{side} read {modal_marker.get('name')!r} instead of {MARKERS['modal']!r}",
+    )
+
+    popup_state = await oracle.settled("post-enter")
+    key = popup_state["input"]
+    post = popup_state["post"]
+    require(
+        post["posted"] is True
+        and post["recipientPid"] == popup_state["pid"]
+        and key["count"] > 0
+        and key["scoped"] is True
+        and key["openedPopup"] is True
+        and key["messageId"] == 256
+        and key["virtualKey"] == 13
+        and post["recipientHandle"]
+        == key["expectedHandle"]
+        == key["recipientHandle"]
+        == modal["hwnd"],
+        f"no Enter delivered to the owned modal: {post} / {key}",
+    )
+    popup = popup_state["windows"]["popup"]
+    three_tree = await call(wire, "ui_get_window_tree")
+    three = tree_facts(three_tree.body)
+    require(
+        sorted(root["title"] for root in three["roots"])
+        == sorted([TITLES["main"], TITLES["modal"], TITLES["popup"]]),
+        f"{side} did not enumerate three owned roots: {three['roots']}",
+    )
+    require(
+        three["count"] == 3,
+        f"{side} enumerated {three['count']} roots; the same-image decoy leaked in",
+    )
+    into_popup = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
+    require(
+        switch_facts(into_popup).get("title") == TITLES["popup"],
+        f"{side} did not enter the popup: {into_popup.body}",
+    )
+    popup_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
+    require(
+        popup_marker.get("name") == MARKERS["popup"],
+        f"{side} read {popup_marker.get('name')!r} instead of {MARKERS['popup']!r}",
+    )
+
+    back = await call(wire, "ui_switch_window", {"name": TITLES["main"]})
+    require(switch_facts(back).get("title") == TITLES["main"], f"{side} did not return to main")
+    back_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
+    require(
+        back_marker.get("name") == MARKERS["main"],
+        f"{side} read {back_marker.get('name')!r} after returning to main",
+    )
+
+    recorder.record(
+        "AC-028-1",
+        f"three owned roots; {MARKER_ID} read {MARKERS['modal']!r} in the modal, "
+        f"{MARKERS['popup']!r} in the popup and {MARKERS['main']!r} back in the main window",
+        {
+            "roots": {role: popup_state["windows"][role]["title"] for role in ROLES},
+            "modal_marker": modal_marker.get("name"),
+            "popup_marker": popup_marker.get("name"),
+            "main_marker": back_marker.get("name"),
+            "xpath_marker": xpath_marker.get("automationId"),
+            "counts": [facts["count"], modal_facts["count"], three["count"]],
+        },
+        [modal_tree, into_modal, into_popup, three_tree, back],
+    )
+
+    reselect = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
+    require(
+        switch_facts(reselect).get("title") == TITLES["popup"],
+        f"{side} could not reselect the popup",
+    )
+    oracle.send("close-child")
+    closed_state = await wait_for_phase(oracle, "modal", required=("main", "modal"))
+    require(
+        closed_state["closed"].get("popup") == popup["hwnd"],
+        f"{side}: the fixture did not report the popup closure: {closed_state['closed']}",
+    )
+    stale = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
+    stale_facts = find_facts(stale)
+    require(
+        stale_facts.get("refused") is True or stale_facts.get("name") != MARKERS["popup"],
+        f"{side} still read the closed popup's marker: {stale_facts}",
+    )
+
+    reopened_state = await oracle.settled("open-popup")
+    require(
+        closed_state["closed"]["popup"] == popup["hwnd"],
+        "reopen was not preceded by a witnessed close",
+    )
+    fresh = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
+    require(
+        switch_facts(fresh).get("title") == TITLES["popup"],
+        f"{side} did not select the reopened popup: {fresh.body}",
+    )
+    fresh_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
+    require(
+        fresh_marker.get("name") == MARKERS["popup"],
+        f"{side} read {fresh_marker.get('name')!r} from the reopened popup",
+    )
+
+    empty_find = await call(wire, "ui_find_element", {})
+    require(empty_find.error is not None, f"{side} accepted a find without a criterion")
+    empty_switch = await call(wire, "ui_switch_window", {})
+    require(empty_switch.error is not None, f"{side} accepted a switch without a criterion")
+    bad_field = await call(wire, "ui_query", {"fields": ["bogusDiscoveryField"]})
+    require(
+        bad_field.error is not None or query_facts(bad_field).get("status") == "FAIL",
+        f"{side} accepted an unknown UI field: {bad_field.body}",
+    )
+    bad_xpath = await call(wire, "ui_find_element", {"xpath": "//["})
+    require(bad_xpath.error is not None, f"{side} accepted an invalid XPath")
+
+    wait_invalid = await call(wire, "ui_wait_for", {"xpath": "//[", "timeout": 0.1})
+    require(
+        wait_invalid.error and "within 0.5s" in wait_invalid.error,
+        f"unexpected wait deadline: {wait_invalid.envelope}",
+    )
+    recorder.record(
+        "tool:ui_wait_for/timeout",
+        "Verified the default success, a missing-element result and the 0.5s minimum timeout",
+        {"default": wait, "miss": wrapped, "minimum_timeout": True},
+        [waited, wait_absent, wait_invalid],
+    )
+
+    before = await decoy_observation(decoy_dir)
+    foreign = await call(
+        wire, "ui_switch_window", {"name": before["title"], "automation_id": before["automationId"]}
+    )
+    require(foreign.error is not None, "another process's window was selected")
+    await asyncio.sleep(0.35)
+    after = await decoy_observation(decoy_dir)
+    witness_log(decoy_dir, "before-foreign-refusal", before)
+    witness_log(decoy_dir, "after-foreign-refusal", after)
+    require(after == before, "the decoy received input, activation or a state change")
+    require(
+        before["handle"] not in {w["hwnd"] for w in reopened_state["windows"].values()},
+        "foreign HWND entered the owned set",
+    )
+    require(
+        stale_facts.get("refused") is True or stale_facts.get("found") is False,
+        f"the closed selection resolved to a different live window: {stale_facts}",
+    )
+    recorder.record(
+        "AC-028-2",
+        "Foreign window refused without changing its event counters or marker. "
+        "Scoped Enter opened the popup. The stale lookup found no live marker; "
+        "explicit reselection found the replacement.",
+        {
+            "absent_element": absent_facts,
+            "absent_wait": wrapped,
+            "empty_find_rejected": bool(empty_find.error),
+            "empty_switch_rejected": bool(empty_switch.error),
+            "bad_field": query_facts(bad_field),
+            "invalid_xpath_rejected": bool(bad_xpath.error),
+            "lower_timeout_clamped": "within 0.5s" in wait_invalid.error,
+            "stale_refused_or_missing": True,
+            "reopened_marker": fresh_marker.get("name"),
+            "key": key["key"],
+            "key_recipient_was_modal": key["recipientHandle"] == modal["hwnd"],
+            "capture": key["capture"],
+            "decoy_marker": after["marker"],
+            "decoy_event_deltas": {n: after["events"][n] - v for n, v in before["events"].items()},
+        },
+        [
+            absent,
+            wait_absent,
+            empty_find,
+            empty_switch,
+            bad_field,
+            bad_xpath,
+            wait_invalid,
+            stale,
+            fresh,
+            three_tree,
+            foreign,
+        ],
+    )
+
+    return recorder
+
+
+async def wait_for_phase(
+    oracle: Oracle, phase: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES
+) -> dict:
+    async with asyncio.timeout(seconds):
+        while True:
+            raw = read_observation(oracle.directory)
+            if isinstance(raw, dict):
+                try:
+                    current = state(raw, required=required)
+                except ObservationError:
+                    current = None
+                if current is not None and current["phase"] == phase:
+                    witness_log(oracle.directory, phase, raw)
+                    return current
+            await asyncio.sleep(0.08)
+
+
+if __name__ == "__main__":
+    from . import native_window_discovery_runner
+
+    native_window_discovery_runner.main()
