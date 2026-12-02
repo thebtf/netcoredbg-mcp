@@ -68,14 +68,29 @@ public sealed class NativeSceneCapabilityTests
     ];
 
     [Fact]
+    public async Task ExitedHelperBeforeFirstProcessEvent_RefusesCandidateWithoutStoppingDebugger()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            FixtureConfiguration: new FixtureConfiguration(SpawnDescendant: true),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_EXITED_LAUNCH_CHILD"] = "1" }));
+        var session = await StartDebugAsync(driver, "history-start");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await driver.WaitForFixtureRecordAsync("history-child-exited", deadline.Token);
+        await WaitForProcessReaderAsync(driver, session, "history-reader-barrier");
+        var args = CapabilityArguments(session);
+        args["schemaVersion"] = "native-scene-probe.schema/2";
+        await AssertToolErrorAsync(driver, "get_ui_probe_capabilities", args, "history-capability", "UNSUPPORTED_CAPABILITY");
+        await StopDebugAsync(driver, session, "history-stop");
+    }
+
+    [Fact]
     public async Task ActiveLocalSession_DeclaresTheFrozenCapabilityContractWithoutArtifactEnumeration()
     {
         await using var driver = await StartDescendantDriverAsync();
         var debugSessionId = await StartDebugAsync(driver, "capabilities-start");
 
-        var declaration = await AssertNoNativeActionsAsync(
-            driver,
-            () => GetCapabilitiesAsync(driver, debugSessionId, "capabilities"));
+        var declaration = await GetCapabilitiesWithoutNativeActionsAsync(driver, debugSessionId, "capabilities");
 
         Assert.Equal("ui_probe_capabilities", Text(declaration["kind"]));
         Assert.Equal(ActiveProtocolVersion, Text(declaration["protocolVersion"]));
@@ -144,9 +159,7 @@ public sealed class NativeSceneCapabilityTests
                 }));
         var debugSessionId = await StartDebugAsync(driver, "c004-start");
 
-        var declaration = await AssertNoNativeActionsAsync(
-            driver,
-            () => GetCapabilitiesAsync(driver, debugSessionId, "c004-capabilities"));
+        var declaration = await GetCapabilitiesWithoutNativeActionsAsync(driver, debugSessionId, "c004-capabilities");
         var primitives = Array(Object(declaration["capabilities"])["primitives"]).Select(Object);
         Assert.Equal(
             "unsupported",
@@ -258,9 +271,7 @@ public sealed class NativeSceneCapabilityTests
     {
         await using var driver = await StartDescendantDriverAsync();
         var debugSessionId = await StartDebugAsync(driver, "mismatch-start");
-        var declaration = await AssertNoNativeActionsAsync(
-            driver,
-            () => GetCapabilitiesAsync(driver, debugSessionId, "mismatch-capabilities"));
+        var declaration = await GetCapabilitiesWithoutNativeActionsAsync(driver, debugSessionId, "mismatch-capabilities");
         var candidate = Object(declaration["candidate"]);
         Assert.Equal(await driver.ReadDescendantProcessIdAsync(), Integer(candidate["processId"]));
 
@@ -279,9 +290,7 @@ public sealed class NativeSceneCapabilityTests
     {
         await using var driver = await StartDescendantDriverAsync();
         var debugSessionId = await StartDebugAsync(driver, "samples-start");
-        var declaration = await AssertNoNativeActionsAsync(
-            driver,
-            () => GetCapabilitiesAsync(driver, debugSessionId, "samples-capabilities"));
+        var declaration = await GetCapabilitiesWithoutNativeActionsAsync(driver, debugSessionId, "samples-capabilities");
         var candidate = Object(declaration["candidate"]);
         Assert.Equal(await driver.ReadDescendantProcessIdAsync(), Integer(candidate["processId"]));
 
@@ -351,8 +360,23 @@ public sealed class NativeSceneCapabilityTests
         Assert.Equal("stop_debug_success", Text(content["kind"]));
     }
 
-    private static Task<JsonObject> GetCapabilitiesAsync(ModernMcpProcessDriver driver, string debugSessionId, string requestId) =>
-        CompleteContentAsync(driver, "get_ui_probe_capabilities", CapabilityArguments(debugSessionId), requestId, isError: false);
+    private static async Task<JsonObject> GetCapabilitiesWithoutNativeActionsAsync(ModernMcpProcessDriver driver, string debugSessionId, string requestId)
+    {
+        await WaitForProcessReaderAsync(driver, debugSessionId, requestId + "-reader-barrier");
+        return await AssertNoNativeActionsAsync(driver, () => CompleteContentAsync(
+            driver, "get_ui_probe_capabilities", CapabilityArguments(debugSessionId), requestId, isError: false));
+    }
+
+    private static async Task WaitForProcessReaderAsync(ModernMcpProcessDriver driver, string session, string requestId)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await driver.WaitForFixtureEventAsync("process", deadline.Token);
+        // Launch completion does not order the separate process event. The next DAP reply does.
+        var threads = CompleteContent(await driver.CallToolRawAsync("get_threads",
+            new JsonObject { ["debugSessionId"] = session }, ModernMcpProcessDriver.CurrentMeta(),
+            new RequestId(requestId)), isError: false);
+        Assert.Equal("threads_success", Text(threads["kind"]));
+    }
 
     private static JsonObject CapabilityArguments(string? debugSessionId)
     {
@@ -391,14 +415,14 @@ public sealed class NativeSceneCapabilityTests
     private static JsonObject ArtifactReadArguments(
         string debugSessionId,
         string artifactId = "artifact_visual_capability_0001") => new()
-    {
-        ["debugSessionId"] = debugSessionId,
-        ["protocolVersion"] = ActiveProtocolVersion,
-        ["schemaVersion"] = ActiveSchemaVersion,
-        ["artifactId"] = artifactId,
-        ["offset"] = 0,
-        ["maxBytes"] = 1,
-    };
+        {
+            ["debugSessionId"] = debugSessionId,
+            ["protocolVersion"] = ActiveProtocolVersion,
+            ["schemaVersion"] = ActiveSchemaVersion,
+            ["artifactId"] = artifactId,
+            ["offset"] = 0,
+            ["maxBytes"] = 1,
+        };
 
     private static JsonObject SceneArguments(
         string debugSessionId,

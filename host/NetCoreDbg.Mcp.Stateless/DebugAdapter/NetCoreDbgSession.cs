@@ -135,6 +135,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private int _retirementRequested;
     private NativeSceneTargetIdentity? _nativeSceneTargetIdentity;
     private readonly object _nativeSceneTargetIdentityGate = new();
+    private SafeProcessHandle? _nativeSceneLaunchTarget;
+    private bool _nativeSceneLaunchPending;
     private int _nativeSceneCaptureAuthorityInvalidated;
     private int _nativeUiInvokeAuthorityInvalidated;
     private int _outgoingSequence;
@@ -550,14 +552,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal bool TryGetNativeSceneCaptureTargetIdentity(out NativeSceneTargetIdentity targetIdentity)
     {
-        if (Volatile.Read(ref _nativeSceneCaptureAuthorityInvalidated) != 0)
+        lock (_nativeSceneTargetIdentityGate)
         {
+            targetIdentity = _nativeSceneTargetIdentity!;
+            if (Volatile.Read(ref _nativeSceneCaptureAuthorityInvalidated) == 0 && targetIdentity is not null &&
+                (!OperatingSystem.IsWindows() || (_nativeSceneLaunchTarget is { } held &&
+                    WindowsNativeSceneProcess.IsAlive(held) && IsUsable))) return true;
             targetIdentity = null!;
             return false;
         }
-
-        targetIdentity = Volatile.Read(ref _nativeSceneTargetIdentity)!;
-        return targetIdentity is not null;
     }
 
     internal bool TryGetNativeUiInvokeTargetIdentity(out NativeSceneTargetIdentity targetIdentity)
@@ -2272,6 +2275,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         var launchArguments = new DapLaunchArguments(debuggeeProgram,
             launchEnvironment is { Count: > 0 } ? launchEnvironment : null,
             launchOptions?.WorkingDirectory, debuggeeArguments, launchOptions?.StopAtEntry, launchOptions?.JustMyCode);
+        if (OperatingSystem.IsWindows())
+        {
+            lock (_nativeSceneTargetIdentityGate)
+                _nativeSceneLaunchPending = _nativeSceneCaptureAuthorityInvalidated == 0 && HasNativeLaunchHistory();
+        }
         var launch = await BeginRequestAsync(
             "launch",
             launchArguments,
@@ -4350,8 +4358,36 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         return true;
     }
 
+    private bool HasNativeLaunchHistory(int? targetPid = null)
+    {
+        try
+        {
+            if (_processTreeOwnership is not WindowsProcessTreeOwnership owner) return false;
+            var adapter = _process.SafeHandle;
+            return WindowsNativeSceneProcess.IsAlive(adapter) && owner.Contains(adapter) &&
+                owner.HasExactLaunchMembers(_process.Id, targetPid);
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     private void CaptureNativeSceneTargetIdentity(JsonElement body)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            lock (_nativeSceneTargetIdentityGate)
+            {
+                if (!_nativeSceneLaunchPending)
+                {
+                    Volatile.Write(ref _nativeSceneCaptureAuthorityInvalidated, 1);
+                    return;
+                }
+                _nativeSceneLaunchPending = false;
+            }
+            if (TryGetString(body, "startMethod") != "launch" || string.IsNullOrWhiteSpace(TryGetString(body, "name"))) return;
+        }
         if (TryGetInt32(body, "systemProcessId") is not int processId
             || processId <= 0
             || !body.TryGetProperty("isLocalProcess", out var isLocalProcess)
@@ -4367,13 +4403,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             return;
         }
 
+        SafeProcessHandle? windowsProcess = null;
         try
         {
-            using var windowsProcess = OperatingSystem.IsWindows() ? WindowsNativeSceneProcess.Open(processId) : null;
-
-            // Job membership rejects other sessions, but does not prove an incarnation reused within this job.
+            if (OperatingSystem.IsWindows()) windowsProcess = WindowsNativeSceneProcess.Open(processId);
             if (windowsProcess is not null
-                && (_processTreeOwnership is not WindowsProcessTreeOwnership windowsOwnership
+                && (processId == _process.Id || _processTreeOwnership is not WindowsProcessTreeOwnership windowsOwnership
                     || !windowsOwnership.Contains(windowsProcess)))
             {
                 return;
@@ -4391,7 +4426,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(executablePath))
+            if (string.IsNullOrWhiteSpace(executablePath) ||
+                (windowsProcess is not null && WindowsNativeSceneProcess.IsSystemConsoleHost(executablePath)))
             {
                 return;
             }
@@ -4410,7 +4446,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 ProbeVersion: null);
             lock (_nativeSceneTargetIdentityGate)
             {
-                if (windowsProcess is not null && !WindowsNativeSceneProcess.IsAlive(windowsProcess))
+                if (windowsProcess is not null && (_nativeSceneCaptureAuthorityInvalidated != 0 ||
+                    !HasNativeLaunchHistory(processId) || !WindowsNativeSceneProcess.IsAlive(windowsProcess)))
                 {
                     return;
                 }
@@ -4418,6 +4455,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 pinned = _nativeSceneTargetIdentity;
                 if (pinned is null)
                 {
+                    _nativeSceneLaunchTarget = windowsProcess;
+                    windowsProcess = null;
                     Volatile.Write(ref _nativeSceneTargetIdentity, identity);
                 }
                 else if (!pinned.Equals(identity))
@@ -4436,6 +4475,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                                          or CryptographicException)
         {
         }
+        finally { windowsProcess?.Dispose(); }
     }
 
     private static class WindowsNativeSceneProcess
@@ -4450,6 +4490,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
         public static bool IsAlive(SafeProcessHandle process) =>
             !process.IsInvalid && WaitForSingleObject(process, 0) == WaitTimeout;
+
+        public static bool IsSystemConsoleHost(string image) =>
+            StringComparer.OrdinalIgnoreCase.Equals(image, Path.Combine(Environment.SystemDirectory, "conhost.exe"));
 
         public static bool IsExited(SafeProcessHandle process) =>
             !process.IsInvalid && !process.IsClosed && WaitForSingleObject(process, 0) == 0;
@@ -5126,6 +5169,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         }
                         finally
                         {
+                            lock (_nativeSceneTargetIdentityGate)
+                            {
+                                Volatile.Write(ref _nativeSceneCaptureAuthorityInvalidated, 1);
+                                _nativeSceneLaunchTarget?.Dispose();
+                                _nativeSceneLaunchTarget = null;
+                            }
                             try { _processTreeOwnership?.Dispose(); }
                             finally { _attachTarget?.Dispose(); }
                         }
@@ -5962,7 +6011,56 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 throw LastWin32Error("Could not make debugger job passive for attach.");
         }
 
-        private static uint ActiveProcessCount(SafeKernelHandle job)
+        private int[] ReadMemberIds()
+        {
+            // A hidden console can add one OS console host for each of the two owned processes.
+            const int maximumMembers = 4;
+            const int headerBytes = 2 * sizeof(uint);
+            var buffer = new byte[headerBytes + maximumMembers * IntPtr.Size];
+            if (!QueryJobProcessIds(_job, 3, buffer, (uint)buffer.Length, out var size)) return [];
+            var count = BitConverter.ToUInt32(buffer, sizeof(uint));
+            if (count > maximumMembers || count != BitConverter.ToUInt32(buffer, 0) ||
+                size < headerBytes + count * IntPtr.Size) return [];
+            var ids = new int[count];
+            for (var index = 0; index < count; index++)
+            {
+                var offset = headerBytes + index * IntPtr.Size;
+                var id = IntPtr.Size == 8 ? BitConverter.ToUInt64(buffer, offset) : BitConverter.ToUInt32(buffer, offset);
+                if (id is 0 or > int.MaxValue) return [];
+                ids[index] = (int)id;
+            }
+            return ids;
+        }
+
+        internal bool HasExactLaunchMembers(int adapterPid, int? targetPid)
+        {
+            var maximum = targetPid.HasValue ? 4 : 2;
+            uint minimum = 1;
+            while (minimum <= maximum)
+            {
+                var ids = ReadMemberIds();
+                if (ids.Length < minimum || ids.Length > maximum || !ids.Contains(adapterPid) ||
+                    (targetPid is int target && !ids.Contains(target))) return false;
+                foreach (var id in ids)
+                {
+                    if (id == adapterPid || id == targetPid) continue;
+                    using var member = WindowsNativeSceneProcess.Open(id);
+                    if (!Contains(member) || !WindowsNativeSceneProcess.TryReadIdentity(member, out var path, out _) ||
+                        !WindowsNativeSceneProcess.IsSystemConsoleHost(path)) return false;
+                }
+                var accounting = ReadAccounting(_job);
+                if (accounting.TotalProcesses != accounting.ActiveProcesses || accounting.ActiveProcesses < ids.Length)
+                    return false;
+                if (accounting.ActiveProcesses == ids.Length) return true;
+                // A console companion joined during enumeration. Verify the entire larger set.
+                minimum = accounting.ActiveProcesses;
+            }
+            return false;
+        }
+
+        private static uint ActiveProcessCount(SafeKernelHandle job) => ReadAccounting(job).ActiveProcesses;
+
+        private static JobObjectBasicAccountingInformation ReadAccounting(SafeKernelHandle job)
         {
             if (!QueryInformationJobObject(job, 1, out var accounting,
                     (uint)Marshal.SizeOf<JobObjectBasicAccountingInformation>(), IntPtr.Zero))
@@ -5970,7 +6068,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 throw LastWin32Error("Could not query the process job object accounting.");
             }
 
-            return accounting.ActiveProcesses;
+            return accounting;
         }
 
         private static void TerminateAndDrainFailedLaunch(SafeKernelHandle job, IntPtr process)
@@ -6301,6 +6399,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         private static extern bool QueryInformationJobObject(
             SafeKernelHandle job, uint informationClass,
             out JobObjectBasicAccountingInformation information, uint informationLength, IntPtr returnLength);
+
+        [DllImport("kernel32.dll", EntryPoint = "QueryInformationJobObject", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryJobProcessIds(SafeKernelHandle job, uint informationClass,
+            [Out] byte[] buffer, uint length, out uint returnLength);
 
         [DllImport("kernel32.dll", EntryPoint = "QueryInformationJobObject", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

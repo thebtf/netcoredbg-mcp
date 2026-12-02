@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -563,14 +564,16 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
                         "process_",
                         process.Id.ToString(CultureInfo.InvariantCulture),
                         "_start_",
-                        process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture))) ||
-                process.MainWindowHandle == IntPtr.Zero)
+                        process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture))))
             {
                 return false;
             }
 
-            hwnd = process.MainWindowHandle.ToInt64();
-            return hwnd != 0;
+            var window = process.MainWindowHandle;
+            if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out var owner) == 0 || owner != (uint)target.ProcessId)
+                return false;
+            hwnd = window.ToInt64();
+            return true;
         }
         catch (Exception)
         {
@@ -578,6 +581,9 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
         }
     }
 
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
 
     [MemberNotNull(nameof(_bridgeClient))]
     private void StartBridge(int processId)

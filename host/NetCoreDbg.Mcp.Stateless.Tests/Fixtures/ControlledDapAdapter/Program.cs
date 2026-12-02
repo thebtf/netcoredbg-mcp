@@ -10,6 +10,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Unicode;
 
+if (args is ["--controlled-dap-history-child"]) return;
+
 if (args.Length > 0 && args[0] == "--controlled-build-observe")
 {
     Console.OutputEncoding = Encoding.UTF8;
@@ -1443,6 +1445,18 @@ internal sealed class ControlledDapAdapter
         _pendingLaunch = null;
         if (_options.SpawnDescendant && _descendant is null)
         {
+            if (Environment.GetEnvironmentVariable("CONTROLLED_DAP_EXITED_LAUNCH_CHILD") == "1")
+            {
+                var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Missing fixture apphost.");
+                using var helper = Process.Start(new ProcessStartInfo(executable, "--controlled-dap-history-child")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                }) ?? throw new InvalidOperationException("Could not start fixture child.");
+                await helper.WaitForExitAsync(cancellationToken);
+                if (helper.ExitCode != 0) throw new InvalidOperationException("Fixture child failed.");
+                await RecordAsync(new { kind = "history-child-exited", processId = helper.Id }, cancellationToken);
+            }
             _descendant = StartDescendant(_options.SpawnWindowedDescendant);
             await RecordAsync(new { kind = "descendant", processId = _descendant.Id, processStartTimeUtcTicks = _descendant.StartTime.ToUniversalTime().Ticks }, cancellationToken);
         }
