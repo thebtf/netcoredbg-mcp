@@ -58,18 +58,23 @@ def provenance(wheel: Path) -> dict:
 
 
 class Wire:
-    def __init__(self, process: asyncio.subprocess.Process):
+    def __init__(self, process: asyncio.subprocess.Process, *, frames: list[dict] | None = None):
         self.process = process
         self.next_id = 1
+        self.frames = frames
 
     async def send(self, **fields: Any) -> None:
         payload = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=True) + "\n"
         self.process.stdin.write(payload.encode("utf-8"))
         await self.process.stdin.drain()
+        if self.frames is not None:
+            self.frames.append({"direction": "sent", "text": payload})
 
     async def receive(self) -> dict:
         line = await asyncio.wait_for(self.process.stdout.readline(), 15)
         require(bool(line), "unexpected server EOF")
+        if self.frames is not None:
+            self.frames.append({"direction": "received", "text": line.decode("utf-8")})
         msg = json.loads(line)
         require(msg.get("jsonrpc") == "2.0", "non-protocol stdout")
         return msg
