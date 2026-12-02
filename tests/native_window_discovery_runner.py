@@ -350,7 +350,6 @@ def capture(args, stamp):
         )
         runtime = fixture_runtime(dotnet, root / "runtime")
         keys = [*CASES, *profiles()]
-        fallback_keys = [*CASES, *("tool:" + name for name in TOOLS)]
         observations = {key: [] for key in keys}
         cleanup = {framework: {} for framework in FRAMEWORKS}
 
@@ -401,13 +400,16 @@ def capture(args, stamp):
                     sample["actual"]["cell"] = right_cell
                 observations[key].extend(samples)
 
+        from .native_window_fallback_consumer import compare as compare_backends
+
         references = {}
+        primaries = {}
         for framework in sorted(FRAMEWORKS):
             references[framework] = run(
                 framework, "reference", reference, args.reference_bridge, "primary"
             )
-            primary = run(framework, "candidate", candidate, native_bridge, "primary")
-            collect(references[framework], primary, keys, "primary", "primary")
+            primaries[framework] = run(framework, "candidate", candidate, native_bridge, "primary")
+            collect(references[framework], primaries[framework], keys, "primary", "primary")
         alternate = unpack(args.package, root / "alternate")
         require(sha256(alternate) == stamp["hostSha256"], "wrong alternate host")
         original = alternate.parent / "bridge" / "FlaUIBridge.exe"
@@ -417,7 +419,12 @@ def capture(args, stamp):
             for framework in sorted(FRAMEWORKS):
                 left = run(framework, "reference", reference, None, "fallback")
                 right = run(framework, "candidate", alternate, None, "fallback")
-                collect(left, right, fallback_keys, "fallback", "fallback")
+                collect(left, right, keys, "fallback", "fallback")
+                if left is not None and primaries[framework] is not None:
+                    save(
+                        raw / f"{framework}-no-external-bridge.json",
+                        compare_backends(left, primaries[framework], require_equal=False),
+                    )
         finally:
             parked.rename(original)
         require(sha256(original) == sha256(native_bridge), "restored bridge differs from package")

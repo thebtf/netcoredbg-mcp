@@ -251,6 +251,11 @@ public sealed class DiscoveryInputTracker
     {
         lock (_gate)
         {
+            if (_fact.OpenedPopup)
+            {
+                recorded = _fact = _fact with { Count = _fact.Count + 1 };
+                return false;
+            }
             var candidate = _fact with
             {
                 Trigger = DiscoveryInputFact.TriggerPostedKey,

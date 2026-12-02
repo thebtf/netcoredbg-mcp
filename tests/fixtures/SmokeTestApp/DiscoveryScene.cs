@@ -208,7 +208,10 @@ internal sealed class DiscoveryScene
         switch (role)
         {
             case "main": _mainHandle = text; break;
-            case "modal": _modalHandle = text; break;
+            case "modal":
+                _modalHandle = text;
+                _input.Arm(text);
+                break;
             case "popup": _popupHandle = text; break;
         }
     }

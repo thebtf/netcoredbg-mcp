@@ -249,9 +249,7 @@ def verify_evidence(output: Path, stamp: dict):
                 and len({len(a) for a in arrays}) == 1,
                 f"unpaired capture for {key} on {framework}",
             )
-            required = {("primary", "primary")}
-            if key in CASES or "/" not in key:
-                required.add(("fallback", "fallback"))
+            required = {("primary", "primary"), ("fallback", "fallback")}
             if framework == "wpf":
                 required.add(("primary", "restored"))
             pairs = {

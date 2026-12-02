@@ -182,8 +182,11 @@ try
         (string?)scopedEnter.RecipientHandle == (string?)scopedEnter.ExpectedHandle,
         Show(scopedEnter));
 
-    var repeat = tracker.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc,
-        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 7, out _);
+    var repeat = tracker.ReportKey(DiscoveryInputFact.CaptureWpfHook,
+        DiscoveryInputFact.MessageCharId, DiscoveryInputFact.VirtualKeyReturn, "222", 7, out var followup);
+    Check("the follow-up WM_CHAR cannot replace the keydown that opened the popup",
+        followup.MessageId == DiscoveryInputFact.MessageKeyDownId && followup.Count == scopedEnter.Count + 1,
+        Show(followup));
     Check("the same Enter cannot open a second popup",
         !repeat, "reopened from one message");
 

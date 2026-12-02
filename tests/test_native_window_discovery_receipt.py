@@ -123,9 +123,9 @@ def test_empty_foreign_decoy_cleanup_cannot_pass(tmp_path, captured):
         write_evidence(tmp_path, stamp, samples, cleanup)
 
 
-def test_primary_pass_does_not_cover_absent_fallback(tmp_path, captured):
+@pytest.mark.parametrize("key", ["tool:ui_find_element", "tool:ui_find_element/xpath"])
+def test_primary_pass_does_not_cover_absent_fallback(tmp_path, captured, key):
     stamp, samples, cleanup = captured
-    key = "tool:ui_find_element"
     samples[key] = [
         s for s in samples[key] if s["framework"] != "winforms" or s["actual"]["cell"] != "fallback"
     ]

@@ -228,7 +228,7 @@ internal sealed class DiscoveryScene
             case DiscoveryContract.OpenModal:
                 if (_modal is not null)
                     return Refuse("a modal dialog is already open");
-                OpenModal();
+                _main!.Dispatcher.BeginInvoke(new Action(OpenModal));
                 return true;
             case DiscoveryContract.OpenPopup:
                 if (_popup is not null)
