@@ -2,9 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any
 
-from .actions import ActionContext, dispatch_action
+from ..runtime_smoke_correlation import (
+    capture_transition_boundary,
+    correlation_samples,
+    redact_correlation_provenance,
+    redact_raw_correlation,
+    redact_sensitive_tokens,
+    transition_correlation,
+    transition_correlation_policy,
+)
+from .actions import ActionContext, action_id_fallback, dispatch_action
 from .diff import compute_diff
 from .evidence import blocked_details_from_record
 from .metrics import capture_metric_snapshot, finish_transition_metrics
@@ -14,6 +24,7 @@ from .probe_dispatcher import (
     probe_path,
     probe_runs_in_phase,
 )
+from .probes.app_diagnostics import capture_app_diagnostic_baselines
 from .run_confidence import (
     INPUT_MONITOR_ADAPTER,
     blocked_details_for_confidence,
@@ -32,8 +43,141 @@ async def execute_transition(
     action_context: ActionContext,
     *,
     timeout_seconds: float | None = None,
+    case_identity_tokens: set[str],
+) -> tuple[dict[str, Any], int]:
+    """Execute one transition and attach its opt-in correlation envelope."""
+    policy = transition_correlation_policy(transition)
+    result, action_count = await _run_transition(
+        transition,
+        replace(action_context, correlation_enabled=policy is not None),
+        timeout_seconds=timeout_seconds,
+    )
+    if policy is None:
+        return result, action_count
+    state = action_context.correlation_state
+    if state is not None:
+        case_identity_tokens.update(state.pop("transition_sensitive_values", ()))
+    enriched = _apply_transition_correlation(result, policy)
+    return enriched, action_count
+
+
+def _apply_transition_correlation(
+    result: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach the transition envelope and fail closed on a non-comparable run.
+
+    Only current-action samples count: the action itself plus probes that ran in
+    the ``after`` phase. A ``before`` probe describes pre-action state and cannot
+    certify what the action did.
+    """
+    probes = result.get("probes")
+    after_results = probes.get("after", []) if isinstance(probes, dict) else []
+    actions = result.get("actions", [])
+    samples = correlation_samples(actions, after_results)
+    envelope = transition_correlation(policy, samples)
+    if envelope is None:
+        return result
+    enriched = dict(result)
+    enriched["correlation"] = envelope
+    if envelope.get("comparison") != "SAME_MEDIA_INSTANCE" and enriched.get("status") == "PASS":
+        enriched["status"] = "BLOCKED"
+        enriched["reason"] = "media correlation is not comparable"
+        enriched["blocked"] = {
+            "reason": str(envelope.get("reason") or "media correlation is not comparable"),
+            "requested": {"scope": envelope.get("scope"), "sources": envelope.get("sources")},
+            "accepted": {"comparison": "SAME_MEDIA_INSTANCE"},
+            "next_step": (
+                "Observe each required source from independent product evidence "
+                "inside one run, debuggee and action window."
+            ),
+        }
+    return enriched
+
+
+def project_case_correlation(
+    transitions: list[dict[str, Any]], sensitive_values: frozenset[str]
+) -> None:
+    """Project evidence once, after the last source has been observed."""
+    fields = ("before", "after", "diff")
+    path_bases: dict[str, str] = {}
+    used_paths: set[str] = set()
+    for transition in transitions:
+        for phase in fields:
+            for path in transition.get(phase, {}):
+                if "correlation" not in transition:
+                    used_paths.add(path)
+                elif path not in path_bases:
+                    base = redact_sensitive_tokens(path, sensitive_values)
+                    path_bases[path] = base
+                    if base == path:
+                        used_paths.add(path)
+    paths: dict[str, str] = {}
+    for transition in transitions:
+        envelope = transition.get("correlation")
+        if envelope is None:
+            continue
+        for phase in fields:
+            for path in transition.get(phase, {}):
+                if path not in paths:
+                    base = path_bases[path]
+                    unique = base
+                    suffix = 2
+                    while unique in used_paths and unique != path:
+                        unique = f"{base}#{suffix}"
+                        suffix += 1
+                    paths[path] = unique
+                    used_paths.add(unique)
+        for records in (transition["actions"], *transition["probes"].values()):
+            for record in records:
+                sample = record.get("correlation")
+                if isinstance(sample, dict) and isinstance(sample.get("provenance"), dict):
+                    sample["provenance"] = redact_correlation_provenance(
+                        sample["provenance"], sensitive_values
+                    )
+                if (path := record.get("path")) in paths:
+                    record["path"] = paths[path]
+                for field in ("id", "name", "correlation_source", "value", "expected"):
+                    if field in record:
+                        record[field] = redact_raw_correlation(
+                            record[field], sensitive_values=sensitive_values
+                        )
+        if isinstance(transition.get("id"), str):
+            transition["id"] = redact_sensitive_tokens(transition["id"], sensitive_values)
+        for phase in fields:
+            if phase in transition:
+                transition[phase] = {
+                    paths[path]: redact_raw_correlation(value, sensitive_values=sensitive_values)
+                    for path, value in transition[phase].items()
+                }
+        for key in ("sources", "missing_sources", "invalid_sources", "ambiguous_sources"):
+            if key in envelope:
+                envelope[key] = [
+                    redact_sensitive_tokens(label, sensitive_values) for label in envelope[key]
+                ]
+        requested = transition.get("blocked", {}).get("requested", {})
+        if "sources" in requested:
+            requested["sources"] = envelope["sources"]
+
+
+async def _run_transition(
+    transition: dict[str, Any],
+    action_context: ActionContext,
+    *,
+    timeout_seconds: float | None = None,
 ) -> tuple[dict[str, Any], int]:
     probes = [dict(probe) for probe in transition.get("probes", [])]
+    raw_action = transition.get("action")
+    action_for_context = dict(raw_action) if isinstance(raw_action, dict) else {}
+    action_context = replace(
+        action_context,
+        transition_id=str(transition.get("id") or f"transition-{action_context.transition_index}"),
+        action_kind=str(action_for_context.get("kind") or "") or None,
+        action_id=action_id_fallback(action_for_context),
+    )
+    # One debuggee generation and clock boundary for the whole transition, so
+    # later logging cannot make samples look like a different process.
+    capture_transition_boundary(action_context)
     probe_context = ProbeContext(action_context=action_context)
     before_probes = _probes_for_phase(probes, "before")
     after_probes = _probes_for_phase(probes, "after")
@@ -70,14 +214,21 @@ async def execute_transition(
     before = _probe_value_map(before_probes, before_results)
 
     metrics_started = capture_metric_snapshot(action_context)
-    raw_action = transition.get("action")
     action_count = 0
     actions: list[dict[str, Any]] = []
     action_result: dict[str, Any] | None = None
-    if raw_action is not None:
+    if action_for_context:
         try:
+            if transition_correlation_policy(transition) is not None:
+                await _with_remaining_timeout(
+                    lambda: capture_app_diagnostic_baselines(after_probes, action_context),
+                    deadline=deadline,
+                    context=action_context,
+                )
             action_result = await _with_remaining_timeout(
-                lambda: dispatch_action(dict(raw_action), action_context),
+                lambda: dispatch_action(
+                    dict(action_for_context), action_context, receipt_deadline=deadline
+                ),
                 deadline=deadline,
                 context=action_context,
             )
@@ -97,7 +248,7 @@ async def execute_transition(
         if action_result.get("status") != "PASS":
             status = _status_from_records([action_result])
             reason = str(action_result.get("reason") or "action failed")
-            if _action_status_expected(dict(raw_action), status):
+            if _action_status_expected(action_for_context, status):
                 try:
                     settle = await _with_remaining_timeout(
                         lambda: _settle(

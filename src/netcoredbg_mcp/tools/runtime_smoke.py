@@ -3390,6 +3390,8 @@ def _bounded_runtime_smoke_result(result: dict[str, Any]) -> dict[str, Any]:
     debug_preflight = _bounded_debug_preflight_result(result)
     if debug_preflight is not None:
         bounded["debug_preflight"] = debug_preflight
+    if isinstance(result.get("correlations"), list):
+        bounded["correlations"] = compact_value(result["correlations"])
     return bounded
 
 

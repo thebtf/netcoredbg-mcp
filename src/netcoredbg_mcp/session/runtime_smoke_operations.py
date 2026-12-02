@@ -1159,20 +1159,51 @@ def _session_operation_adapters(session: Any) -> OperationAdapterMap:
 
     async def debug_evaluate(**args: Any) -> dict[str, Any]:
         expression = str(args.get("expression") or "")
+        requested_thread, thread_error = _requested_thread_id(args.get("thread_id"))
+        if thread_error is not None:
+            return {
+                **_adapter_blocked("debug.evaluate", thread_error),
+                "value": None,
+            }
+        frame_name = args.get("frame_name")
+        if frame_name is not None and (
+            not isinstance(frame_name, str) or not frame_name.strip() or requested_thread is None
+        ):
+            return _adapter_blocked(
+                "debug.evaluate", "frame_name requires a named frame and thread_id"
+            )
         quick_evaluate = getattr(session, "quick_evaluate", None)
+        evaluate = getattr(session, "evaluate", None)
         state = getattr(getattr(session, "state", None), "state", None)
         state_value = str(getattr(state, "value", state))
         try:
             if callable(quick_evaluate) and state_value == "running":
-                result = await quick_evaluate(expression)
+                # Only a running target pauses and resumes, so only that route
+                # needs a thread: the caller's previously observed live thread.
+                # A stopped target keeps its existing frame selection. The
+                # default route is called exactly as before so existing
+                # sessions and doubles keep their call shape.
+                if requested_thread is None:
+                    result = await quick_evaluate(expression)
+                elif frame_name is None:
+                    result = await quick_evaluate(expression, thread_id=requested_thread)
+                else:
+                    result = await quick_evaluate(
+                        expression, thread_id=requested_thread, frame_name=frame_name
+                    )
             else:
-                evaluate = getattr(session, "evaluate", None)
                 if evaluate is None:
                     return _adapter_blocked(
                         "debug.evaluate",
                         "debug evaluation service unavailable",
                     )
-                result = await evaluate(expression)
+                if frame_name is None:
+                    result = await evaluate(expression)
+                else:
+                    frame_id = await session.resolve_evaluation_frame(requested_thread, frame_name)
+                    result = await evaluate(expression, frame_id=frame_id)
+                    if isinstance(result, dict) and "error" not in result:
+                        result = {**result, "thread_id": requested_thread, "frame_id": frame_id}
         except Exception as exc:
             return {
                 **_adapter_blocked("debug.evaluate", str(exc)),
@@ -1189,12 +1220,20 @@ def _session_operation_adapters(session: Any) -> OperationAdapterMap:
                 "value": None,
                 "result": result,
             }
-        return {
+        output = {
             "status": "PASS",
             "value": result.get("result", result.get("value")),
             "type": result.get("type"),
             "result": result,
         }
+        # Only metadata the session actually reported is forwarded, so the
+        # sample provenance never claims a thread or frame the adapter did not
+        # observe. The requested id is never promoted to an observation.
+        for field in ("thread_id", "frame_id"):
+            observed, _ = _requested_thread_id(result.get(field))
+            if observed is not None:
+                output[field] = observed
+        return output
 
     async def debug_stop(**args: Any) -> dict[str, Any]:
         mode = str(args.get("mode") or "graceful")
@@ -1553,6 +1592,22 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _requested_thread_id(value: Any) -> tuple[int | None, str | None]:
+    """Return the requested live thread id, or the reason it is not usable.
+
+    ``(None, None)`` means the caller did not ask for a thread, which keeps the
+    previous selection behaviour. The value must already be a positive integer;
+    it is not coerced from a string or a float, because a mistyped id would then
+    look like an observed thread. The session still validates that the debugger
+    actually observes the id before pausing.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None, f"thread_id must be a positive integer, got {value!r}"
+    return value, None
 
 
 async def _drag_route(

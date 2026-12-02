@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -23,6 +24,11 @@ public partial class MainWindow : Window
     private readonly Stack<Action> _undoStack = new();
     private readonly List<object> _keyEvents = new();
     private readonly string? _mutableFile;
+    private readonly string? _mediaDiagnosticsPath;
+    private readonly string? _mediaBaselinePath;
+    private readonly string? _mediaConflictPath;
+    private readonly bool _mediaSeed;
+    private readonly bool _mediaWorker;
     private const string CanonicalMutableFileBaseline = "baseline";
     private long _galleryGeneration;
     private int _dataGridAnchorIndex;
@@ -156,6 +162,37 @@ public partial class MainWindow : Window
         SetHoverState("closed", surfaceVisible: false);
         UpdateGuardedChildGestureStatus();
         PublishGalleryReadyStatus();
+        // Opt-in media evidence: the launched fixture owns the diagnostics path and
+        // can run its real media handler once at startup, outside any measured
+        // transition, so the consumer gets an independent identity and baseline.
+        _mediaDiagnosticsPath = Environment.GetEnvironmentVariable(
+            "WPF_SMOKE_MEDIA_DIAGNOSTICS");
+        _mediaBaselinePath = Environment.GetEnvironmentVariable(
+            "WPF_SMOKE_MEDIA_BASELINE");
+        _mediaConflictPath = Environment.GetEnvironmentVariable(
+            "WPF_SMOKE_MEDIA_CONFLICT");
+        _mediaSeed = Environment.GetEnvironmentVariable("WPF_SMOKE_MEDIA_SEED") == "1";
+        if (_mediaSeed)
+        {
+            PerformMediaAction();
+            // Baseline artifact: written once by the app at startup and never
+            // rewritten, so a later transition sees a genuinely old app file.
+            WriteMediaDiagnosticsFile(_mediaBaselinePath, null);
+        }
+        _mediaWorker = Environment.GetEnvironmentVariable("WPF_SMOKE_MEDIA_WORKER") == "1";
+        if (_mediaWorker)
+        {
+            // App-owned worker thread. The debugger can stop it on the
+            // rendezvous below and get a frame that this assembly owns, so a
+            // debugger expression resolves the media identity there. The UI
+            // thread keeps pumping, so the measured action still runs.
+            Thread worker = new(RunMediaIdentityWorker)
+            {
+                IsBackground = true,
+                Name = "WpfSmokeMediaIdentityWorker",
+            };
+            worker.Start();
+        }
         if (_captureCalibrationMode is "marker" or "black" or "compositor-marker" or "compositor-protected")
         {
             ContentRendered += OnCalibrationContentRendered;
@@ -484,6 +521,97 @@ public partial class MainWindow : Window
     {
         _viewModel.InvokeCount++;
         _viewModel.StatusText = $"Invoked {_viewModel.InvokeCount}x";
+    }
+
+    /// <summary>
+    /// Owned media action. It toggles playback, publishes its own monotonically
+    /// numbered receipt and writes this process's diagnostics file, so every piece
+    /// of correlation evidence is produced by the application, never the consumer.
+    /// </summary>
+    private void PerformMediaAction()
+    {
+        _viewModel.ToggleMedia();
+        _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
+        WriteMediaDiagnostics();
+        _viewModel.StatusText =
+            $"WpfWorkflow Media route=Handler state={MainViewModel.MediaState}";
+        Console.WriteLine(_viewModel.StatusText);
+    }
+
+    /// <summary>
+    /// Idle loop for the app-owned worker. It keeps an application frame on the
+    /// stack so a debugger stop lands in this assembly, not in native code.
+    /// </summary>
+    private static void RunMediaIdentityWorker()
+    {
+        while (true)
+        {
+            MediaIdentityRendezvous();
+        }
+    }
+
+    /// <summary>
+    /// Breakpoint rendezvous for debug identity evaluation. The stack here is
+    /// entirely owned by this application, so a paused evaluation can resolve
+    /// <see cref="MainViewModel.MediaEngineId"/> and
+    /// <see cref="MainViewModel.MediaInstanceId"/> with a type-qualified name.
+    /// </summary>
+    private static void MediaIdentityRendezvous()
+    {
+        // Keep the application frame below the runtime wait frame without pegging a core.
+        _ = MainViewModel.MediaEngineId.Length;
+        Thread.Sleep(50);
+    }
+
+    /// <summary>
+    /// Owned media handler. Only an actual UI invocation runs this, so an armed
+    /// tracepoint on its body proves the measured action reached the app handler
+    /// rather than the startup seed.
+    /// </summary>
+    private void MediaPlayPause_Click(object sender, RoutedEventArgs e)
+    {
+        PerformMediaAction();
+    }
+
+    /// <summary>
+    /// Atomically publish the current media diagnostics for the launched fixture.
+    /// The paths are supplied only to this process, so every byte of evidence is
+    /// written by the application that is under measurement.
+    /// </summary>
+    private void WriteMediaDiagnostics()
+    {
+        WriteMediaDiagnosticsFile(_mediaDiagnosticsPath, null);
+        // A deliberately contradictory report from the same application: its
+        // diagnostics claim a different media instance than its live state. This
+        // is the genuine conflict control, written by the app, not the consumer.
+        WriteMediaDiagnosticsFile(_mediaConflictPath, "previous-media-instance");
+    }
+
+    private static void WriteMediaDiagnosticsFile(string? path, string? instanceOverride)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        string payload = JsonSerializer.Serialize(new
+        {
+            schema = "netcoredbg.runtime_smoke.diagnostics.v1",
+            app = new { name = "WpfSmokeApp" },
+            status = "PASS",
+            observations = new[] { new { kind = "media.playback", status = "PASS" } },
+            redaction = new { omit_fields = Array.Empty<string>() },
+            limits = new { max_text_length = 240, max_list_items = 8, max_json_bytes = 32768 },
+            correlation = new
+            {
+                schema = "netcoredbg.runtime_smoke.correlation.v1",
+                media_engine_id = MainViewModel.MediaEngineId,
+                media_instance_id = instanceOverride ?? MainViewModel.MediaInstanceId,
+            },
+        });
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, payload);
+        File.Move(temporary, path, overwrite: true);
     }
 
     private void BtnScoped_Click(object sender, RoutedEventArgs e)
@@ -1223,9 +1351,57 @@ public class MainViewModel : INotifyPropertyChanged
     private string _guardedChildStatusText = string.Empty;
     private string _galleryStatusText = string.Empty;
     private string _keyEventStatusText = string.Empty;
+    private string _mediaReceiptText = string.Empty;
     private bool _isFeatureEnabled;
     private int _invokeCount;
     private int _selectorSafetyCount;
+    private int _mediaReceiptSequence;
+
+    /// <summary>
+    /// Media engine identity published by this fixture process.
+    /// Static and type-qualified on purpose: a debugger expression must resolve
+    /// in any paused frame, not only inside a MainWindow instance method.
+    /// </summary>
+    public static string MediaEngineId { get; } = "wpf-smoke-engine";
+
+    /// <summary>Media instance identity, unique to this process launch.</summary>
+    public static string MediaInstanceId { get; } =
+        $"wpf-smoke-media-{Guid.NewGuid():N}";
+
+    // A debugger can read this field without calling property getters or String.Concat.
+    public static readonly string MediaIdentityPair = $"{MediaEngineId}|{MediaInstanceId}";
+
+    /// <summary>Media state, readable from any frame as a static member.</summary>
+    public static string MediaState { get; private set; } = "Paused";
+
+    public string MediaReceiptText
+    {
+        get => _mediaReceiptText;
+        set { _mediaReceiptText = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>Advance the media state as the owned handler would.</summary>
+    public void ToggleMedia()
+    {
+        MediaState = MediaState == "Playing" ? "Paused" : "Playing";
+        _mediaReceiptSequence++;
+    }
+
+    /// <summary>
+    /// Serialize the handler's own receipt. The sequence is monotonic per process,
+    /// so a consumer can prove it read a receipt written after the request.
+    /// </summary>
+    public string FormatMediaReceipt()
+    {
+        return JsonSerializer.Serialize(new
+        {
+            schema = "netcoredbg.runtime_smoke.correlation.v1",
+            sequence = _mediaReceiptSequence,
+            media_engine_id = MediaEngineId,
+            media_instance_id = MediaInstanceId,
+            state = MediaState,
+        });
+    }
 
     public MainViewModel()
     {
@@ -1309,6 +1485,8 @@ public class MainViewModel : INotifyPropertyChanged
         GuardedChildStatusText = string.Empty;
         GalleryStatusText = string.Empty;
         KeyEventStatusText = string.Empty;
+        MediaReceiptText = string.Empty;
+        MediaState = "Paused";
         IsFeatureEnabled = false;
         InvokeCount = 0;
         SelectorSafetyCount = 0;

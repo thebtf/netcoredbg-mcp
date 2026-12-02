@@ -1,0 +1,58 @@
+name: Installed media correlation
+
+on:
+  push:
+    branches: [task/NCD-019]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  media:
+    if: github.repository == 'thebtf/netcoredbg-mcp'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner and debugger inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ARCH -ne 'X64' -or -not [Environment]::UserInteractive) {
+            throw 'The isolated runner is not an interactive Windows x64 session.'
+          }
+          Write-Host "Interactive x64 runner; image=$env:ImageOS version=$env:ImageVersion"
+          python -m pip install uv==0.13.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP 'media-correlation-debugger.zip'
+          $output = Join-Path $env:RUNNER_TEMP 'media-correlation-debugger'
+          Invoke-WebRequest -Uri 'https://github.com/Samsung/netcoredbg/releases/download/3.1.3-1062/netcoredbg-win64.zip' -OutFile $archive -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'c67ae052e0bcb9ce37000f261e2d397a0d5b6615cafe30c868239a78598dfb37') {
+            throw 'Debugger archive digest mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $output
+          $debugger = @(Get-ChildItem -LiteralPath $output -Filter netcoredbg.exe -Recurse -File)
+          if ($debugger.Count -ne 1) { throw 'Expected exactly one verified debugger executable.' }
+          "NETCOREDBG_PATH=$($debugger[0].FullName)" >> $env:GITHUB_ENV
+      - name: Run installed media correlation proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PYTHONDONTWRITEBYTECODE = '1'
+          $scratch = Join-Path $env:RUNNER_TEMP 'media-correlation'
+          $receipt = "$scratch.xml"
+          uv run --locked --extra dev pytest -vv -s -p no:cacheprovider -m gui_regression --basetemp $scratch --junitxml $receipt "tests/test_wpf_runtime_workflow_fixture.py::test_wpf_installed_media_correlation_proves_same_media_and_negatives"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = [xml](Get-Content -LiteralPath $receipt -Raw)
+          if ($report.testsuites.testsuite.tests -ne '1' -or $report.testsuites.testsuite.skipped -ne '0') {
+            throw 'Expected one executed installed media correlation case.'
+          }

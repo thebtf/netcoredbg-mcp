@@ -105,6 +105,21 @@
                     </StackPanel>
                 </GroupBox>
 
+                <!-- Opt-in media correlation fixture. The handler writes its own
+                     numbered receipt; the plan only selects where to read it. -->
+                <GroupBox Header="Media correlation" Margin="0,5"
+                          AutomationProperties.AutomationId="mediaCorrelationPanel">
+                    <StackPanel Margin="3">
+                        <Button Content="Play/Pause media" Padding="6,2"
+                                AutomationProperties.AutomationId="mediaPlayPause"
+                                Click="MediaPlayPause_Click"/>
+                        <TextBlock Margin="0,4,0,0" FontFamily="Consolas" FontSize="9"
+                                   TextWrapping="Wrap"
+                                   Text="{Binding MediaReceiptText}"
+                                   AutomationProperties.AutomationId="mediaReceipt"/>
+                    </StackPanel>
+                </GroupBox>
+
                 <!-- ListView for collection testing -->
                 <ListView x:Name="ItemsListView" Margin="0,5" Height="80"
                           AutomationProperties.AutomationId="lstItems"

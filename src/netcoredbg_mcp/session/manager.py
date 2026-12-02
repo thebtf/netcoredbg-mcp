@@ -1767,8 +1767,60 @@ class SessionManager:
             outcome_unknown=self._state.execution_outcome_unknown,
         )
 
-    async def quick_evaluate(self, expression: str, frame_id: int | None = None) -> dict[str, Any]:
-        """Pause → evaluate → resume atomically. For use while program is running."""
+    async def _pause_target_thread(self, thread_id: int | None = None) -> int:
+        """Return a thread id the adapter can actually pause.
+
+        An explicit id must still appear in the adapter's current thread list.
+
+        Without an explicit id, prefers the observed current thread. When the
+        session has not selected a thread (normal for a running GUI app), asks
+        the debugger for real threads exactly like ``pause`` does. Raises instead
+        of inventing an id.
+        """
+        if thread_id is not None:
+            if type(thread_id) is not int or thread_id <= 0:
+                raise ValueError("thread_id must be a positive integer")
+            threads = await self.get_threads()
+            if any(thread.id == thread_id for thread in threads):
+                return thread_id
+            raise RuntimeError(
+                f"Thread {thread_id} was not observed by the adapter "
+                f"(live threads: {[thread.id for thread in threads]}). "
+                "Read get_threads and pass a thread id the adapter reported."
+            )
+        tid = self._state.current_thread_id
+        if tid is not None:
+            return tid
+        threads = await self.get_threads()
+        if threads:
+            return threads[0].id
+        raise RuntimeError("No threads available to pause. The program may not be running.")
+
+    async def resolve_evaluation_frame(self, thread_id: int, frame_name: str) -> int:
+        frames = await self.get_stack_trace(thread_id=thread_id, levels=32)
+        matches = [frame.id for frame in frames if frame.name == frame_name]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"Expected one frame named {frame_name!r} on thread {thread_id}; "
+                f"found {len(matches)} in the first 32 frames"
+            )
+        return matches[0]
+
+    async def quick_evaluate(
+        self,
+        expression: str,
+        frame_id: int | None = None,
+        thread_id: int | None = None,
+        *,
+        frame_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Pause → evaluate → resume atomically. For use while program is running.
+
+        ``thread_id`` asks for a specific live thread. It is honoured only when
+        the adapter has observed that thread; otherwise the call fails before the
+        pause instead of pausing something else. Omitting it keeps the previous
+        selection behaviour.
+        """
         self._require_confirmed_execution()
         if self._state.state != DebugState.RUNNING:
             raise RuntimeError(
@@ -1777,20 +1829,46 @@ class SessionManager:
             )
 
         async with self._quick_eval_lock:
-            # Pause — prepare_for_execution MUST be before pause to avoid race
-            tid = self._state.current_thread_id or 1
+            # Pause — prepare_for_execution MUST be before pause to avoid race.
+            # Never invent a thread id: netcoredbg only reports Stopped for a
+            # real existing thread (or all threads), so a fabricated id silently
+            # never pauses and burns the whole wait window.
+            epoch = self._state.activity_epoch
+            tid = await self._pause_target_thread(thread_id)
+            if self._state.activity_epoch is not epoch or self._state.state != DebugState.RUNNING:
+                raise RuntimeError("The running debuggee changed while selecting its thread")
             self.prepare_for_execution()
-            await self._client.pause(tid)
+            response = await self._client.pause(tid)
+            if not response.success:
+                raise RuntimeError(
+                    f"Pause request failed for thread {tid}: "
+                    f"{response.message or 'adapter rejected pause'}"
+                )
             # Wait for stopped
             try:
                 await asyncio.wait_for(self._execution_event.wait(), timeout=5.0)
             except asyncio.TimeoutError:
-                raise RuntimeError("Program did not pause within 5 seconds")
+                raise RuntimeError(
+                    f"Thread {tid} did not pause within 5 seconds; the adapter "
+                    "accepted the pause request but no stop was observed. "
+                    "Nothing was evaluated."
+                )
+
+            if (
+                self._state.activity_epoch is not epoch
+                or self._state.state != DebugState.STOPPED
+                or self._state.stop_reason != "pause"
+                or self._state.current_thread_id != tid
+            ):
+                raise RuntimeError(f"No confirmed pause on thread {tid}; nothing was evaluated.")
+            stop_sequence = self._state.stopped_events
 
             try:
                 # Evaluate
                 fid = frame_id
-                if fid is None:
+                if frame_name is not None:
+                    fid = await self.resolve_evaluation_frame(tid, frame_name)
+                elif fid is None:
                     frames = await self.get_stack_trace(thread_id=tid, levels=1)
                     if frames:
                         fid = frames[0].id
@@ -1801,12 +1879,24 @@ class SessionManager:
                         "type": response.body.get("type", ""),
                         "variablesReference": response.body.get("variablesReference", 0),
                     }
+                    if thread_id is not None:
+                        # Only an explicit request changes the response shape, so
+                        # callers that do not ask for a thread see the old result.
+                        result["thread_id"] = tid
+                        result["frame_id"] = fid
                 else:
                     result = {"error": response.message or "Evaluation failed"}
             except Exception as e:
                 result = {"error": str(e)}
 
-            # Resume (always — even if evaluate failed)
+            if (
+                self._state.activity_epoch is not epoch
+                or self._state.state != DebugState.STOPPED
+                or self._state.stopped_events != stop_sequence
+            ):
+                return {"error": "The evaluation pause no longer belongs to this call"}
+
+            # Resume even when evaluate failed, but only from this call's own pause.
             try:
                 self.prepare_for_execution()
                 await self._request_execution(lambda: self._client.continue_execution(tid))

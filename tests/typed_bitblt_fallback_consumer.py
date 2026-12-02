@@ -211,6 +211,30 @@ async def _wait_for_ui(session: ClientSession, *, compact: bool = False) -> dict
         await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
 
 
+async def _activate_capture_fixture(
+    session: ClientSession, target: psutil.Process, hwnd: int, title: str | None
+) -> None:
+    activation = _data(await _call(session, "ui_bring_to_front", {}))
+    for _ in range(3):
+        if activation.get("activated") is True:
+            break
+        foreground_hwnd = activation.get("foreground", {}).get("hwnd")
+        if foreground_hwnd is not None and activation.get("foreground_matches_target") is not True:
+            break
+        await asyncio.sleep(0.25)
+        census = _data(await _call(session, "cleanup_processes", {"force": False}))
+        live_debuggees = [
+            entry.get("pid") for entry in census.get("processes", [])
+            if entry.get("role") == "debuggee" and entry.get("alive") is True
+        ]
+        assert live_debuggees == [target.pid] and target.is_running(), census
+        current_hwnd, _, _ = _physical_window_for_process(target.pid, title)
+        assert current_hwnd == hwnd, (hwnd, current_hwnd)
+        activation = _data(await _call(session, "ui_bring_to_front", {}))
+    assert activation.get("activated") is True, activation
+    assert activation.get("stealth_mode") is False, activation
+
+
 def _bridge_processes(processes: Iterable[object]) -> list[dict[str, Any]]:
     return [
         process
@@ -482,6 +506,7 @@ async def _run_case(
                 assert len(debuggees) == 1, status
                 process_id = debuggees[0].get("pid")
                 assert type(process_id) is int and process_id > 0, status
+                owned_fixture = psutil.Process(process_id)
                 spawned_processes = [{"role": "debuggee", "pid": process_id}]
                 await _wait_for_ui(session)
                 calibration_title = "WPF Smoke Capture Calibration"
@@ -490,23 +515,14 @@ async def _run_case(
                         await _call(session, "ui_switch_window", {"name": calibration_title})
                     )
                     assert switched.get("switched") is True, switched
-                hwnd, width, height = _physical_window_for_process(
-                    process_id,
+                target_title = (
                     calibration_title
                     if fixture_env.get("NETCOREDBG_TEST_CAPTURE_CALIBRATION")
-                    else None,
+                    else None
                 )
+                hwnd, width, height = _physical_window_for_process(process_id, target_title)
                 if expected in {"ordinary_fallback", "ordinary_final_black"}:
-                    activation = _data(await _call(session, "ui_bring_to_front", {}))
-                    for _ in range(3):
-                        if activation.get("activated") or activation.get("foreground", {}).get(
-                            "hwnd"
-                        ) is not None:
-                            break
-                        await asyncio.sleep(0.25)
-                        activation = _data(await _call(session, "ui_bring_to_front", {}))
-                    assert activation.get("activated") is True, activation
-                    assert activation.get("stealth_mode") is False, activation
+                    await _activate_capture_fixture(session, owned_fixture, hwnd, target_title)
                 compositor_case = expected.startswith("compositor_")
                 foreground_before = None if compositor_case else _foreground_hwnd()
                 expected_hwnd = hwnd

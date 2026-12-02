@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..runtime_smoke_correlation import correlation_source
 from .actions import ActionContext
 from .blocked import build_blocked
 from .probes import accepted_probe_kinds
@@ -71,6 +72,22 @@ def _probe_phases(probe: dict[str, Any]) -> set[str]:
 
 
 async def dispatch_probe(
+    probe: dict[str, Any],
+    context: ProbeContext,
+    *,
+    phase: str,
+) -> dict[str, Any]:
+    if not getattr(context.action_context, "correlation_enabled", False):
+        return await _dispatch_probe_kind(probe, context, phase=phase)
+    source = correlation_source(probe, fallback=probe_path(probe))
+    result = await _dispatch_probe_kind(
+        {**probe, "correlation_source": source}, context, phase=phase
+    )
+    result.setdefault("correlation_source", source)
+    return result
+
+
+async def _dispatch_probe_kind(
     probe: dict[str, Any],
     context: ProbeContext,
     *,
