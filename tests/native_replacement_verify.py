@@ -96,7 +96,7 @@ def identity(package, sha, runner_image, run_id, attempt, job_id):
 
 
 def check_equal(actual, expected, label):
-    if actual != expected:
+    if encoded(actual) != encoded(expected):
         raise ValueError(f"{label} mismatch: {differences(expected, actual)[:4]}")
 
 

@@ -185,6 +185,21 @@ def test_inventory_presentation_only_change_is_equivalent() -> None:
     assert {case["verdict"] for case in _cases(result, "schema")} == {"EQUIVALENT"}
 
 
+@pytest.mark.parametrize(("before", "after"), [(False, 0), ([True], [1]), ({"x": False}, {"x": 0})])
+def test_inventory_distinguishes_booleans_from_numbers(before, after) -> None:
+    reference = _catalog()
+    field = reference["tools"]["find_code_symbol"]["inputSchema"]["properties"]["name"]
+    field["default"] = before
+    candidate = copy.deepcopy(reference)
+    candidate["tools"]["find_code_symbol"]["inputSchema"]["properties"]["name"]["default"] = after
+    rows = _cases(inventory(reference, candidate), "schema")
+    assert any(
+        row["pointer"].startswith("/inputSchema/properties/name/default")
+        and row["verdict"] == "DIFFERENT"
+        for row in rows
+    )
+
+
 def test_inventory_default_change_is_different() -> None:
     reference = _catalog()
     candidate = copy.deepcopy(reference)

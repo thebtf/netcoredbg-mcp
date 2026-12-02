@@ -803,7 +803,7 @@ def _field_differences(
                 found.extend(_field_differences(expected[key], actual[key], child, owner))
         return found
     if isinstance(expected, list) and isinstance(actual, list):
-        if _comparable(pointer, expected) == _comparable(pointer, actual):
+        if _canonical(_comparable(pointer, expected)) == _canonical(_comparable(pointer, actual)):
             return []
         if _sorted_key(pointer) or len(expected) != len(actual):
             return [_difference(pointer, expected, actual, owner)]
@@ -811,7 +811,7 @@ def _field_differences(
         for index, (left, right) in enumerate(zip(expected, actual)):
             found.extend(_field_differences(left, right, f"{pointer}/{index}", owner))
         return found
-    if _comparable(pointer, expected) == _comparable(pointer, actual):
+    if _canonical(_comparable(pointer, expected)) == _canonical(_comparable(pointer, actual)):
         return []
     return [_difference(pointer, expected, actual, owner)]
 
