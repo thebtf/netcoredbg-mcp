@@ -209,11 +209,23 @@ def test_equal_resource_values_do_not_substitute_for_two_observed_mux_owners():
     assert not runner.mux_result(report)["observedIsolation"]
 
 
+def test_mux_namespace_uses_the_hosted_account_and_not_the_long_shared_workspace(tmp_path):
+    env = {"RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp",
+           "LOCALAPPDATA": str(tmp_path / "private"), "HOME": str(tmp_path / "home"),
+           "RUNNER_TEMP": str(tmp_path / "workspace")}
+    assert runner.mux_scratch_parent("windows-x64", env) == tmp_path / "private"
+    assert runner.mux_scratch_parent("linux-x64", env) == tmp_path / "home"
+    with pytest.raises(ValueError, match="disposable"):
+        runner.mux_scratch_parent("windows-x64", {**env, "RUNNER_ENVIRONMENT": "self-hosted"})
+    assert runner.mux.namespace("linux-x64", "/home/runner/n43-12345678/r/p/t")["control"].endswith(".ctl.sock")
+
+
 class AdmissionHandedOffError(Exception):
     """Raised by the fake run so this test stops before any peer could start."""
 
 
-def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch):
+@pytest.mark.parametrize("journey", ["full", "mux"])
+def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch, journey):
     """The runner no longer repeats the hosted checks; it hands them to the shared admission."""
     admitted = {}
 
@@ -228,6 +240,7 @@ def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch
         "sys.argv",
         [
             "runner",
+            "--journey", journey,
             "--platform",
             "linux-x64",
             "--source-sha",
@@ -243,7 +256,7 @@ def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch
     assert admitted["card"] == "NCD-043"
     assert admitted["platform_key"] == "linux-x64"
     assert admitted["run_id"] == 7 and admitted["attempt"] == 2
-    assert admitted["owned_children"] == runner.OWNED_CHILDREN
+    assert admitted["owned_children"] == (runner.OWNED_CHILDREN if journey == "full" else 10)
 
 
 @pytest.mark.parametrize("occupied", ["scratch", "evidence"])

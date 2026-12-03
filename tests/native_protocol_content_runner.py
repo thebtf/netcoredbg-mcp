@@ -29,6 +29,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import psutil
@@ -482,7 +483,8 @@ def run_owned(args, checkout, scratch, output):
     fixture.mkdir()
     (fixture / "Marker.cs").write_bytes(FIXTURE)
     (work / "logs").mkdir()
-    active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES}
+    full = args.journey == "full"
+    active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES} if full else {}
 
     hashes = {
         "sourceSha": args.source_sha,
@@ -496,7 +498,7 @@ def run_owned(args, checkout, scratch, output):
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
         "stockAdapterSha256": pair.sha256(adapter),
         "activeFixtures": {side: row["sources"] for side, row in active.items()},
-        "activeBreakpointLine": active["reference"]["breakpointLine"],
+        "activeBreakpointLine": active["reference"]["breakpointLine"] if full else None,
     }
     require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
 
@@ -505,16 +507,26 @@ def run_owned(args, checkout, scratch, output):
         "candidate": (executable, ["--legacy-compat"], work / "run" / "candidate"),
     }
     try:
-        recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active)
-        mux_results = capture_mux(args.platform, sides, adapter, work, scratch, output)
+        if full:
+            recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active)
+        mux_results = capture_mux(args.platform, sides, adapter, work, output)
         hashes["mux"] = mux_results["staged"]
     except Exception as error:
         try:
-            pair.save(output / "summary.json", gap_summary(args.stamp, hashes, error))
+            gap = gap_summary(args.stamp, hashes, error)
+            if not full:
+                gap.update(slice="mux-only", contentComplete=None)
+            pair.save(output / "summary.json", gap)
         except ValueError:
             pass
         raise
-    return compare_sides(args.stamp, hashes, recorded, frames, output, mux_results["sides"])
+    if full:
+        return compare_sides(args.stamp, hashes, recorded, frames, output, mux_results["sides"])
+    summary = {**args.stamp, "slice": "mux-only", "hashes": hashes, "muxClients": mux_results["sides"],
+               "ownedChildren": sum(side["processCount"] for side in mux_results["sides"].values()),
+               "productStatus": "NOT_QUALIFIED", "receipt": None}
+    pair.save(output / "summary.json", summary)
+    return summary
 
 
 def mux_result(report):
@@ -535,14 +547,29 @@ def mux_result(report):
     }
 
 
-def capture_mux(platform, sides, adapter, work, scratch, output):
+def mux_scratch_parent(platform, environ):
+    require(environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp",
+            "private client setup requires this disposable hosted runner")
+    name = "LOCALAPPDATA" if platform == "windows-x64" else "HOME"
+    value = environ.get(name)
+    require(value and Path(value).is_absolute(), f"the hosted account has no absolute {name}")
+    return Path(value)
+
+
+def capture_mux(platform, sides, adapter, work, output):
     from .native_protocol_mux_transport import capture as capture_transport
 
     launch = {
         side: {"server": [str(peer), *arguments], "env": pair.environment(workspace, peer, adapter)}
         for side, (peer, arguments, workspace) in sides.items()
     }
-    plan = mux.plan(platform, work / "mux-bin", scratch / "m", launch)
+    # The job workspace can exceed sun_path or have shared Windows ancestors. Use
+    # an exclusive directory under this disposable account; never change its parent ACLs.
+    parent = mux_scratch_parent(platform, os.environ)
+    root = Path(tempfile.mkdtemp(prefix="n43-", dir=parent))
+    pair.save(output / "raw" / "mux-namespace.json", {"ownedRoot": str(root)})
+    plan = mux.plan(platform, work / "mux-bin", root, launch)
     results = {}
     for side in SIDES:
         settings = plan["sides"][side]
@@ -558,6 +585,7 @@ def capture_mux(platform, sides, adapter, work, scratch, output):
         pair.save(raw / "result.json", report)
         require(report["cleanup"]["confirmed"] is True, f"{side} mux cleanup unconfirmed")
         results[side] = mux_result(report)
+    shutil.rmtree(root)  # Both private lifetimes have confirmed cleanup.
     return {"staged": plan["staged"], "sides": results}
 
 
@@ -652,6 +680,7 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
+    parser.add_argument("--journey", choices=("full", "mux"), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
@@ -673,10 +702,15 @@ def main() -> None:
         args.source_sha,
         run_id=args.run_id,
         attempt=args.attempt,
-        owned_children=OWNED_CHILDREN,
+        owned_children=(OWNED_CHILDREN if args.journey == "full" else len(SIDES) * sum(mux.OWNED_PER_SIDE.values())),
     )
     args.stamp = stamp
     summary = run(args, checkout)
+    if args.journey == "mux":
+        print("NCD-043 MUX DIAGNOSTIC " + json.dumps(summary["muxClients"], separators=(",", ":")))
+        require(all(side["observedIsolation"] for side in summary["muxClients"].values()),
+                "the isolated owners, receiving clients or cleanup did not agree")
+        return
 
     print(
         "NCD-043 CONTENT DIAGNOSTIC "

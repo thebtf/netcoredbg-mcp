@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
+  ${{ inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
       (inputs.scope == 'winforms-modal' || (!inputs.scope && github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[diagnose-winforms]'))) && 'Window diagnostic / NCD-028' ||
@@ -25,6 +26,11 @@ on:
         options: [qualification, preflight, winforms-modal]
         default: qualification
         required: true
+      mcp_journey:
+        description: Run the combined MCP diagnostic or only two registered mux clients
+        type: choice
+        options: [full, mux]
+        default: full
       mode:
         type: choice
         description: Expression check mode (auto checks without starting installed peers)
@@ -600,7 +606,7 @@ jobs:
           python -m pip install uv==0.13.5 psutil==7.2.2
 
       - name: Verify the affected resource consumers on isolated Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && inputs.mcp_journey != 'mux'
         shell: pwsh
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_BreakpointInspection_IdleListClearAndSubscription|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList|FullyQualifiedName~LegacyCompat_StateResource_ExitedThreadEventPrunesRetainedList|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchProgressTests|FullyQualifiedName~LegacyBuildLogRelayTests|FullyQualifiedName~NetCoreDbgSessionTests.BuildRunner_'
 
@@ -609,7 +615,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m tests.native_protocol_content_runner --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+          python -m tests.native_protocol_content_runner --journey ${{ inputs.mcp_journey }} --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
 
       - name: Read the archive this run wrote
         shell: pwsh
