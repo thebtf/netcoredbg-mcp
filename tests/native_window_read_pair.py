@@ -44,6 +44,14 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
+def diagnostic_profiles(selection):
+    if selection == "both":
+        return ("primary", "fallback")
+    if selection in ("primary", "fallback"):
+        return (selection,)
+    raise ValueError(f"unknown installed backend: {selection!r}")
+
+
 def run(card, tools, journey, *, fallback=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
@@ -52,6 +60,7 @@ def run(card, tools, journey, *, fallback=None):
         env["PARITY_CARD"] == card and env["PARITY_MODE"] == "owned-reads",
         "wrong hosted read scope",
     )
+    profiles = diagnostic_profiles(env.get("PARITY_READ_PROFILE", "both"))
     run_id, attempt, job_id = (
         int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "PARITY_JOB_ID")
     )
@@ -77,6 +86,7 @@ def run(card, tools, journey, *, fallback=None):
     stamp.update(
         card=card,
         scope="owned-reads",
+        requestedProfiles=list(profiles),
         productStatus="NOT_QUALIFIED",
         fixtureSha256=sha256(fixture),
         referenceBridgeSha256=sha256(reference_bridge),
@@ -104,7 +114,8 @@ def run(card, tools, journey, *, fallback=None):
         raise ValueError("no .NET runtime for the fixture")
     runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
     errors = {}
-    for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
+    for profile in profiles:
+        callback = (fallback or journey) if profile == "fallback" else journey
         host, selected = candidate, bridge
         if profile == "fallback":
             host = unpack(package, root / "optional-bridge-install")
@@ -160,7 +171,7 @@ def run(card, tools, journey, *, fallback=None):
             **stamp,
             "errors": errors,
             "comparedProfiles": [
-                p for p in ("primary", "fallback") if (output / f"{p}-comparison.json").is_file()
+                p for p in profiles if (output / f"{p}-comparison.json").is_file()
             ],
         },
     )

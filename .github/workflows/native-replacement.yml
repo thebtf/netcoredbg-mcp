@@ -25,6 +25,11 @@ on:
         options: [qualification, preflight, winforms-modal, owned-reads]
         default: qualification
         required: true
+      read_profile:
+        type: choice
+        description: Backends to compare in a window-read diagnostic only
+        default: both
+        options: [both, primary, fallback]
       mode:
         type: choice
         description: Expression check mode (auto checks without starting installed peers)
@@ -490,6 +495,8 @@ jobs:
 
       - name: Compare installed focus reads against the WPF fixture's own keyboard focus
         if: env.PARITY_MODE == 'owned-reads'
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_window_focus_consumer
 
       - name: Retain the read diagnostic and original client frames
