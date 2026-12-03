@@ -16,6 +16,12 @@ internal sealed class ActivationWindowPair
         return b is null ? null : new(anchor, selected, a, b);
     }
 
-    internal bool Matches(nint ranked) => (ranked == _anchor || ranked == _selected) && _anchorCurrent() &&
-        (_anchor == _selected || _selectedCurrent());
+    private bool _lost;
+    internal bool Matches(nint ranked)
+    {
+        if (!_lost && (ranked == _anchor || ranked == _selected) && _anchorCurrent() &&
+            (_anchor == _selected || _selectedCurrent())) return true;
+        _lost = true;
+        return false;
+    }
 }

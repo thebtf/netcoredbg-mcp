@@ -44,15 +44,23 @@ public sealed class LegacyDiscoveryFocusTests
         var live = new Dictionary<nint, int> { [11] = 1, [22] = 2, [33] = 3 };
         Func<bool>? Pin(nint window) => live.TryGetValue(window, out var birth)
             ? () => live.TryGetValue(window, out var current) && birth == current : null;
-        var pair = kind.GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null,
-            new object[] { (nint)11, (nint)22, (Func<nint, Func<bool>?>)Pin });
-        var check = kind.GetMethod("Matches", BindingFlags.Instance | BindingFlags.NonPublic)!.CreateDelegate<Func<nint, bool>>(pair);
+        Func<nint, bool> Prepare()
+        {
+            var pair = kind.GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null,
+                new object[] { (nint)11, (nint)22, (Func<nint, Func<bool>?>)Pin });
+            return kind.GetMethod("Matches", BindingFlags.Instance | BindingFlags.NonPublic)!.CreateDelegate<Func<nint, bool>>(pair);
+        }
+        var check = Prepare();
         Assert.True(check(11));
         Assert.True(check(22));
         Assert.False(check(33));
+        Assert.False(check(22)); // A witnessed third rank is terminal for this request.
+        check = Prepare();
         live[11] = 4;
         Assert.False(check(22));
         live[11] = 1;
+        Assert.False(check(11));
+        check = Prepare();
         live.Remove(22);
         Assert.False(check(11));
     }

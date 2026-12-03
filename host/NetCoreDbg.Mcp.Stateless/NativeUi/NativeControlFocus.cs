@@ -169,10 +169,10 @@ internal static class NativeControlFocus
                         automation.CompareElements(captured, fresh) != 0;
                 };
             }
+            var pair = primary ? FlaUIBridge.Commands.ActivationWindowPair.Capture(anchor, hwnd, PinRoot) : null;
+            if (primary && (pair is null || !SessionHolds() || !pair.Matches(anchor))) return Fail("Original focus windows could not be pinned.");
             bool PrepareActivation()
             {
-                if (!SessionHolds()) return false;
-                var pair = FlaUIBridge.Commands.ActivationWindowPair.Capture(anchor, hwnd, PinRoot);
                 if (pair is null || !SessionHolds() || !pair.Matches(anchor)) return false;
                 activation = pair;
                 return true;
@@ -230,7 +230,11 @@ internal static class NativeControlFocus
                 // The FlaUI route requests ordinary activation once. Across input queues its visible effect may be asynchronous.
                 _ = SetForegroundWindow(hwnd);
                 var wait = Stopwatch.StartNew();
-                while (GetForegroundWindow() != hwnd && SessionHolds() && wait.ElapsedMilliseconds < 750) Thread.Sleep(15);
+                while (GetForegroundWindow() != hwnd && wait.ElapsedMilliseconds < 750)
+                {
+                    if (!SessionHolds()) return Fail("The original windows changed during foreground activation.");
+                    Thread.Sleep(15);
+                }
                 if (GetForegroundWindow() != hwnd) return Fail("Foreground was requested, but the selected window was not confirmed in front; control focus was not dispatched.");
                 live = Resolve(liveRoot);
             }

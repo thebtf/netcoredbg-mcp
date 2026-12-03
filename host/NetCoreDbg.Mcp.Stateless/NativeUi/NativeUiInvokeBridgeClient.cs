@@ -99,6 +99,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
             var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             var focus = (string?)request["tool"] == "ui_set_focus";
+            var windowPreparationApproved = false;
             if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
             {
                 if (ready.Count != 2 || ready["window"] is not JsonObject minimized || !NativeUiDiscoveryContract.IsWindowIdentity(minimized) ||
@@ -106,6 +107,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
                     return Failed("The selected window changed before restoration.");
                 token.ThrowIfCancellationRequested();
                 commitStarted = true;
+                windowPreparationApproved = true;
                 await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "prepare_focus_window", ["window"] = minimized.DeepClone() }, token).ConfigureAwait(false);
                 ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             }
@@ -142,6 +144,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
                         reply["focusExecution"] = new JsonObject
                         {
                             ["executor"] = "IUIAutomationElement.SetFocus",
+                            ["windowPreparationApproved"] = windowPreparationApproved,
                             ["helperPid"] = helper.Id,
                             ["window"] = window.DeepClone(),
                             ["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone(),

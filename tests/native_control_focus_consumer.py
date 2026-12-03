@@ -67,6 +67,10 @@ def verify_executions(frames, diagnostics, witnesses, fixture_pid, profile):
     for r in receipts:
         require(r['executor'] == 'IUIAutomationElement.SetFocus' and r['window']['hwnd'] == roots[str(r['requestId'])] and
                 0 < r['helperPid'] != fixture_pid and r['elementRuntimeId'] and r['window']['runtimeId'], 'wrong native executor or fixture window')
+    for marker in (s for s in witnesses if s['label'] == 'before-realized-background-focus'):
+        matching = [r for r in receipts if str(r['requestId']) == str(marker['nextRequest'])]
+        require(len(matching) == 1 and matching[0].get('windowPreparationApproved') is False,
+                'the already-realized control did not use ordinary focus dispatch')
     return receipts
 
 async def observe_optional(wire, recorder, oracle, decoy, before):
@@ -201,13 +205,14 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         await oracle.moved(FOCUS_B, next_request=wire.next_id)
         background = await sample_raw(oracle, wire.next_id)
         require(background['focus']['rankedWindowRole'] == background['focus']['foregroundRole'] == 'B' and
-                background['focus']['focusFieldDeferred'] is False and snapshot(background) == before,
+                background['focus']['keyboard'] == CONTROL_B and background['focus']['focusFieldDeferred'] is False and snapshot(background) == before,
                 'ordinary focus must start with B ranked first and the original A2 already realized')
+        witness_log(oracle.directory, 'before-realized-background-focus', background, next_request=wire.next_id)
         ordinary = await call(wire, 'ui_set_focus', {'automation_id': CONTROL_A2})
         raw = await sample_raw(oracle, wire.next_id)
         require(ordinary.error is None and ordinary.body.get('focused') is True and raw['focus']['rankedWindowRole'] == 'A',
                 f"the ordinary focus call did not keep A when its rank changed: {ordinary.envelope}")
-        current = focus_transition(CONTROL_B, raw, CONTROL_A2, before)
+        current = focus_transition(background['focus']['keyboard'], raw, CONTROL_A2, before)
         witness_log(oracle.directory, f'confirmed-focus:{ordinary.request["id"]}', raw)
         recorder.record('realized-background-focus', 'B ranked first before the call and the original A2 received focus',
                         {'reply': ordinary.envelope, 'keyboard': current}, [ordinary])

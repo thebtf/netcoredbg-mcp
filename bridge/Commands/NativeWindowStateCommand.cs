@@ -10,7 +10,7 @@ namespace FlaUIBridge.Commands;
 
 // Preparation resolves a title once inside the debuggee. A commit cannot supply a selector or replace the prepared root.
 internal sealed class NativeWindowStateCommand(Process process, string identity, IntPtr anchor, UIA3Automation automation,
-    string tool, string? fragment, IntPtr handle, int[] runtimeId, int first, int second) : IDisposable
+    string tool, string? fragment, IntPtr handle, int[] runtimeId, int first, int second, ActivationWindowPair? transformPair) : IDisposable
 {
     private int _used;
 
@@ -102,7 +102,22 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             if (!Owned(root, boundPid, hwnd) || (selectedHandle != 0 && hwnd.ToInt64() != selectedHandle)) return Changed();
             var id = NativeUiInvokeCommand.ReadRuntimeId(root);
             if (selectedId.Length != 0 && !selectedId.SequenceEqual(id)) return Changed();
-            command = new(process, identity, anchor, automation, tool, fragment, hwnd, id, first, second);
+            Func<bool>? PinRoot(IntPtr h)
+            {
+                var captured = h == anchor ? defaultRoot : root;
+                if (!Owned(captured, boundPid, h)) return null;
+                var pinned = NativeUiInvokeCommand.ReadRuntimeId(captured);
+                if (h == hwnd && !id.AsSpan().SequenceEqual(pinned)) return null;
+                return () =>
+                {
+                    var fresh = automation.FromHandle(h);
+                    return Owned(fresh, boundPid, h) && captured.Equals(fresh) &&
+                        pinned.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(fresh));
+                };
+            }
+            var pair = transform ? ActivationWindowPair.Capture(anchor, hwnd, PinRoot) : null;
+            if (transform && (pair is null || !NativeUiInvokeCommand.IsTargetCurrent(process, identity, anchor) || !pair.Matches(anchor))) return Changed();
+            command = new(process, identity, anchor, automation, tool, fragment, hwnd, id, first, second, pair);
             process = null;
             return new JsonObject { ["status"] = "ready", ["window"] = NativeUiLegacyDiscoveryCommand.WindowIdentity(hwnd.ToInt64().ToString(CultureInfo.InvariantCulture), id) };
         }
@@ -195,23 +210,10 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             ["window_title"] = title,
         });
         if (!authorized()) return Changed();
-        Func<bool>? PinRoot(IntPtr h)
-        {
-            var captured = automation.FromHandle(h);
-            var idAtCapture = NativeUiInvokeCommand.ReadRuntimeId(captured);
-            if (!Owned(captured, process.Id, h) || h == handle && !idAtCapture.AsSpan().SequenceEqual(runtimeId)) return null;
-            return () =>
-            {
-                var fresh = automation.FromHandle(h);
-                return Owned(fresh, process.Id, h) && captured.Equals(fresh) &&
-                    idAtCapture.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(fresh));
-            };
-        }
         try
         {
             // The released transforms ordinarily foreground their own resolved window. Never select an input window or force activation.
-            var pair = ActivationWindowPair.Capture(anchor, handle, PinRoot);
-            if (pair is null || !authorized() || !pair.Matches(anchor)) return Changed();
+            if (transformPair is not { } pair || !authorized() || !pair.Matches(anchor)) return Changed();
             bool StillOwned()
             {
                 process.Refresh();
