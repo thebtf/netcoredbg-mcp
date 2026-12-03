@@ -58,7 +58,7 @@ public static class ElementCommands
         }
     }
 
-    private static AutomationElement? SelectPrimaryWindow(AutomationElement[] windows)
+    internal static AutomationElement? SelectPrimaryWindow(IEnumerable<AutomationElement> windows)
     {
         return windows
             .Select(window => new

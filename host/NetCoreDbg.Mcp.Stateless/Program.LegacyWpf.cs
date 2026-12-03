@@ -21,6 +21,7 @@ internal static partial class Program
             internal string? Owner { get; } = owner;
             internal int Busy;
             internal JsonObject? Window;
+            internal bool WindowExplicitlySelected;
             internal LegacyWpfSelection? Selection;
         }
 
@@ -141,7 +142,7 @@ internal static partial class Program
             {
                 var elapsed = Stopwatch.GetElapsedTime(start);
                 var result = await binding.ObserveLegacyDiscoveryAsync(waiting ? "ui_find_element" : name, arguments,
-                    scope.Window, current, token).ConfigureAwait(false);
+                    name == "ui_get_focused_element" && !scope.WindowExplicitlySelected ? null : scope.Window, current, token).ConfigureAwait(false);
                 if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
                 {
                     scope.Selection = null;
@@ -150,6 +151,7 @@ internal static partial class Program
                 if (result["data"] is JsonObject data)
                 {
                     if (scope.Window is null || name == "ui_switch_window") scope.Window = result["window"]!.DeepClone().AsObject();
+                    if (name == "ui_switch_window") scope.WindowExplicitlySelected = true;
                     if (waiting) return LegacyResponse(new { found = true, elapsed = Math.Round(elapsed.TotalSeconds, 2), element = data }, state);
                     if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
                         data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))

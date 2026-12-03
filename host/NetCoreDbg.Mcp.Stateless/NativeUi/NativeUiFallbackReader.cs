@@ -285,9 +285,8 @@ internal static class NativeUiFallbackReader
     }
 
     /// <summary>
-    /// Released pywinauto <c>ui_get_focused_element</c>, scoped to the bound root. One
-    /// fresh OS focus read per call; an element that is not content of this root answers
-    /// with the released empty identity rather than naming whatever the desktop focused.
+    /// Take one focus sample and trace it to a window of the bound process. A proven
+    /// foreign focus is represented by the release's empty identity.
     /// </summary>
     private static JsonObject ObserveFocusedElement(CUIAutomation8Class automation, NativeUiFallbackLaunch launch,
         NativeUiFallbackEnvelope envelope, JsonObject window)
@@ -309,7 +308,7 @@ internal static class NativeUiFallbackReader
         {
             decision = focused is null
                 ? NativeUiFocusObservation.FocusScope.Absent
-                : NativeUiFocusObservation.ScopeOf(true, context.Classify(focused) == ElementScope.Content);
+                : FocusRoot(automation, focused, launch.ProcessId, context, envelope.SelectedWindow is null);
         }
         catch (InvalidOperationException)
         {
@@ -326,6 +325,28 @@ internal static class NativeUiFallbackReader
             ReadString(focused!, UiaName),
             ReadString(focused!, UiaAutomationId),
             ControlTypeName(ReadInt(focused!, UiaControlType))), null);
+    }
+
+    private static NativeUiFocusObservation.FocusScope FocusRoot(CUIAutomation8Class automation,
+        IUIAutomationElement focused, int pid, ReadContext context, bool implicitWindow)
+    {
+        var walker = automation.ControlViewWalker;
+        IUIAutomationElement? current = focused;
+        for (var depth = 0; current is not null && depth < NativeUiFocusObservation.MaximumAncestorDepth; depth++)
+        {
+            if (RequireReadInt(current, UiaProcessId, "owning process") != pid)
+                return NativeUiFocusObservation.FocusScope.Absent;
+            var handle = RequireReadInt(current, UiaNativeWindowHandle, "native window handle");
+            if (handle != 0)
+            {
+                var root = GetAncestor(new IntPtr(handle), GetAncestorRoot);
+                if (root == IntPtr.Zero || automation.ElementFromHandle(root) is not { } top ||
+                    !HoldsBoundProcess(top, pid, root)) return NativeUiFocusObservation.FocusScope.Undecidable;
+                return NativeUiFocusObservation.ScopeOf(true, implicitWindow || context.Classify(current) == ElementScope.Content);
+            }
+            current = walker.GetParentElement(current);
+        }
+        return NativeUiFocusObservation.FocusScope.Undecidable;
     }
 
     /// <summary>

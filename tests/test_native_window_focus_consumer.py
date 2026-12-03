@@ -367,6 +367,7 @@ class FakeWire:
     def __init__(self, model: FixtureModel, profile: str, *, stale: bool = False):
         self.model = model
         self.profile = profile
+        self.selected_role = "A"
         self.stale = stale
         self.next_id = 1
         self.requests: dict[int, dict] = {}
@@ -390,6 +391,10 @@ class FakeWire:
         name, arguments = params["name"], params["arguments"]
         if name == "start_debug":
             return {"success": True, "state": "running"}
+        if name == "ui_switch_window":
+            assert self.profile == "primary" and arguments == {"automation_id": SECOND_WINDOW_ID}
+            self.selected_role = "B"
+            return {"switched": True, "automationId": SECOND_WINDOW_ID, "title": "Second window"}
         if name == "ui_get_focused_element":
             payload = self._focused_element()
             if self.stale and self.cached is None:
@@ -462,10 +467,8 @@ class FakeWire:
             "actual": actual,
         }
 
-    @staticmethod
-    def _resolve(selector: dict) -> str | None:
-        """Only the first owned window is addressable from the selected root."""
-        by_key = {
+    def _resolve(self, selector: dict) -> str | None:
+        by_key = {"B": (CONTROL_B, NAME_B)} if self.selected_role == "B" else {
             "A": (CONTROL_A, NAME_A),
             "A2": (CONTROL_A2, NAME_A2),
         }
@@ -580,6 +583,9 @@ def test_journey_records_every_primary_row(peer, tmp_path):
         "AC-029-2",
     }
     assert recorder.rows["tool:ui_focus"]["facts"]["reason"] == FOCUS_MATCHED
+    switched = recorder.rows["AC-029-1"]["facts"]["clientAfterFocusMoved"]["afterExplicitSwitch"]
+    assert switched["assert"]["actual"]["automationId"] == CONTROL_B
+    assert switched["read"]["automationId"] == CONTROL_B
     assert recorder.rows["tool:ui_focus/mismatch"]["facts"]["actual"]["automationId"] == CONTROL_A
     assert recorder.rows["tool:ui_focus/miss"]["facts"]["reason"] == SELECTOR_MISS
     assert recorder.rows["tool:ui_focus/other-window"]["facts"]["reason"] == SELECTOR_MISS

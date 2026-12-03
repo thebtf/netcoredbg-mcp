@@ -96,14 +96,13 @@ internal static class NativeUiLegacyDiscoveryCommand
             }
 
             stage = WindowReadStage.SelectedScope;
-            var scopeFailure = TryResolveScope(envelope.SelectedWindow, windows, main, boundProcessId, envelope.Hwnd,
+            var scopeFailure = TryResolveScope(envelope.SelectedWindow, windows, boundProcessId,
                 out var scope);
             if (scopeFailure is not null)
                 return Refused(scopeFailure);
 
-            // Every read below is bounded to the selected root: a control that
-            // belongs to another enumerated top-level HWND is that window's, even
-            // when UIA nests it inside the selected root's control tree.
+            // Selector reads stay below their selected root. A process-scoped focus
+            // read can also observe another enumerated window of this same instance.
             stage = WindowReadStage.Observe;
             var outcome = envelope.Tool switch
             {
@@ -111,7 +110,7 @@ internal static class NativeUiLegacyDiscoveryCommand
                 ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments, scope.Hwnd == envelope.Hwnd),
                 ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
-                ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments),
+                ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
                 _ => ToolOutcome.Refused(RefusedUnreadable),
             };
             if (outcome.Refusal is { } refusal)
@@ -1144,11 +1143,9 @@ internal static class NativeUiLegacyDiscoveryCommand
         {
             expectedInfo = ElementCommands.BuildElementInfo(expected, includePatterns: false);
             var focused = ReadFocused(automation);
-            var decision = ClassifyFocus(focused, boundary, pid, out admitted);
+            var decision = ClassifyFocus(focused, scope, boundary, pid, false, ReadRuntimeIdOrNull(expected), out admitted, out matched);
             if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
                 return ToolOutcome.Refused(RefusedUnreadable);
-            matched = decision == NativeUiFocusObservation.FocusScope.Admitted &&
-                      ContainsRuntimeId(ReadRuntimeIdOrNull(expected), focused!);
         }
         catch (Exception)
         {
@@ -1162,11 +1159,11 @@ internal static class NativeUiLegacyDiscoveryCommand
 
     /// <summary>
     /// Released <c>ui_get_focused_element</c> on the scoped route. One fresh OS focus read
-    /// per call, admitted only inside the selected owned root; every other case answers
-    /// with the released absence payload, which carries no identity at all.
+    /// per call. Before an explicit window switch the release reads process-wide focus;
+    /// after a switch this route stays within the selected owned window.
     /// </summary>
     private static ToolOutcome ObserveFocusedElement(
-        UIA3Automation automation, int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
+        UIA3Automation automation, int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments, bool implicitWindow)
     {
         if (arguments.Count != 0)
             return ToolOutcome.Refused(RefusedUnreadable);
@@ -1176,7 +1173,7 @@ internal static class NativeUiLegacyDiscoveryCommand
         try
         {
             var focused = ReadFocused(automation);
-            var decision = ClassifyFocus(focused, boundary, pid, out var admitted);
+            var decision = ClassifyFocus(focused, scope, boundary, pid, implicitWindow, null, out var admitted, out _);
             if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
                 return ToolOutcome.Refused(RefusedUnreadable);
             data = admitted is null
@@ -1203,57 +1200,40 @@ internal static class NativeUiLegacyDiscoveryCommand
     }
 
     /// <summary>
-    /// The focused element as this route may publish it. A proven foreign process or a
-    /// proven separate root is answered as absence, so another window's control identity
-    /// has no path to the caller; an element whose own identity cannot be read is
-    /// undecidable and refuses the observation rather than claiming there is no focus.
-    /// Nothing is taken from the caller's selection.
+    /// Resolve a global focus observation back to an attested window before returning
+    /// element details. Unreadable ancestry is not the same as absent focus.
     /// </summary>
     private static NativeUiFocusObservation.FocusScope ClassifyFocus(
-        AutomationElement? focused, NativeRootBoundary boundary, int pid, out JsonObject? info)
+        AutomationElement? focused, WindowScope selected, NativeRootBoundary boundary, int pid,
+        bool allowOtherOwnedWindows, int[]? expected, out JsonObject? info, out bool matched)
     {
         info = null;
-        if (focused is null)
-            return NativeUiFocusObservation.FocusScope.Absent;
-        bool? inProcess = focused.Properties.ProcessId.TryGetValue(out var focusedPid) ? focusedPid == pid : null;
-        bool? content = null;
-        if (inProcess == true)
-        {
-            content = boundary.Classify(focused) switch
-            {
-                RootOwnership.Owned => true,
-                RootOwnership.SeparateRoot => false,
-                _ => null,
-            };
-        }
-
-        var scope = NativeUiFocusObservation.ScopeOf(inProcess, content);
-        if (scope == NativeUiFocusObservation.FocusScope.Admitted)
-            info = ElementCommands.BuildElementInfo(focused!, includePatterns: false);
-        return scope;
-    }
-
-    /// <summary>
-    /// Released focus containment: the expected element's runtime identity appears in the
-    /// focused element's own ancestor chain, bounded by
-    /// <see cref="NativeUiFocusObservation.MaximumAncestorDepth"/> and stopped at the
-    /// selected root so no read leaves it.
-    /// </summary>
-    private static bool ContainsRuntimeId(int[]? expected, AutomationElement focused)
-    {
-        if (expected is not { Length: > 0 })
-            return false;
-        var chain = new List<int[]>(NativeUiFocusObservation.MaximumAncestorDepth);
+        matched = false;
+        if (focused is null) return NativeUiFocusObservation.FocusScope.Absent;
+        var containsExpected = false;
         var current = focused;
         for (var depth = 0; current is not null && depth < NativeUiFocusObservation.MaximumAncestorDepth; depth++)
         {
-            if (ReadRuntimeIdOrNull(current) is { Length: > 0 } runtimeId)
-                chain.Add(runtimeId);
-            try { current = current.Parent; }
-            catch (Exception) { break; }
+            if (!current.Properties.ProcessId.TryGetValue(out var owner))
+                return NativeUiFocusObservation.FocusScope.Undecidable;
+            if (owner != pid) return NativeUiFocusObservation.FocusScope.Absent;
+            var ownership = boundary.Classify(current);
+            if (ownership == RootOwnership.Unknown) return NativeUiFocusObservation.FocusScope.Undecidable;
+            if (ownership == RootOwnership.SeparateRoot && !allowOtherOwnedWindows)
+                return NativeUiFocusObservation.FocusScope.Absent;
+            if (!containsExpected && expected is not null)
+                containsExpected = NativeUiFocusObservation.MatchesRuntimeIdentity(ReadRuntimeIdOrNull(current), expected);
+            // A node not itself in the window list is not proof of ancestry: ascend until an
+            // actual admitted root is reached. Never read or publish a foreign control's data.
+            if (current.Equals(selected.Root) || ownership == RootOwnership.SeparateRoot)
+            {
+                info = ElementCommands.BuildElementInfo(focused, includePatterns: false);
+                matched = containsExpected;
+                return NativeUiFocusObservation.FocusScope.Admitted;
+            }
+            current = current.Parent;
         }
-
-        return NativeUiFocusObservation.IsSameOrDescendant(chain, expected);
+        return NativeUiFocusObservation.FocusScope.Undecidable;
     }
 
     private static int[]? ReadRuntimeIdOrNull(AutomationElement element)
@@ -1405,16 +1385,19 @@ internal static class NativeUiLegacyDiscoveryCommand
     private static string? TryResolveScope(
         JsonObject? selectedWindow,
         List<AutomationElement> windows,
-        AutomationElement main,
         int pid,
-        long mainHwnd,
         out WindowScope scope)
     {
         scope = default;
         if (selectedWindow is null)
         {
-            scope = new WindowScope(main, mainHwnd, mainHwnd.ToString(CultureInfo.InvariantCulture),
-                NativeUiInvokeCommand.ReadRuntimeId(main));
+            var primary = ElementCommands.SelectPrimaryWindow(windows);
+            if (primary is null) return RefusedUnreadable;
+            var primaryHandle = ElementCommands.SafeHandle(primary);
+            if (primaryHandle == IntPtr.Zero || !NativeUiInvokeCommand.IsRootBound(primary, pid, primaryHandle))
+                return RefusedTargetChanged;
+            scope = new WindowScope(primary, primaryHandle.ToInt64(), primaryHandle.ToInt64().ToString(CultureInfo.InvariantCulture),
+                NativeUiInvokeCommand.ReadRuntimeId(primary));
             return null;
         }
 

@@ -18,15 +18,8 @@ really received and is paired with its JSON-RPC request by id.
 Nothing here activates, focuses or reads a window this fixture does not own. Focus is only
 ever moved by the fixture itself; the consumer writes ``command.json`` and reads files.
 
-Two observations are deliberately absent from the compared rows, because the released
-backends answer them from different scopes and a comparison would have to hide one of them:
-
-* a focused-element read while focus sits in the fixture's *second* owned window — the
-  released bridge filters by process id, the native route by the selected root;
-* an assert whose focus sits in that second window — the same scope split.
-
-The fixture's own record of that move is still required and recorded, so the movement is
-witnessed without either side's scope decision being asserted as the other's.
+After the fixture moves focus into its other window, the record keeps the actual client
+answer both before and after an explicit window switch on the primary backend.
 """
 
 from __future__ import annotations
@@ -47,6 +40,7 @@ from .native_window_discovery_consumer import (
     require,
     require_fresh_pair,
     state,
+    switch_facts,
     witness_log,
 )
 
@@ -666,6 +660,28 @@ async def journey(
         "assertError": assert_b.error, "assertStatus": assert_b.body.get("status"),
         "assertReason": assert_b.body.get("reason"), "assertFocused": assert_b.body.get("focused"),
     }
+    second_window_calls = [read_b, assert_b]
+    if profile == "primary":
+        switched = await call(wire, "ui_switch_window", {"automation_id": SECOND_WINDOW_ID})
+        selected = switch_facts(switched)
+        require(selected.get("automationId") == SECOND_WINDOW_ID,
+                f"{side} did not select window B: {selected}")
+        scoped_read = await call(wire, "ui_get_focused_element")
+        scoped_assert = await call(
+            wire, "ui_focus", {"action": "assert", "automation_id": CONTROL_B}
+        )
+        read = focused_element_facts(scoped_read, profile=profile)
+        assertion = assert_facts(scoped_assert)
+        require(
+            read["automationId"] == CONTROL_B
+            and assertion["status"] == "PASS" and assertion["focused"] is True
+            and assertion["expected"]["automationId"] == CONTROL_B
+            and (assertion["actual"] or {}).get("automationId") == CONTROL_B,
+            f"{side}: selected window B did not report its focused control: {read}, {assertion}",
+        )
+        require_focus_pixels(scoped_read, moved, "B", CONTROL_B)
+        observed_b["afterExplicitSwitch"] = {"window": selected, "read": read, "assert": assertion}
+        second_window_calls.extend((switched, scoped_read, scoped_assert))
     final = await oracle.moved(SAMPLE, next_request=wire.next_id)
     require(
         final["focused"] == "B" and focus_witness(final) == witness_after,
@@ -682,7 +698,7 @@ async def journey(
             "clientAfterFocusMoved": observed_b,
             "firstWindowEmptyAfterMove": moved["windows"]["A"]["controls"][CONTROL_A2]["hasKeyboardFocus"] is False,
         },
-        [read_a, read_a2, read_b, assert_b],
+        [read_a, read_a2, *second_window_calls],
     )
     recorder.record(
         "AC-029-2",

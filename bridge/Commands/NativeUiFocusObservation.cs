@@ -86,21 +86,8 @@ internal static class NativeUiFocusObservation
         return FocusScope.Admitted;
     }
 
-    /// <summary>
-    /// Released <c>IsSameOrDescendant</c>: the expected runtime identity appears in the
-    /// focused element's own ancestor chain. The chain is built and bounded by the caller,
-    /// which never walks past the selected root.
-    /// </summary>
-    internal static bool IsSameOrDescendant(IReadOnlyList<int[]> chain, IReadOnlyList<int> expected)
-    {
-        foreach (var ancestor in chain)
-        {
-            if (ancestor.Length == expected.Count && ancestor.AsSpan().SequenceEqual(expected.ToArray()))
-                return true;
-        }
-
-        return false;
-    }
+    internal static bool MatchesRuntimeIdentity(int[]? actual, int[] expected) =>
+        actual is { Length: > 0 } && actual.AsSpan().SequenceEqual(expected);
 
     /// <summary>Released payload for an action outside the one read-only action.</summary>
     internal static JsonObject UnknownAction(string? action) => new()

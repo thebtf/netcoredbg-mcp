@@ -195,16 +195,13 @@ public sealed class LegacyDiscoveryFocusTests
     }
 
     [Fact]
-    public void IsSameOrDescendant_ComparesTheWholeRuntimeIdentity()
+    public void FocusMatchRequiresTheWholeRuntimeIdentity()
     {
-        var same = Method(HostContract, "IsSameOrDescendant");
-        var chain = new List<int[]> { new[] { 9, 1 }, new[] { 4, 2 }, new[] { 7, 3 } };
-        var deeper = new List<int[]> { new[] { 9, 1 }, new[] { 7, 3, 4 } };
-        var empty = new List<int[]>();
+        var same = Method(HostContract, "MatchesRuntimeIdentity");
         var expected = new[] { 7, 3 };
-        Assert.True((bool)same.Invoke(null, new object?[] { chain, expected })!);
-        Assert.False((bool)same.Invoke(null, new object?[] { deeper, expected })!);
-        Assert.False((bool)same.Invoke(null, new object?[] { empty, expected })!);
+        Assert.True((bool)same.Invoke(null, new object?[] { new[] { 7, 3 }, expected })!);
+        Assert.False((bool)same.Invoke(null, new object?[] { new[] { 7, 3, 4 }, expected })!);
+        Assert.False((bool)same.Invoke(null, new object?[] { null, expected })!);
     }
 
     [Fact]
