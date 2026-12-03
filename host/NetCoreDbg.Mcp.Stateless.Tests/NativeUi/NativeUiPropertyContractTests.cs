@@ -434,4 +434,35 @@ public sealed class NativeUiPropertyContractTests
         Assert.False(CallOut(Method("TryReadTextArguments", typeof(JsonObject), TextRequestType.MakeByRefType()), 1,
             Arguments(("name", "Cue\n"))).Result);
     }
+
+    [Fact]
+    public void ABridgeRaiseCarriesBothTheClientAndTheBridgePrefix()
+    {
+        // The released client wraps a bridge-reported failure as
+        // "FlaUI bridge error: {message}", and the bridge itself answers a throwing
+        // command as "-32603 Internal error: {message}". A read that finds nothing is
+        // such a raise, so its text keeps both prefixes — the observed primary miss
+        // lacked the inner one.
+        var bridge = Bridge.GetType("FlaUIBridge.Commands.NativeUiLegacyDiscoveryCommand", throwOnError: true)!;
+        Assert.Equal("FlaUI bridge error: Internal error: ",
+            (string)bridge.GetField("BridgeFailurePrefix", Flags)!.GetRawConstantValue()!);
+
+        var raised = bridge.GetMethod("Raised", Flags, null, [typeof(string)], null)!;
+        var outcome = raised.Invoke(null, ["Element not found. Search: automationId='x'"])!;
+        var error = (string)outcome.GetType().GetProperty("Error")!.GetValue(outcome)!;
+        Assert.Equal(
+            "FlaUI bridge error: Internal error: Element not found. Search: automationId='x'",
+            error);
+    }
+
+    [Fact]
+    public void TheEmptyCriteriaRefusalNamesTheFourBridgeCriteria()
+    {
+        // A property read given only root_id reaches the released find_element refusal,
+        // not the text reader's wording: the bridge names what it accepts.
+        var bridge = Bridge.GetType("FlaUIBridge.Commands.NativeUiLegacyDiscoveryCommand", throwOnError: true)!;
+        Assert.Equal(
+            "At least one search criterion required: automationId, name, controlType, or xpath",
+            (string)bridge.GetField("EmptyCriteriaText", Flags)!.GetRawConstantValue()!);
+    }
 }

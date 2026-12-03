@@ -20,6 +20,14 @@ namespace FlaUIBridge.Commands;
 internal static partial class NativeUiLegacyDiscoveryCommand
 {
     /// <summary>
+    /// Converts a raise inside a read to the failure text the release surfaces: the
+    /// bridge answers a throwing command as <c>Internal error: {message}</c>, and the
+    /// released client prefixes that with <c>FlaUI bridge error: </c>. Every read that
+    /// fails by raising goes through here, so the wording is derived once.
+    /// </summary>
+    private static ToolOutcome Raised(string message) => ToolOutcome.Failed(BridgeFailurePrefix + message);
+
+    /// <summary>
     /// The released bridge <c>find_element</c> refusal for a search that names no
     /// criterion. The pywinauto profile words the same refusal differently, so it stays a
     /// per-profile string rather than one shared message.
@@ -29,6 +37,14 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
     /// <summary>The Python client's prefix on a bridge-reported failure.</summary>
     private const string BridgeErrorPrefix = "FlaUI bridge error: ";
+
+    /// <summary>
+    /// The bridge's own failure text as the release surfaces it. A command that raises is
+    /// answered as JSON-RPC <c>-32603</c> with <c>Internal error: {message}</c>, and the
+    /// released client prefixes that with <c>FlaUI bridge error: </c>. A read that names
+    /// nothing is such a raise, so its message keeps both prefixes.
+    /// </summary>
+    private const string BridgeFailurePrefix = "FlaUI bridge error: Internal error: ";
 
     /// <summary>
     /// One <c>ui_property</c> read. A text-family property runs the multi-strategy text
@@ -66,11 +82,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
         catch (ArgumentException ex)
         {
-            return ToolOutcome.Failed(ex.Message);
+            return Raised(ex.Message);
         }
         catch (InvalidOperationException ex)
         {
-            return ToolOutcome.Failed(ex.Message);
+            return Raised(ex.Message);
         }
         catch (Exception)
         {
@@ -88,7 +104,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 return ToolOutcome.Success(NativeUiPropertyContract.SelectorBlocked(selector, new JsonObject
                 {
                     ["status"] = "BLOCKED",
-                    ["reason"] = BridgeErrorPrefix + MissingElementText(request),
+                    ["reason"] = BridgeFailurePrefix + MissingElementText(request),
                 }), null, null) with
                 { Window = scope };
             }
@@ -157,11 +173,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
         catch (ArgumentException ex)
         {
-            return ToolOutcome.Failed(ex.Message);
+            return Raised(ex.Message);
         }
         catch (InvalidOperationException ex)
         {
-            return ToolOutcome.Failed(ex.Message);
+            return Raised(ex.Message);
         }
         catch (Exception)
         {
@@ -169,7 +185,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
 
         if (element is null)
-            return ToolOutcome.Failed(MissingElementText(request));
+            return Raised(MissingElementText(request));
         if (!TryReadText(automation, element, pid, boundary, windows.Count, out var text, out var source))
             return ToolOutcome.Refused(RefusedUnreadable);
         return ToolOutcome.Success(NativeUiPropertyContract.ReadTextPayload(text, source), null, null) with

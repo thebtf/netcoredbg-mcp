@@ -1331,7 +1331,7 @@ internal static partial class Program
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         gateHeld = true;
                         if (_legacySessionId != groupSession || failed is not null)
-                            return LegacyError("Group retained; breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
+                            return LegacyUncertainError("Group retained; breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
                         foreach (var file in files)
                         {
                             _legacyGroupUnconfirmedFiles.Remove(file);
@@ -1404,7 +1404,7 @@ internal static partial class Program
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         gateHeld = true;
                         if (_legacySessionId != traceSession || update.IsError == true)
-                            return LegacyError("Tracepoint intent was retained; live breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
+                            return LegacyUncertainError("Tracepoint intent was retained; live breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
                         _legacyUnconfirmedBreakpointFiles.Remove(point.File);
                         WithLegacyBreakpointState(() => true);
                     }
@@ -1467,7 +1467,7 @@ internal static partial class Program
                         return LegacyError("DAP adapter does not support function breakpoints.");
                     }
                     if (_legacySessionId != functionSession || functionResult is not { Outcome: DapBreakpointUpdateOutcome.Added })
-                        return LegacyError("Function breakpoint outcome is unknown. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Function breakpoint outcome is unknown. Do not retry automatically.", "unknown");
                     ReconcileLegacyFunctionBreakpoints();
                     var verified = _legacyFunctionBreakpoints.FirstOrDefault(item => item.Name == function)?.Verified ?? false;
                     return name == AddFunctionBreakpoint ? LegacyResponse(new { function, condition, verified }) : LegacyResponse(new { removed = true, function });
@@ -1554,7 +1554,7 @@ internal static partial class Program
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         gateHeld = true;
                         if (_legacySessionId != clearingSession)
-                            return LegacyError("Clear outcome is unknown. Do not retry automatically.", "unknown");
+                            return LegacyUncertainError("Clear outcome is unknown. Do not retry automatically.", "unknown");
                         cancellationToken.ThrowIfCancellationRequested();
                         _legacyFunctionBreakpoints.Clear();
                         functionClearRequired = _legacyBreakpointObserverSession is { SupportsFunctionBreakpoints: true };
@@ -1573,15 +1573,15 @@ internal static partial class Program
                         return LegacyError("The debugger refused the function breakpoint clear; function entries were restored.");
                     }
                     if (_legacySessionId != clearingSession)
-                        return LegacyError("Clear intent was retained; live application is unknown. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Clear intent was retained; live application is unknown. Do not retry automatically.", "unknown");
                     if (failure is not null)
                     {
                         if (failure.StructuredContent is { } clearContent && clearContent.TryGetProperty("error", out var code) && code.GetString() == "DAP_SET_BREAKPOINTS_REFUSED")
                             return LegacyError("Clear intent was retained; the debugger rejected a file set. Remaining files were not sent; a later explicit update or start may reapply intent.");
-                        return LegacyError("Clear intent was retained; live application is unknown and remaining files were not sent. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Clear intent was retained; live application is unknown and remaining files were not sent. Do not retry automatically.", "unknown");
                     }
                     if (functionClearRequired && functionClear is not { Outcome: DapBreakpointUpdateOutcome.Added or DapBreakpointUpdateOutcome.Unsupported })
-                        return LegacyError("Function breakpoint clear outcome is unknown. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Function breakpoint clear outcome is unknown. Do not retry automatically.", "unknown");
                     return LegacyResponse(new { removed = removedCount });
                 }
                 var breakpointLine = 0;
@@ -1873,7 +1873,9 @@ internal static partial class Program
                     {
                         if (attachResources is not null) _legacyResources.Discard(attachResources);
                         if (!attachRegistered) { _legacyHasOwner = false; _legacyOwner = null; }
-                        return LegacyError(attachRegistered ? "Attach outcome and cleanup are unconfirmed; do not retry automatically." : "Attach preparation failed.", "unknown");
+                        return attachRegistered
+                            ? LegacyUncertainError("Attach outcome and cleanup are unconfirmed; do not retry automatically.", "unknown")
+                            : LegacyError("Attach preparation failed.", "unknown");
                     }
                     _legacyBreakpointObserverSession = attached;
                     ReconcileLegacyFunctionBreakpoints();
@@ -2613,7 +2615,7 @@ internal static partial class Program
                     await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                     gateHeld = true;
                     if (_legacySessionId != sessionId || !_sessions.TryGetValue(sessionId, out var currentQuick) || !ReferenceEquals(currentQuick, quickSession))
-                        return LegacyError("Quick evaluation outcome is unknown; do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Quick evaluation outcome is unknown; do not retry automatically.", "unknown");
                     if (quickPauseRevision == _legacyTracePauseRevision
                         && (evaluated.Error is null || evaluated.Error == NetCoreDbgSession.QuickEvaluationFailedAfterResume))
                         _legacyTracePauseVeto = false;
@@ -2644,7 +2646,7 @@ internal static partial class Program
                         _legacyStopping = false;
                     }
                     if (_legacySessionId != sessionId)
-                        return LegacyError("Terminate outcome is unknown; do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", "unknown");
                     if (outcome == "unsupported")
                     {
                         lease.Dispose();
@@ -2659,7 +2661,7 @@ internal static partial class Program
                         _legacyCurrentFrameId = null;
                         _legacyInspectionRevision++;
                         var observed = outcome == "terminated" ? "terminated" : LegacySnapshot(sessionId).State;
-                        if (outcome == "unknown") return LegacyError("Terminate outcome is unknown; do not retry automatically.", observed);
+                        if (outcome == "unknown") return LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", observed);
                         var message = outcome == "timeout" ? "Terminate sent but program did not exit within 10s." : "Program terminated gracefully.";
                         return LegacyResponseWithMessage(new { state = observed }, observed, message);
                     }
@@ -2909,7 +2911,7 @@ internal static partial class Program
                     await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                     gateHeld = true;
                     if (!StringComparer.Ordinal.Equals(_legacySessionId, sessionId))
-                        return LegacyError("The debug session changed; the source or runtime may have changed. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("The debug session changed; the source or runtime may have changed. Do not retry automatically.", "unknown");
                     var state = LegacySnapshot(sessionId).State;
                     if (!enc.Success)
                         return LegacyError(enc.Error + (enc.BackupPath is null ? "" : $" Original backup: {enc.BackupPath}"), state);
@@ -2972,7 +2974,7 @@ internal static partial class Program
                 if (!string.Equals(_legacySessionId, sessionId, StringComparison.Ordinal))
                     return name is GetCallStack or GetScopes or GetVariables or EvaluateExpression or SetVariable or GetExceptionInfo or GetStopContext or GetExceptionContext or GetStepInTargets
                         ? LegacyInspectionChanged(compositeMayEvaluate ? EvaluateExpression : name)
-                        : LegacyError(consumesOutput ? "Output may have been cleared; do not retry automatically."
+                        : LegacyUncertainError(consumesOutput ? "Output may have been cleared; do not retry automatically."
                             : name == ConfigureExceptions ? "Exception filters may have changed; do not retry automatically."
                             : targetedStep ? "Step outcome is unknown; it may have executed. Do not retry automatically."
                             : name is (AddBreakpoint or RemoveBreakpoint) ? "Requested breakpoint intent was retained; application to the live debugger is unknown. Do not retry automatically."
@@ -3009,11 +3011,11 @@ internal static partial class Program
                     if (compositeMayEvaluate && result.StructuredContent is { } compositeFailure
                         && compositeFailure.TryGetProperty("error", out var compositeCode)
                         && compositeCode.GetString() is "DEBUG_CONTEXT_EVALUATION_UNKNOWN" or "DEBUG_CONTEXT_STALE")
-                        return LegacyError("Evaluation outcome is unknown; it may have executed. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Evaluation outcome is unknown; it may have executed. Do not retry automatically.", "unknown");
                     if (compositeMayEvaluate && result.StructuredContent is { } evaluationFailure
                         && evaluationFailure.TryGetProperty("error", out var evaluationCode)
                         && evaluationCode.GetString() == "DEBUG_CONTEXT_EVALUATION_FAILED")
-                        return LegacyError("Evaluation failed and may have executed. Do not retry automatically.", observedState);
+                        return LegacyUncertainError("Evaluation failed and may have executed. Do not retry automatically.", observedState);
                     if (name is AddBreakpoint or RemoveBreakpoint)
                     {
                         if (result.StructuredContent is { } breakpointFailure
@@ -3024,7 +3026,7 @@ internal static partial class Program
                             && unsupported.TryGetProperty("error", out var unsupportedCode)
                             && unsupportedCode.GetString() == "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED")
                             return LegacyError("Requested breakpoint intent was retained; the debugger does not advertise support for the requested condition.", observedState);
-                        return LegacyError("Requested breakpoint intent was retained; application to the live debugger is unknown. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Requested breakpoint intent was retained; application to the live debugger is unknown. Do not retry automatically.", "unknown");
                     }
                     if (name == SetVariable && result.StructuredContent is { } failure
                         && failure.TryGetProperty("error", out var failureCode)
@@ -3033,11 +3035,11 @@ internal static partial class Program
                     if (name == ConfigureExceptions && result.StructuredContent is { } filterFailure
                         && filterFailure.TryGetProperty("error", out var filterCode)
                         && filterCode.GetString() == "DAP_EXCEPTION_FILTERS_PROTOCOL_ERROR")
-                        return LegacyError("Exception filters may have changed; do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Exception filters may have changed; do not retry automatically.", "unknown");
                     if (targetedStep && result.StructuredContent is { } stepFailure
                         && stepFailure.TryGetProperty("error", out var stepCode)
                         && stepCode.GetString() == "DAP_STEP_INTO_PROTOCOL_ERROR")
-                        return LegacyError("Step outcome is unknown; it may have executed. Do not retry automatically.", "unknown");
+                        return LegacyUncertainError("Step outcome is unknown; it may have executed. Do not retry automatically.", "unknown");
                     return LegacyNativeError(result, observedState);
                 }
                 var kind = content.GetProperty("kind").GetString();
@@ -3084,7 +3086,7 @@ internal static partial class Program
                 if (targetedStep && (stackRevision != _legacyInspectionRevision
                     || (kind == "step_into_success" && (inspectionSession is null
                         || !_sessions.TryGetValue(sessionId, out var stepSession) || !ReferenceEquals(stepSession, inspectionSession)))))
-                    return LegacyError("Step outcome is unknown; it may have executed. Do not retry automatically.", "unknown");
+                    return LegacyUncertainError("Step outcome is unknown; it may have executed. Do not retry automatically.", "unknown");
                 if (name == GetThreads && kind == "threads_success") return LegacyResponse(content.GetProperty("threads"), observedState);
                 if (name == GetCallStack && kind == "call_stack_success")
                 {
@@ -5018,7 +5020,9 @@ internal static partial class Program
         {
             "idle" => OperatingSystem.IsWindows() ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
             "stopped" => ["get_debug_state", "get_threads", "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "step_over", "step_into", "step_out", "continue_execution", "get_progress", "apply_code_change", "get_output", "get_output_tail", "search_output", "stop_debug"],
-            "running" => ["get_debug_state", "debuggee_activity", "pause_execution", "get_output", "get_output_tail", "search_output", "get_progress", "stop_debug"],
+            // The released running hints, in released order: the pywinauto and modern
+            // surfaces both advertise breakpoint and loaded-source reads while running.
+            "running" => ["pause_execution", "get_output", "get_output_tail", "search_output", "get_debug_state", "debuggee_activity", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
             _ => ["get_debug_state", "get_output", "get_output_tail", "stop_debug"],
         };
 
@@ -5173,7 +5177,7 @@ internal static partial class Program
             if (snapshot.ObservationsComplete) return LegacyResponse(data);
             const string error = "Process observations are incomplete.";
             var state = LegacySnapshot().State;
-            return Result(new { error, state, next_actions = LegacyActions(state), message = $"Error: {error}", data }, false);
+            return LegacyError(error, state, data);
         }
 
         private CallToolResult LegacyCleanupResult(LegacyCleanupSnapshot snapshot, bool success, string? reason = null, string? stateOverride = null)
@@ -5205,7 +5209,7 @@ internal static partial class Program
             var state = stateOverride ?? LegacySnapshot().State;
             return complete
                 ? LegacyResponseWithMessage(data, state, "Cleanup complete; the count includes only confirmed forced roots.")
-                : Result(new { error, state, next_actions = LegacyActions(state), message = $"Error: {error}", data }, false);
+                : LegacyError(error, state, data);
         }
 
         private CallToolResult LegacyResponse(object data) => LegacyResponse(data, LegacySnapshot().State);
@@ -5244,8 +5248,43 @@ internal static partial class Program
 
         private CallToolResult LegacyError(string error) => LegacyError(error, LegacySnapshot().State);
 
+        /// <summary>
+        /// The released public error envelope: <c>error</c>, <c>state</c>, the state's
+        /// hints and the message form the release builds in
+        /// <c>netcoredbg_mcp/response.py:build_error_response</c>, including its recovery
+        /// sentence. A safety-specific refusal that must not invite a retry uses
+        /// <see cref="LegacyUncertainError"/> instead of this default.
+        /// </summary>
         private static CallToolResult LegacyError(string error, string state) =>
+            Result(new
+            {
+                error,
+                state,
+                next_actions = LegacyActions(state),
+                message = $"Error: {error}. Try one of the suggested next_actions.",
+            }, false);
+
+        /// <summary>
+        /// An error whose outcome is unknown keeps the bare message, so its own "do not
+        /// retry automatically" guidance is the last thing the caller reads and no generic
+        /// recovery sentence is appended after it.
+        /// </summary>
+        private static CallToolResult LegacyUncertainError(string error, string state) =>
             Result(new { error, state, next_actions = LegacyActions(state), message = $"Error: {error}" }, false);
+
+        private static CallToolResult LegacyError(string error, string state, object data) =>
+            Result(new
+            {
+                error,
+                state,
+                next_actions = LegacyActions(state),
+                message = $"Error: {error}. Try one of the suggested next_actions.",
+                data,
+            }, false);
+
+        /// <summary>An uncertain outcome that also carries the observations it made.</summary>
+        private static CallToolResult LegacyUncertainError(string error, string state, object data) =>
+            Result(new { error, state, next_actions = LegacyActions(state), message = $"Error: {error}", data }, false);
 
         private static CallToolResult LegacyInspectionChanged(string tool) => LegacyError(
             tool is EvaluateExpression or SetVariable or WriteMemory
@@ -5260,7 +5299,7 @@ internal static partial class Program
                 ? value.GetString() : "Native operation did not complete successfully.";
             if (error == "DEBUGGER_PROVISION_PUBLISHED_CLEANUP_UNCONFIRMED"
                 && result.StructuredContent is { } published && published.TryGetProperty("data", out var data))
-                return Result(new { error, state, next_actions = LegacyActions(state), message = $"Error: {error}", data }, false);
+                return LegacyError(error ?? "Native operation did not complete successfully.", state, data);
             return LegacyError(error ?? "Native operation did not complete successfully.", state);
         }
 

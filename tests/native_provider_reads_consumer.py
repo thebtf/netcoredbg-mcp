@@ -134,6 +134,161 @@ def is_text_property(name: str) -> bool:
     return name.lower() in TEXT_PROPERTY_NAMES
 
 
+#: The released public envelope fields both tools answer with, and the only ones compared
+#: across peers. Numeric request ids, timing and nesting order are not part of this: a
+#: project that compared whole frames would fail on its own bookkeeping rather than on a
+#: difference a client can see.
+ENVELOPE_STATE = "state"
+ERROR_SUFFIX = ". Try one of the suggested next_actions."
+
+#: The released state action lists, in released order
+#: (``src/netcoredbg_mcp/response.py`` ``VALID_ACTIONS``). Running is the only state these
+#: reads answer in, but the table is spelled out so a later profile cannot drift silently.
+RELEASED_ACTIONS = {
+    "idle": ["start_debug", "attach_debug", "get_progress"],
+    "initializing": ["get_debug_state", "get_progress", "stop_debug"],
+    "configured": [
+        "get_debug_state",
+        "get_progress",
+        "stop_debug",
+        "add_breakpoint",
+        "add_function_breakpoint",
+        "get_loaded_sources",
+    ],
+    "running": [
+        "pause_execution",
+        "get_output",
+        "get_output_tail",
+        "search_output",
+        "get_debug_state",
+        "debuggee_activity",
+        "get_progress",
+        "stop_debug",
+        "add_breakpoint",
+        "add_function_breakpoint",
+        "get_loaded_sources",
+    ],
+    "terminated": [
+        "get_output",
+        "get_output_tail",
+        "search_output",
+        "get_progress",
+        "get_loaded_sources",
+        "stop_debug",
+        "start_debug",
+    ],
+}
+
+#: The released state messages, verbatim (``STATE_MESSAGES``).
+RELEASED_MESSAGES = {
+    "idle": "No active debug session.",
+    "initializing": "Debug session is initializing.",
+    "configured": "Debug session configured. Breakpoints set, awaiting launch.",
+    "running": (
+        "Program is RUNNING. Variable references from previous stops are INVALID. "
+        "Do NOT call get_variables — wait for the program to stop."
+    ),
+    "terminated": "Program has terminated. Check output for errors, then stop the session.",
+}
+
+
+def envelope_facts(call_: Call) -> dict:
+    """Project the stable public envelope fields of one read answer.
+
+    What is kept is what a client can rely on: the state, the exact ordered hint list for
+    that state, the released state message, whether this is an error, and — for an error —
+    the released recovery sentence. Request ids, elapsed time and nesting order are left
+    out; a difference in any of them is not a difference in the published contract.
+    """
+    envelope = call_.envelope
+    if not isinstance(envelope, dict):
+        raise ObservationError(f"{call_.name} answered with no envelope object: {envelope!r}")
+    state = envelope.get("state")
+    if not (isinstance(state, str) and state.strip()):
+        raise ObservationError(f"{call_.name} answered without a state: {sorted(envelope)}")
+    actions = envelope.get("next_actions")
+    if not isinstance(actions, list):
+        raise ObservationError(f"{call_.name} answered without next_actions: {sorted(envelope)}")
+    message = envelope.get("message")
+    if not (isinstance(message, str) and message.strip()):
+        raise ObservationError(f"{call_.name} answered without a message: {sorted(envelope)}")
+    error = envelope.get("error")
+    is_error = isinstance(error, str) and bool(error.strip())
+    return {
+        "state": state,
+        "next_actions": actions,
+        "message": message,
+        "error": error if is_error else None,
+        "data": envelope.get("data"),
+    }
+
+
+def released_envelope(state: str, *, error: str | None = None, message: str | None = None) -> dict:
+    """The envelope the release builds for one state, with or without an error."""
+    require(state in RELEASED_ACTIONS, f"no released action list for {state!r}")
+    actions = list(RELEASED_ACTIONS[state])
+    if error is None:
+        base = message if message is not None else RELEASED_MESSAGES.get(state, "")
+        return {"state": state, "next_actions": actions, "message": base, "error": None}
+    return {
+        "state": state,
+        "next_actions": actions,
+        "message": f"Error: {error}{ERROR_SUFFIX}",
+        "error": error,
+    }
+
+
+def require_envelope(call_: Call, state: str, *, error: str | None = None) -> dict:
+    """Require one answer's public envelope to be exactly what the release publishes.
+
+    An ordinary error must carry the released recovery sentence; an uncertain outcome must
+    not, because its own "do not retry" guidance is the last thing the client reads.
+    """
+    facts = envelope_facts(call_)
+    require(
+        facts["state"] == state,
+        f"{call_.name} answered in state {facts['state']!r}, expected {state!r}",
+    )
+    require(
+        facts["next_actions"] == RELEASED_ACTIONS[state],
+        f"{call_.name} answered hints {facts['next_actions']}, the release publishes "
+        f"{RELEASED_ACTIONS[state]}",
+    )
+    if error is None:
+        require(facts["error"] is None, f"{call_.name} was an error: {facts['error']!r}")
+        require(
+            facts["message"] == RELEASED_MESSAGES[state],
+            f"{call_.name} message {facts['message']!r}, the release publishes "
+            f"{RELEASED_MESSAGES[state]!r}",
+        )
+        return facts
+    require(facts["error"] == error, f"{call_.name} error {facts['error']!r}, expected {error!r}")
+    require(
+        facts["message"] == f"Error: {error}{ERROR_SUFFIX}",
+        f"{call_.name} message {facts['message']!r} is not the released error form",
+    )
+    return facts
+
+
+def require_uncertain_envelope(call_: Call, state: str) -> dict:
+    """An unknown-outcome error keeps the bare message and never gains a retry hint."""
+    facts = envelope_facts(call_)
+    require(facts["error"], f"{call_.name} was not an error")
+    require(
+        facts["next_actions"] == RELEASED_ACTIONS[state],
+        f"{call_.name} uncertain error published {facts['next_actions']}",
+    )
+    require(
+        facts["message"] == f"Error: {facts['error']}",
+        f"{call_.name} uncertain error appended guidance: {facts['message']!r}",
+    )
+    require(
+        not facts["message"].endswith(ERROR_SUFFIX),
+        f"{call_.name} uncertain error invited a retry: {facts['message']!r}",
+    )
+    return facts
+
+
 def accepted_property(name: str) -> bool:
     return name.lower() in {item.lower() for item in ACCEPTED_PROPERTIES}
 
@@ -178,14 +333,13 @@ def property_facts(call_: Call) -> dict:
             if isinstance(accepted, dict)
             else f"the blocked property read publishes no accepted keys: {sorted(body)}",
         )
-        require(
-            isinstance(result, dict), f"a blocked read carries no bounded result: {sorted(body)}"
-        )
+        if not isinstance(result, dict):
+            raise ObservationError(f"a blocked read carries no bounded result: {sorted(body)}")
         require(
             set(body) <= set(BACKEND_KEYS) | {"requested", "accepted", "result"},
             f"a BLOCKED published an unexpected member: {sorted(body)}",
         )
-        bounded = result
+        bounded: dict = result
         require(
             set(bounded) <= set(BACKEND_KEYS),
             f"the blocked result carries a member the release drops: {sorted(bounded)}",
@@ -363,6 +517,7 @@ async def journey(
         "ui_property",
         {"action": "read", "property": "Name", "automation_id": TEXT_AUTOMATION_ID},
     )
+    require_envelope(by_name, "running")
     name_facts = require_property_from_fixture(property_facts(by_name), "Name", expected_text)
     require(
         name_facts["selector"] == {"automation_id": TEXT_AUTOMATION_ID},
@@ -376,6 +531,7 @@ async def journey(
     )
 
     text = await call(wire, "ui_read_text", {"automation_id": TEXT_AUTOMATION_ID})
+    require_envelope(text, "running")
     text_row = text_facts(text)
     source = require_text_from_fixture(text_row, expected_text)
     recorder.record(
@@ -417,6 +573,7 @@ async def journey(
             "root_id": ROOT_ID,
         },
     )
+    require_envelope(scoped, "running")
     scoped_facts = property_facts(scoped)
     require_property_from_fixture(scoped_facts, "AutomationId", TEXT_AUTOMATION_ID)
     require(
@@ -435,6 +592,7 @@ async def journey(
         "ui_read_text",
         {"automation_id": TEXT_AUTOMATION_ID, "name": expected_text, "root_id": ROOT_ID},
     )
+    require_envelope(typed, "running")
     typed_row = text_facts(typed)
     require_text_from_fixture(typed_row, expected_text)
     recorder.record(
@@ -450,6 +608,7 @@ async def journey(
         "ui_property",
         {"action": "write", "property": "Name", "automation_id": TEXT_AUTOMATION_ID},
     )
+    require_envelope(unknown, "running")
     unknown_facts = property_facts(unknown)
     require(
         unknown_facts["status"] == "FAIL"
@@ -469,6 +628,7 @@ async def journey(
     unnamed = await call(
         wire, "ui_property", {"action": "read", "automation_id": TEXT_AUTOMATION_ID}
     )
+    require_envelope(unnamed, "running")
     unnamed_facts = property_facts(unnamed)
     require(
         unnamed_facts["status"] == "FAIL"
@@ -485,6 +645,7 @@ async def journey(
     )
 
     selectorless = await call(wire, "ui_property", {"action": "read", "property": "Name"})
+    require_envelope(selectorless, "running")
     selectorless_facts = property_facts(selectorless)
     require(
         selectorless_facts["status"] == "FAIL"
@@ -504,6 +665,7 @@ async def journey(
         "ui_property",
         {"action": "read", "property": "Name", "automation_id": ABSENT_AUTOMATION_ID},
     )
+    require_envelope(absent, "running")
     absent_facts = property_facts(absent)
     require(
         absent_facts["status"] in ("BLOCKED", "PASS"),
@@ -537,6 +699,7 @@ async def journey(
         bool(absent_text_facts.get("reason", "").strip()),
         f"{side} refused a missing element without a reason",
     )
+    require_envelope(absent_text, "running", error=absent_text_facts["reason"])
     recorder.record(
         "tool:ui_read_text/miss",
         f"a missing element is the released error envelope: {absent_text_facts['reason']!r}",

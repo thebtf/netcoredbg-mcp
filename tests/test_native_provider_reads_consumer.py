@@ -15,15 +15,22 @@ from .native_provider_reads_consumer import (
     ACCEPTED_ACTIONS,
     ACCEPTED_PROPERTIES,
     BRIDGE_SOURCES,
+    ERROR_SUFFIX,
     FALLBACK_SOURCES,
+    RELEASED_ACTIONS,
+    RELEASED_MESSAGES,
     SELECTOR_KEYS,
     SELECTOR_MISS_REASON,
     TEXT_AUTOMATION_ID,
     ObservationError,
     accepted_property,
+    envelope_facts,
     is_text_property,
     marker_text,
     property_facts,
+    released_envelope,
+    require_envelope,
+    require_uncertain_envelope,
     text_facts,
     text_profile,
 )
@@ -343,3 +350,133 @@ def test_a_fixture_without_the_role_marker_text_is_rejected():
     ):
         with pytest.raises(ObservationError):
             marker_text(observation, "main")
+
+
+# ── the released public envelope ────────────────────────────────────────────────
+
+
+def envelope_frame(name, body, ident=21):
+    request = {
+        "jsonrpc": "2.0",
+        "id": ident,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {}},
+    }
+    return Call(
+        name, {}, request, {"jsonrpc": "2.0", "id": ident, "result": {"structuredContent": body}}
+    )
+
+
+def running(**overrides):
+    body = {
+        "state": "running",
+        "next_actions": list(RELEASED_ACTIONS["running"]),
+        "message": RELEASED_MESSAGES["running"],
+    }
+    body.update(overrides)
+    return body
+
+
+def test_the_released_running_hints_are_the_full_ordered_list():
+    # The three hints the pre-fix host omitted are ordinary reads the release already
+    # advertises while a program runs.
+    assert RELEASED_ACTIONS["running"] == [
+        "pause_execution",
+        "get_output",
+        "get_output_tail",
+        "search_output",
+        "get_debug_state",
+        "debuggee_activity",
+        "get_progress",
+        "stop_debug",
+        "add_breakpoint",
+        "add_function_breakpoint",
+        "get_loaded_sources",
+    ]
+    assert "get_loaded_sources" in RELEASED_ACTIONS["terminated"]
+    assert RELEASED_ACTIONS["idle"] == ["start_debug", "attach_debug", "get_progress"]
+
+
+def test_a_running_answer_matches_the_released_envelope():
+    facts = require_envelope(envelope_frame("ui_property", running()), "running")
+    assert facts["state"] == "running"
+    assert facts["error"] is None
+    assert facts["next_actions"] == RELEASED_ACTIONS["running"]
+
+
+def test_a_truncated_hint_list_is_rejected():
+    short = running(next_actions=RELEASED_ACTIONS["running"][:8])
+    with pytest.raises(ObservationError) as caught:
+        require_envelope(envelope_frame("ui_read_text", short), "running")
+    assert "get_loaded_sources" in str(caught.value)
+
+
+def test_a_reordered_hint_list_is_rejected_because_the_release_is_ordered():
+    shuffled = list(reversed(RELEASED_ACTIONS["running"]))
+    with pytest.raises(ObservationError):
+        require_envelope(envelope_frame("ui_read_text", running(next_actions=shuffled)), "running")
+
+
+def test_an_ordinary_error_carries_the_released_recovery_sentence():
+    message = "Element not found. Search: automationId='x'"
+    body = running(error=message, message=f"Error: {message}{ERROR_SUFFIX}")
+    facts = require_envelope(envelope_frame("ui_read_text", body), "running", error=message)
+    assert facts["error"] == message
+    assert facts["message"].endswith(ERROR_SUFFIX)
+
+
+def test_an_ordinary_error_without_the_recovery_sentence_is_rejected():
+    message = "Element not found. Search: automationId='x'"
+    body = running(error=message, message=f"Error: {message}")
+    with pytest.raises(ObservationError) as caught:
+        require_envelope(envelope_frame("ui_read_text", body), "running", error=message)
+    assert "released error form" in str(caught.value)
+
+
+def test_an_uncertain_outcome_keeps_its_bare_message_and_is_never_told_to_retry():
+    message = "Evaluation outcome is unknown; it may have executed. Do not retry automatically."
+    body = running(error=message, message=f"Error: {message}")
+    facts = require_uncertain_envelope(envelope_frame("evaluate_expression", body), "running")
+    assert facts["message"] == f"Error: {message}"
+    assert not facts["message"].endswith(ERROR_SUFFIX)
+
+
+def test_an_uncertain_outcome_that_gained_the_retry_sentence_is_rejected():
+    message = "Step outcome is unknown; it may have executed. Do not retry automatically."
+    body = running(error=message, message=f"Error: {message}{ERROR_SUFFIX}")
+    with pytest.raises(ObservationError) as caught:
+        require_uncertain_envelope(envelope_frame("step_over", body), "running")
+    # Either check may fire first; both mean the appended recovery sentence was refused.
+    assert "appended guidance" in str(caught.value) or "invited a retry" in str(caught.value)
+
+
+def test_the_envelope_projection_does_not_depend_on_request_ids():
+    first = require_envelope(envelope_frame("ui_property", running(), ident=4), "running")
+    second = require_envelope(envelope_frame("ui_property", running(), ident=99), "running")
+    assert first == second
+
+
+def test_a_missing_state_or_message_is_rejected_rather_than_defaulted():
+    for body in (
+        {
+            "next_actions": list(RELEASED_ACTIONS["running"]),
+            "message": RELEASED_MESSAGES["running"],
+        },
+        {"state": "running", "message": RELEASED_MESSAGES["running"]},
+        {"state": "running", "next_actions": list(RELEASED_ACTIONS["running"])},
+        {"state": "", "next_actions": [], "message": ""},
+    ):
+        with pytest.raises(ObservationError):
+            envelope_facts(envelope_frame("ui_property", body))
+
+
+def test_the_released_envelope_builder_matches_the_projection():
+    plain = released_envelope("running")
+    assert plain["message"] == RELEASED_MESSAGES["running"]
+    assert plain["next_actions"] == RELEASED_ACTIONS["running"]
+    error = "boom"
+    with_error = released_envelope("running", error=error)
+    assert with_error["message"] == f"Error: {error}{ERROR_SUFFIX}"
+    assert with_error["error"] == error
+    # An explicit message wins only when there is no error to shape.
+    assert released_envelope("running", message="custom")["message"] == "custom"
