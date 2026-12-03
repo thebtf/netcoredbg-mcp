@@ -43,7 +43,8 @@ internal static class LegacyLaunchSummary
 
     internal static string? DescribeShimMismatch(int? targetMajor, int? shimMajor) =>
         targetMajor is { } target && shimMajor is { } shim && target != shim
-            ? $"dbgshim.dll version mismatch: dbgshim is v{shim}.x but target is .NET {target}."
+            ? $"dbgshim.dll version mismatch: dbgshim is v{shim}.x but target is .NET {target}. " +
+              "This may cause E_NOINTERFACE (0x80004002) errors in get_call_stack."
             : null;
 
     internal static JsonObject BuildLaunchData(
@@ -81,7 +82,8 @@ internal static class LegacyLaunchSummary
         {
             if (!File.Exists(path)) return null;
             using var document = JsonDocument.Parse(ReadBounded(path));
-            if (!document.RootElement.TryGetProperty("runtimeOptions", out var options) ||
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("runtimeOptions", out var options) ||
                 options.ValueKind != JsonValueKind.Object) return null;
             if (options.TryGetProperty("framework", out var framework) &&
                 framework.ValueKind == JsonValueKind.Object &&

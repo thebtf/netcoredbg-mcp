@@ -4290,7 +4290,9 @@ internal static partial class Program
             var observed = new JsonObject
             {
                 ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate", ["status"] = "BLOCKED", ["value"] = null,
+                ["kind"] = "debug.evaluate",
+                ["status"] = "BLOCKED",
+                ["value"] = null,
             };
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;
@@ -5712,7 +5714,7 @@ internal static partial class Program
                         ReportProvisioningDiagnostic($"Debugger shim stage is owned at {JsonSerializer.Serialize(shimStage.RootPath)} until debugger cleanup is confirmed.");
                 }
                 var launchDebuggerPath = shimStage?.ExecutablePath ?? debuggerPath;
-                var launchWarning = LegacyLaunchSummary.DescribeShimMismatch(
+                var launchWarning = captureResolvedLaunch is null || !OperatingSystem.IsWindows() ? null : LegacyLaunchSummary.DescribeShimMismatch(
                     LegacyLaunchCompatibility.TargetRuntimeMajor(program!),
                     LegacyLaunchCompatibility.ShimMajorForDirectory(Path.GetDirectoryName(launchDebuggerPath)));
                 var token = CreateToken();

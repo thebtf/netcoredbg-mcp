@@ -105,6 +105,9 @@ public sealed class LegacyLaunchSummaryTests
             File.WriteAllText(Path.Combine(scratch, "MyApp.runtimeconfig.json"), "{malformed");
             Assert.Null(Detect(program));
 
+            File.WriteAllText(Path.Combine(scratch, "MyApp.runtimeconfig.json"), "[]");
+            Assert.Null(Detect(program));
+
             File.WriteAllText(Path.Combine(scratch, "MyApp.runtimeconfig.json"), """{"runtimeOptions":"nope"}""");
             Assert.Null(Detect(program));
 
@@ -202,6 +205,8 @@ public sealed class LegacyLaunchSummaryTests
         var warning = Assert.IsType<string>(ShimMismatch(8, 9));
         Assert.Contains("dbgshim is v9.x", warning, StringComparison.Ordinal);
         Assert.Contains(".NET 8", warning, StringComparison.Ordinal);
+        Assert.Contains("E_NOINTERFACE", warning, StringComparison.Ordinal);
         Assert.DoesNotContain("Program Files", warning, StringComparison.Ordinal);
+        Assert.DoesNotContain("Copy dbgshim", warning, StringComparison.Ordinal);
     }
 }
