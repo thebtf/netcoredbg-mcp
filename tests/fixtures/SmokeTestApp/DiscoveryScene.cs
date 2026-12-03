@@ -108,7 +108,7 @@ internal sealed class DiscoveryScene
         protected override void WndProc(ref Message message)
         {
             base.WndProc(ref message);
-            _scene.ObserveKeyMessage(this, message.Msg, message.WParam.ToInt32());
+            _scene.ObserveKeyMessage(this, message.Msg, message.WParam);
         }
     }
 
@@ -117,12 +117,14 @@ internal sealed class DiscoveryScene
     /// opens the owned popup. <c>WM_KEYUP</c> and <c>WM_CHAR</c> are recorded without opening
     /// anything, so the observation distinguishes the trigger from the follow-up messages.
     /// </summary>
-    internal void ObserveKeyMessage(Form window, int messageId, int virtualKey)
+    private void ObserveKeyMessage(Form window, int messageId, nint parameter)
     {
         if (messageId is not (DiscoveryInputFact.MessageKeyDownId
             or DiscoveryInputFact.MessageKeyUpId or DiscoveryInputFact.MessageCharId))
             return;
 
+        if (parameter < 0 || parameter > ushort.MaxValue) return;
+        var virtualKey = (int)parameter;
         var recipient = DiscoveryContract.HandleText(window.Handle);
         if (!_input.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc, messageId, virtualKey,
                 recipient, _sequence, out _))

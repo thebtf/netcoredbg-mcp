@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Conditions;
+using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
 
 namespace FlaUIBridge.Commands;
@@ -100,6 +102,7 @@ internal static class NativeTopLevelWindowDiscovery
 
         // Display order stays the enumeration order of the desktop's top-level
         // windows, so every root keeps the position it has on screen.
+        var exposed = handles.Count > 1 ? MapProviderRoots(automation, boundProcessId, seen) : null;
         var result = new List<AutomationElement>(handles.Count);
         foreach (var handle in handles)
         {
@@ -107,14 +110,45 @@ internal static class NativeTopLevelWindowDiscovery
             if (GetWindowThreadProcessId(native, out var pid) == 0 || pid != (uint)boundProcessId)
                 throw new NativeWindowReadException(WindowReadStage.NativeOwner);
             AutomationElement element;
-            try { element = automation.FromHandle(native); }
-            catch (Exception error) { throw new NativeWindowReadException(WindowReadStage.ElementFromHandle, error); }
+            if (exposed is not null && exposed.TryGetValue(handle, out var providerRoot)) element = providerRoot;
+            else
+            {
+                try { element = automation.FromHandle(native); }
+                catch (Exception error) { throw new NativeWindowReadException(WindowReadStage.ElementFromHandle, error); }
+            }
             VerifyRoot(element, boundProcessId, native);
 
             result.Add(element);
         }
 
         return result;
+    }
+
+    // A provider can already expose an owned modal below its main window even when
+    // obtaining the provider afresh via ElementFromHandle times out. Reconcile those
+    // elements against the native snapshot; names, titles and tree position confer no authority.
+    private static Dictionary<long, AutomationElement> MapProviderRoots(
+        UIA3Automation automation, int pid, HashSet<long> handles)
+    {
+        var cf = new ConditionFactory(automation.PropertyLibrary);
+        var owned = cf.ByProcessId(pid);
+        var window = new AndCondition(owned, cf.ByControlType(ControlType.Window));
+        var mapped = new Dictionary<long, AutomationElement>(handles.Count);
+        var pending = new Queue<AutomationElement>();
+        void Admit(AutomationElement element)
+        {
+            if (!element.Properties.ProcessId.TryGetValue(out var processId) || processId != pid ||
+                !element.Properties.NativeWindowHandle.TryGetValue(out var hwnd) || !handles.Contains(hwnd.ToInt64())) return;
+            var handle = hwnd.ToInt64();
+            if (mapped.ContainsKey(handle)) return;
+            VerifyRoot(element, pid, hwnd);
+            mapped.Add(handle, element);
+            pending.Enqueue(element);
+        }
+        foreach (var item in automation.GetDesktop().FindAllChildren(owned)) Admit(item);
+        while (mapped.Count < handles.Count && pending.TryDequeue(out var root))
+            foreach (var child in root.FindAllChildren(window)) Admit(child);
+        return mapped;
     }
 
     /// <summary>
