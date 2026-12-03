@@ -1,0 +1,275 @@
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Text.Json.Nodes;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+/// <summary>
+/// Model checks for the released polling event evidence. The store folds supplied
+/// <c>ui_query</c> payloads, so every case here observes two or three synthetic payloads
+/// from one selector and no window, hook, helper process or debug session exists.
+/// </summary>
+public sealed class LegacyUiEventEvidenceTests
+{
+    private const string AssemblyName = "NetCoreDbg.Mcp.Stateless";
+    private static readonly Assembly Host = AssemblyLoadContext.Default.LoadFromAssemblyPath(
+        TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root, Path.Combine("host", AssemblyName), AssemblyName));
+    private static readonly Type Store = Host.GetType(AssemblyName + ".NativeUi.LegacyUiEventBufferStore", throwOnError: true)!;
+
+    private static MethodInfo Method(string name) =>
+        Store.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public)
+        ?? throw new InvalidOperationException($"LegacyUiEventBufferStore.{name} is missing.");
+
+    private static object NewStore() => Activator.CreateInstance(Store, nonPublic: true)!;
+
+    private static JsonObject? Call(object store, string name, params object?[] arguments) =>
+        (JsonObject?)Method(name).Invoke(store, arguments);
+
+    private static JsonObject Observation(string id, params (string Field, JsonNode? Value)[] fields)
+    {
+        var element = new JsonObject { ["element_id"] = id };
+        foreach (var (field, value) in fields)
+            element[field] = value?.DeepClone();
+        return new JsonObject
+        {
+            ["status"] = "PASS",
+            ["fields"] = new JsonArray("focus", "selection", "text"),
+            ["elements"] = new JsonArray(element),
+            ["element_count"] = 1,
+            ["returned_count"] = 1,
+            ["omitted_count"] = 0,
+        };
+    }
+
+    private static JsonObject Selector() => new() { ["automation_id"] = "grid" };
+
+    private static string[] DefaultFields() => ["focus", "selection", "text"];
+
+    [Fact]
+    public void Start_StoresTheBaselineAndOpensAtCursorZero()
+    {
+        var store = NewStore();
+        var selector = Selector();
+        var baseline = Observation("row-1", ("text", "A"));
+
+        var started = Call(store, "Start", "flow", selector, DefaultFields(), 20, baseline)!;
+
+        Assert.Equal("PASS", started["status"]!.GetValue<string>());
+        Assert.Equal("flow", started["buffer_id"]!.GetValue<string>());
+        Assert.Equal("polling", started["source"]!.GetValue<string>());
+        Assert.Equal(0, started["event_count"]!.GetValue<int>());
+        Assert.Equal(0, started["dropped_count"]!.GetValue<int>());
+        Assert.Equal(0, started["cursor"]!.GetValue<int>());
+        Assert.Equal(0, started["next_cursor"]!.GetValue<int>());
+        Assert.Equal(1, started["oldest_cursor"]!.GetValue<int>());
+        Assert.False(started["stale_cursor"]!.GetValue<bool>());
+        Assert.Equal(new[] { "focus", "selection", "text" },
+            started["fields"]!.AsArray().Select(node => node!.GetValue<string>()));
+
+        // The stored baseline is the only state a later read compares against, and the
+        // caller's payload must stay untouched so a callback cannot rewrite it.
+        Assert.False(selector.ContainsKey("fields"));
+        Assert.True(baseline.ContainsKey("status"));
+        selector["automation_id"] = "changed";
+        var names = (string[])Method("Names").Invoke(store, [])!;
+        Assert.Equal(new[] { "flow" }, names);
+    }
+
+    [Fact]
+    public void Start_RefusesAnExistingBufferBeforeAnyObservation()
+    {
+        var store = NewStore();
+        Assert.NotNull(Call(store, "Start", "flow", Selector(), DefaultFields(), 20, Observation("row-1")));
+
+        // A second start answers with the released refusal and leaves the first buffer intact.
+        var duplicate = Call(store, "Start", "flow", Selector(), DefaultFields(), 20, Observation("row-1"))!;
+        Assert.Equal("FAIL", duplicate["status"]!.GetValue<string>());
+        Assert.Equal("event buffer already exists", duplicate["reason"]!.GetValue<string>());
+        Assert.Equal("flow", duplicate["buffer_id"]!.GetValue<string>());
+        Assert.Equal(new[] { "flow" }, (string[])Method("Names").Invoke(store, [])!);
+    }
+
+    [Fact]
+    public void Read_ReportsTheDifferedFieldsAndAdvancesTheBaseline()
+    {
+        var store = NewStore();
+        Call(store, "Start", "flow", Selector(), new[] { "text", "focus" }, 20,
+            Observation("row-1", ("text", "A"), ("focus", false)));
+
+        var first = Call(store, "Read", "flow", Observation("row-1", ("text", "B"), ("focus", false)))!;
+
+        Assert.Equal("PASS", first["status"]!.GetValue<string>());
+        Assert.Null(first["monitor_id"]);
+        Assert.Equal(1, first["event_count"]!.GetValue<int>());
+        var changed = Assert.Single(first["events"]!.AsArray());
+        Assert.Equal("changed", changed!["kind"]!.GetValue<string>());
+        Assert.Equal("row-1", changed["element_id"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"text":{"before":"A","after":"B"}}"""), changed["changes"]));
+        Assert.False(changed.AsObject().ContainsKey("sequence"));
+
+        // The second read compares against the first observation, not the start baseline, and
+        // returns the whole retained history: the earlier event plus this one.
+        var second = Call(store, "Read", "flow", Observation("row-1", ("text", "C"), ("focus", true)))!;
+        Assert.Equal(2, second["event_count"]!.GetValue<int>());
+        var next = second["events"]!.AsArray()[1]!;
+        Assert.Equal("row-1", next["element_id"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(next["changes"],
+            JsonNode.Parse("""{"text":{"before":"B","after":"C"},"focus":{"before":false,"after":true}}""")));
+    }
+
+    [Fact]
+    public void Read_ReportsAddedAndRemovedRecordsAndCountsTheOverflow()
+    {
+        var store = NewStore();
+        Call(store, "Start", "flow", Selector(), new[] { "text" }, 1,
+            Observation("row-1", ("text", "A")));
+
+        // One observation that adds row-2 and drops row-1 yields two events against a bound of
+        // one. The released append order is changed, added, removed, so the added record is the
+        // oldest and is the one discarded; the removal is retained and counted once.
+        var replaced = new JsonObject
+        {
+            ["status"] = "PASS",
+            ["elements"] = new JsonArray(new JsonObject { ["element_id"] = "row-2", ["text"] = "new" }),
+            ["element_count"] = 1,
+            ["returned_count"] = 1,
+            ["omitted_count"] = 0,
+        };
+        var read = Call(store, "Read", "flow", replaced)!;
+
+        Assert.Equal(1, read["event_count"]!.GetValue<int>());
+        Assert.Equal(1, read["dropped_count"]!.GetValue<int>());
+        var remaining = Assert.Single(read["events"]!.AsArray())!;
+        Assert.Equal("removed", remaining["kind"]!.GetValue<string>());
+        Assert.Equal("row-1", remaining["element"]!["element_id"]!.GetValue<string>());
+        Assert.Equal("events=1 dropped=1", Assert.Single(read["evidence_refs"]!.AsArray())!["summary"]!.GetValue<string>());
+
+        // Without the bound the released order is preserved: added first, then removed.
+        var unbounded = NewStore();
+        Call(unbounded, "Start", "flow", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
+        var both = Call(unbounded, "Read", "flow", replaced)!;
+        var kinds = both["events"]!.AsArray().Select(node => node!["kind"]!.GetValue<string>()).ToArray();
+        Assert.Equal(new[] { "added", "removed" }, kinds);
+        Assert.Equal(0, both["dropped_count"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void Monitor_FiltersByCursorAndFlagsAStaleCursor()
+    {
+        var store = NewStore();
+        var started = Call(store, "MonitorStart", "monitor", Selector(), new[] { "text" }, 20,
+            Observation("row-1", ("text", "A")))!;
+        Assert.Equal("monitor", started["monitor_id"]!.GetValue<string>());
+        Assert.Equal(1, started["baseline_count"]!.GetValue<int>());
+
+        Call(store, "MonitorPoll", "monitor", Observation("row-1", ("text", "B")), 0);
+        Call(store, "MonitorPoll", "monitor", Observation("row-1", ("text", "C")), 1);
+        var history = Call(store, "MonitorEvents", "monitor", 1)!;
+
+        Assert.Equal("PASS", history["status"]!.GetValue<string>());
+        Assert.Equal("monitor", history["monitor_id"]!.GetValue<string>());
+        Assert.Equal(1, history["event_count"]!.GetValue<int>());
+        Assert.Equal(2, history["retained_event_count"]!.GetValue<int>());
+        Assert.Equal(1, history["cursor"]!.GetValue<int>());
+        Assert.Equal(2, history["next_cursor"]!.GetValue<int>());
+        Assert.Equal(1, history["oldest_cursor"]!.GetValue<int>());
+        Assert.False(history["stale_cursor"]!.GetValue<bool>());
+        Assert.Equal("ui_monitor", Assert.Single(history["evidence_refs"]!.AsArray())!["kind"]!.GetValue<string>());
+        var latest = Assert.Single(history["events"]!.AsArray())!;
+        Assert.True(JsonNode.DeepEquals(latest["changes"],
+            JsonNode.Parse("""{"text":{"before":"B","after":"C"}}""")));
+    }
+
+    [Fact]
+    public void Monitor_ReportsATimedOutWaitAsBlockedWithoutLosingTheHistory()
+    {
+        var store = NewStore();
+        Call(store, "MonitorStart", "monitor", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
+        var history = Call(store, "MonitorEvents", "monitor", 0)!;
+
+        var blocked = LegacyUiEventBufferStoreWaitTimedOut(history);
+
+        Assert.Equal("BLOCKED", blocked["status"]!.GetValue<string>());
+        Assert.Equal("ui monitor wait timed out", blocked["reason"]!.GetValue<string>());
+        Assert.Equal("monitor", blocked["monitor_id"]!.GetValue<string>());
+        Assert.Equal(0, blocked["event_count"]!.GetValue<int>());
+        Assert.Empty(blocked["events"]!.AsArray());
+    }
+
+    private static JsonObject LegacyUiEventBufferStoreWaitTimedOut(JsonObject result) =>
+        (JsonObject)Method("WaitTimedOut").Invoke(null, [result])!;
+
+    [Fact]
+    public void Store_KeepsTwoBuffersIndependentAndForgetsOneOnStop()
+    {
+        var store = NewStore();
+        Call(store, "Start", "first", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
+        Call(store, "Start", "second", Selector(), new[] { "text" }, 20, Observation("row-9", ("text", "Z")));
+
+        var first = Call(store, "Read", "first", Observation("row-1", ("text", "B")))!;
+        var second = Call(store, "Read", "second", Observation("row-9", ("text", "Y")))!;
+        Assert.Equal("row-1", Assert.Single(first["events"]!.AsArray())!["element_id"]!.GetValue<string>());
+        Assert.Equal("row-9", Assert.Single(second["events"]!.AsArray())!["element_id"]!.GetValue<string>());
+        Assert.Equal(new[] { "first", "second" }, (string[])Method("Names").Invoke(store, [])!);
+
+        var stopped = Call(store, "Stop", "first")!;
+        Assert.Equal("PASS", stopped["status"]!.GetValue<string>());
+        Assert.Equal(1, stopped["event_count"]!.GetValue<int>());
+        Assert.Equal(1, stopped["next_cursor"]!.GetValue<int>());
+        Assert.Null(Call(store, "Read", "first", Observation("row-1", ("text", "C"))));
+        Assert.NotNull(Call(store, "Read", "second", Observation("row-9", ("text", "X"))));
+        Assert.Equal(new[] { "second" }, (string[])Method("Names").Invoke(store, [])!);
+    }
+
+    [Fact]
+    public void Store_ReportsAMissingBufferWithSortedAvailableNames()
+    {
+        var store = NewStore();
+        Call(store, "Start", "beta", Selector(), DefaultFields(), 20, Observation("row-1"));
+        Call(store, "Start", "alpha", Selector(), DefaultFields(), 20, Observation("row-1"));
+
+        Assert.Null(Call(store, "Read", "missing", Observation("row-1")));
+        Assert.Null(Call(store, "MonitorEvents", "missing", 0));
+
+        var missing = (JsonObject)Method("Missing").Invoke(store, ["missing", true])!;
+        Assert.Equal("FAIL", missing["status"]!.GetValue<string>());
+        Assert.Equal("event buffer not found", missing["reason"]!.GetValue<string>());
+        Assert.Equal("missing", missing["buffer_id"]!.GetValue<string>());
+        Assert.Equal("missing", missing["monitor_id"]!.GetValue<string>());
+        Assert.Equal(new[] { "alpha", "beta" },
+            missing["available_buffers"]!.AsArray().Select(node => node!.GetValue<string>()));
+
+        var eventsOnly = (JsonObject)Method("Missing").Invoke(store, ["missing", false])!;
+        Assert.False(eventsOnly.ContainsKey("monitor_id"));
+    }
+
+    [Fact]
+    public void Store_ClampsTheLimitAndKeepsTheStoredSelectorImmutable()
+    {
+        var store = NewStore();
+        var selector = Selector();
+        var fields = new[] { "text" };
+        Call(store, "Start", "flow", selector, fields, 500, Observation("row-1", ("text", "A")));
+
+        // The caller may mutate its own selector and field array afterwards; the buffer keeps
+        // the copies it was started with, so the same two records still differ on "text".
+        selector["automation_id"] = "mutated";
+        fields[0] = "focus";
+        var read = Call(store, "Read", "flow", new JsonObject
+        {
+            ["status"] = "PASS",
+            ["elements"] = new JsonArray(
+                new JsonObject { ["element_id"] = "row-1", ["text"] = "B" },
+                new JsonObject { ["element_id"] = "row-2", ["text"] = "C" }),
+        })!;
+        var recorded = read["events"]!.AsArray();
+        Assert.Contains(recorded, node => node!["kind"]!.GetValue<string>() == "changed" &&
+            node["element_id"]!.GetValue<string>() == "row-1");
+
+        // A limit above the released maximum is clamped to 20, so these two events are kept.
+        Assert.Equal(2, read["event_count"]!.GetValue<int>());
+        Assert.Equal(0, read["dropped_count"]!.GetValue<int>());
+    }
+}
