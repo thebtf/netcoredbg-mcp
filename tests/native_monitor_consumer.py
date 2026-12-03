@@ -251,8 +251,12 @@ async def cancelled_wait(wire) -> list[Call]:
     cursor = {"monitor_id": "monitor", "after_cursor": 4}
     arguments = {**cursor, "timeout_ms": CANCELLED_WAIT_MS, "poll_interval_ms": 5}
     pending = await wire.begin("tools/call", {"name": "ui_monitor_wait", "arguments": arguments})
+    # This reply proves the connection was live with the wait still outstanding.
+    before = await call(wire, "ui_monitor_events", cursor)
+    monitor_body(checked(before, "PASS"), monitor="monitor", cursor=4, event_count=0,
+                 oldest=1, next_cursor=4, stale=False, dropped=0, retained=4)
     await wire.abandon(pending, "ordinary owned monitor wait")
-    responses = []
+    responses = [before]
     # The history read alone does not require the UI slot. The subsequent poll actually does.
     async with asyncio.timeout(8):
         for name in ("ui_monitor_events", "ui_monitor_poll"):

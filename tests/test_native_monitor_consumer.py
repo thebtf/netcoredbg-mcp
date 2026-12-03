@@ -108,18 +108,18 @@ async def test_recovery_never_depends_on_when_or_whether_a_cancel_reply_arrives(
     wire = RecordingWire(SimpleNamespace(stdin=writer, stdout=reader))
     ack = {"jsonrpc": "2.0", "id": 1, "error": {"code": 0, "message": "Request cancelled"}}
     replies = [{"jsonrpc": "2.0", "id": key, "result": {"structuredContent": {"data": monitor()}}}
-               for key in (2, 3)]
+               for key in (2, 3, 4)]
     if ack_position is not None:
-        replies.insert(ack_position, ack)
-    replies.append({"jsonrpc": "2.0", "id": 4, "result": {}})
+        replies.insert(ack_position + 1, ack)
+    replies.append({"jsonrpc": "2.0", "id": 5, "result": {}})
     reader.feed_data(b"".join(json.dumps(msg).encode() + b"\n" for msg in replies))
     reader.feed_eof()
-    history, poll = await observer.cancelled_wait(wire)
-    assert (history.request["id"], poll.request["id"]) == (2, 3)
+    before, history, poll = await observer.cancelled_wait(wire)
+    assert (before.request["id"], history.request["id"], poll.request["id"]) == (2, 3, 4)
     assert await wire.request("tools/list", {}) == {}
     received = [json.loads(frame["text"]) for frame in wire.frames if frame["direction"] == "received"]
     assert received == replies
-    assert json.loads(writer.getvalue().splitlines()[1])["params"]["requestId"] == 1
+    assert json.loads(writer.getvalue().splitlines()[2])["params"]["requestId"] == 1
 
 
 def test_every_selector_start_names_a_frozen_property_and_the_mutable_control():

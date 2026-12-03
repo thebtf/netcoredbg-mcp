@@ -296,6 +296,27 @@ public sealed class LegacyUiEventEvidenceTests
         JsonNode.Parse(result.StructuredContent!.Value.GetRawText())!.AsObject();
 
     [Fact]
+    public void MonitorRead_CanJoinACancelDrainingWaitButCannotRetargetTheWindow()
+    {
+        var scope = NewScope();
+        var enter = scope.GetType().GetMethod("TryEnter", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var exit = scope.GetType().GetMethod("Exit", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        bool Try(bool monitor) => (bool)enter.Invoke(scope, [monitor])!;
+        void Leave(bool monitor) => exit.Invoke(scope, [monitor]);
+        Assert.True(Try(true));  // waiting on a quiet cursor
+        Assert.True(Try(true));  // a fresh poll can line up for the next provider read
+        Assert.False(Try(false));
+        Leave(true);
+        Assert.False(Try(false));
+        Leave(true);
+        Assert.True(Try(false));
+        Assert.False(Try(true));
+        Leave(false);
+        Assert.True(Try(true));
+        Leave(true);
+    }
+
+    [Fact]
     public void Host_RefusesUnknownFieldsBeforeAnyWindowForBothStartTools()
     {
         var invalid = (JsonObject)RegistryMethod("LegacyEventFields").Invoke(null,

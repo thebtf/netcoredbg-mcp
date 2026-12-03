@@ -200,6 +200,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
     forced = False
     try:
         yield proc, seen
+    except BaseException as failure:
+        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+        raise
     finally:
         try:
             observe()
@@ -212,7 +215,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
             if proc.stdin is not None:
                 proc.stdin.close()
             tail, _ = await asyncio.wait_for(proc.communicate(), 20)
-            require(not tail or not tail.strip(), "unexpected MCP messages on EOF")
+            if tail and tail.strip():
+                proof["unexpectedEofOutput"] = {"bytes": len(tail), "prefix": tail[:4096].decode("utf-8", errors="replace")}
+                raise ValueError("unexpected MCP messages on EOF")
             _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
             remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
             require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")

@@ -1028,6 +1028,15 @@ def _cancellations(capture, cell, side):
                     f"{cell}/{side}: expected the recorded legacy cancellation response, got {ack}")
         cursor = {"monitor_id": args.get("monitor_id"), "after_cursor": args.get("after_cursor")}
         require(cursor == {"monitor_id": "monitor", "after_cursor": 4}, "cancelled another monitor or cursor")
+        barrier = [rid for issued, rid in tools if positions["sent", key] < issued < pos]
+        require(len(barrier) == 1, f"{cell}/{side}: no live read while wait was outstanding")
+        bid = barrier[0]
+        req = index["sent", bid]
+        res = index.get(("received", bid))
+        require(req["params"] == {"name": "ui_monitor_events", "arguments": cursor} and res is not None
+                and positions["received", bid] < pos, f"{cell}/{side}: no reply to the pre-cancel history read")
+        require(_page(Call("ui_monitor_events", cursor, req, res))["body"]["next_cursor"] == 4,
+                "wait was not on the retained cursor")
         next_two = [(p, i) for p, i in tools if p > pos][:2]
         require(len(next_two) == 2, f"{cell}/{side}: no same-session recovery after cancel")
         start = frames[pos].get("monotonicNs")
@@ -1049,8 +1058,22 @@ def _cancellations(capture, cell, side):
                     f"{cell}/{side}: recovery did not complete inside the cancellation observation window")
             last_time = when
             recovery.append({"request": req, "response": res})
+        exclusive = next(((p, i) for p, i in tools if p > last), None)
+        require(exclusive is not None, f"{cell}/{side}: no exclusive window operation following recovery")
+        issued, eid = exclusive
+        req, res = index["sent", eid], index.get(("received", eid))
+        require(req["params"] == {"name": "ui_snapshot", "arguments": {"snapshot": "again", "fields": ["enabled"], "root_id": ROOT}}
+                and res is not None, f"{cell}/{side}: no new exclusive snapshot after recovery")
+        fresh = Call("ui_snapshot", req["params"]["arguments"], req, res)
+        require(_snapshot(fresh) == {element: {"enabled": True} for element in (ROOT, CHANGED, KEPT)},
+                f"{cell}/{side}: resumed snapshot did not read the restored fixture")
+        end = positions["received", eid]
+        when = frames[end].get("monotonicNs")
+        require(issued < end and type(when) is int and last_time <= when <= start + 8_000_000_000,
+                f"{cell}/{side}: cancelled wait retained the window slot")
         observations.append({"request": request, "notification": cancel, "response": ack,
-                             "recovery": recovery, "elapsedNs": last_time - start})
+                             "recovery": recovery, "exclusiveSnapshot": {"request": req, "response": res},
+                             "elapsedNs": when - start})
     require(len(observations) <= 1, f"{cell}/{side}: repeated cancellation of the owned wait")
     return observations
 

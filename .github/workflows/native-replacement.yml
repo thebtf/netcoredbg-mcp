@@ -453,7 +453,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-035'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests.Start_|FullyQualifiedName~LegacyUiEventEvidenceTests.Monitor_FiltersByCursor'
+          --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests.Start_|FullyQualifiedName~LegacyUiEventEvidenceTests.Monitor_FiltersByCursor|FullyQualifiedName~LegacyUiEventEvidenceTests.MonitorRead_CanJoin'
 
       - name: Inspect one installed WinForms modal without running the other desktop journeys
         if: env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'winforms-modal'

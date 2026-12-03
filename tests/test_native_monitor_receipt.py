@@ -346,6 +346,8 @@ def primary_journey(side="reference"):
     # The client cancels an in-flight bounded wait and the retained history survives.
     identity, _ = wire.begin("ui_monitor_wait", {"monitor_id": "monitor", "after_cursor": 4,
                              "timeout_ms": 30_000, "poll_interval_ms": 5})
+    wire.call("ui_monitor_events", {"monitor_id": "monitor", "after_cursor": 4},
+              monitor("monitor", cursor=4, next_cursor=4, retained=4))
     wire.cancel(identity)
     wire.frames[-1]["monotonicNs"] = 1_000_000_000
     if side == "reference":
@@ -354,6 +356,8 @@ def primary_journey(side="reference"):
         wire.call(name, {"monitor_id": "monitor", "after_cursor": 4},
                   monitor("monitor", cursor=4, next_cursor=4, retained=4))
         wire.frames[-1]["monotonicNs"] = (1 + number) * 1_000_000_000
+    wire.call("ui_snapshot", {"snapshot": "again", "fields": FIELDS, "root_id": ROOT}, snapshot("again", BASE))
+    wire.frames[-1]["monotonicNs"] = 4_000_000_000
     # The session retires, so every store it held is gone and nothing is listed.
     stop, _ = wire.begin("stop_debug", {})
     wire.reply(stop, {"success": True})
@@ -1115,11 +1119,11 @@ def test_cancel_needs_a_live_recovery_and_never_credits_an_unrelated_response(tm
     elif damage == "unexpected-success":
         frames.append({"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": request, "result": {}})})
     elif damage == "wrong-monitor":
-        got = next(i for i, m in enumerate(messages) if m.get("id") == request + 2 and m.get("method") == "tools/call")
+        got = next(i for i, m in enumerate(messages) if m.get("id") == request + 3 and m.get("method") == "tools/call")
         messages[got]["params"]["arguments"]["monitor_id"] = "other"
         frames[got]["text"] = json.dumps(messages[got])
     else:
-        got = next(i for i, m in enumerate(messages) if m.get("id") == request + 2 and "result" in m)
+        got = next(i for i, m in enumerate(messages) if m.get("id") == request + 3 and "result" in m)
         frames[got]["monotonicNs"] += 30_000_000_000
     path.write_text(json.dumps(frames), encoding="utf-8")
     with pytest.raises(ValueError):

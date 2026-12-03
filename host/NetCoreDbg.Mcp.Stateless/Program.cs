@@ -1062,7 +1062,8 @@ internal static partial class Program
                     }
                     if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
                         Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
-                    if (Interlocked.CompareExchange(ref scope.Busy, 1, 0) != 0)
+                    var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+                    if (!scope.TryEnter(monitorRead))
                         return LegacyError("Another window operation is in progress.", state);
                     _legacyGate.Release();
                     gateHeld = false;
@@ -1071,7 +1072,7 @@ internal static partial class Program
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug,
                             context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
                     }
-                    finally { Volatile.Write(ref scope.Busy, 0); }
+                    finally { scope.Exit(monitorRead); }
                 }
                 if (_legacyAttachClosing && mutation && name != StopDebug)
                     return LegacyError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
