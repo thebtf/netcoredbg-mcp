@@ -715,6 +715,15 @@ def jsonpath_route_norm(result: dict | None) -> dict[str, Any]:
     data, payload = tool_envelope(result)
     if result is None:
         return {"outcome": "transport_error", "detail": "no response"}
+    content = result.get("content")
+    if (result.get("isError") is False and result.get("structuredContent") is None
+            and isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == "text"
+            and set(payload) == {"error", "state", "next_actions", "message"}
+            and all(isinstance(payload[k], str) for k in ("error", "state", "message"))
+            and isinstance(payload["next_actions"], list) and all(isinstance(a, str) for a in payload["next_actions"])
+            and refusal_kind(payload["error"]) != "unavailable"
+            and "unpaired Unicode surrogate" not in payload["error"] and "UnicodeEncodeError" not in payload["error"]):
+        return {"outcome": "application_error", **payload}
     if is_refusal(result, payload):
         detail = refusal_text(result, payload)
         if ("UnicodeEncodeError" in detail and "surrogates not allowed" in detail) or "unpaired Unicode surrogate" in detail:
@@ -804,6 +813,15 @@ def jsonpath_case_status(
     if unobserved:
         return "PARTIAL", ["the route was not observable: " + "; ".join(unobserved)]
     if golden["status"] == "invalid":
+        if golden.get("errorType") in {"IndexError", "ValueError", "TypeError", "KeyError", "AttributeError", "NotImplementedError"}:
+            # File cases run before any launch. Both peers must return the complete released idle error.
+            error = golden["message"]
+            expected = {"outcome": "application_error", "error": error, "state": "idle",
+                        "next_actions": ["start_debug", "attach_debug", "get_progress"],
+                        "message": f"Error: {error}. Try one of the suggested next_actions."}
+            if reference == expected and candidate == expected:
+                return "AGREE", []
+            return "DIVERGENT", ["file evaluation did not return the released idle application error and recovery actions"]
         problems = []
         if reference["outcome"] not in ("invalid_expression", "unsupported_expression"):
             problems.append(f"reference {reference['outcome']} != invalid expression")

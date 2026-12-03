@@ -1348,6 +1348,30 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Theory]
+    [InlineData("$[-9223372036854775808]", "list index out of range")]
+    [InlineData("$[::0]", "slice step cannot be zero")]
+    public async Task FileJsonSelectsTheReleasedDialectThroughTheClient_ReportsEvaluationErrors(string selector, string expected)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "list.json");
+        await File.WriteAllTextAsync(path, "[1]");
+        var plan = FileJsonSmokePlan(path, "");
+        plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["jsonpath"] = selector;
+        var reply = await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "file-json-error");
+        Assert.False(reply.IsError);
+        Assert.Null(reply.StructuredContent);
+        var data = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text)!;
+        Assert.Equal(expected, (string?)data["error"]);
+        Assert.Equal("idle", (string?)data["state"]);
+        Assert.Equal(new[] { "start_debug", "attach_debug", "get_progress" }, data["next_actions"]!.Deserialize<string[]>());
+        Assert.Equal($"Error: {expected}. Try one of the suggested next_actions.", (string?)data["message"]);
+        Assert.Null(data["data"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [Fact]
     public async Task FileJsonReadsAnEscapedSurrogateKeyButDoesNotPublishAReplacementCharacter()
     {

@@ -171,6 +171,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool timedOut = false;
         bool unknownEffect = false;
         string? fileCleanupFailure = null;
+        LegacyJsonPathException? evaluationFailure = null;
         LinuxFileObservationSession? fileObservation = null;
         if (OperatingSystem.IsLinux() && probes.Any(node => Text(node?["kind"]) == "file.json"))
             fileObservation = new LinuxFileObservationSession();
@@ -203,6 +204,10 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (budgeted && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5))) { timedOut = true; break; }
                 }
             }
+            catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
+            {
+                evaluationFailure = ex;
+            }
             catch (OperationCanceledException) when (budgeted && !cancellationToken.IsCancellationRequested && executionToken.IsCancellationRequested)
             {
                 timedOut = true;
@@ -220,6 +225,8 @@ internal static class LegacyRuntimeSmokeFileRunner
             }
         }
         cancellationToken.ThrowIfCancellationRequested();
+        if (evaluationFailure is not null && fileCleanupFailure is null && LinuxFileObservationOwnership.Shared.UnresolvedReason is null)
+            throw evaluationFailure;
         if (timedOut) observed.Clear();
         var fileBudget = observed.Any(node => Text(node?["kind"]) == "file.json") ? new FileEvidenceBudget(observed, probes) : null;
         while (true)
@@ -497,7 +504,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             result["reason"] = ex.Message;
             result["jsonpath"] = expression;
         }
-        catch (LegacyJsonPathException ex)
+        catch (LegacyJsonPathException ex) when (ex.Kind != LegacyJsonPathErrorKind.Evaluation)
         {
             result["reason"] = "jsonpath evaluation failed";
             result["jsonpath"] = expression;

@@ -321,6 +321,39 @@ def test_jsonpath_norm_treats_a_missing_tool_as_unavailable() -> None:
     )
 
 
+@pytest.mark.parametrize("change", ["none", "protocol", "missing-actions", "state", "detail", "is-error", "probe", "conflicting-mirror", "parser"])
+def test_evaluation_error_must_match_the_released_application_reply(change):
+    golden = {"status": "invalid", "errorType": "IndexError", "message": "list index out of range"}
+    envelope = {"error": golden["message"], "state": "idle",
+                "next_actions": ["start_debug", "attach_debug", "get_progress"],
+                "message": "Error: list index out of range. Try one of the suggested next_actions."}
+
+    def wire(body):
+        return {"result": {"isError": False, "content": [{"type": "text", "text": json.dumps(body)}]}}
+
+    reference = consumer.jsonpath_reply_norm(wire(envelope))
+    actual = wire(envelope)
+    if change == "protocol":
+        actual = {"error": {"code": -32603, "message": golden["message"]}}
+    elif change == "missing-actions":
+        actual = wire({k: v for k, v in envelope.items() if k != "next_actions"})
+    elif change == "state":
+        actual = wire({**envelope, "state": "running"})
+    elif change == "detail":
+        actual = wire({**envelope, "error": "another error"})
+    elif change == "is-error":
+        actual["result"]["isError"] = True
+    elif change == "probe":
+        actual = {"result": _jsonpath_result("FAIL", "jsonpath evaluation failed")}
+    elif change == "conflicting-mirror":
+        actual["result"]["structuredContent"] = {**envelope, "state": "stopped"}
+    elif change == "parser":
+        golden = {**golden, "errorType": "JsonPathParserError"}
+    status, _ = consumer.jsonpath_case_status(golden, reference, consumer.jsonpath_reply_norm(actual), True)
+    assert (status == "AGREE") == (change == "none")
+    assert reference["outcome"] == "application_error"
+
+
 def test_windows_only_refusal_is_never_parity() -> None:
     golden = _golden_jsonpath("dotted")
     accepted = {"outcome": "accepted", "value": "ok"}

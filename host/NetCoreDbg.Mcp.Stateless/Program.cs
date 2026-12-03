@@ -2152,9 +2152,18 @@ internal static partial class Program
                             ? CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect) : null;
                         _legacyGate.Release();
                         gateHeld = false;
-                        data = name == RuntimeSmokeValidatePlan
-                            ? LegacyRuntimeSmokeFileRunner.Validate(plan)
-                            : await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            data = name == RuntimeSmokeValidatePlan
+                                ? LegacyRuntimeSmokeFileRunner.Validate(plan)
+                                : await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
+                        {
+                            await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                            gateHeld = true;
+                            return LegacySmokeApplicationError(ex.Message, LegacySnapshot().State);
+                        }
                         await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                         gateHeld = true;
                     }
@@ -5246,6 +5255,29 @@ internal static partial class Program
 
         private static CallToolResult LegacyResponseWithMessage(object data, string state, string message) =>
             Result(new { state, next_actions = LegacyActions(state), message, data }, false);
+
+        private static CallToolResult LegacySmokeApplicationError(string error, string state)
+        {
+            // The released direct runner uses its application error and recovery hints, not an MCP error.
+            string[] actions = state switch
+            {
+                "idle" => ["start_debug", "attach_debug", "get_progress"],
+                "initializing" => ["get_debug_state", "get_progress", "stop_debug"],
+                "configured" => ["get_debug_state", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
+                "running" => ["pause_execution", "get_output", "get_output_tail", "search_output", "get_debug_state", "debuggee_activity", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
+                "stopped" => ["get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "get_exception_info", "step_over", "step_into", "step_out", "continue_execution", "add_breakpoint", "add_function_breakpoint", "remove_breakpoint", "clear_breakpoints", "list_breakpoints", "set_variable", "get_progress", "read_memory", "write_memory", "stop_debug", "get_loaded_sources", "disassemble", "get_locations", "ui_get_window_tree", "ui_find_element", "ui_click", "ui_send_keys", "ui_send_keys_focused", "ui_set_focus", "apply_code_change"],
+                "applying_changes" => ["get_debug_state"],
+                "terminated" => ["get_output", "get_output_tail", "search_output", "get_progress", "get_loaded_sources", "stop_debug", "start_debug"],
+                _ => ["get_debug_state", "stop_debug"],
+            };
+            var payload = new { error, state, next_actions = actions, message = $"Error: {error}. Try one of the suggested next_actions." };
+            return new CallToolResult
+            {
+                IsError = false,
+                ResultType = "complete",
+                Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload) }]
+            };
+        }
 
         private CallToolResult LegacyError(string error) => LegacyError(error, LegacySnapshot().State);
 
