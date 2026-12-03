@@ -109,7 +109,7 @@ def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_
         compare(REFERENCE, install_and_capture(root / "released", wheel, dependencies, adapter))
     if maintained_foreground:
         from .native_foreground_consumer import maintained_install
-        require(env.get("PARITY_STATE_CASE") == "foreground" and tuple(tools) == ("ui_bring_to_front",), "wrong maintained foreground scope")
+        require(env.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial") and tuple(tools) == ("ui_bring_to_front",), "wrong maintained foreground scope")
         reference, maintained_bridge, active_reference = maintained_install(root, dependencies, 'primary' in profiles)
         stamp["activeReference"] = active_reference
         if maintained_bridge is not None: reference_bridge = maintained_bridge

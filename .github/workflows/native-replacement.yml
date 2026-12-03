@@ -48,6 +48,7 @@ on:
             geometry-close,
             control-focus,
             foreground,
+            foreground-denial,
             remaining-optional,
           ]
         default: transitions
@@ -536,7 +537,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $filter = 'FullyQualifiedName~LegacyWindowStateContractTests'
-          if ($env:PARITY_STATE_CASE -in @('control-focus','remaining-optional','foreground')) {
+          if ($env:PARITY_STATE_CASE -in @('control-focus','remaining-optional','foreground','foreground-denial')) {
             $filter += '|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput'
           }
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter

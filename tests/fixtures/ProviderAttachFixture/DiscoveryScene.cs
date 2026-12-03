@@ -349,6 +349,10 @@ internal sealed class DiscoveryScene
             case DiscoveryContract.FocusControlA2:
             case DiscoveryContract.FocusControlB:
                 return ApplyFocus(command.Action);
+            case DiscoveryContract.ForegroundGuardBegin:
+                return _focus?.BeginForegroundGuard() == true || Refuse("hosted fixture did not acquire the foreground guard");
+            case DiscoveryContract.ForegroundGuardEnd:
+                return _focus?.EndForegroundGuard("released") == true || Refuse("fixture did not release its foreground guard");
             case DiscoveryContract.FocusSample:
                 return _focus is not null || Refuse("the focus scene is not enabled");
             case DiscoveryContract.Exit:
@@ -505,6 +509,7 @@ internal sealed class DiscoveryScene
     private void Exit()
     {
         _exitRequested = true;
+        _focus?.EndForegroundGuard("exit");
         _timer.Stop();
 
         _popup?.Close();

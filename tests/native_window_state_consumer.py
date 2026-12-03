@@ -33,14 +33,14 @@ def snapshot(raw):
     return {'pid': header['pid'], 'windows': windows}
 
 
-async def sample_raw(oracle, next_request):
-    seq = oracle.focus(SAMPLE)
+async def sample_raw(oracle, next_request, action=SAMPLE):
+    seq = oracle.focus(action)
     async with asyncio.timeout(15):
         while True:
             raw = read_observation(oracle.directory)
             if raw is not None and raw.get('seq') == seq:
                 require(not any(r['seq'] == seq for r in raw.get('rejections', [])), 'fixture rejected the sample')
-                witness_log(oracle.directory, SAMPLE, raw, next_request=next_request)
+                witness_log(oracle.directory, action, raw, next_request=next_request)
                 return raw
             await asyncio.sleep(0.06)
 
@@ -82,8 +82,13 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             require(idle.error == reason and idle.envelope.get('state') == 'idle', f'incorrect idle refusal: {idle.envelope}')
             recorder.record(name + '/idle', 'checked validation order before the fixture was launched', idle.envelope, [idle])
     foreign = await decoy_observation(decoy_dir)
+    fixture_env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), FOCUS_FLAG: '1'}
+    denial = foreground and os.environ.get('PARITY_STATE_CASE') == 'foreground-denial'
+    if denial:
+        fixture_env.update({k: os.environ[k] for k in ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'GITHUB_REPOSITORY')})
+        fixture_env['NATIVE_DISCOVERY_FOREGROUND_GUARD'] = '1'
     started = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
-                         'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), FOCUS_FLAG: '1'},
+                         'env': fixture_env,
                          'pre_build': False, 'stop_at_entry': False, **({'stealth_mode': False} if foreground else {})})
     require(started.error is None and started.body.get('success') is True, 'fixture launch refused')
     async with asyncio.timeout(40):
@@ -94,7 +99,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             for w in before['windows'].values()), 'expected two normal owned windows distinct from the decoy')
     if foreground:
         from .native_foreground_consumer import observe
-        return await observe(wire, recorder, oracle, decoy, before, profile)
+        return await observe(wire, recorder, oracle, decoy, before, profile, denial=denial)
     if control_focus:
         from .native_control_focus_consumer import observe
         return await observe(wire, recorder, oracle, decoy, before, profile)
@@ -211,7 +216,7 @@ def run_case(case):
     require(not initial_only or os.environ.get('PARITY_READ_PROFILE') == 'primary', 'do not replay the fallback backend for primary binding')
     geometry_only = case == 'geometry-close'
     control_focus = case == 'control-focus'
-    foreground = case == 'foreground'
+    foreground = case in ('foreground', 'foreground-denial')
     tools = (('ui_bring_to_front',) if foreground else ('ui_set_focus',) if control_focus else ('ui_move_window', 'ui_resize_window', 'ui_close_window') if geometry_only
              else ('ui_maximize_window', 'ui_restore_window') if initial_only else TOOLS)
     run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only, control_focus=control_focus, foreground=foreground),

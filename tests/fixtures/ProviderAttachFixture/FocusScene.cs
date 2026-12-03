@@ -31,6 +31,8 @@ internal sealed class FocusSceneState
     private int _mainStateChanges, _secondStateChanges, _secondClosed;
     private string? _mainHandle;
     private string? _secondHandle;
+    private string _foregroundGuard = "idle";
+    private DispatcherTimer? _guardDeadline;
 
     /// <summary>Adds the two main-window controls, so a mismatch inside one root is observable.</summary>
     internal void AddMainControls(StackPanel panel)
@@ -59,6 +61,33 @@ internal sealed class FocusSceneState
         _second.Show();
         _second.UpdateLayout();
         _secondHandle ??= Handle(_second);
+    }
+
+    internal bool BeginForegroundGuard()
+    {
+        if (_foregroundGuard != "idle" || _main is null || _controlA is null ||
+            Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_FOREGROUND_GUARD") != "1" ||
+            Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
+            Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") != "thebtf/netcoredbg-mcp") return false;
+        var hwnd = new WindowInteropHelper(_main).Handle;
+        if (hwnd == IntPtr.Zero || GetForegroundWindow() != hwnd || !_controlA.Focus() ||
+            !_controlA.IsKeyboardFocused || GetForegroundWindow() != hwnd) return false;
+        _guardDeadline = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+        _guardDeadline.Tick += (_, _) => EndForegroundGuard("expired");
+        if (!LockSetForegroundWindow(1)) return false;
+        _foregroundGuard = "locked";
+        _guardDeadline.Start();
+        return true;
+    }
+
+    internal bool EndForegroundGuard(string reason)
+    {
+        if (_foregroundGuard != "locked") return false;
+        _guardDeadline?.Stop();
+        var released = LockSetForegroundWindow(2);
+        _foregroundGuard = released ? reason : "unlock-failed";
+        return released;
     }
 
     private static TextBox CreateControl(string automationId, string name, string text)
@@ -173,6 +202,7 @@ internal sealed class FocusSceneState
         var foregroundText = foreground.ToInt64().ToString(CultureInfo.InvariantCulture);
         return new JsonObject
         {
+            ["foregroundGuard"] = _foregroundGuard,
             ["observedForegroundHwnd"] = foreground == IntPtr.Zero ? null : foreground.ToInt64(),
             ["observedForegroundPid"] = foreground != IntPtr.Zero && GetWindowThreadProcessId(foreground, out var fgPid) != 0 ? fgPid : null,
             ["foregroundRole"] = foregroundText == _mainHandle ? "A" : foregroundText == _secondHandle ? "B" : null,
@@ -307,6 +337,9 @@ internal sealed class FocusSceneState
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool LockSetForegroundWindow(uint mode);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);

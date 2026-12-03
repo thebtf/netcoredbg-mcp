@@ -88,23 +88,51 @@ def classify(data, pid, handles, before, after):
     elif not attempted: outcome = 'activation-not-attempted'
     elif transition: outcome = 'witnessed-transition'
     elif data['activated']: outcome = 'already-foreground'
-    elif api is False and match is False and observed == pid: outcome = 'natural-refusal'
+    elif api is False and match is False and observed == pid: outcome = 'os-refusal'
     else: outcome = 'postcondition-not-established'
     return {'outcome':outcome, 'role':role, 'before':before_role, 'after':after['foregroundRole'], 'corroborated':witnessed,
             'earlierSample':earlier_sample, 'receiverTransition':transition,
             'attempted':attempted,'apiResult':api,'matches':match,'activated':data['activated']}
 
 
-async def observe(wire, recorder, oracle, decoy, before, profile):
+def confirmed_guarded_refusal(report, start, end, released, snapshot_before):
+    from .native_window_focus_consumer import CONTROL_A
+    require(snapshot(start) == snapshot(end) == snapshot(released) == snapshot_before, 'a guarded window was moved, replaced, resized, closed or changed state')
+    pid = snapshot_before['pid']
+    a, b = (int(snapshot_before['windows'][r]['hwnd']) for r in ('A', 'B'))
+    for raw, guard in ((start, 'locked'), (end, 'locked'), (released, 'released')):
+        focus = raw['focus']
+        require(focus['foregroundGuard'] == guard and focus['observedForegroundHwnd'] == a and focus['observedForegroundPid'] == pid and
+                focus['foregroundRole'] == focus['keyboardWindowRole'] == 'A' and focus['keyboard'] == CONTROL_A,
+                'the guarded owner did not retain foreground and keyboard focus through unlock')
+    require(start['seq'] < end['seq'] < released['seq'] and report['target'] == {'hwnd': b, 'expected_pid': pid, 'observed_pid': pid} and
+            report['activation_attempted'] is True and report['activation_api_result'] is False and
+            report['activated'] is False and report['foreground_matches_target'] is False and report['foreground'] == {'hwnd': a, 'pid': pid},
+            'one Windows call did not return a witnessed refusal against the other owned window')
+
+
+async def observe(wire, recorder, oracle, decoy, before, profile, *, denial=False):
     guard = await decoy.bracket()
     prior = await sample_raw(oracle, wire.next_id)
     require(snapshot(prior) == before, 'fixture windows changed before the foreground request')
-    result = await call(wire,'ui_bring_to_front',{})
-    raw = await sample_raw(oracle, wire.next_id)
+    if denial:
+        require(prior['focus']['foregroundRole'] == 'A', 'the fixture does not already own the foreground; will not request it')
+    try:
+        if denial:
+            prior = await sample_raw(oracle, wire.next_id, 'foreground-guard-begin')
+            require(prior['focus']['foregroundGuard'] == 'locked', 'fixture did not confirm the OS guard')
+        result = await call(wire,'ui_bring_to_front',{})
+        raw = await sample_raw(oracle, wire.next_id)
+    finally:
+        if denial:
+            released = await sample_raw(oracle, wire.next_id, 'foreground-guard-end')
     after = snapshot(raw)
     require(result.error is None and after == before, f'foreground request failed or changed the original geometry: {result.envelope}')
     handles = {w['hwnd']:role for role,w in before['windows'].items()}
     facts = classify(result.body, before['pid'], handles, prior['focus'], raw['focus'])
+    if denial:
+        confirmed_guarded_refusal(result.body, prior, raw, released, before)
+        facts['guardedRefusal'] = True
     end = await decoy.bracket()
     require_fresh_pair(guard, end, before)
     witness_log(decoy.directory, 'before-foreground',guard[1]); witness_log(decoy.directory,'after-foreground',end[1])
@@ -137,7 +165,7 @@ def compare_foreground(left, right):
     require(all(cell['facts']['attempted'] and type(cell['facts']['apiResult']) is bool and (cell['facts']['corroborated'] or cell['facts']['earlierSample'])
                 for cell in result.values()), 'missing OS return or independently observed foreground postcondition')
     for cell in result.values():
-        cell['naturalRefusalObserved'] = cell['facts']['outcome'] == 'natural-refusal'
+        cell['osRefusalObserved'] = cell['facts']['outcome'] == 'os-refusal'
         cell['transitionObserved'] = cell['facts']['receiverTransition']
     return result
 
