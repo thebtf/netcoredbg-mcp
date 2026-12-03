@@ -541,6 +541,14 @@ public class Program
             }
         }
 
+        // Opt-in NCD-028 discovery scene; every existing scenario is untouched.
+        if (NativeDiscoveryFixture.DiscoveryContract.TryGetDirectory() is { } discoveryDirectory)
+        {
+            DiscoveryScene.Run(discoveryDirectory, NativeDiscoveryFixture.DiscoveryContract.IsDecoy());
+            Console.WriteLine("=== SmokeTestApp finished ===");
+            return;
+        }
+
         switch (scenario)
         {
             case "hitcount":
