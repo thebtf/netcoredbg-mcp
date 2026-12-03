@@ -2168,6 +2168,17 @@ public sealed class ModernProtocolContractTests
             Assert.Equal("PASS", declared["data"]?["status"]?.GetValue<string>());
             Assert.Single(Assert.IsType<JsonArray>(declared["data"]?["matches"]));
 
+            // A negative bound disables retained examples, not the required match itself.
+            var noExamples = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
+            {
+                ["checkpoint"] = "before",
+                ["required"] = new JsonArray("hit [0]"),
+                ["regex"] = false,
+                ["max_matches"] = (long)int.MinValue - 1,
+            }, owner);
+            Assert.Equal("PASS", noExamples["data"]?["status"]?.GetValue<string>());
+            Assert.Empty(Assert.IsType<JsonArray>(noExamples["data"]?["matches"]));
+
             // 257 real matches cannot be stored under the 256 cap, so this fails instead of passing with 256.
             var overflow = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
             {

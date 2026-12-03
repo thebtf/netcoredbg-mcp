@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -9,6 +11,9 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 internal static class LegacyRuntimeSmokeFileRunner
 {
     private const int MaxFileBytes = 16 * 1024 * 1024;
+
+    // Leave room for the outer MCP state and durable-run metadata added by both public routes.
+    private const int MaxEvidenceBytes = 255 * 1024;
 
     internal static JsonObject Validate(JsonNode? plan)
     {
@@ -162,8 +167,6 @@ internal static class LegacyRuntimeSmokeFileRunner
         var actions = new JsonArray();
         var metricClock = Stopwatch.StartNew();
         var observed = new JsonArray();
-        JsonObject? selectedFailure = null;
-        int failureRank = 0;
         bool settled = false;
         bool timedOut = false;
         bool unknownEffect = false;
@@ -186,12 +189,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                     : await ObserveAsync(probe, executionToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 observed.Add(observation);
-                int rank = Text(observation["status"]) switch { "FAIL" => 3, "BLOCKED" => 2, "IMPASSE" => 1, "PASS" => 0, _ => 2 };
-                if (rank > failureRank) { failureRank = rank; selectedFailure = observation; }
                 if (observation["outcome_unknown"]?.GetValue<bool>() == true)
                 {
                     unknownEffect = true;
-                    selectedFailure = observation;
                     break;
                 }
                 if (budgeted && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5))) { timedOut = true; break; }
@@ -204,121 +204,200 @@ internal static class LegacyRuntimeSmokeFileRunner
         metricClock.Stop();
         cancellationToken.ThrowIfCancellationRequested();
         if (timedOut) observed.Clear();
-        string status = timedOut || unknownEffect ? "IMPASSE" : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
-        string reason = timedOut ? TimeoutReason(effect) : status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed";
-        string caseReason = status == "PASS" ? "case passed" : reason;
-        string resultReason = status == "PASS" ? "runtime smoke v2 scenario passed" : reason;
-        var after = new JsonObject();
-        var diff = new JsonObject();
-        var refs = new JsonArray();
-        for (int i = 0; i < observed.Count; i++)
+        var fileBudget = observed.Any(node => Text(node?["kind"]) == "file.json") ? new FileEvidenceBudget(observed, probes) : null;
+        while (true)
         {
-            var probe = (JsonObject)probes[i]!;
-            var observation = (JsonObject)observed[i]!;
-            string kind = Text(probe["kind"])!;
-            string name = Text(probe["name"]) is string n && n.Length > 0 ? n : kind;
-            string key = name == kind && string.IsNullOrEmpty(Text(probe["name"])) ? kind : kind + "." + name;
-            observation["path"] = key;
-            JsonNode? value = observation["value"];
-            after[key] = value?.DeepClone();
-            if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
-            if (Text(observation["evidence_ref"]) is string evidence)
-                refs.Add(new JsonObject { ["case_id"] = item["id"]?.DeepClone(), ["phase"] = "after", ["probe"] = name, ["evidence_ref"] = evidence });
+            var result = ProjectResult();
+            if (fileBudget?.HasValues != true || JsonBytes(result) <= MaxEvidenceBytes) return result;
+            // The exact envelope (including keys, escaped metadata and evidence refs) did
+            // not fit. Reproject without rerunning a probe or losing cleanup information.
+            observed.Parent?.AsObject().Remove("after");
+            fileBudget.BlockLargest(observed);
         }
-        var metrics = Metrics((long)Math.Round(metricClock.Elapsed.TotalMilliseconds));
-        var transitionResult = new JsonObject
+
+        JsonObject ProjectResult()
         {
-            ["id"] = transition["id"]?.DeepClone(),
-            ["status"] = status,
-            ["reason"] = reason,
-            ["actions"] = actions.DeepClone(),
-            ["metrics"] = metrics,
-            ["before"] = new JsonObject(),
-            ["after"] = after,
-            ["diff"] = diff,
-            ["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = observed }
-        };
-        if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = idleMs };
-        var caseCleanup = Cleanup();
-        bool unconfirmedEffect = effect?.EvaluationDispatched == true && (timedOut || unknownEffect);
-        if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
-        caseCleanup["case_id"] = Text(item["id"]) ?? "";
-        var caseResult = new JsonObject
-        {
-            ["id"] = item["id"]?.DeepClone(),
-            ["status"] = status,
-            ["reason"] = caseReason,
-            ["actions"] = actions.DeepClone(),
-            ["transitions"] = new JsonArray(transitionResult),
-            ["before"] = new JsonObject(),
-            ["after"] = after.DeepClone(),
-            ["diff"] = diff.DeepClone(),
-            ["metrics"] = metrics.DeepClone(),
-            ["failed_assertions"] = new JsonArray(),
-            ["cleanup"] = caseCleanup
-        };
-        var cleanup = Cleanup();
-        if (unconfirmedEffect) MarkUnconfirmed(cleanup);
-        cleanup["failed_case_cleanups"] = new JsonArray();
-        long elapsed = started.ElapsedMilliseconds;
-        var result = new JsonObject
-        {
-            ["status"] = status,
-            ["reason"] = resultReason,
-            ["elapsed_ms"] = elapsed,
-            ["action_count"] = actions.Count,
-            ["completed_steps"] = new JsonArray(),
-            ["failed_assertions"] = new JsonArray(),
-            ["cleanup"] = cleanup,
-            ["evidence_refs"] = refs,
-            ["generated_case_count"] = 0,
-            ["cases"] = new JsonArray(caseResult),
-            ["baseline"] = null,
-            ["metrics_thresholds"] = null
-        };
-        foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
-            if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
-        result["compact"] = new JsonObject
-        {
-            ["status"] = status,
-            ["reason"] = resultReason,
-            ["elapsed_ms"] = elapsed,
-            ["action_count"] = actions.Count,
-            ["generated_case_count"] = 0,
-            ["case_count"] = 1,
-            ["cleanup"] = Compact(cleanup),
-            ["evidence_refs"] = Compact(refs)
-        };
-        cancellationToken.ThrowIfCancellationRequested();
-        if (budgeted && !timedOut && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5)))
-        {
-            string timeoutReason = TimeoutReason(effect);
-            if (effect?.EvaluationDispatched == true)
+            JsonObject? selectedFailure = null;
+            int failureRank = 0;
+            foreach (var row in observed.OfType<JsonObject>())
             {
-                MarkUnconfirmed(caseCleanup);
-                MarkUnconfirmed(cleanup);
-                ((JsonObject)result["compact"]!)["cleanup"] = Compact(cleanup);
+                int rank = Text(row["status"]) switch { "FAIL" => 3, "BLOCKED" => 2, "IMPASSE" => 1, "PASS" => 0, _ => 2 };
+                if (rank > failureRank || row["outcome_unknown"]?.GetValue<bool>() == true)
+                { failureRank = rank; selectedFailure = row; }
             }
-            transitionResult["status"] = "IMPASSE";
-            transitionResult["reason"] = timeoutReason;
-            transitionResult["after"] = new JsonObject();
-            transitionResult["diff"] = new JsonObject();
-            transitionResult["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = new JsonArray() };
-            caseResult["status"] = "IMPASSE";
-            caseResult["reason"] = timeoutReason;
-            caseResult["after"] = new JsonObject();
-            caseResult["diff"] = new JsonObject();
-            refs.Clear();
-            result["status"] = "IMPASSE";
-            result["reason"] = timeoutReason;
-            result["elapsed_ms"] = started.ElapsedMilliseconds;
-            var compact = (JsonObject)result["compact"]!;
-            compact["status"] = "IMPASSE";
-            compact["reason"] = timeoutReason;
-            compact["elapsed_ms"] = started.ElapsedMilliseconds;
-            compact["evidence_refs"] = new JsonArray();
+            string status = timedOut || unknownEffect ? "IMPASSE" : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
+            string reason = timedOut ? TimeoutReason(effect) : status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed";
+            string caseReason = status == "PASS" ? "case passed" : reason;
+            string resultReason = status == "PASS" ? "runtime smoke v2 scenario passed" : reason;
+            var after = new JsonObject();
+            var diff = new JsonObject();
+            var refs = new JsonArray();
+            for (int i = 0; i < observed.Count; i++)
+            {
+                var probe = (JsonObject)probes[i]!;
+                var observation = (JsonObject)observed[i]!;
+                string kind = Text(probe["kind"])!;
+                string name = Text(probe["name"]) is string n && n.Length > 0 ? n : kind;
+                string key = ProbeKey(probe);
+                observation["path"] = key;
+                JsonNode? value = observation["value"];
+                after[key] = value?.DeepClone();
+                if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
+                if (Text(observation["evidence_ref"]) is string evidence)
+                    refs.Add(new JsonObject { ["case_id"] = item["id"]?.DeepClone(), ["phase"] = "after", ["probe"] = name, ["evidence_ref"] = evidence });
+            }
+            var metrics = Metrics((long)Math.Round(metricClock.Elapsed.TotalMilliseconds));
+            var transitionResult = new JsonObject
+            {
+                ["id"] = transition["id"]?.DeepClone(),
+                ["status"] = status,
+                ["reason"] = reason,
+                ["actions"] = actions.DeepClone(),
+                ["metrics"] = metrics,
+                ["before"] = new JsonObject(),
+                ["after"] = after,
+                ["diff"] = diff,
+                ["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = observed }
+            };
+            if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = idleMs };
+            var caseCleanup = Cleanup();
+            bool unconfirmedEffect = effect?.EvaluationDispatched == true && (timedOut || unknownEffect);
+            if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
+            caseCleanup["case_id"] = Text(item["id"]) ?? "";
+            var caseResult = new JsonObject
+            {
+                ["id"] = item["id"]?.DeepClone(),
+                ["status"] = status,
+                ["reason"] = caseReason,
+                ["actions"] = actions.DeepClone(),
+                ["transitions"] = new JsonArray(transitionResult),
+                ["before"] = new JsonObject(),
+                ["after"] = after.DeepClone(),
+                ["diff"] = diff.DeepClone(),
+                ["metrics"] = metrics.DeepClone(),
+                ["failed_assertions"] = new JsonArray(),
+                ["cleanup"] = caseCleanup
+            };
+            var cleanup = Cleanup();
+            if (unconfirmedEffect) MarkUnconfirmed(cleanup);
+            cleanup["failed_case_cleanups"] = new JsonArray();
+            long elapsed = started.ElapsedMilliseconds;
+            var result = new JsonObject
+            {
+                ["status"] = status,
+                ["reason"] = resultReason,
+                ["elapsed_ms"] = elapsed,
+                ["action_count"] = actions.Count,
+                ["completed_steps"] = new JsonArray(),
+                ["failed_assertions"] = new JsonArray(),
+                ["cleanup"] = cleanup,
+                ["evidence_refs"] = refs,
+                ["generated_case_count"] = 0,
+                ["cases"] = new JsonArray(caseResult),
+                ["baseline"] = null,
+                ["metrics_thresholds"] = null
+            };
+            foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
+                if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
+            result["compact"] = new JsonObject
+            {
+                ["status"] = status,
+                ["reason"] = resultReason,
+                ["elapsed_ms"] = elapsed,
+                ["action_count"] = actions.Count,
+                ["generated_case_count"] = 0,
+                ["case_count"] = 1,
+                ["cleanup"] = Compact(cleanup),
+                ["evidence_refs"] = Compact(refs)
+            };
+            cancellationToken.ThrowIfCancellationRequested();
+            if (budgeted && !timedOut && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5)))
+            {
+                string timeoutReason = TimeoutReason(effect);
+                if (effect?.EvaluationDispatched == true)
+                {
+                    MarkUnconfirmed(caseCleanup);
+                    MarkUnconfirmed(cleanup);
+                    ((JsonObject)result["compact"]!)["cleanup"] = Compact(cleanup);
+                }
+                transitionResult["status"] = "IMPASSE";
+                transitionResult["reason"] = timeoutReason;
+                transitionResult["after"] = new JsonObject();
+                transitionResult["diff"] = new JsonObject();
+                transitionResult["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = new JsonArray() };
+                caseResult["status"] = "IMPASSE";
+                caseResult["reason"] = timeoutReason;
+                caseResult["after"] = new JsonObject();
+                caseResult["diff"] = new JsonObject();
+                refs.Clear();
+                result["status"] = "IMPASSE";
+                result["reason"] = timeoutReason;
+                result["elapsed_ms"] = started.ElapsedMilliseconds;
+                var compact = (JsonObject)result["compact"]!;
+                compact["status"] = "IMPASSE";
+                compact["reason"] = timeoutReason;
+                compact["elapsed_ms"] = started.ElapsedMilliseconds;
+                compact["evidence_refs"] = new JsonArray();
+            }
+            return result;
         }
-        return result;
+    }
+
+    private static long JsonBytes(JsonNode? node)
+    {
+        if (node is null) return 4;
+        using var writer = new Utf8JsonWriter(Stream.Null);
+        node.WriteTo(writer);
+        writer.Flush();
+        return writer.BytesCommitted;
+    }
+
+    private static string ProbeKey(JsonObject probe) => Text(probe["name"]) is { Length: > 0 } name
+        ? Text(probe["kind"]) + "." + name : Text(probe["kind"])!;
+
+    private sealed class FileEvidenceBudget
+    {
+        private readonly List<(long Bytes, int Index)> _files = [];
+
+        internal FileEvidenceBudget(JsonArray observed, JsonArray probes)
+        {
+            // Shared names overwrite map projections; only unique keys guarantee four extra
+            // copies. This lower bound rejects an impossible batch before constructing those maps.
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            var duplicates = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var probe in probes.OfType<JsonObject>())
+            {
+                var key = ProbeKey(probe);
+                if (!keys.Add(key)) duplicates.Add(key);
+            }
+            long bytes = 0;
+            for (int i = 0; i < observed.Count; ++i)
+            {
+                var row = observed[i]!.AsObject();
+                if (Text(row["kind"]) != "file.json" || (row["value"] is null && row["expected"] is null)) continue;
+                var cost = JsonBytes(row);
+                if (row["value"] is { } value && !duplicates.Contains(ProbeKey(probes[i]!.AsObject()))) cost += 4 * JsonBytes(value);
+                bytes += cost;
+                _files.Add((cost, i));
+            }
+            _files.Sort();
+            while (bytes > MaxEvidenceBytes && _files.Count > 0) bytes -= BlockLargest(observed);
+        }
+
+        internal bool HasValues => _files.Count != 0;
+        internal long BlockLargest(JsonArray observed)
+        {
+            var (cost, index) = _files[^1];
+            _files.RemoveAt(_files.Count - 1);
+            var row = observed[index]!.AsObject();
+            row["observation_status"] = Text(row["status"]);
+            row["status"] = "BLOCKED";
+            row["reason"] = "The complete file.json evidence exceeds the native response budget; no partial value was returned.";
+            row.Remove("value");
+            row.Remove("expected");
+            row.Remove("evidence_ref");
+            return cost;
+        }
     }
 
     private static async Task<JsonObject> ObserveAsync(JsonObject probe, CancellationToken cancellationToken)
@@ -425,11 +504,32 @@ internal static class LegacyRuntimeSmokeFileRunner
             return sequence.Count == other.Count && sequence.Select((item, i) => Equal(item, other[i])).All(equal => equal);
         if (left is JsonObject mapping && right is JsonObject comparison)
             return mapping.Count == comparison.Count && mapping.All(pair => comparison.TryGetPropertyValue(pair.Key, out var item) && Equal(pair.Value, item));
-        if (left.GetValueKind() is JsonValueKind.True or JsonValueKind.False && right.GetValueKind() == JsonValueKind.Number)
-            return JsonNode.DeepEquals(JsonValue.Create(left.GetValue<bool>() ? 1 : 0), right);
-        if (right.GetValueKind() is JsonValueKind.True or JsonValueKind.False && left.GetValueKind() == JsonValueKind.Number)
-            return Equal(right, left);
+        if (left.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False &&
+            right.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
+        {
+            var l = left.AsValue();
+            var r = right.AsValue();
+            if (l.TryGetValue<long>(out var li) && r.TryGetValue<long>(out var ri)) return li == ri;
+            var a = Number(l);
+            var b = Number(r);
+            if (a.Integer is null && b.Integer is null) return a.Float == b.Float;
+            if (a.Integer is not null && b.Integer is not null) return a.Integer == b.Integer;
+            var floating = a.Integer is null ? a.Float : b.Float;
+            // Compare against the exact integer represented by the double. Converting
+            // the arbitrary-precision JSON integer to double instead loses bits above 2^53.
+            return double.IsFinite(floating) && Math.Truncate(floating) == floating &&
+                new BigInteger(floating).ToString(CultureInfo.InvariantCulture) == (a.Integer ?? b.Integer);
+        }
         return JsonNode.DeepEquals(left, right);
+    }
+
+    private static (string? Integer, double Float) Number(JsonValue node)
+    {
+        if (node.TryGetValue<bool>(out var boolean)) return (boolean ? "1" : "0", 0);
+        var text = node.TryGetValue<JsonElement>(out var raw) ? raw.GetRawText() : node.ToJsonString();
+        return text.AsSpan().IndexOfAny('.', 'e', 'E') < 0
+            ? (text == "-0" ? "0" : text, 0)
+            : (null, double.Parse(text, CultureInfo.InvariantCulture));
     }
 
     private static JsonNode? Compact(JsonNode? value)

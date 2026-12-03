@@ -772,14 +772,13 @@ returns all lines and a negative `lines: -N` skips the first N lines.
 
 `search_output(debugSessionId, pattern, contextLines?, category?)` searches a
 non-consuming, category-filtered output snapshot. It uses case-insensitive,
-culture-invariant .NET regular expressions; their syntax and Unicode case
-behavior are not Python `re` parity. It counts every matching line and returns
+Python `re` syntax using the native managed matcher. It counts every matching line and returns
 the first 50 matches with one-based line numbers and context (two lines by
 default). A pattern over 262,142 UTF-16 code units is rejected before parsing
 with `OUTPUT_SEARCH_TOO_LARGE`; other invalid patterns return
-`OUTPUT_SEARCH_INVALID_PATTERN`. A regex match exceeding 100 ms or search work
-exceeding two seconds returns `OUTPUT_SEARCH_TIMEOUT`. Regex construction and
-obtaining the retained snapshot cannot be interrupted by that work budget.
+`OUTPUT_SEARCH_INVALID_PATTERN`. Compilation or a match exceeding 100 ms, or
+search work exceeding two seconds, returns `OUTPUT_SEARCH_TIMEOUT`. Obtaining
+the retained snapshot is outside that work budget.
 Serialized application content over 256 KiB returns `OUTPUT_SEARCH_TOO_LARGE`,
 with no partial results or buffer clearing. The surrounding MCP response can be
 larger because it carries both text and structured content.
@@ -1554,8 +1553,14 @@ start durable runs. Use `runtime_smoke_wait_for_result`, `runtime_smoke_get_resu
 additional sources and `agent_mode` are blocked. `runtime_smoke_cleanup_contract`
 reports the current host process only and cannot clear unconfirmed cleanup. A new
 host does not prove cleanup in a previous host. Only the default probe budgets
-are supported; UI scenarios and cross-platform file observation still require
-Python. Python remains the installed default.
+are supported. The native `file.json` probe reads regular local files on Windows
+and Linux. On Linux, use a recognized disk filesystem such as ext4 or XFS, or a tmpfs.
+Network, FUSE, overlay, and other unrecognized mounts are refused before reading file contents.
+If complete file observations and their projections exceed the 255 KiB evidence budget,
+the largest selections are marked `BLOCKED` without returning partial values; the remaining
+1 KiB is reserved for the public response metadata.
+Use the default Python release for UI smoke scenarios or other
+platforms outside this subset.
 
 ### Input provenance
 

@@ -1,6 +1,6 @@
 name: Native replacement
 
-run-name: ${{ (inputs.card || (github.ref_name == 'task/NCD-008' && 'NCD-008' || 'NCD-027')) == 'NCD-008' && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' || format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-008' && 'NCD-008' || 'NCD-027')) }}
+run-name: ${{ (inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027') || (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' || format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-008' && 'NCD-008' || 'NCD-027')) }}
 
 on:
   push:
@@ -67,7 +67,7 @@ jobs:
       - name: Check the managed engine against the pinned CPython capture
         run: >-
           dotnet test host/NetCoreDbg.Mcp.CodeSearch.Core.Tests/NetCoreDbg.Mcp.CodeSearch.Core.Tests.csproj
-          -c Release --filter 'FullyQualifiedName~PythonRegexGoldenTests|FullyQualifiedName~PythonRegexExecutionTests|FullyQualifiedName~LegacySearchSource_'
+          -c Release --filter 'FullyQualifiedName~PythonRegex|FullyQualifiedName~LegacySearchSource_'
 
       - name: Check the search and output callers that reuse the engine
         if: matrix.platform == 'windows-x64' && inputs.mode == 'qualification'
@@ -75,7 +75,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_OutputEvidence_DeclaredMatchCountAndBoundedPatternEcho|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected|FullyQualifiedName~LegacyRuntimeSmoke_UnsupportedPlanIsBlockedBeforeExecution|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~FileJsonReadsAnEscapedSurrogateKeyButDoesNotPublishAReplacementCharacter|FullyQualifiedName~SearchOutput_EnforcesExactSerializedSizeWithoutPartialResults|FullyQualifiedName~SearchOutput_PatternThatCannotFitInAResultIsRejectedBeforeRegexParsing|FullyQualifiedName~SearchOutput_SplitsAllLogicalLineSeparatorsAndDoesNotAddATrailingLine'
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_OutputEvidence_DeclaredMatchCountAndBoundedPatternEcho|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected|FullyQualifiedName~LegacyRuntimeSmoke_UnsupportedPlanIsBlockedBeforeExecution|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~FileJsonReadsAnEscapedSurrogateKeyButDoesNotPublishAReplacementCharacter|FullyQualifiedName~SearchOutput_EnforcesExactSerializedSizeWithoutPartialResults|FullyQualifiedName~SearchOutput_PatternThatCannotFitInAResultIsRejectedBeforeRegexParsing|FullyQualifiedName~SearchOutput_SplitsAllLogicalLineSeparatorsAndDoesNotAddATrailingLine'
+
+      - name: Check the Linux file reader, selector and public file probe
+        if: matrix.platform == 'linux-x64' && inputs.mode == 'qualification'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -c Release -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxRegularJsonFileTests|FullyQualifiedName~LegacyJsonPathContractTests|FullyQualifiedName~LinuxFileJsonRefusesNamedPipeWithoutAWriter|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient'
 
       - name: Check the evidence controls and the receipt refusals
         run: >-
@@ -164,7 +171,7 @@ jobs:
           found = sorted(glob.glob(os.path.join(os.environ["NCD008_ROOT"], "candidate.*")))
           if len(found) != 1:
               sys.exit(f"expected exactly one archived candidate package; found {found}")
-          print(found[0])
+          sys.stdout.write(found[0])
           PY
           )"
           if [ -z "$package" ] || [ ! -f "$package" ]; then
@@ -192,7 +199,7 @@ jobs:
           PY
 
       - name: Preserve the exact archive installed by the two-sided run
-        if: always() && inputs.mode == 'qualification' && env.NCD008_ROOT != ''
+        if: always() && inputs.mode == 'qualification'
         uses: actions/upload-artifact@v7
         with:
           name: package-NCD-008-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -265,9 +272,27 @@ jobs:
           print(f"Removed {owned}")
           PY
 
+  bootstrap-preflight:
+    name: Bootstrap preflight / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Build without starting an installed session
+        shell: pwsh
+        run: dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$env:RUNNER_TEMP/bootstrap-build" -nr:false
+
   parity:
     name: NCD-027 / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-027' || (!inputs.card && github.ref_name != 'task/NCD-008'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-027' && inputs.mode == 'qualification') || (github.event_name == 'push' && github.ref_name == 'task/NCD-027'))
     runs-on: windows-latest
     timeout-minutes: 40
     steps:

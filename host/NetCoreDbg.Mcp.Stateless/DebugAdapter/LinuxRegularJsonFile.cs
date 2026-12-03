@@ -28,9 +28,8 @@ internal static class LinuxRegularJsonFile
             throw new NotRegularJsonFileException();
         if (info.Size > (ulong)maximumBytes) throw new IOException($"File exceeds {maximumBytes} bytes.");
         if (FileSystem(identity, out var fs) != 0) throw Error(path);
-        // Virtual kernel control files can report themselves as regular files.
-        if (fs.Type is 0x9fa0 or 0x62656572 or 0x73636673 or 0x64626720 or 0x74726163 or 0x27e0eb or 0x63677270)
-            throw new IOException("Kernel interfaces are not regular JSON input files.");
+        if (!LocalVolume(fs.Type))
+            throw new IOException("The JSON input file is not on a supported local file system.");
         var descriptor = "/proc/self/fd/" + identity.DangerousGetHandle().ToInt64().ToString(CultureInfo.InvariantCulture);
         resolvedPath = new FileInfo(descriptor).LinkTarget ?? throw new IOException("Could not resolve the open regular file.");
         var reader = OpenDescriptor(descriptor, CloseOnExec);
@@ -62,6 +61,27 @@ internal static class LinuxRegularJsonFile
             _ => new IOException("Could not open the JSON file.", new Win32Exception(code)),
         };
     }
+
+    // Filesystem type describes the mount, not the physical block device. Stacked,
+    // network, clustered, pseudo and unknown mount types are not admitted for data I/O.
+    private static bool LocalVolume(long type) => type switch
+    {
+        // ext2/ext3/ext4 (fs/ext4), xfs, btrfs, f2fs, reiserfs, nilfs2, bcachefs
+        0xEF53 or 0x58465342 or 0x9123683E or 0xF2F52010 or 0x52654973 or 0x3434 => true,
+        0xca451a4e => true,
+        // msdos/vfat, exfat, isofs, udf, efs, adfs, affs, hpfs, cramfs, jffs2
+        0x4d44 or 0x2011BAB0 or 0x9660 or 0x15013346 or 0x414A53 or 0xadf5 or 0xadff => true,
+        0xf995e849 or 0x28cd3d45 or 0x72b6 => true,
+        // minix v1/v2/v3
+        0x137F or 0x138F or 0x2468 or 0x2478 or 0x4d5a => true,
+        // squashfs, erofs, tmpfs, ramfs
+        0x73717368 or 0xE0F5E1E2 or 0x01021994 or 0x858458f6 => true,
+        // Local file systems whose numbers live in the driver, not in magic.h:
+        // fs/jfs/jfs_incore.h JFS_SUPER_MAGIC, fs/ntfs3/super.c sb->s_magic,
+        // fs/ufs/ufs_fs.h UFS_MAGIC.
+        0x3153464a or 0x7366746e or 0x00011954 => true,
+        _ => false,
+    };
 
     // linux/uapi/linux/stat.h: struct statx has a fixed layout, independent of libc.
     [StructLayout(LayoutKind.Explicit, Size = 256)]

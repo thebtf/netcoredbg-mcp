@@ -13,7 +13,6 @@ internal static class LegacySmokeJson
     internal static JsonNode? Read(ReadOnlySpan<byte> bytes)
     {
         _ = StrictUtf8.GetCharCount(bytes);
-        if (bytes.IndexOf("\\u"u8) < 0) return JsonNode.Parse(bytes);
         var reader = new Utf8JsonReader(bytes);
         if (!reader.Read()) throw new JsonException("Empty JSON document.");
         var value = Value(ref reader);
@@ -43,7 +42,7 @@ internal static class LegacySmokeJson
                 return array;
             case JsonTokenType.String: return JsonValue.Create(Text(ref reader));
             case JsonTokenType.Number:
-                using (var number = JsonDocument.ParseValue(ref reader)) return JsonValue.Create(number.RootElement.Clone());
+                return reader.TryGetInt64(out var small) ? JsonValue.Create(small) : JsonValue.Create(JsonElement.ParseValue(ref reader));
             case JsonTokenType.True: return JsonValue.Create(true);
             case JsonTokenType.False: return JsonValue.Create(false);
             case JsonTokenType.Null: return null;

@@ -47,7 +47,7 @@ internal sealed class LegacyOutputEvidence
         };
     }
 
-    internal object Assert(string checkpoint, string[] required, string[] forbidden, bool regex, int maxMatches, DapOutputBuffer? buffer, CancellationToken cancellationToken)
+    internal object Assert(string checkpoint, string[] required, string[] forbidden, bool regex, long maxMatches, DapOutputBuffer? buffer, CancellationToken cancellationToken)
     {
         var timer = Stopwatch.StartNew();
         CheckBudget(timer, cancellationToken);
@@ -63,7 +63,7 @@ internal sealed class LegacyOutputEvidence
             throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
         long evidenceLength = required.Sum(static value => (long)value.Length) + forbidden.Sum(static value => (long)value.Length);
         if (evidenceLength > 256 * 1024) throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
-        var storedEvidence = Math.Min(maxMatches, MaxEvidenceMatches);
+        var storedEvidence = Math.Clamp(maxMatches, 0, MaxEvidenceMatches);
         var compiled = new List<PythonRegex>(required.Length + forbidden.Length);
         foreach (var pattern in required.Concat(forbidden))
         {
