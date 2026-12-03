@@ -41,12 +41,16 @@ from .native_window_discovery_consumer import (
     MARKERS,
     ROOT_ID,
     Call,
+    DecoyOracle,
     ObservationError,
     Oracle,
     Recorder,
     call,
     decoy_observation,
+    read_observation,
     require,
+    require_fresh_pair,
+    state,
     wait_for_phase,
     witness_log,
 )
@@ -351,6 +355,9 @@ async def journey(
     )
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
+    decoy = DecoyOracle(decoy_dir)
+    before_decoy = await decoy.bracket()
+    witness_log(decoy_dir, "before-reads", before_decoy[1], next_request=wire.next_id)
     by_name = await call(
         wire,
         "ui_property",
@@ -538,17 +545,20 @@ async def journey(
     )
 
     # ── the owned window is untouched and still the one we bound ────────────────
-    after = oracle.peek(required=("main",))
+    after_raw = read_observation(oracle_dir)
+    after = state(after_raw, required=("main",))
     require(
         after["pid"] == main_state["pid"]
         and after["windows"]["main"]["hwnd"] == main_state["windows"]["main"]["hwnd"],
         f"{side} changed the bound window while reading",
     )
     require(
-        after["input"] in (None, main_state["input"]),
+        after["input"] == main_state["input"],
         f"{side} produced an input fact while reading: {after['input']!r}",
     )
-    witness_log(oracle_dir, "after-reads", main_state, next_request=wire.next_id)
+    witness_log(oracle_dir, "after-reads", after_raw, next_request=wire.next_id)
+    final_decoy = require_fresh_pair(before_decoy, await decoy.bracket(), after)
+    witness_log(decoy_dir, "after-reads", final_decoy, next_request=wire.next_id)
     recorder.record(
         "AC-030-2/fixture",
         "the fixture window and its published state are unchanged after both reads",
@@ -580,3 +590,9 @@ __all__ = [
     "text_facts",
     "text_profile",
 ]
+
+
+if __name__ == "__main__":
+    from .native_window_read_pair import run
+
+    run("NCD-030", TOOLS, journey)
