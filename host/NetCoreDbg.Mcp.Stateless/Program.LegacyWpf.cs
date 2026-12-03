@@ -156,18 +156,31 @@ internal static partial class Program
             };
         }
 
-        private static CallToolResult LegacyUiDiff(JsonObject arguments, string state, LegacyWpfScope scope)
+        private static CallToolResult LegacyUiDiff(JsonObject arguments, string state, NativeUi.LegacyUiSnapshotStore snapshots)
         {
-            if (LegacySnapshotInputResult("ui_diff", null, arguments, state, scope.Snapshots) is { } refusal) return refusal;
+            if (LegacySnapshotInputResult("ui_diff", null, arguments, state, snapshots) is { } refusal) return refusal;
             var before = arguments["before"]!.GetValue<string>();
             var after = arguments["after"]!.GetValue<string>();
-            var left = scope.Snapshots.Get(before);
-            var right = scope.Snapshots.Get(after);
+            var left = snapshots.Get(before);
+            var right = snapshots.Get(after);
             if (left is null || right is null)
-                return LegacyResponse(NativeUi.LegacyUiSnapshotProjection.Missing(before, after, scope.Snapshots), state);
+                return LegacyResponse(NativeUi.LegacyUiSnapshotProjection.Missing(before, after, snapshots), state);
             return LegacyBoundedUtilityResponse(NativeUi.LegacyUiSnapshotProjection.Diff(left, right, before, after,
                 NativeUi.LegacyUiSnapshotProjection.Fields(arguments)), state);
         }
+
+        /// <summary>
+        /// The captures this caller can see. A scope that belongs to another session or another
+        /// owner is never read, and a retired session leaves no scope at all, so both snapshot
+        /// tools answer from data alone and an empty store lists no available names.
+        /// </summary>
+        private static NativeUi.LegacyUiSnapshotStore SnapshotStoreFor(LegacyWpfScope? scope, string? sessionId, string? muxId) =>
+            scope is not null && scope.SessionId == sessionId && scope.Owner == muxId
+                ? scope.Snapshots
+                : new NativeUi.LegacyUiSnapshotStore();
+
+        private NativeUi.LegacyUiSnapshotStore CurrentSnapshotStore(string? muxId) =>
+            SnapshotStoreFor(Volatile.Read(ref _legacyWpfScope), _legacySessionId, muxId);
 
         private static CallToolResult? LegacyDiscoveryInputResult(string name, Dictionary<string, JsonElement> args, string state)
         {
@@ -240,14 +253,9 @@ internal static partial class Program
             {
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                if (IsLegacySnapshotTool(name))
-                {
-                    var snapshotArguments = LegacySnapshotArguments(args);
-                    return name == "ui_diff"
-                        ? LegacyUiDiff(snapshotArguments, state, scope)
-                        : await CallLegacySnapshotAsync(snapshotArguments, state, scope, binding, Current, cancellation.Token)
-                            .ConfigureAwait(false);
-                }
+                if (name == "ui_snapshot")
+                    return await CallLegacySnapshotAsync(LegacySnapshotArguments(args), state, scope, binding, Current,
+                        cancellation.Token).ConfigureAwait(false);
                 if (scope.Selection is not { } selected || !Current())
                     return LegacyError("Find the element in the original window first.", state);
                 if (name == "ui_invoke")

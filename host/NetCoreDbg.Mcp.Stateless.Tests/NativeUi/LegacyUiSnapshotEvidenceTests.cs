@@ -226,10 +226,15 @@ public sealed class LegacyUiSnapshotEvidenceTests
         var first = Scope(Capture("before"));
         Assert.Equal("before", Get(StoreOf(first), "before")!["snapshot"]!.GetValue<string>());
 
-        // A new session scope is a new store, so the retired session's names are not visible.
-        var second = Scope();
-        Assert.Empty(Names(StoreOf(second)));
-        Assert.Null(Get(StoreOf(second), "before"));
+        // Stopping a session clears the scope and the session id; retiring it clears the scope
+        // alone. Either way the selector returns a fresh store, so the old names are unreachable.
+        var selector = Method(Registry, "SnapshotStoreFor");
+        foreach (var (scope, sessionId) in new (object?, string?)[] { (null, "session"), (first, null) })
+        {
+            var retired = selector.Invoke(null, [scope, sessionId, "owner"])!;
+            Assert.Empty(Names(retired));
+            Assert.Null(Get(retired, "before"));
+        }
     }
 
     private static object StoreOf(object scope) =>
@@ -291,7 +296,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
         var arguments = new JsonObject { ["before"] = "alpha", ["after"] = "beta", ["fields"] = new JsonArray("text") };
 
         var result = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null,
-            [arguments, "idle", Scope(Capture("alpha"))])!;
+            [arguments, "idle", StoreOf(Scope(Capture("alpha")))])!;
         var data = Envelope(result)["data"]!;
 
         Assert.Equal("FAIL", data["status"]!.GetValue<string>());
@@ -306,8 +311,8 @@ public sealed class LegacyUiSnapshotEvidenceTests
         var arguments = new JsonObject { ["before"] = "before", ["after"] = "after", ["fields"] = new JsonArray("text") };
 
         var result = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null, [arguments, "idle",
-            Scope(Capture("before", ("x", new JsonObject { ["text"] = "old" })),
-                Capture("after", ("x", new JsonObject { ["text"] = "new" })))])!;
+            StoreOf(Scope(Capture("before", ("x", new JsonObject { ["text"] = "old" })),
+                Capture("after", ("x", new JsonObject { ["text"] = "new" }))))])!;
         var data = Envelope(result)["data"]!;
 
         Assert.Equal("PASS", data["status"]!.GetValue<string>());
@@ -318,14 +323,50 @@ public sealed class LegacyUiSnapshotEvidenceTests
             data["changed"]));
     }
 
-    /// <summary>An owner scope with its own released-order store, seeded with the given captures.</summary>
-    private static object Scope(params JsonObject[] captures)
+    /// <summary>An owner scope with its own store, seeded with the given captures.</summary>
+    private static object Scope(params JsonObject[] captures) => Scope("session", "owner", captures);
+
+    [Fact]
+    public void DiffReportsReleasedRefusalWhenTheSessionHasNoStore()
+    {
+        // No scope at all is the released idle and after-stop shape: the diff still answers,
+        // names the missing pair, and lists no available capture.
+        var arguments = new JsonObject { ["before"] = "before", ["after"] = "after", ["fields"] = new JsonArray("text") };
+
+        var idle = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null,
+            [arguments, "idle", Method(Registry, "SnapshotStoreFor").Invoke(null, [null, "session", "owner"])])!;
+        var data = Envelope(idle)["data"]!;
+
+        Assert.Equal("FAIL", data["status"]!.GetValue<string>());
+        Assert.Equal("snapshot not found", data["reason"]!.GetValue<string>());
+        Assert.Equal("before", data["before"]!.GetValue<string>());
+        Assert.Equal("after", data["after"]!.GetValue<string>());
+        Assert.Empty(Assert.IsType<JsonArray>(data["available_snapshots"]));
+        Assert.Null(data["error"]);
+    }
+
+    [Fact]
+    public void SnapshotStoreForHidesAnotherSessionOrAnotherOwner()
+    {
+        var scope = Scope("session", "owner", Capture("kept"));
+        var store = Method(Registry, "SnapshotStoreFor");
+
+        Assert.Same(StoreOf(scope), store.Invoke(null, [scope, "session", "owner"]));
+        foreach (var (sessionId, owner) in new (string?, string?)[] { ("other", "owner"), ("session", "other"), ("session", null), (null, null) })
+        {
+            var isolated = store.Invoke(null, [scope, sessionId, owner])!;
+            Assert.Empty(Names(isolated));
+            Assert.Null(Get(isolated, "kept"));
+        }
+    }
+
+    private static object Scope(string sessionId, string? owner, params JsonObject[] captures)
     {
         var type = Registry.GetNestedType("LegacyWpfScope", BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("LegacyWpfScope is missing.");
         var scope = Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
-            binder: null, args: ["session", "owner"], culture: null)!;
-        var store = type.GetProperty("Snapshots", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scope)!;
+            binder: null, args: [sessionId, owner], culture: null)!;
+        var store = StoreOf(scope);
         foreach (var capture in captures)
             Assert.Equal("Saved", Save(store, capture));
         return scope;

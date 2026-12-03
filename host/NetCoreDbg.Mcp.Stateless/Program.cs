@@ -1025,9 +1025,24 @@ internal static partial class Program
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
+                    if (name == "ui_diff")
+                    {
+                        // The released diff reads only this session's saved captures: it never opens
+                        // or reads a window, so it answers the same with no launch, before start and
+                        // after stop. Only the current owner's scope is visible.
+                        return LegacyUiDiff(LegacySnapshotArguments(arguments), state, CurrentSnapshotStore(muxId));
+                    }
                     if (_legacyAttachSession is not null || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
-                        return LegacyDiscoveryInputResult(name, arguments, state) ?? LegacyError("An owned local launch is required.", state);
+                    {
+                        // A bad field list or an existing name is answered from data alone; only a
+                        // real capture needs a current owned target.
+                        if (LegacyDiscoveryInputResult(name, arguments, state) is { } refused) return refused;
+                        if (name == "ui_snapshot" && LegacySnapshotInputResult(name, arguments["snapshot"].GetString(),
+                            LegacySnapshotArguments(arguments), state, CurrentSnapshotStore(muxId)) is { } snapshotRefusal)
+                            return snapshotRefusal;
+                        return LegacyError("An owned local launch is required.", state);
+                    }
                     if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
                         Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
                     if (Interlocked.CompareExchange(ref scope.Busy, 1, 0) != 0)
