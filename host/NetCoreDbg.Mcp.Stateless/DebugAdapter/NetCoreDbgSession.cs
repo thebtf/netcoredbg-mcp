@@ -2305,11 +2305,20 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (_supportsConfigurationDone)
             {
                 _startupPhase = NativeStartupDiagnostic.PhaseConfigurationDone;
-                _ = await SendRequestAsync(
-                    "configurationDone",
-                    arguments: null,
-                    _requestTimeout,
-                    cancellationToken).ConfigureAwait(false);
+                var sent = Stopwatch.GetTimestamp();
+                try
+                {
+                    _ = await SendRequestAsync("configurationDone", arguments: null,
+                        _requestTimeout, cancellationToken).ConfigureAwait(false);
+                }
+                catch (InvalidDataException refused)
+                {
+                    var roundTrip = Stopwatch.GetElapsedTime(sent);
+                    bool? processEvent;
+                    lock (_stateGate) processEvent = _resourceEventObserver is null ? null : _legacyProcessObservations?.Count > 0;
+                    NativeStartupDiagnostic.RecordConfigurationWindow(refused, roundTrip, processEvent);
+                    throw;
+                }
             }
 
             _startupPhase = NativeStartupDiagnostic.PhaseLaunchResponse;

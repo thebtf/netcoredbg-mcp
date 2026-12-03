@@ -12,6 +12,7 @@ internal static class NativeStartupDiagnostic
     internal static readonly object PhaseKey = new();
     internal static readonly object CategoryKey = new();
     private static readonly object HResultKey = new();
+    private static readonly object ConfigurationWindowKey = new();
 
     internal const string PhaseProcessStartup = "process-startup";
     internal const string PhaseInitializeRequest = "initialize-request";
@@ -73,11 +74,17 @@ internal static class NativeStartupDiagnostic
                 System.Globalization.CultureInfo.InvariantCulture, out var code) ? code : null;
     }
 
+    internal static void RecordConfigurationWindow(Exception failure, TimeSpan roundTrip, bool? processEventSeen) =>
+        failure.Data[ConfigurationWindowKey] = (roundTrip, processEventSeen);
+
     internal static string Describe(Exception failure)
     {
         var root = StartupRoot(failure);
         var code = root.Data[HResultKey] is uint value ? $"; HRESULT: 0x{value:X8}" : "";
-        return $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {root.GetType().Name}{code}).";
+        var window = root.Data[ConfigurationWindowKey] is ValueTuple<TimeSpan, bool?> sample
+            ? FormattableString.Invariant($"; configuration round trip: {sample.Item1.TotalMilliseconds:F3} ms; DAP process event observed: {sample.Item2 switch { true => "yes", false => "no", _ => "not recorded" }}")
+            : "";
+        return $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {root.GetType().Name}{code}{window}).";
     }
 
     // The legacy route reported an adapter refusal as "Launch failed: …" or

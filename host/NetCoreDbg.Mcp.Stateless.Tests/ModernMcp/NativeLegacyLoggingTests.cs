@@ -137,6 +137,22 @@ public sealed class NativeLegacyLoggingTests
         Assert.Equal("dap-protocol-shape", Category(malformed));
     }
 
+    [Theory]
+    [InlineData(true, "yes")]
+    [InlineData(false, "no")]
+    [InlineData(null, "not recorded")]
+    public void ConfigurationRoundTripDescribesOnlyWhatThisClientSaw(bool? seen, string expected)
+    {
+        var failure = Refusal("configurationDone", 0x80004005);
+        var diagnostics = RegistryType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeStartupDiagnostic", true)!;
+        diagnostics.GetMethod("RecordConfigurationWindow", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [failure, TimeSpan.FromMilliseconds(4980.25), seen]);
+        var message = Describe(failure);
+        Assert.Contains("configuration round trip: 4980.250 ms", message, StringComparison.Ordinal);
+        Assert.Contains("DAP process event observed: " + expected, message, StringComparison.Ordinal);
+        Assert.DoesNotContain("timed out", message, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public void StartupDiagnostic_SeparatesChannelFailureFromProcessStartup()
     {
