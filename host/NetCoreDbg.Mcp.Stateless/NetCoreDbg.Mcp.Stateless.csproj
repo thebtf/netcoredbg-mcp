@@ -21,6 +21,7 @@
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
     <Compile Include="../../bridge/Commands/NativeUiPropertyContract.cs" Link="NativeUi/NativeUiPropertyContract.cs" />
     <Compile Include="../../bridge/Commands/NativeUiActionContract.cs" Link="NativeUi/NativeUiActionContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiSelectionContract.cs" Link="NativeUi/NativeUiSelectionContract.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/ProjectRootResolver.cs" Link="ProjectRootResolver.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/NativeCodeSearch.cs" Link="NativeCodeSearch.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/NativePrompts.cs" Link="NativePrompts.cs" />

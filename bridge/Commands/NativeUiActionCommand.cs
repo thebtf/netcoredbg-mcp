@@ -174,6 +174,7 @@ internal sealed class NativeUiActionCommand : IDisposable
             {
                 UiActionKind.Toggle => Toggle(element),
                 UiActionKind.SetValue => SetValue(element),
+                UiActionKind.SelectItems => SelectItems(element),
                 _ => ExpandCollapse(element),
             };
         }
@@ -304,6 +305,136 @@ internal sealed class NativeUiActionCommand : IDisposable
     /// by any amount is treated as moved.
     /// </summary>
     private static bool SameValue(double left, double right) => left == right;
+
+    /// <summary>
+    /// The released <c>ui_select_items</c> over SelectionItemPattern. The released bridge
+    /// falls back to Ctrl+Click for an item without that pattern; this route does not,
+    /// because physical input is never used — such a request reports the released
+    /// "no selectable items" refusal instead of clicking, and nothing is selected.
+    ///
+    /// The item list is read through the released <c>SelectionTargets</c> priority, so the
+    /// indices name the same rows the release would. After the calls each applied index is
+    /// read back through its own pattern: an index the provider does not report as selected
+    /// leaves the whole outcome unconfirmed, never claimed.
+    /// </summary>
+    private JsonObject SelectItems(AutomationElement container)
+    {
+        var automationId = _request.AutomationId ?? string.Empty;
+        var requested = _request.Indices ?? [];
+        var mode = _request.Mode ?? NativeUiActionContract.ReplaceMode;
+
+        var targets = SelectionTargets(container, _process.Id, _hwnd);
+        if (targets.Count == 0)
+            return Unsupported(container);
+
+        foreach (var index in requested)
+        {
+            if (index >= targets.Count)
+            {
+                // The released bridge raises this for the first index past the end, before
+                // anything is selected, so this is a refusal and not an applied change.
+                return Refused(NativeUiActionContract.RefusedInvalidArguments);
+            }
+        }
+
+        var applied = NativeUiActionContract.AppliedIndices(requested);
+        var isFirst = true;
+        foreach (var index in applied)
+        {
+            if (!targets[index].Patterns.SelectionItem.TryGetPattern(out var pattern))
+                return Refused(NativeUiActionContract.RefusedPatternUnsupported);
+            try
+            {
+                if (isFirst && mode == NativeUiActionContract.ReplaceMode)
+                    pattern.Select();
+                else
+                    pattern.AddToSelection();
+            }
+            catch (Exception)
+            {
+                // A provider call that threw may have selected earlier items already.
+                return Unknown();
+            }
+
+            isFirst = false;
+        }
+
+        foreach (var index in applied)
+        {
+            bool selected;
+            try
+            {
+                if (!targets[index].Patterns.SelectionItem.TryGetPattern(out var pattern))
+                    return Unknown();
+                selected = pattern.IsSelected.Value;
+            }
+            catch (Exception)
+            {
+                return Unknown();
+            }
+
+            if (!selected)
+                return Unknown();
+        }
+
+        return Succeeded(NativeUiActionContract.SelectItemsPayload(
+            automationId, applied, mode, NativeUiActionContract.SelectionMethod));
+    }
+
+    /// <summary>
+    /// The released <c>SelectionTargets</c> order: selectable rows first (DataItem, Custom,
+    /// ListItem), then any selectable child, then row-like descendants, then every child.
+    /// Each candidate must belong to the bound process and the bound root window, so a
+    /// selector can never reach another window's items.
+    /// </summary>
+    private static List<AutomationElement> SelectionTargets(AutomationElement container, int pid, IntPtr hwnd)
+    {
+        bool Bound(AutomationElement element) => HoldsBoundProcess(element, pid, hwnd);
+
+        var rows = Children(container).Where(child => IsRowLike(child) && Bound(child)).ToList();
+        if (rows.Count > 0)
+            return rows;
+
+        var selectable = Children(container)
+            .Where(child => Bound(child) && child.Patterns.SelectionItem.TryGetPattern(out _))
+            .ToList();
+        if (selectable.Count > 0)
+            return selectable;
+
+        var descendants = Descendants(container).Where(child => IsRowLike(child) && Bound(child)).ToList();
+        return descendants.Count > 0 ? descendants : Children(container).Where(Bound).ToList();
+    }
+
+    private static bool IsRowLike(AutomationElement element)
+    {
+        var controlType = element.ControlType;
+        return controlType == ControlType.DataItem || controlType == ControlType.Custom ||
+            controlType == ControlType.ListItem;
+    }
+
+    private static List<AutomationElement> Children(AutomationElement element)
+    {
+        try
+        {
+            return [.. element.FindAllChildren()];
+        }
+        catch (Exception)
+        {
+            return [];
+        }
+    }
+
+    private static List<AutomationElement> Descendants(AutomationElement element)
+    {
+        try
+        {
+            return [.. element.FindAllDescendants()];
+        }
+        catch (Exception)
+        {
+            return [];
+        }
+    }
 
     /// <summary>
     /// The released expand/collapse: an element already in the requested state is answered

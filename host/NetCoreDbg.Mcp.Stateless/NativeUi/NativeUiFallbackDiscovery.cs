@@ -65,7 +65,8 @@ internal static class NativeUiFallbackDiscovery
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
 
     internal static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText];
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText,
+         NativeUiSelectionContract.ToolSelectedItem];
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
     private static readonly string[] ElementArgumentProperties =
@@ -494,6 +495,14 @@ internal static class NativeUiFallbackDiscovery
         target = number;
         return true;
     }
+
+    /// <summary>
+    /// The released optional scoping root: absent, null or a fitting string. It is the same
+    /// rule every selector field uses, exposed so the selected-item read admits
+    /// <c>root_id</c> exactly as the text read does.
+    /// </summary>
+    internal static bool AcceptsRoot(JsonObject arguments, ref string? rootId) =>
+        OptionalSelector(arguments, "root_id", ref rootId);
 
     private static bool OptionalSelector(JsonObject arguments, string name, ref string? target)
     {

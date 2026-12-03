@@ -1,0 +1,296 @@
+using System.Reflection;
+using System.Text.Json.Nodes;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+/// <summary>
+/// <c>ui_select_items</c> and <c>ui_get_selected_item</c> as the installed release publishes
+/// them. These checks are data only: the frozen schema and docstring, the argument surface,
+/// the released payload rows and the refusals. No window, provider or process is touched.
+/// </summary>
+public sealed class NativeUiSelectionContractTests
+{
+    private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
+
+    private static Assembly Bridge => ActionContract.Assembly;
+
+    private static Type SelectionContract =>
+        Bridge.GetType("FlaUIBridge.Commands.NativeUiSelectionContract", throwOnError: true)!;
+
+    private static Type ActionContract => Bridge.GetType("FlaUIBridge.Commands.NativeUiActionContract",
+        throwOnError: true)!;
+
+    private static string Constant(Type type, string name) =>
+        (string)type.GetField(name, Flags)!.GetRawConstantValue()!;
+
+    private static MethodInfo Method(Type type, string name, params Type[] parameters) =>
+        type.GetMethod(name, Flags, null, parameters, null) ??
+        throw new InvalidOperationException($"{type.Name}.{name} is missing.");
+
+    private static JsonNode Released(string name) => JsonNode.Parse(File.ReadAllText(Path.Combine(
+        RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!
+        ["catalog"]!["tools"]![name]!;
+
+    private static JsonObject Arguments(params (string Key, JsonNode? Value)[] pairs)
+    {
+        var arguments = new JsonObject();
+        foreach (var (key, value) in pairs)
+            arguments[key] = value?.DeepClone();
+        return arguments;
+    }
+
+    private static readonly Type KindType = Bridge.GetType("FlaUIBridge.Commands.UiActionKind",
+        throwOnError: true)!;
+
+    private static readonly Type RequestType = Bridge.GetType("FlaUIBridge.Commands.UiActionRequest",
+        throwOnError: true)!;
+
+    private static object Kind(string name) => Enum.Parse(KindType, name);
+
+    private static (bool Result, object?[] Out) CallOut(MethodInfo method, int outCount, params object?[] arguments)
+    {
+        var slots = new object?[arguments.Length + outCount];
+        arguments.CopyTo(slots, 0);
+        var result = (bool)method.Invoke(null, slots)!;
+        return (result, slots[arguments.Length..]);
+    }
+
+    private static (bool Result, object? Request) Selector(string kindName, JsonObject selector) =>
+        CallOut(Method(ActionContract, "TryReadSelector", KindType, typeof(JsonObject),
+            RequestType.MakeByRefType()), 1, Kind(kindName), selector);
+
+    [Fact]
+    public void SelectItemsAndSelectedItemMatchTheFrozenRelease()
+    {
+        var selectItems = Released("ui_select_items");
+        Assert.True(JsonNode.DeepEquals(selectItems["inputSchema"],
+            JsonNode.Parse(Constant(ActionContract, "SchemaSelectItems"))!), "ui_select_items schema");
+        Assert.Equal(selectItems["description"]!.GetValue<string>(),
+            Constant(ActionContract, "DescriptionSelectItems"));
+
+        var selectedItem = Released("ui_get_selected_item");
+        Assert.True(JsonNode.DeepEquals(selectedItem["inputSchema"],
+            JsonNode.Parse(Constant(SelectionContract, "SchemaSelectedItem"))!), "ui_get_selected_item schema");
+        Assert.Equal(selectedItem["description"]!.GetValue<string>(),
+            Constant(SelectionContract, "DescriptionSelectedItem"));
+
+        // ui_get_selected_item is published read-only and idempotent; ui_select_items is neither.
+        Assert.True(selectedItem["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+        Assert.True(selectedItem["annotations"]!["idempotentHint"]!.GetValue<bool>());
+        Assert.False(selectItems["annotations"] is JsonObject annotations && annotations.ContainsKey("readOnlyHint"));
+    }
+
+    [Fact]
+    public void SelectItemsTakesTheIdIndicesAndAValidatedMode()
+    {
+        Assert.True(Selector("SelectItems", Arguments(("automation_id", "ItemsList"),
+            ("indices", new JsonArray(0, 2)))).Result);
+
+        var (result, request) = Selector("SelectItems",
+            Arguments(("automation_id", "ItemsList"), ("indices", new JsonArray(1)), ("mode", "add")));
+        Assert.True(result);
+        Assert.Equal("add", request!.GetType().GetProperty("Mode")!.GetValue(request));
+        Assert.Equal([1], (int[])request.GetType().GetProperty("Indices")!.GetValue(request)!);
+
+        // The published mode has exactly two values; anything else is refused before dispatch.
+        Assert.False(Selector("SelectItems", Arguments(("automation_id", "ItemsList"),
+            ("indices", new JsonArray(0)), ("mode", "toggle"))).Result);
+
+        // An empty list is legal and selects nothing; a negative or non-integer index is not.
+        Assert.True(Selector("SelectItems", Arguments(("automation_id", "ItemsList"),
+            ("indices", new JsonArray()))).Result);
+        Assert.False(Selector("SelectItems", Arguments(("automation_id", "ItemsList"),
+            ("indices", new JsonArray(-1)))).Result);
+        Assert.False(Selector("SelectItems", Arguments(("automation_id", "ItemsList"),
+            ("indices", new JsonArray(1.5)))).Result);
+        Assert.False(Selector("SelectItems", Arguments(("automation_id", "ItemsList"),
+            ("indices", "0,1"))).Result);
+
+        // An id is required, and an unpublished key is not silently dropped.
+        Assert.False(Selector("SelectItems", Arguments(("indices", new JsonArray(0)))).Result);
+        Assert.False(Selector("SelectItems", Arguments(("automation_id", "ItemsList"),
+            ("indices", new JsonArray(0)), ("name", "Item"))).Result);
+    }
+
+    [Fact]
+    public void DuplicateIndicesAreAppliedAsSentAndOrderIsKept()
+    {
+        // The released bridge walks the list in order and never deduplicates, so the
+        // payload must report exactly the list the caller sent.
+        var applied = (int[])Method(ActionContract, "AppliedIndices", typeof(IReadOnlyList<int>))
+            .Invoke(null, [new List<int> { 3, 0, 3, 1 }])!;
+        Assert.Equal([3, 0, 3, 1], applied);
+
+        Assert.Empty((int[])Method(ActionContract, "AppliedIndices", typeof(IReadOnlyList<int>))
+            .Invoke(null, [Array.Empty<int>()])!);
+    }
+
+    [Fact]
+    public void TheSelectItemsPayloadKeepsTheReleasedKeyOrder()
+    {
+        // The released wrapper publishes `selected` as the count, not as a flag.
+        var payload = (JsonObject)Method(ActionContract, "SelectItemsPayload", typeof(string),
+                typeof(IReadOnlyList<int>), typeof(string), typeof(string))
+            .Invoke(null, ["ItemsList", new List<int> { 0, 2 }, "replace", "SelectionItemPattern"])!;
+        Assert.Equal(
+            """{"selected":2,"selected_count":2,"automationId":"ItemsList","indices":[0,2],"mode":"replace","method":"SelectionItemPattern"}""",
+            payload.ToJsonString());
+
+        var single = (JsonObject)Method(ActionContract, "SelectItemsPayload", typeof(string),
+                typeof(IReadOnlyList<int>), typeof(string), typeof(string))
+            .Invoke(null, ["ItemsList", new List<int> { 1 }, "add", "SelectionItemPattern"])!;
+        Assert.Equal(1, single["selected"]!.GetValue<int>());
+        Assert.Equal("add", single["mode"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void TheBridgeLessSelectItemsAnswerIsTheReleasedFourKeyRow()
+    {
+        // The pywinauto path reports only what it selected: no container id, no
+        // selected_count, `indices` as it arrived and the generic method name.
+        var payload = (JsonObject)Method(ActionContract, "FallbackSelectItemsPayload",
+                typeof(IReadOnlyList<int>), typeof(int), typeof(string), typeof(string))
+            .Invoke(null, [new List<int> { 0, 2 }, 1, "replace", "pattern"])!;
+        Assert.Equal("""{"selected":1,"indices":[0,2],"mode":"replace","method":"pattern"}""",
+            payload.ToJsonString());
+        Assert.Equal("pattern", Constant(ActionContract, "FallbackSelectionMethod"));
+        Assert.NotEqual(Constant(ActionContract, "SelectionMethod"),
+            Constant(ActionContract, "FallbackSelectionMethod"));
+    }
+
+    [Fact]
+    public void TheSelectionMethodNamesAreTheReleasedTwo()
+    {
+        Assert.Equal("SelectionItemPattern", Constant(ActionContract, "SelectionMethod"));
+        Assert.Equal("SelectionPattern", Constant(SelectionContract, "MethodSelectionPattern"));
+        Assert.Equal("SelectionItemPatternScan", Constant(SelectionContract, "MethodSelectionItemScan"));
+    }
+
+    [Fact]
+    public void AnEmptySelectionIsTheReleasedMinusOneRow()
+    {
+        var empty = (JsonObject)Method(SelectionContract, "EmptyPayload", typeof(string))
+            .Invoke(null, ["SelectionPattern"])!;
+        Assert.Equal(
+            """{"index":-1,"name":"","automationId":"","controlType":"","selected":false,"selected_count":0,"method":"SelectionPattern"}""",
+            empty.ToJsonString());
+
+        // The bridge-less profile answers four keys and no method.
+        var fallback = (JsonObject)Method(SelectionContract, "FallbackEmptyPayload").Invoke(null, null)!;
+        Assert.Equal("""{"index":-1,"name":"","automationId":"","controlType":""}""", fallback.ToJsonString());
+    }
+
+    [Fact]
+    public void ASelectedItemRowCarriesItsIndexAndTheSelectionCount()
+    {
+        var row = new JsonObject
+        {
+            ["found"] = true,
+            ["automationId"] = "BranchTwo",
+            ["name"] = "Second",
+            ["controlType"] = "TreeItem",
+        };
+        var payload = (JsonObject)Method(SelectionContract, "SelectedPayload", typeof(JsonObject),
+                typeof(int), typeof(int), typeof(string))
+            .Invoke(null, [row, 1, 3, "SelectionPattern"])!;
+
+        Assert.Equal(
+            """{"found":true,"automationId":"BranchTwo","name":"Second","controlType":"TreeItem","index":1,"selected":true,"selected_count":3,"method":"SelectionPattern"}""",
+            payload.ToJsonString());
+
+        // The caller's row is not mutated by the payload projection.
+        Assert.False(row.ContainsKey("index"));
+
+        var fallback = (JsonObject)Method(SelectionContract, "FallbackSelectedPayload", typeof(int),
+                typeof(string), typeof(string), typeof(string))
+            .Invoke(null, [2, "Third", "BranchThree", "ListItem"])!;
+        Assert.Equal("""{"index":2,"name":"Third","automationId":"BranchThree","controlType":"ListItem"}""",
+            fallback.ToJsonString());
+    }
+
+    [Fact]
+    public void TheSelectedItemArgumentsAreTheReleasedThreeKeys()
+    {
+        Assert.Equal(["automation_id", "root_id", "xpath"],
+            (string[])SelectionContract.GetField("SelectedItemArguments", Flags)!.GetValue(null)!);
+
+        // `name` and `control_type` belong to the other read tools, not to this one.
+        var publishes = Method(SelectionContract, "Publishes", typeof(string));
+        Assert.True((bool)publishes.Invoke(null, ["automation_id"])!);
+        Assert.True((bool)publishes.Invoke(null, ["root_id"])!);
+        Assert.True((bool)publishes.Invoke(null, ["xpath"])!);
+        Assert.False((bool)publishes.Invoke(null, ["name"])!);
+        Assert.False((bool)publishes.Invoke(null, ["control_type"])!);
+    }
+
+    [Fact]
+    public void SelectItemsSendsTheIndicesAndModeBesideTheAutomationId()
+    {
+        var request = Selector("SelectItems",
+            Arguments(("automation_id", "ItemsList"), ("indices", new JsonArray(0, 2)), ("mode", "add"))).Request;
+        var selector = (JsonObject)Method(ActionContract, "BridgeSelector", RequestType)
+            .Invoke(null, [request])!;
+        Assert.Equal("""{"automationId":"ItemsList","indices":[0,2],"mode":"add"}""", selector.ToJsonString());
+    }
+
+    [Fact]
+    public void TheBridgeLessSelectionRefusalsAreTheReleasedTexts()
+    {
+        // The released pywinauto profile would Ctrl+Click; this route never uses physical
+        // input, so a container without the pattern is refused with the held text instead.
+        Assert.Equal("Container 'ItemsList' exposes no selectable items through SelectionItemPattern",
+            (string)Method(ActionContract, "SelectItemsUnsupportedText", typeof(string))
+                .Invoke(null, ["ItemsList"])!);
+        Assert.Equal("Index 7 out of range (0..4)",
+            (string)Method(ActionContract, "IndexOutOfRangeText", typeof(int), typeof(int))
+                .Invoke(null, [7, 5])!);
+    }
+
+    [Fact]
+    public void TheHostAdmitsTheSelectedItemArgumentsAndRefusesTheOthers()
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var program = host.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!;
+        var valid = program.GetNestedType("LegacyWpf", BindingFlags.NonPublic | BindingFlags.Public)!
+            .GetMethod("ValidSelectedItemArguments", Flags)!;
+
+        static Dictionary<string, System.Text.Json.JsonElement> Args(string json) =>
+            System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, System.Text.Json.JsonElement>>(json)!;
+
+        Assert.True((bool)valid.Invoke(null, [Args("""{"automation_id":"ItemsList"}""")])!);
+        Assert.True((bool)valid.Invoke(null, [Args("""{"automation_id":"ItemsList","root_id":"Panel"}""")])!);
+        Assert.True((bool)valid.Invoke(null, [Args("""{"automation_id":"ItemsList","xpath":null}""")])!);
+        Assert.False((bool)valid.Invoke(null, [Args("""{"automation_id":""}""")])!);
+        Assert.False((bool)valid.Invoke(null, [Args("""{"root_id":"Panel"}""")])!);
+        Assert.False((bool)valid.Invoke(null, [Args("""{"automation_id":"ItemsList","name":"Row"}""")])!);
+        Assert.False((bool)valid.Invoke(null, [Args("""{"automation_id":"ItemsList","control_type":"List"}""")])!);
+        Assert.False((bool)valid.Invoke(null, [Args("""{"automation_id":"ItemsList","indices":[0]}""")])!);
+    }
+
+    [Fact]
+    public void TheLegacyCatalogRegistersBothSelectionTools()
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var catalog = host.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!
+            .GetNestedType("ToolCatalog", BindingFlags.NonPublic | BindingFlags.Public)!;
+        var list = catalog.GetMethod("LegacyList", Flags)!.Invoke(null, null)!;
+        var tools = (System.Collections.IEnumerable)list.GetType().GetProperty("Tools")!.GetValue(list)!;
+        var byName = tools.Cast<object>().ToDictionary(
+            tool => (string)tool.GetType().GetProperty("Name")!.GetValue(tool)!,
+            tool => tool);
+
+        foreach (var name in new[] { "ui_select_items", "ui_get_selected_item" })
+            Assert.True(byName.ContainsKey(name), $"{name} is not registered in the legacy catalog");
+
+        Assert.Equal(Constant(ActionContract, "SchemaSelectItems"),
+            (string)byName["ui_select_items"].GetType().GetProperty("InputSchema")!.GetValue(
+                byName["ui_select_items"])!);
+        Assert.Equal(Constant(SelectionContract, "SchemaSelectedItem"),
+            (string)byName["ui_get_selected_item"].GetType().GetProperty("InputSchema")!.GetValue(
+                byName["ui_get_selected_item"])!);
+    }
+}

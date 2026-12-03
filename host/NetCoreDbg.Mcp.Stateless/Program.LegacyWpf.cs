@@ -29,7 +29,8 @@ internal static partial class Program
         private static bool IsLegacyDiscoveryTool(string name) => name is
             "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for" or
             FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty or
-            FlaUIBridge.Commands.NativeUiPropertyContract.ToolText;
+            FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or
+            FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem;
 
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || name is "ui_invoke" or "ui_take_screenshot";
@@ -48,6 +49,8 @@ internal static partial class Program
             if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty or
                 FlaUIBridge.Commands.NativeUiPropertyContract.ToolText)
                 return ValidReadArguments(name, args);
+            if (name == FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem)
+                return ValidSelectedItemArguments(args);
             return args.All(pair => pair.Key switch
             {
                 "name" or "automation_id" => name != "ui_get_window_tree" && pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
@@ -80,6 +83,25 @@ internal static partial class Program
 
             return name != FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty ||
                 args.TryGetValue("action", out var action) && action.ValueKind == JsonValueKind.String;
+        }
+
+        /// <summary>
+        /// The released <c>ui_get_selected_item</c> surface: an AutomationId, an optional
+        /// scoping root and an optional XPath. It takes no <c>name</c> and no
+        /// <c>control_type</c>, so those are refused here rather than dropped.
+        /// </summary>
+        private static bool ValidSelectedItemArguments(Dictionary<string, JsonElement> args)
+        {
+            foreach (var (key, value) in args)
+            {
+                if (!FlaUIBridge.Commands.NativeUiSelectionContract.Publishes(key) ||
+                    value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                    return false;
+            }
+
+            return args.TryGetValue("automation_id", out var automationId) &&
+                automationId.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrEmpty(automationId.GetString());
         }
 
         private static bool TryReadLegacyWpfWidth(Dictionary<string, JsonElement> args, out int width)

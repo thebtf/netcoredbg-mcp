@@ -124,6 +124,7 @@ internal static partial class NativeUiFallbackReader
                     NativeUiFallbackDiscovery.ToolSwitch => RefuseSwitch(envelope, window),
                     NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, top, launch, envelope, window),
                     NativeUiPropertyContract.ToolText => ObserveText(automation, top, launch, envelope, window),
+                    NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, top, launch, envelope, window),
                     _ => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
                 };
             }

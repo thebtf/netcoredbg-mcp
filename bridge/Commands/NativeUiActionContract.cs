@@ -3,13 +3,14 @@ using System.Text.Json.Nodes;
 
 namespace FlaUIBridge.Commands;
 
-/// <summary>The released side-effecting pattern actions.</summary>
+/// <summary>The released side-effecting pattern and selection actions.</summary>
 internal enum UiActionKind
 {
     Toggle,
     Expand,
     Collapse,
     SetValue,
+    SelectItems,
 }
 
 /// <summary>
@@ -29,6 +30,7 @@ internal static class NativeUiActionContract
     internal const string ToolExpand = "ui_expand";
     internal const string ToolCollapse = "ui_collapse";
     internal const string ToolSetValue = "ui_set_value";
+    internal const string ToolSelectItems = "ui_select_items";
 
     /// <summary>The frozen <c>ui_toggleArguments</c> schema, byte for byte.</summary>
     internal const string SchemaToggle =
@@ -42,6 +44,9 @@ internal static class NativeUiActionContract
 
     internal const string SchemaSetValue =
         """{"properties":{"automation_id":{"title":"Automation Id","type":"string"},"value":{"title":"Value","type":"number"}},"required":["automation_id","value"],"title":"ui_set_valueArguments","type":"object"}""";
+
+    internal const string SchemaSelectItems =
+        """{"properties":{"automation_id":{"title":"Automation Id","type":"string"},"indices":{"items":{"type":"integer"},"title":"Indices","type":"array"},"mode":{"default":"replace","title":"Mode","type":"string"}},"required":["automation_id","indices"],"title":"ui_select_itemsArguments","type":"object"}""";
 
     /// <summary>The released docstring of <c>ui_toggle</c>, line for line.</summary>
     internal const string DescriptionToggle = """
@@ -97,6 +102,26 @@ internal static class NativeUiActionContract
                 
         """;
 
+    internal const string DescriptionSelectItems = """
+        Select items by index in a list/grid control (DataGrid, ListView, ListBox).
+
+                With FlaUI backend: uses SelectionItemPattern (reliable for virtualized lists).
+                With pywinauto backend: two strategies (tries both):
+                1. UIA SelectionItemPattern — works for non-virtualized lists
+                2. Coordinate click fallback — clicks items using cached rectangles
+                   (Ctrl+click for multi-select, plain click for first item)
+
+                For WPF virtualized lists (VirtualizingStackPanel), strategy 1 may fail
+                because off-screen items don't have UI containers. Strategy 2 uses visible
+                item coordinates from the cache. FlaUI backend handles this natively.
+
+                Args:
+                    automation_id: AutomationId of the list/grid control
+                    indices: List of 0-based item indices to select
+                    mode: "replace" (clear existing, select these) or "add" (add to existing selection)
+                
+        """;
+
     /// <summary>The released <c>ui_toggle</c> argument names, in schema order.</summary>
     internal static readonly string[] ToggleArguments =
         ["automation_id", "name", "control_type", "root_id", "xpath"];
@@ -113,6 +138,13 @@ internal static class NativeUiActionContract
     /// both positionally.
     /// </summary>
     internal static readonly string[] SetValueArguments = ["automation_id", "value"];
+
+    /// <summary>
+    /// <c>ui_select_items</c> publishes the container's <c>automation_id</c>, the list of
+    /// <c>indices</c> it selects, and the selection <c>mode</c> whose published default is
+    /// <c>replace</c>.
+    /// </summary>
+    internal static readonly string[] SelectItemsArguments = ["automation_id", "indices", "mode"];
 
     /// <summary>
     /// The prepare frame of the two-frame action exchange. The commit frame is
@@ -199,6 +231,7 @@ internal static class NativeUiActionContract
         UiActionKind.Toggle => ToolToggle,
         UiActionKind.Expand => ToolExpand,
         UiActionKind.SetValue => ToolSetValue,
+        UiActionKind.SelectItems => ToolSelectItems,
         _ => ToolCollapse,
     };
 
@@ -207,6 +240,7 @@ internal static class NativeUiActionContract
         UiActionKind.Toggle => "toggle",
         UiActionKind.Expand => "expand",
         UiActionKind.SetValue => "set_value",
+        UiActionKind.SelectItems => "select_items",
         _ => "collapse",
     };
 
@@ -218,26 +252,31 @@ internal static class NativeUiActionContract
             case "expand": kind = UiActionKind.Expand; return true;
             case "collapse": kind = UiActionKind.Collapse; return true;
             case "set_value": kind = UiActionKind.SetValue; return true;
+            case "select_items": kind = UiActionKind.SelectItems; return true;
             default: kind = default; return false;
         }
     }
 
     /// <summary>
     /// Whether the released signature of this action publishes an argument at all. The
-    /// automation-id-only actions and <c>ui_set_value</c> publish nothing else; a key
-    /// their schema does not carry is refused at admission instead of being ignored.
+    /// automation-id-only actions publish nothing else, <c>ui_set_value</c> publishes the
+    /// value beside the id, and <c>ui_select_items</c> publishes the indices and mode. A
+    /// key the signature does not carry is refused at admission instead of being ignored.
     /// </summary>
     internal static bool Publishes(UiActionKind kind, string argument) => kind switch
     {
         UiActionKind.Toggle => ToggleArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.SetValue => SetValueArguments.Contains(argument, StringComparer.Ordinal),
+        UiActionKind.SelectItems => SelectItemsArguments.Contains(argument, StringComparer.Ordinal),
         _ => AutomationIdArguments.Contains(argument, StringComparer.Ordinal),
     };
 
     /// <summary>
     /// The released argument surface of one action: a string or absent for every
     /// <c>ui_toggle</c> criterion, the element's id plus its required numeric value for
-    /// <c>ui_set_value</c>, and a non-empty string for the automation-id-only actions.
+    /// <c>ui_set_value</c>, the container id plus its required index list and published
+    /// mode for <c>ui_select_items</c>, and a non-empty string for the automation-id-only
+    /// actions.
     /// </summary>
     internal static bool TryReadSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
     {
@@ -251,6 +290,22 @@ internal static class NativeUiActionContract
                 !TryReadFiniteNumber(selector, "value", out var value))
                 return false;
             request = new UiActionRequest(kind, valueId, null, null, null, null, Value: value);
+            return true;
+        }
+
+        if (kind == UiActionKind.SelectItems)
+        {
+            if (!TryReadCriterion(selector, "automation_id", out var containerId) ||
+                string.IsNullOrWhiteSpace(containerId) ||
+                !TryReadIndices(selector, out var indices) ||
+                !TryReadCriterion(selector, "mode", out var mode))
+                return false;
+            // The released bridge accepts exactly these two modes and raises for anything
+            // else; an absent mode is the published default.
+            mode ??= ReplaceMode;
+            if (mode is not (ReplaceMode or AddMode))
+                return false;
+            request = new UiActionRequest(kind, containerId, null, null, null, null, Indices: indices, Mode: mode);
             return true;
         }
 
@@ -275,6 +330,12 @@ internal static class NativeUiActionContract
         return true;
     }
 
+    internal const string ReplaceMode = "replace";
+    internal const string AddMode = "add";
+
+    /// <summary>The released <c>indices</c> list is one selection, not a tree walk.</summary>
+    internal const int MaximumIndices = 1_024;
+
     /// <summary>
     /// A published numeric argument. The release parses it as a double and refuses a
     /// value that is not a number; a non-finite or missing value is refused here so the
@@ -286,6 +347,28 @@ internal static class NativeUiActionContract
         if (!selector.TryGetPropertyValue(key, out var node) || node is not JsonValue scalar)
             return false;
         return scalar.TryGetValue<double>(out value) && double.IsFinite(value);
+    }
+
+    /// <summary>
+    /// The published <c>indices</c> list. An empty list is a legal request that selects
+    /// nothing; a negative or non-integer entry is refused before dispatch, because the
+    /// released bridge raises for the first one it meets and nothing would be selected.
+    /// </summary>
+    private static bool TryReadIndices(JsonObject selector, out int[] indices)
+    {
+        indices = [];
+        if (!selector.TryGetPropertyValue("indices", out var node) || node is not JsonArray values ||
+            values.Count > MaximumIndices)
+            return false;
+        var parsed = new int[values.Count];
+        for (var index = 0; index < values.Count; index++)
+        {
+            if (values[index] is not JsonValue item || !item.TryGetValue<int>(out parsed[index]) || parsed[index] < 0)
+                return false;
+        }
+
+        indices = parsed;
+        return true;
     }
 
     private static bool TryReadCriterion(JsonObject selector, string key, out string? value)
@@ -371,6 +454,85 @@ internal static class NativeUiActionContract
     /// <summary>The same number, as the JSON value the released payload carries.</summary>
     private static JsonValue Number(double value) => JsonValue.Create(
         value == Math.Floor(value) && Math.Abs(value) < 1e15 ? (long)value : value);
+
+    /// <summary>
+    /// The released <c>ui_select_items</c> data payload: the number of items the call
+    /// selected, the indices it applied, the mode, and the method. The released wrapper
+    /// publishes <c>selected</c> as that count — not as a flag — and the bridge route also
+    /// carries <c>selected_count</c>, so a client reads one integer either way.
+    /// </summary>
+    internal static JsonObject SelectItemsPayload(
+        string automationId, IReadOnlyList<int> appliedIndices, string mode, string method)
+    {
+        var indices = new JsonArray();
+        foreach (var index in appliedIndices)
+            indices.Add(index);
+        return new JsonObject
+        {
+            ["selected"] = appliedIndices.Count,
+            ["selected_count"] = appliedIndices.Count,
+            ["automationId"] = automationId,
+            ["indices"] = indices,
+            ["mode"] = mode,
+            ["method"] = method,
+        };
+    }
+
+    /// <summary>
+    /// The released <c>method</c> of a selection applied through SelectionItemPattern on
+    /// the bridge profile. The release also has a Ctrl+Click fallback; this route never
+    /// clicks, so the pattern name is the only method it can report.
+    /// </summary>
+    internal const string SelectionMethod = "SelectionItemPattern";
+
+    /// <summary>
+    /// The released <c>method</c> of the pywinauto profile: that path reports the generic
+    /// <c>"pattern"</c>, not the pattern's class name, and never reports a click fallback
+    /// here because this route does not click.
+    /// </summary>
+    internal const string FallbackSelectionMethod = "pattern";
+
+    /// <summary>
+    /// The released pywinauto answer of <c>ui_select_items</c>: four keys and no container
+    /// identity, because that path reports only what it selected. <c>selected</c> is the
+    /// count actually selected and <c>indices</c> is the request as it arrived, so a
+    /// requested index the control does not own still appears in the list while the count
+    /// says it was not selected.
+    /// </summary>
+    internal static JsonObject FallbackSelectItemsPayload(
+        IReadOnlyList<int> requestedIndices, int selectedCount, string mode, string method)
+    {
+        var indices = new JsonArray();
+        foreach (var index in requestedIndices)
+            indices.Add(index);
+        return new JsonObject
+        {
+            ["selected"] = selectedCount,
+            ["indices"] = indices,
+            ["mode"] = mode,
+            ["method"] = method,
+        };
+    }
+
+    /// <summary>
+    /// The released pywinauto text for a container whose items expose no
+    /// <c>SelectionItemPattern</c>. That profile would fall back to Ctrl+Click; this route
+    /// never uses physical input, so it reports the held refusal instead of clicking.
+    /// </summary>
+    internal static string SelectItemsUnsupportedText(string automationId) =>
+        $"Container '{automationId}' exposes no selectable items through SelectionItemPattern";
+
+    /// <summary>The released out-of-range text for the first index past the item count.</summary>
+    internal static string IndexOutOfRangeText(int index, int count) =>
+        $"Index {index} out of range (0..{count - 1})";
+
+    /// <summary>
+    /// The indices one call selects, exactly as the request carried them. The released
+    /// bridge walks the list in order, so a repeated index is asked for twice and counts
+    /// twice; nothing is deduplicated behind the caller's back, and the payload reports
+    /// exactly the list it applied.
+    /// </summary>
+    internal static int[] AppliedIndices(IReadOnlyList<int> indices) => [.. indices];
 
     /// <summary>
     /// The released pywinauto toggle payload: five keys, because that backend's reader
@@ -496,6 +658,8 @@ internal static class NativeUiActionContract
                 return $"Element '{automationId}' does not support ExpandCollapsePattern";
             case UiActionKind.SetValue:
                 return $"Element '{automationId}' does not support RangeValuePattern";
+            case UiActionKind.SelectItems:
+                return $"Container '{automationId}' exposes no selectable items";
             default:
                 var patterns = supported.Count > 0 ? string.Join(", ", supported) : "none detected";
                 return "Element does not support TogglePattern. " +
@@ -560,10 +724,19 @@ internal static class NativeUiActionContract
             selector["rootAutomationId"] = request.RootId;
         if (!string.IsNullOrEmpty(request.XPath))
             selector["xpath"] = request.XPath;
-        // ui_set_value publishes the value beside automation_id, and the released bridge
-        // reads both from the same params object.
+        // ui_set_value publishes the value beside automation_id, and ui_select_items
+        // publishes the index list and mode; the released bridge reads each from the same
+        // params object as the id.
         if (request.Kind == UiActionKind.SetValue && request.Value is { } value)
             selector["value"] = value;
+        if (request.Kind == UiActionKind.SelectItems)
+        {
+            var indices = new JsonArray();
+            foreach (var index in request.Indices ?? [])
+                indices.Add(index);
+            selector["indices"] = indices;
+            selector["mode"] = request.Mode ?? ReplaceMode;
+        }
         return selector;
     }
 
@@ -583,7 +756,9 @@ internal readonly record struct UiActionRequest(
     string? ControlType,
     string? RootId,
     string? XPath,
-    double? Value = null);
+    double? Value = null,
+    int[]? Indices = null,
+    string? Mode = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>
 internal readonly record struct UiActionIdentity(string AutomationId, string Name, string ControlType);

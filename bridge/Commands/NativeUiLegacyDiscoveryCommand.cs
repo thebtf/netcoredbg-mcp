@@ -36,7 +36,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private const int MaximumRuntimeIdLength = 64;
 
     private static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText];
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText,
+         NativeUiSelectionContract.ToolSelectedItem];
 
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
@@ -110,6 +111,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiPropertyContract.ToolText => ObserveText(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, boundProcessId, windows, scope, envelope.Arguments),
                 _ => ToolOutcome.Refused(RefusedUnreadable),
             };
             if (outcome.Refusal is { } refusal)

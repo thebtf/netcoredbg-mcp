@@ -11,14 +11,15 @@ internal static partial class Program
     private sealed partial class DebugSessionRegistry
     {
         /// <summary>
-        /// The released pattern actions: <c>ui_toggle</c>, <c>ui_expand</c>,
-        /// <c>ui_collapse</c> and <c>ui_set_value</c>. They are not discovery tools — they
-        /// change the application — and they are not <c>ui_invoke</c> either: each names
-        /// its own released pattern.
+        /// The released pattern and selection actions: <c>ui_toggle</c>, <c>ui_expand</c>,
+        /// <c>ui_collapse</c>, <c>ui_set_value</c> and <c>ui_select_items</c>. They are not
+        /// discovery tools — they change the application — and they are not
+        /// <c>ui_invoke</c> either: each names its own released pattern.
         /// </summary>
         private static bool IsLegacyActionTool(string name) => name is
             NativeUiActionContract.ToolToggle or NativeUiActionContract.ToolExpand or
-            NativeUiActionContract.ToolCollapse or NativeUiActionContract.ToolSetValue;
+            NativeUiActionContract.ToolCollapse or NativeUiActionContract.ToolSetValue or
+            NativeUiActionContract.ToolSelectItems;
 
         /// <summary>
         /// The released argument admission of one action. <c>ui_toggle</c> publishes five
@@ -33,11 +34,13 @@ internal static partial class Program
             if (!NativeUiActionContract.TryParseKind(ActionKindName(name), out var kind))
                 return false;
             if (!NativeUiActionContract.TryReadSelector(kind, JsonSerializer.SerializeToNode(args)!.AsObject(),
-                    out _))
+                    out var request))
                 return false;
             // ui_expand / ui_collapse require a non-empty automation_id; TryReadSelector
             // enforces the key set, and this is the released "automation_id is required".
-            return kind is UiActionKind.Toggle or UiActionKind.SetValue ||
+            // ui_select_items names its container the same way, which TryReadSelector also
+            // enforces, so neither needs the extra id check here.
+            return kind is UiActionKind.Toggle or UiActionKind.SetValue or UiActionKind.SelectItems ||
                 args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                 !string.IsNullOrWhiteSpace(id.GetString());
         }
@@ -47,6 +50,7 @@ internal static partial class Program
             NativeUiActionContract.ToolToggle => "toggle",
             NativeUiActionContract.ToolExpand => "expand",
             NativeUiActionContract.ToolSetValue => "set_value",
+            NativeUiActionContract.ToolSelectItems => "select_items",
             _ => "collapse",
         };
 
@@ -161,6 +165,9 @@ internal static partial class Program
             UiActionKind.SetValue =>
                 "RangeValuePattern.SetValue may have run. Its result was not confirmed; do not automatically " +
                 "retry. Inspect the application and debugger state.",
+            UiActionKind.SelectItems =>
+                "SelectionItemPattern may have run. Its result was not confirmed; do not automatically retry. " +
+                "Inspect the application and debugger state.",
             _ =>
                 "ExpandCollapsePattern.Collapse may have run. Its result was not confirmed; do not automatically " +
                 "retry. Inspect the application and debugger state.",

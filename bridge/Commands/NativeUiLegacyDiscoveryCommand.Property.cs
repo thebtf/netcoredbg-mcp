@@ -47,6 +47,206 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private const string BridgeFailurePrefix = "FlaUI bridge error: Internal error: ";
 
     /// <summary>
+    /// One <c>ui_get_selected_item</c> read. The container is resolved through the released
+    /// cascade, its selected items are read in the released priority (SelectionPattern, then
+    /// a SelectionItem scan), and the first selected item's published row carries its index.
+    ///
+    /// This is a read: no item is selected, focused, scrolled into view or clicked, and the
+    /// container itself is never returned — an empty selection answers the released
+    /// <c>index: -1</c> row.
+    /// </summary>
+    private static ToolOutcome ObserveSelectedItem(
+        UIA3Automation automation, int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
+    {
+        if (!TryReadSelectedItemArguments(arguments, out var automationId, out var rootId, out var xpath))
+            return ToolOutcome.Refused(RefusedUnreadable);
+
+        var rootFailure = ResolveSearchRoot(scope, rootId, pid, windows, out var searchRoot, out var rootError);
+        if (rootFailure is not null)
+            return ToolOutcome.Refused(rootFailure);
+        if (rootError is not null)
+            return ToolOutcome.Failed(rootError);
+
+        var boundary = new NativeRootBoundary(windows, scope.Root);
+        var walk = DiscoveryWalk.For(windows.Count);
+
+        AutomationElement container;
+        try
+        {
+            // The published signature names the container by AutomationId; the XPath arm is
+            // the released backstop for a caller that supplies one instead.
+            container = string.IsNullOrEmpty(xpath)
+                ? FirstBoundMatch(searchRoot, automationId, null, null, pid, boundary, walk)
+                  ?? throw new InvalidOperationException($"Element not found. Search: automationId='{automationId}'")
+                : ScopedDiscoveryXPath.Select(searchRoot, pid, xpath, node => !boundary.IsContentOfRoot(node),
+                    firstOnly: true).FirstOrDefault()
+                  ?? throw new InvalidOperationException($"Element not found. Search: xpath='{xpath}'");
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ToolOutcome.Failed(ex.Message);
+        }
+        catch (ArgumentException ex)
+        {
+            return ToolOutcome.Failed(ex.Message);
+        }
+        catch (Exception)
+        {
+            return ToolOutcome.Refused(RefusedUnreadable);
+        }
+
+        var (selected, method) = SelectedItems(automation, container, pid, boundary, walk);
+        if (selected.Count == 0)
+            return ToolOutcome.Success(NativeUiSelectionContract.EmptyPayload(method), null, null) with
+            {
+                Window = scope
+            };
+
+        var item = selected[0];
+        JsonObject row;
+        try
+        {
+            row = ElementCommands.BuildElementInfo(item, includePatterns: false);
+        }
+        catch (Exception)
+        {
+            return ToolOutcome.Refused(RefusedUnreadable);
+        }
+
+        var index = IndexOfTarget(automation, container, item, pid, boundary, walk);
+        return ToolOutcome.Success(NativeUiSelectionContract.SelectedPayload(row, index, selected.Count, method),
+            null, null) with
+        { Window = scope };
+    }
+
+    /// <summary>
+    /// The released <c>ui_get_selected_item</c> arguments: the container's AutomationId, an
+    /// optional scoping root, and an optional XPath. Every other key is refused here.
+    /// </summary>
+    private static bool TryReadSelectedItemArguments(JsonObject arguments, out string automationId,
+        out string? rootId, out string? xpath)
+    {
+        rootId = null;
+        xpath = null;
+        automationId = Text(arguments, "automation_id") ?? string.Empty;
+        if (automationId.Length == 0 ||
+            arguments.Any(pair => !NativeUiSelectionContract.Publishes(pair.Key)))
+            return false;
+        if (!OptionalSelector(arguments, "root_id", ref rootId) || !OptionalSelector(arguments, "xpath", ref xpath))
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// The released selection reader: the container's own SelectionPattern first, and only a
+    /// scan of its selectable targets when that pattern is absent or reports nothing. The
+    /// scan reports <c>SelectionItemPatternScan</c>, exactly as the release names it.
+    /// </summary>
+    private static (List<AutomationElement> Selected, string Method) SelectedItems(
+        UIA3Automation automation, AutomationElement container, int pid, NativeRootBoundary boundary,
+        DiscoveryWalk walk)
+    {
+        try
+        {
+            if (container.Patterns.Selection.TryGetPattern(out var selection))
+            {
+                var chosen = selection.Selection.ValueOrDefault ?? [];
+                if (chosen.Length > 0)
+                {
+                    return ([.. chosen.Where(item => item.Properties.ProcessId.TryGetValue(out var itemPid) &&
+                        itemPid == pid)], NativeUiSelectionContract.MethodSelectionPattern);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // The pattern reported nothing usable; the released code falls through to the scan.
+        }
+
+        var scanned = SelectionTargets(automation, container, pid, boundary, walk)
+            .Where(IsSelected)
+            .ToList();
+        return (scanned, NativeUiSelectionContract.MethodSelectionItemScan);
+    }
+
+    /// <summary>
+    /// The released <c>SelectionTargets</c> order — row-like children, then selectable
+    /// children, then row-like descendants, then every child — with every candidate checked
+    /// against the bound process and the selected root first.
+    /// </summary>
+    private static List<AutomationElement> SelectionTargets(
+        UIA3Automation automation, AutomationElement container, int pid, NativeRootBoundary boundary,
+        DiscoveryWalk walk)
+    {
+        var children = BoundChildren(container, int.MaxValue, pid, boundary, walk);
+        var rows = children.Where(IsRowLike).ToList();
+        if (rows.Count > 0)
+            return rows;
+
+        var selectable = children.Where(child => child.Patterns.SelectionItem.TryGetPattern(out _)).ToList();
+        if (selectable.Count > 0)
+            return selectable;
+
+        var descendants = container.FindAllDescendants()
+            .Where(child => !boundary.IsContentOfRoot(child) ? false :
+                child.Properties.ProcessId.TryGetValue(out var childPid) && childPid == pid && IsRowLike(child))
+            .ToList();
+        return descendants.Count > 0 ? descendants : children;
+    }
+
+    private static bool IsRowLike(AutomationElement element)
+    {
+        var controlType = element.ControlType;
+        return controlType == ControlType.DataItem || controlType == ControlType.Custom ||
+            controlType == ControlType.ListItem;
+    }
+
+    private static bool IsSelected(AutomationElement element)
+    {
+        try
+        {
+            return element.Patterns.SelectionItem.TryGetPattern(out var pattern) && pattern.IsSelected.Value;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The released index of one selected target: its position in the same target list the
+    /// reader used, by runtime identity. A target the list no longer holds reports <c>-1</c>
+    /// rather than a guessed position.
+    /// </summary>
+    private static int IndexOfTarget(
+        UIA3Automation automation, AutomationElement container, AutomationElement target, int pid,
+        NativeRootBoundary boundary, DiscoveryWalk walk)
+    {
+        var targets = SelectionTargets(automation, container, pid, boundary, walk);
+        var wanted = RuntimeIdentity(target);
+        for (var index = 0; index < targets.Count; index++)
+        {
+            var candidate = RuntimeIdentity(targets[index]);
+            if (wanted is not null && candidate is not null && wanted.SequenceEqual(candidate))
+                return index;
+        }
+
+        return -1;
+    }
+
+    private static int[]? RuntimeIdentity(AutomationElement element)
+    {
+        try
+        {
+            return element.Properties.RuntimeId.ValueOrDefault;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// One <c>ui_property</c> read. A text-family property runs the multi-strategy text
     /// reader; every other name reads the published element row. A miss carries the
     /// released miss so the host can report it in the shape the release uses.
