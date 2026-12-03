@@ -19,6 +19,13 @@ public sealed class LegacyJsonPathContractTests
     private const string FailureTypeName = "NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyJsonPathException";
 
     [Theory]
+    [InlineData("first-token-before-lexer", "]?", "{}", "error:Parser:JsonPathParserError:Parse error at 1:0 near token ] (])")]
+    [InlineData("lexer-before-grammar", "?]", "{}", "error:Lexer:JsonPathLexerError:Error on line 1, col 0: Unexpected character: ? ")]
+    [InlineData("nested-before-lexer", "$[1,]?", "{}", "error:Parser:JsonPathParserError:Parse error at 1:4 near token ] (])")]
+    [InlineData("newline-before-lexer", "$.x\n]?", "{}", "error:Parser:JsonPathParserError:Parse error at 2:1 near token ] (])")]
+    [InlineData("named-lexer-lookahead", "`oops`?", "{}", "error:Lexer:JsonPathLexerError:Error on line 1, col 6: Unexpected character: ? ")]
+    [InlineData("named-parser-lookahead", "`oops`]", "{}", "error:Parser:JsonPathParserError:Parse error at 1:6 near token ] (])")]
+    [InlineData("named-reduces-before-later-error", "`oops`.?", "{}", "error:Parser:JsonPathParserError:Unknown named operator `oops` at 1:5")]
     [InlineData("bare-union", "$.a,b", """{"a":1,"b":2}""", "select:[1,2]")]
     [InlineData("bare-union-three", "a,b,c", """{"a":1,"b":2,"c":3}""", "select:[1,2,3]")]
     [InlineData("bare-union-dot", "$.a,b.c", """{"a":1,"b":{"c":{"d":5}}}""", """select:{"d":5}""")]

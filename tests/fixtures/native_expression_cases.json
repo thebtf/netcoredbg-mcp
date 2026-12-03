@@ -324,6 +324,31 @@
       "document": {}
     },
     {
+      "id": "first-token-before-lexer",
+      "expression": "]?",
+      "document": {}
+    },
+    {
+      "id": "lexer-before-grammar",
+      "expression": "?]",
+      "document": {}
+    },
+    {
+      "id": "named-lexer-lookahead",
+      "expression": "`oops`?",
+      "document": {}
+    },
+    {
+      "id": "named-parser-lookahead",
+      "expression": "`oops`]",
+      "document": {}
+    },
+    {
+      "id": "named-reduces-before-later-error",
+      "expression": "`oops`.?",
+      "document": {}
+    },
+    {
       "id": "undefined-intersection",
       "expression": "a & b",
       "document": {

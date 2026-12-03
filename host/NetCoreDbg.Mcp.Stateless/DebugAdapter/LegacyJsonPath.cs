@@ -549,19 +549,28 @@ internal static class LegacyJsonPath
     private sealed class Parser
     {
         private const int MaxNesting = 256;
-        private readonly List<Token> _tokens;
-        private int _index;
-        private int _depth;
+        private readonly string _expression;
+        private int _position, _measured, _offset, _latestNewline, _depth;
+        private int _line = 1;
+        private Token _current;
 
         internal Parser(string expression)
         {
-            _tokens = Lex(expression);
+            _expression = expression;
+            _current = NextToken();
+        }
+
+        private Token Take()
+        {
+            var token = _current;
+            _current = NextToken();
+            return token;
         }
 
         internal Node Parse()
         {
             Node root = ParseExpression(0);
-            if (_tokens[_index].Kind is not TokenKind.End) throw ParseError(_tokens[_index]);
+            if (_current.Kind is not TokenKind.End) throw ParseError(_current);
             return root;
         }
 
@@ -571,7 +580,7 @@ internal static class LegacyJsonPath
             Node left = ParseOperand();
             while (true)
             {
-                Token token = _tokens[_index];
+                Token token = _current;
                 int precedence = Precedence(token.Kind);
                 if (token.Kind is TokenKind.End || precedence < minimumPrecedence)
                 {
@@ -583,7 +592,7 @@ internal static class LegacyJsonPath
                     left = new ChildNode(left, ParseBracket());
                     continue;
                 }
-                _index++;
+                Take();
                 Node right = ParseExpression(precedence + 1);
                 left = token.Kind switch
                 {
@@ -611,23 +620,26 @@ internal static class LegacyJsonPath
 
         private Node ParseOperand()
         {
-            Token token = _tokens[_index];
+            Token token = _current;
             switch (token.Kind)
             {
                 case TokenKind.Root:
-                    _index++;
+                    Take();
                     return new RootNode();
                 case TokenKind.Identifier:
-                    _index++;
+                    Take();
                     return new FieldsNode(ParseFieldList(token.Text));
                 case TokenKind.Number:
-                    _index++;
+                    Take();
                     return new FieldsNode([token.Number.Canonical]);
                 case TokenKind.Star:
-                    _index++;
+                    Take();
                     return new FieldsNode(["*"]);
                 case TokenKind.Named:
-                    _index++;
+                    Take();
+                    // The released grammar reduces a named operator only on this follow set.
+                    if (Precedence(_current.Kind) < 0 && _current.Kind is not (TokenKind.End or TokenKind.RightParen))
+                        throw ParseError(_current);
                     return token.Text switch
                     {
                         "this" => new ThisNode(),
@@ -637,7 +649,7 @@ internal static class LegacyJsonPath
                     };
                 case TokenKind.LeftParen:
                     {
-                        _index++;
+                        Take();
                         Node inner = ParseExpression(0);
                         Expect(TokenKind.RightParen);
                         return inner;
@@ -651,24 +663,24 @@ internal static class LegacyJsonPath
 
         private Node ParseBracket()
         {
-            _index++;
-            Token token = _tokens[_index];
+            Take();
+            Token token = _current;
             if (token.Kind is TokenKind.Star)
             {
-                _index++;
+                Take();
                 Expect(TokenKind.RightBracket);
                 return new SliceNode(null, null, null);
             }
             Number? start = token.Kind is TokenKind.Number ? ConsumeNumber() : null;
-            if (_tokens[_index].Kind is TokenKind.Colon)
+            if (_current.Kind is TokenKind.Colon)
             {
-                _index++;
-                Number? end = _tokens[_index].Kind is TokenKind.Number ? ConsumeNumber() : null;
+                Take();
+                Number? end = _current.Kind is TokenKind.Number ? ConsumeNumber() : null;
                 Number? step = null;
-                if (_tokens[_index].Kind is TokenKind.Colon)
+                if (_current.Kind is TokenKind.Colon)
                 {
-                    _index++;
-                    if (_tokens[_index].Kind is TokenKind.Number) step = ConsumeNumber();
+                    Take();
+                    if (_current.Kind is TokenKind.Number) step = ConsumeNumber();
                 }
                 Expect(TokenKind.RightBracket);
                 return new SliceNode(start, end, step);
@@ -676,22 +688,22 @@ internal static class LegacyJsonPath
             if (start is Number index)
             {
                 var indices = new List<Number> { index };
-                while (_tokens[_index].Kind is TokenKind.Comma)
+                while (_current.Kind is TokenKind.Comma)
                 {
-                    _index++;
-                    if (_tokens[_index].Kind is not TokenKind.Number) throw ParseError(_tokens[_index]);
+                    Take();
+                    if (_current.Kind is not TokenKind.Number) throw ParseError(_current);
                     indices.Add(ConsumeNumber());
                 }
                 Expect(TokenKind.RightBracket);
                 return new IndexNode([.. indices]);
             }
-            if (_tokens[_index].Kind is not TokenKind.Identifier) throw ParseError(_tokens[_index]);
-            var fields = new List<string> { _tokens[_index++].Text };
-            while (_tokens[_index].Kind is TokenKind.Comma)
+            if (_current.Kind is not TokenKind.Identifier) throw ParseError(_current);
+            var fields = new List<string> { Take().Text };
+            while (_current.Kind is TokenKind.Comma)
             {
-                _index++;
-                if (_tokens[_index].Kind is not TokenKind.Identifier) throw ParseError(_tokens[_index]);
-                fields.Add(_tokens[_index++].Text);
+                Take();
+                if (_current.Kind is not TokenKind.Identifier) throw ParseError(_current);
+                fields.Add(Take().Text);
             }
             Expect(TokenKind.RightBracket);
             return new FieldsNode([.. fields]);
@@ -705,21 +717,21 @@ internal static class LegacyJsonPath
         private string[] ParseFieldList(string first)
         {
             var fields = new List<string> { first };
-            while (_tokens[_index].Kind is TokenKind.Comma)
+            while (_current.Kind is TokenKind.Comma)
             {
-                _index++;
-                if (_tokens[_index].Kind is not TokenKind.Identifier) throw ParseError(_tokens[_index]);
-                fields.Add(_tokens[_index++].Text);
+                Take();
+                if (_current.Kind is not TokenKind.Identifier) throw ParseError(_current);
+                fields.Add(Take().Text);
             }
             return [.. fields];
         }
 
-        private Number ConsumeNumber() => _tokens[_index++].Number;
+        private Number ConsumeNumber() => Take().Number;
 
         private void Expect(TokenKind kind)
         {
-            if (_tokens[_index].Kind != kind) throw ParseError(_tokens[_index]);
-            _index++;
+            if (_current.Kind != kind) throw ParseError(_current);
+            Take();
         }
 
         private LegacyJsonPathException ParseError(Token token) => token.Kind is TokenKind.End
@@ -728,82 +740,76 @@ internal static class LegacyJsonPath
             : new LegacyJsonPathException(LegacyJsonPathErrorKind.Parser, "JsonPathParserError",
                 $"Parse error at {token.Line}:{token.Column} near token {token.Display} ({token.TypeName})");
 
-        private static List<Token> Lex(string expression)
+        private int ScalarOffset(int end)
         {
-            var tokens = new List<Token>();
-            int line = 1;
-            int latestNewline = 0;
-            int position = 0, measured = 0, offset = 0;
-            int ScalarOffset(int end)
+            _offset += CodePointCount(_expression.AsSpan(_measured, end - _measured));
+            _measured = end;
+            return _offset;
+        }
+
+        private Token NextToken()
+        {
+            var expression = _expression;
+            while (_position < expression.Length)
             {
-                offset += CodePointCount(expression.AsSpan(measured, end - measured));
-                measured = end;
-                return offset;
-            }
-            while (position < expression.Length)
-            {
-                char current = expression[position];
+                char current = expression[_position];
                 if (current is ' ' or '\t')
                 {
-                    position++;
+                    _position++;
                     continue;
                 }
                 if (current is '\n')
                 {
-                    line++;
-                    latestNewline = ScalarOffset(position);
-                    position++;
+                    _line++;
+                    _latestNewline = ScalarOffset(_position);
+                    _position++;
                     continue;
                 }
-                int startOffset = ScalarOffset(position);
-                int column = startOffset - latestNewline;
-                if (current == '.' && position + 1 < expression.Length && expression[position + 1] == '.')
+                int startOffset = ScalarOffset(_position);
+                int column = startOffset - _latestNewline;
+                if (current == '.' && _position + 1 < expression.Length && expression[_position + 1] == '.')
                 {
-                    tokens.Add(new Token(TokenKind.DoubleDot, "..", default, line, startOffset, column));
-                    position += 2;
-                    continue;
+                    _position += 2;
+                    return new Token(TokenKind.DoubleDot, "..", default, _line, startOffset, column);
                 }
                 if (current is '\'' or '"' or '`')
                 {
-                    (string value, int next, int closing) = ReadQuoted(expression, position, current, line, column);
-                    tokens.Add(new Token(current is '`' ? TokenKind.Named : TokenKind.Identifier, value, default, line, ScalarOffset(closing),
-                        offset - latestNewline));
-                    position = next;
-                    continue;
+                    (string value, int next, int closing) = ReadQuoted(expression, _position, current, _line, column);
+                    _position = next;
+                    return new Token(current is '`' ? TokenKind.Named : TokenKind.Identifier, value, default, _line, ScalarOffset(closing),
+                        _offset - _latestNewline);
                 }
-                if (IsIdentifierStart(expression, position))
+                if (IsIdentifierStart(expression, _position))
                 {
-                    int start = position;
-                    position += char.IsSurrogatePair(expression, position) ? 2 : 1;
-                    while (position < expression.Length && IsIdentifierPart(expression, position))
-                        position += char.IsSurrogatePair(expression, position) ? 2 : 1;
-                    string identifier = expression[start..position];
-                    tokens.Add(new Token(identifier switch
+                    int start = _position;
+                    _position += char.IsSurrogatePair(expression, _position) ? 2 : 1;
+                    while (_position < expression.Length && IsIdentifierPart(expression, _position))
+                        _position += char.IsSurrogatePair(expression, _position) ? 2 : 1;
+                    string identifier = expression[start.._position];
+                    return new Token(identifier switch
                     {
                         "where" => TokenKind.Where,
                         "wherenot" => TokenKind.WhereNot,
                         _ => TokenKind.Identifier
-                    }, identifier, default, line, startOffset, column));
-                    continue;
+                    }, identifier, default, _line, startOffset, column);
                 }
-                if (current is '-' || TryDigit(expression, position, out _, out _))
+                if (current is '-' || TryDigit(expression, _position, out _, out _))
                 {
                     bool negative = current is '-';
-                    if (negative) position++;
-                    if (position >= expression.Length || !TryDigit(expression, position, out int digit, out int width))
-                        throw LexerError(line, column, "-");
+                    if (negative) _position++;
+                    if (_position >= expression.Length || !TryDigit(expression, _position, out int digit, out int width))
+                        throw LexerError(_line, column, "-");
                     var canonical = new StringBuilder();
                     canonical.Append((char)('0' + digit));
-                    position += width;
-                    while (position < expression.Length && TryDigit(expression, position, out digit, out width))
+                    _position += width;
+                    while (_position < expression.Length && TryDigit(expression, _position, out digit, out width))
                     {
                         canonical.Append((char)('0' + digit));
-                        position += width;
+                        _position += width;
                     }
-                    tokens.Add(new Token(TokenKind.Number, "", MakeNumber(negative, canonical.ToString()), line, startOffset, column));
-                    continue;
+                    return new Token(TokenKind.Number, "", MakeNumber(negative, canonical.ToString()), _line, startOffset, column);
                 }
-                tokens.Add(new Token(current switch
+                var kind = current switch
                 {
                     '$' => TokenKind.Root,
                     '.' => TokenKind.Dot,
@@ -817,12 +823,12 @@ internal static class LegacyJsonPath
                     '|' => TokenKind.Pipe,
                     '&' => TokenKind.Amp,
                     '~' => TokenKind.Tilde,
-                    _ => throw LexerError(line, column, expression.Substring(position, char.IsSurrogatePair(expression, position) ? 2 : 1))
-                }, current.ToString(), default, line, startOffset, column));
-                position++;
+                    _ => throw LexerError(_line, column, expression.Substring(_position, char.IsSurrogatePair(expression, _position) ? 2 : 1))
+                };
+                _position++;
+                return new Token(kind, current.ToString(), default, _line, startOffset, column);
             }
-            tokens.Add(new Token(TokenKind.End, "", default, line, ScalarOffset(expression.Length), offset - latestNewline));
-            return tokens;
+            return new Token(TokenKind.End, "", default, _line, ScalarOffset(expression.Length), _offset - _latestNewline);
         }
 
         /// <summary>

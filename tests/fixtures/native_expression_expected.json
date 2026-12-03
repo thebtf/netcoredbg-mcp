@@ -34,6 +34,11 @@
       "message": "Error on line 1, col 8: Unexpected character: ? ",
       "status": "invalid"
     },
+    "first-token-before-lexer": {
+      "errorType": "JsonPathParserError",
+      "message": "Parse error at 1:0 near token ] (])",
+      "status": "invalid"
+    },
     "index": {
       "matches": [
         2
@@ -44,6 +49,11 @@
     "invalid-bracket": {
       "errorType": "JsonPathParserError",
       "message": "Parse error near the end of string!",
+      "status": "invalid"
+    },
+    "lexer-before-grammar": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 0: Unexpected character: ? ",
       "status": "invalid"
     },
     "matched-null": {
@@ -62,6 +72,21 @@
       "matches": [],
       "status": "selected",
       "value": null
+    },
+    "named-lexer-lookahead": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 6: Unexpected character: ? ",
+      "status": "invalid"
+    },
+    "named-parser-lookahead": {
+      "errorType": "JsonPathParserError",
+      "message": "Parse error at 1:6 near token ] (])",
+      "status": "invalid"
+    },
+    "named-reduces-before-later-error": {
+      "errorType": "JsonPathParserError",
+      "message": "Unknown named operator `oops` at 1:5",
+      "status": "invalid"
     },
     "negative-index": {
       "matches": [
@@ -509,7 +534,7 @@
       "text": "word"
     }
   },
-  "sourceSha256": "c0d744c6d3830ad3a2936412e6ea9f8d6292837f57ad781213c760a4854550d1",
+  "sourceSha256": "dfc207bb9f60b17757f6aae01289ef907d5a43efe2c6b20d2548b5973dedf6b6",
   "versions": {
     "interpreter": "cpython",
     "jsonpath-ng": "1.8.0",
