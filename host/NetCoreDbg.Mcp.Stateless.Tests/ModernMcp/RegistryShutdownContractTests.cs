@@ -3112,6 +3112,40 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(
+            new FixtureConfiguration(SuppressLifecycleEvents: true),
+            outputScript: new JsonObject { ["configurationDoneRefused"] = true });
+        harness.EnableLegacyCompat();
+        try
+        {
+            var result = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
+            {
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
+            }, "configuration-refused-start").WaitAsync(TimeSpan.FromSeconds(20)));
+
+            // The fixture refuses configurationDone with no message, so the bounded wording
+            // must appear. A refused configuration is reported as such, never as a missing
+            // session, and the adapter's own text is never echoed.
+            var error = Assert.IsType<string>(result["error"]?.GetValue<string>());
+            Assert.StartsWith("Configuration failed: the debugger refused the configurationDone request during startup.",
+                error, StringComparison.Ordinal);
+            Assert.DoesNotContain("DEBUG_SESSION_NOT_FOUND", error, StringComparison.Ordinal);
+            Assert.Equal("idle", result["state"]?.GetValue<string>());
+            Assert.Null(result["data"]);
+            Assert.Contains(await harness.Fixture.ReadTranscriptAsync(),
+                static entry => entry.Kind == "request" && entry.Command == "configurationDone");
+        }
+        finally
+        {
+            await Record.ExceptionAsync(async () => await harness.CallLegacyAsync("stop_debug", new JsonObject(),
+                "configuration-refused-cleanup").WaitAsync(TimeSpan.FromSeconds(20)));
+        }
+    }
+
+    [Fact]
     public async Task LegacyAttach_ConfigurationRefused_RetainsUnconfirmedOwner()
     {
         if (!OperatingSystem.IsWindows()) return;

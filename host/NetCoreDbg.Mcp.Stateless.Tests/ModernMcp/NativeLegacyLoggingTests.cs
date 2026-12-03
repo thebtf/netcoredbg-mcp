@@ -247,6 +247,84 @@ public sealed class NativeLegacyLoggingTests
         Assert.Equal(expected, code.HasValue ? (long)code.Value : -1L);
     }
 
+    [Fact]
+    public void LegacyRefusal_ReportsTheStockConfigurationRefusalWithItsCode()
+    {
+        var refused = Refusal("configurationDone", 0x80004005);
+
+        Assert.Equal("Configuration failed: Failed command 'configurationDone' : 0x80004005",
+            LegacyRefusal(refused, cleanupConfirmed: true));
+    }
+
+    [Fact]
+    public void LegacyRefusal_ReportsARefusedLaunchWithoutInventingAStockCode()
+    {
+        var refused = WithPhase(ProductException("DapLaunchRefusedException"), "launch-response");
+
+        Assert.Equal("Launch failed: the debugger refused the launch request during startup.",
+            LegacyRefusal(refused, cleanupConfirmed: true));
+    }
+
+    [Fact]
+    public void LegacyRefusal_KeepsAnUnconfirmedCleanupUncertain()
+    {
+        var refused = Refusal("configurationDone", 0x80004005);
+
+        var text = LegacyRefusal(refused, cleanupConfirmed: false)!;
+
+        Assert.Equal("Configuration failed: Failed command 'configurationDone' : 0x80004005 " +
+            "Cleanup of the failed session is unconfirmed.", text);
+        Assert.DoesNotContain("was cleaned up", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LegacyRefusal_OnlyCoversAnExplicitRefusalAndNotAMalformedSuccessFlag()
+    {
+        // No production refusal marker: the response shape could not be decoded, which is
+        // a protocol fault rather than an adapter refusing the request.
+        var malformed = WithPhase(new InvalidDataException(
+            "DAP request 'configurationDone' response has no boolean success flag."), "configuration-done");
+        // A recognised refusal outside the two startup requests the legacy message names.
+        var breakpointRefusal = WithPhase(Refusal("setHotReload", null), "set-hot-reload");
+        var unrecorded = ProductException("DapLaunchRefusedException");
+        // A startup cleanup wrapper carries the refusal beside its own failure.
+        var wrapped = StartupCleanupException(Refusal("configurationDone", null), new IOException("drain failed"));
+
+        Assert.Null(LegacyRefusal(malformed, cleanupConfirmed: true));
+        Assert.Null(LegacyRefusal(breakpointRefusal, cleanupConfirmed: true));
+        Assert.Null(LegacyRefusal(unrecorded, cleanupConfirmed: true));
+        Assert.Null(LegacyRefusal(wrapped, cleanupConfirmed: true));
+    }
+
+    [Fact]
+    public void LegacyRefusal_NeverEchoesAnAdapterMessageItDoesNotRecognise()
+    {
+        var refused = WithCustomMessage(Assert.IsType<InvalidDataException>(Refusal("configurationDone", null)),
+            "Failed command 'configurationDone' : 0x80004005 for C:\\Users\\operator\\secret-target.dll");
+
+        var text = LegacyRefusal(refused, cleanupConfirmed: true);
+
+        Assert.Equal("Configuration failed: the debugger refused the configurationDone request during startup.", text);
+        foreach (var forbidden in new[] { "secret-target", "operator", "C:\\Users" })
+            Assert.DoesNotContain(forbidden, text!, StringComparison.Ordinal);
+    }
+
+    private static string? LegacyRefusal(Exception failure, bool cleanupConfirmed)
+    {
+        var method = DiagnosticType().GetMethod("LegacyRefusal", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+        return method!.Invoke(null, [failure, cleanupConfirmed]) as string;
+    }
+
+    // The refusal constructor writes a fixed production message; a rebuilt exception makes
+    // the same type carry adapter text, which is what the wording must never repeat.
+    private static InvalidDataException WithCustomMessage(InvalidDataException failure, string message)
+    {
+        var replacement = new InvalidDataException(message, failure.InnerException);
+        foreach (System.Collections.DictionaryEntry entry in failure.Data) replacement.Data[entry.Key] = entry.Value;
+        return replacement;
+    }
+
     private static object DiagnosticKey(string name)
     {
         var field = DiagnosticType().GetField(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);

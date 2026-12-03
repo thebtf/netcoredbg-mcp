@@ -5901,6 +5901,8 @@ internal static partial class Program
                     throw;
                 }
 
+                if (LegacyCompat && NativeStartupDiagnostic.LegacyRefusal(exception, cleanupComplete) is { } refusal)
+                    return Error("start_debug_dap_refused", refusal);
                 return exception is DapLaunchRefusedException && cleanupComplete
                     ? Error("dap_launch_refused", "DAP_LAUNCH_REFUSED")
                     : exception is DapBreakpointOptionsUnsupportedException && cleanupComplete

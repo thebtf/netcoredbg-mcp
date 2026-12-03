@@ -72,6 +72,33 @@ internal static class NativeStartupDiagnostic
         return $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {root.GetType().Name}{code}).";
     }
 
+    // The legacy route reported an adapter refusal as "Launch failed: …" or
+    // "Configuration failed: …" followed by the adapter's own message. Only the exact
+    // stock refusal template is safe to repeat; every other adapter text is replaced by
+    // bounded wording that names the refused request, so no wire message is echoed.
+    // A response whose success flag was not a boolean records no refusal category and
+    // therefore never reaches this wording, and a startup cleanup wrapper keeps its own
+    // report because its cleanup outcome is not settled. When the surrounding cleanup did
+    // not confirm, the wording says so instead of claiming a settled outcome.
+    internal static string? LegacyRefusal(Exception failure, bool cleanupConfirmed)
+    {
+        var refused = failure is DapLaunchRefusedException
+            || (failure is InvalidDataException && Category(failure) == CategoryRefused);
+        if (!refused) return null;
+        string prefix;
+        string command;
+        switch (Phase(failure))
+        {
+            case PhaseLaunchResponse: prefix = "Launch failed:"; command = "launch"; break;
+            case PhaseConfigurationDone: prefix = "Configuration failed:"; command = "configurationDone"; break;
+            default: return null;
+        }
+        var detail = StartupRoot(failure).Data[HResultKey] is uint code
+            ? $"Failed command '{command}' : 0x{code:X8}"
+            : $"the debugger refused the {command} request during startup.";
+        return cleanupConfirmed ? $"{prefix} {detail}" : $"{prefix} {detail} Cleanup of the failed session is unconfirmed.";
+    }
+
     internal static string Phase(Exception failure) =>
         StartupRoot(failure).Data[PhaseKey] as string ?? PhaseUnrecorded;
 
