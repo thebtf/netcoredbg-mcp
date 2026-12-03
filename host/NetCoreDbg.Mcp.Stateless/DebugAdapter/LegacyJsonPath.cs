@@ -121,7 +121,7 @@ internal static class LegacyJsonPath
                 {
                     var matches = new List<Datum?>();
                     foreach (Datum? start in Find(descendants.Left, datum, budget, depth + 1))
-                        Descend(descendants.Right, start ?? new Datum(null, null), matches, budget, depth + 1);
+                        Descend(descendants.Right, start, matches, budget, depth + 1);
                     return matches;
                 }
             default:
@@ -129,10 +129,16 @@ internal static class LegacyJsonPath
         }
     }
 
-    private static void Descend(Node right, Datum datum, List<Datum?> matches, Budget budget, int depth)
+    private static void Descend(Node right, Datum? datum, List<Datum?> matches, Budget budget, int depth)
     {
         budget.Enter(depth);
+        // The reference evaluates the right side first and only then reads datum.value, so a
+        // missing parent (None, distinct from a Datum wrapping JSON null) raises AttributeError
+        // after, not instead of, any error the right side raises.
         Append(matches, Find(right, datum, budget, depth + 1));
+        if (datum is null)
+            throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "AttributeError",
+                "'NoneType' object has no attribute 'value'");
         if (datum.Wrapped)
         {
             Descend(right, new Datum(datum.Value, datum), matches, budget, depth + 1);

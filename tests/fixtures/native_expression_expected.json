@@ -11,6 +11,44 @@
         2
       ]
     },
+    "descendants-array-root": {
+      "matches": [
+        "Ada"
+      ],
+      "status": "selected",
+      "value": "Ada"
+    },
+    "descendants-json-null-child": {
+      "matches": [
+        null,
+        1
+      ],
+      "status": "selected",
+      "value": [
+        null,
+        1
+      ]
+    },
+    "descendants-null-root": {
+      "matches": [],
+      "status": "selected",
+      "value": null
+    },
+    "descendants-right-parent": {
+      "errorType": "AttributeError",
+      "message": "'NoneType' object has no attribute 'value'",
+      "status": "invalid"
+    },
+    "descendants-scalar-root": {
+      "matches": [],
+      "status": "selected",
+      "value": null
+    },
+    "descendants-slice-scalar": {
+      "matches": [],
+      "status": "selected",
+      "value": null
+    },
     "dotted": {
       "matches": [
         "ok"
@@ -94,6 +132,21 @@
       ],
       "status": "selected",
       "value": 3
+    },
+    "parent-descendants-null-document": {
+      "errorType": "AttributeError",
+      "message": "'NoneType' object has no attribute 'value'",
+      "status": "invalid"
+    },
+    "parent-missing-descendants-right-error": {
+      "errorType": "NotImplementedError",
+      "message": "",
+      "status": "invalid"
+    },
+    "parent-missing-then-descendants": {
+      "errorType": "AttributeError",
+      "message": "'NoneType' object has no attribute 'value'",
+      "status": "invalid"
     },
     "quoted-astral-token-column": {
       "errorType": "JsonPathLexerError",
@@ -690,7 +743,7 @@
       "text": "word"
     }
   },
-  "sourceSha256": "9698e045fe152106e6a54561986b7973711450f1e72011c3605a3272dacd2a0b",
+  "sourceSha256": "285542c0c7abdc4d0e3ff1bafeeb20e6e74ce8af6fe6123eff646a038ed5c793",
   "versions": {
     "interpreter": "cpython",
     "jsonpath-ng": "1.8.0",

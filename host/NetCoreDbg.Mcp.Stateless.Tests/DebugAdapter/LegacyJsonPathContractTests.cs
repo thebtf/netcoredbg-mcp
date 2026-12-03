@@ -147,6 +147,19 @@ public sealed class LegacyJsonPathContractTests
         "error:Parser:JsonPathParserError:Unknown named operator `nope` at 1:5")]
     [InlineData("slice-step-zero", "$.x[1:2:0]", """{"x":[1,2]}""",
         "error:Evaluation:ValueError:slice step cannot be zero")]
+    [InlineData("parent-missing-then-descendants", """`parent`..name""", """{"name":"Ada"}""",
+        "error:Evaluation:AttributeError:'NoneType' object has no attribute 'value'")]
+    [InlineData("descendants-right-parent", """$..`parent`""", """{"a":1}""",
+        "error:Evaluation:AttributeError:'NoneType' object has no attribute 'value'")]
+    [InlineData("parent-descendants-null-document", """`parent`..a""", "null",
+        "error:Evaluation:AttributeError:'NoneType' object has no attribute 'value'")]
+    [InlineData("parent-missing-descendants-right-error", """`parent`..(a & b)""", """{"name":"Ada"}""",
+        "error:Evaluation:NotImplementedError:")]
+    [InlineData("descendants-null-root", "$..name", "null", "select:[]")]
+    [InlineData("descendants-scalar-root", "$..name", "\"Ada\"", "select:[]")]
+    [InlineData("descendants-array-root", "$..name", """[{"name":"Ada"}]""", "select:\"Ada\"")]
+    [InlineData("descendants-json-null-child", "$..a", """{"a":null,"b":{"a":1}}""", "select:[null,1]")]
+    [InlineData("descendants-slice-scalar", "$.x[*]..name", """{"x":7}""", "select:[]")]
     public void Selector_MatchesTheReferenceRelease(string id, string expression, string document, string expected)
     {
         var actual = Run(expression, JsonNode.Parse(document));

@@ -525,6 +525,68 @@
       "document": {
         "a'b": 2
       }
+    },
+    {
+      "id": "parent-missing-then-descendants",
+      "expression": "`parent`..name",
+      "document":       {
+        "name": "Ada"
+      }
+    },
+    {
+      "id": "parent-missing-descendants-right-error",
+      "expression": "`parent`..(a & b)",
+      "document":       {
+        "name": "Ada"
+      }
+    },
+    {
+      "id": "descendants-right-parent",
+      "expression": "$..`parent`",
+      "document":       {
+        "a": 1
+      }
+    },
+    {
+      "id": "parent-descendants-null-document",
+      "expression": "`parent`..a",
+      "document":       null
+    },
+    {
+      "id": "descendants-null-root",
+      "expression": "$..name",
+      "document":       null
+    },
+    {
+      "id": "descendants-scalar-root",
+      "expression": "$..name",
+      "document":       "Ada"
+    },
+    {
+      "id": "descendants-array-root",
+      "expression": "$..name",
+      "document":       [
+        {
+          "name": "Ada"
+        }
+      ]
+    },
+    {
+      "id": "descendants-json-null-child",
+      "expression": "$..a",
+      "document":       {
+        "a": null,
+        "b": {
+          "a": 1
+        }
+      }
+    },
+    {
+      "id": "descendants-slice-scalar",
+      "expression": "$.x[*]..name",
+      "document":       {
+        "x": 7
+      }
     }
   ]
 }
