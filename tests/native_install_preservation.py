@@ -43,6 +43,16 @@ PROBE_SCENARIOS = ("changed-manifest", "wrong-content", "cancel-after-write", "o
 # build-netcoredbg-enc.ps1 owns exactly these keys of config.json["netcoredbg"].
 ENC_CONFIG_KEYS = ("/netcoredbg/path", "/netcoredbg/source", "/netcoredbg/version")
 RUNTIME_ASSEMBLY = "NetCoreDbg.Mcp.Stateless.dll"
+# The prebuilt branch prints this line and the -BuildFromSource branch never does
+# (scripts/build-netcoredbg-enc.ps1:324-328 versus :307-323).
+PREBUILT_MARKER = "Downloading EnC-capable netcoredbg:"
+# What the host hands the PowerShell child, read from its source rather than from the
+# observer's argv. This is the whole argument list: the build switch is not in it.
+HOST_SCRIPT_CALL = {
+    "source": "host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs:100",
+    "arguments": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "<packaged script>"],
+    "note": "the source adds these four arguments only; no switch is passed to the script",
+}
 STAGE_SOURCE = {
     "fixture": "tests/fixtures/NativeInstallProbe/Program.cs",
     "installedRule": "host/NetCoreDbg.Mcp.Stateless/NativeDebuggerInstaller.cs",
@@ -215,7 +225,11 @@ def environment(store: Path, platform: str, extra: dict | None = None, base=None
 
 
 def bare_environment(store: Path, platform: str) -> dict:
-    """Environment with nothing on PATH: proves the server needs no SDK of its own."""
+    """Nothing on PATH and no DOTNET_ROOT: the host's own binary launches without an SDK.
+
+    Only the run that uses this environment decides the claim; a ``--version`` invocation
+    says nothing about MCP startup, so no closure over the server route is read into it.
+    """
     empty = store / "empty-path"
     empty.mkdir(parents=True, exist_ok=True)
     env = environment(store, platform)
@@ -232,6 +246,14 @@ def excluded_secrets(base=None) -> list:
 
 async def run(executable: Path, args, *, cwd: Path, env: dict, timeout: float = 300,
               stop=None) -> dict:
+    """Run one owned child; a failure reaps that exact child without replacing the failure.
+
+    ``process`` is the handle of the child created here, so a reap never reaches a reused
+    PID. A child that already reported an exit is not killed again, and an exit that races
+    the request is not turned into the reported error: a closed transport raises
+    ``ProcessLookupError`` from ``kill()``, which would otherwise replace the original
+    exception or ``CancelledError``.
+    """
     process = await asyncio.create_subprocess_exec(
         str(executable), *[str(argument) for argument in args],
         cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
@@ -243,7 +265,11 @@ async def run(executable: Path, args, *, cwd: Path, env: dict, timeout: float = 
             stopped = await stop(process)
         out, err = await asyncio.wait_for(process.communicate(), timeout)
     except BaseException:
-        process.kill()
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         await process.wait()
         raise
     return {
@@ -258,6 +284,25 @@ async def run(executable: Path, args, *, cwd: Path, env: dict, timeout: float = 
 def summary(result: dict, limit: int = 1200) -> str:
     text = ((result.get("stderr") or "") + (result.get("stdout") or "")).strip()
     return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def script_mode(result: dict, case: str) -> dict:
+    """Read the branch the setup script took from the script's own output.
+
+    ``result['argv']`` is what this observer passed to the host, so it cannot show what the
+    host handed the PowerShell child. The host adds exactly four arguments and no switch
+    (host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs:100), and the prebuilt branch
+    announces its download (scripts/build-netcoredbg-enc.ps1:327) while the source branch
+    never does, so the marker is evidence of the executed branch rather than of argv.
+    """
+    text = (result.get("stdout") or "") + (result.get("stderr") or "")
+    require(PREBUILT_MARKER in text,
+            f"{case}: the setup script did not report the prebuilt branch: {summary(result)}")
+    return {"branch": "pinned-prebuilt-archive",
+            "observed": PREBUILT_MARKER,
+            "outputEvidence": "script stdout",
+            "script": "scripts/build-netcoredbg-enc.ps1:327",
+            "scriptArguments": HOST_SCRIPT_CALL}
 
 
 def expect(result: dict, code: int, fragment: str, case: str) -> None:
@@ -350,20 +395,27 @@ class Recorder:
         return {"code": result["code"], "message": summary(result, 400),
                 "argv": result["argv"][1:]}
 
+    def save(self, record: dict) -> Path:
+        """Write one case record to its single owned path; a later save replaces it.
+
+        The case JSON is the artifact a consumer loads, so anything added to the record
+        after ``record()`` — the persistent-state trace — reaches the same file rather
+        than only the returned summary. Only the caller that owns the case writes it.
+        """
+        path = self.output / f"{record['case']}.json"
+        path.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        return path
+
     def record(self, case: str, *, observed: str, request: dict, reference: dict,
                actual: dict) -> dict:
         require(observed.strip(), f"{case}: no observation")
-        record = {"case": case, "observed": observed, "request": request,
-                  "reference": reference, "actual": actual}
-        (self.output / f"{case}.json").write_text(
-            json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
-        return record
+        return {"case": case, "observed": observed, "request": request,
+                "reference": reference, "actual": actual}
 
 
 async def case_contract(root: Path, output: Path, platform: str, host: Path, reference: Path,
                         store: Path, env: dict) -> dict:
-    """Published argument errors, a start with no SDK, and released exit-code parity."""
+    """Published argument errors, a version launch with no SDK, and released exit-code parity."""
     rec = Recorder(output)
     client_files(store)
     bare_env = bare_environment(store, platform)
@@ -409,17 +461,20 @@ async def case_contract(root: Path, output: Path, platform: str, host: Path, ref
         "contract",
         observed=(
             f"Help, version and the four invalid argument forms returned the released exit codes "
-            f"{released}; the host also started "
-            f"with an empty PATH and no DOTNET_ROOT, so no build or target SDK is a server "
-            f"dependency. The {len(before)} prepopulated client-store entries stayed "
-            f"byte-identical."
+            f"{released}. In an environment with an empty PATH and no DOTNET_ROOT the received "
+            f"host ran only '--legacy-compat --version' and returned {bare['code']}; MCP "
+            f"initialize was not run in that environment, so no claim is made here about "
+            f"serving the MCP route without an SDK. The {len(before)} prepopulated "
+            f"client-store entries stayed byte-identical."
         ),
         request={"native": {name: native[name]["argv"] for name in native},
-                 "selfContained": bare["argv"], "secretsExcluded": excluded_secrets()},
+                 "bareEnvironment": bare["argv"], "secretsExcluded": excluded_secrets()},
         reference={"releaseCommit": RELEASE, "wheelSha256": DIGEST,
                    "cliSha256": sha256(reference), "releasedExitCodes": released},
         actual={"native": native,
-                "selfContained": {"code": bare["code"], "PATH": bare_env["PATH"]},
+                "bareEnvironment": {"code": bare["code"], "argv": bare["argv"][1:],
+                                    "PATH": bare_env["PATH"],
+                                    "mcpInitialize": "not observed in this environment"},
                 "storeDiff": unchanged},
     )
 
@@ -910,7 +965,8 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
                            timeout=900)
         expect(result, 0, "EnC-capable netcoredbg installed:", "enc")
         attempt = rec.stream("enc", result)
-        require("--BuildFromSource" not in result["argv"], "enc: a source build was requested")
+        # The observer's argv is not the script's arguments; the script's own output is.
+        mode = script_mode(result, "enc")
         executable = managed / "netcoredbg" / "netcoredbg.exe"
         hook = managed / "netcoredbg" / "ncdbhook.dll"
         require(executable.is_file() and executable.stat().st_size > 100000,
@@ -954,6 +1010,7 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
                 "installedRules": "build-netcoredbg-enc.ps1 installs a pinned prebuilt archive",
             },
             actual={"outcome": "pinned prebuilt EnC debugger installed", "attempt": attempt,
+                    "scriptMode": mode,
                     "installed": {"executable": str(executable),
                                   "executableBytes": executable.stat().st_size,
                                   "executableSha256": sha256(executable),
@@ -968,24 +1025,28 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
     before = snapshot(store)
     cli = await run(host, ["--legacy-compat", "setup", "--enc"], cwd=store, env=env, timeout=300)
     cli_state = rec.stream("enc-cli", cli)
-    require("--BuildFromSource" not in cli["argv"], "enc: a source build was requested")
     expect(cli, 1, "The prebuilt Edit and Continue debugger requires Windows x64.", "enc")
     require(not (managed / "netcoredbg").exists(),
             "enc: a non-Windows EnC installation appeared")
     unchanged = assert_untouched(before, snapshot(store), "enc store")
-    # The claim is exactly what this run returned and what the owned store shows. That the
-    # refusal precedes the PowerShell dispatch is read from NativeCommandLine, not proved
-    # here, so the receipt does not claim a process was never started.
+    # This run observes the returned refusal and the unchanged store. No script ran, so no
+    # script output exists here and none is claimed; that the refusal precedes dispatch, and
+    # that the host passes the script only the four arguments named in HOST_SCRIPT_CALL, are
+    # read from NativeCommandLine.cs, not proved by this invocation.
     detail = {"outcome": "the host returned a platform refusal and the store is unchanged",
               "cli": cli_state, "storeDiff": unchanged,
-              "earlyReturnSource": "NativeCommandLine.RunEncSetupAsync returns the refusal "
-                                   "before resolving or starting the PowerShell script"}
+              "hostArgvObserved": cli["argv"][1:],
+              "noBuildFlagSource": HOST_SCRIPT_CALL,
+              "earlyReturnSource": "host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs:88-89 "
+                                   "returns the refusal before the script is resolved or started"}
     observed = (
         f"On {platform} the packaged setup --enc exited {cli['code']} returning "
-        f"'{summary(cli).strip()}' without -BuildFromSource; the private store kept its bytes "
-        f"and no debugger appeared. This run shows the returned refusal and the unchanged "
-        f"store only; the early return before the script is source evidence, so no claim is "
-        f"made about processes this observation did not track."
+        f"'{summary(cli).strip()}'; the private store kept its bytes and no debugger appeared. "
+        f"This run observed the host's own argv {cli['argv'][1:]} and the returned refusal, not "
+        f"the arguments of a PowerShell child: no script ran on this platform. That the host "
+        f"passes the script only {HOST_SCRIPT_CALL['arguments']} is source evidence "
+        f"({HOST_SCRIPT_CALL['source']}), so no claim is made about a child this observation "
+        f"did not start."
     )
     return rec.record(
         "enc",
@@ -999,6 +1060,79 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
         },
         actual=detail,
     )
+
+
+def read_persistent(home: Path, platform: str) -> tuple[dict | None, str | None]:
+    """Read the after-state without letting its own failure replace the case's failure."""
+    try:
+        return persistent_state(home, platform), None
+    except BaseException as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+def write_persistent(output: Path, case: str, before: dict, after: dict | None,
+                     error: str | None) -> Path:
+    """Save the before/after pair at the one path the case JSON and the summary name."""
+    path = output / f"{case}-profiles.json"
+    body = {"before": before, "after": after}
+    if error is not None:
+        body["observationError"] = error
+    path.write_text(json.dumps(body, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return path
+
+
+def write_case_failure(output: Path, case: str, error: BaseException, records: list,
+                       trace: Path | None, snapshot_error: str | None) -> Path:
+    """Record the primary failure and, separately, a failed after-state observation."""
+    path = output / f"{case}-failure.json"
+    body = {"case": case, "error": f"{type(error).__name__}: {error}",
+            "completedCases": [row["case"] for row in records]}
+    if trace is not None:
+        body["persistentStateTrace"] = trace.name
+    if snapshot_error is not None:
+        body["persistentStateError"] = snapshot_error
+    path.write_text(json.dumps(body, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return path
+
+
+async def observe_case(root: Path, output: Path, platform: str, name: str, observe,
+                       completed: list) -> dict:
+    """Observe one case and always leave its before/after record on disk.
+
+    The after-state is read whether the case returned or raised, because the artifacts a
+    failed attempt left behind are the evidence a partial run needs. The case's own error
+    stays the reported one; a failing after-state observation is saved beside it.
+    """
+    try:
+        store = store_for(root, name)
+        child_env = environment(store, platform)
+        home = Path(child_env["HOME"])
+        seed_profiles(home, platform == "windows-x64")
+        before = persistent_state(home, platform)
+    except BaseException as error:
+        write_case_failure(output, name, error, completed, None, None)
+        raise
+    try:
+        record = await observe(store, child_env)
+    except BaseException as error:
+        after, snapshot_error = read_persistent(home, platform)
+        trace = write_persistent(output, name, before, after, snapshot_error)
+        write_case_failure(output, name, error, completed, trace, snapshot_error)
+        raise
+    after, snapshot_error = read_persistent(home, platform)
+    trace = write_persistent(output, name, before, after, snapshot_error)
+    record["actual"]["persistentStateTrace"] = trace.name
+    # Saved after the reference is added and before the comparison, so the case JSON on disk
+    # carries the reference and a mismatch still leaves the record behind.
+    Recorder(output).save(record)
+    try:
+        require(snapshot_error is None,
+                f"{name}: the persistent state could not be read again: {snapshot_error}")
+        require(before == after, f"{name}: persistent PATH or shell profiles changed")
+    except BaseException as error:
+        write_case_failure(output, name, error, completed, trace, snapshot_error)
+        raise
+    return record
 
 
 def supplied_entries(output: Path) -> list:
@@ -1129,13 +1263,18 @@ async def verify_working_install(working, output, platform, host, project, sdk):
     replay = await exchange("working-after-emitted", host, config, Path(working["clientCwd"]), env, app, app,
                             app / project.name, output, native=True, launches=((False, "from-tool"),))
     require(replay["launchMarkers"] == ["from-tool"] and replay["remaining"] == [], "working entry did not recover")
-    return recorder.record("working-after-rejection", observed="The same installed client debugged again after rejected setup.",
-                           request={"store": str(store), "originalTrace": "../AC-046-1/" + before_run["trace"]},
-                           reference={"priorNativeLaunch": before_run},
-                           actual={"attempt": attempt, "replay": replay,
-                                   "state": "working-state.json",
-                                   "serverAssembly": str(server_assembly),
-                                   "serverAssemblySha256": before["serverAssembly"]})
+    record = recorder.record(
+        "working-after-rejection",
+        observed="The same installed client debugged again after rejected setup.",
+        request={"store": str(store), "originalTrace": "../AC-046-1/" + before_run["trace"]},
+        reference={"priorNativeLaunch": before_run},
+        actual={"attempt": attempt, "replay": replay,
+                "state": "working-state.json",
+                "serverAssembly": str(server_assembly),
+                "serverAssemblySha256": before["serverAssembly"]},
+    )
+    recorder.save(record)
+    return record
 
 
 def exit_codes(record: dict) -> list:
@@ -1204,27 +1343,7 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
     require(tuple(dispatch) == CASES, "case list and dispatch differ")
     records = []
     for name in CASES:
-        store = store_for(root, name)
-        try:
-            child_env = environment(store, platform)
-            home = Path(child_env["HOME"])
-            seed_profiles(home, platform == "windows-x64")
-            before = persistent_state(home, platform)
-            record = await dispatch[name](store, child_env)
-            after = persistent_state(home, platform)
-            recorder_path = output / f"{name}-profiles.json"
-            recorder_path.write_text(json.dumps({"before": before, "after": after}, indent=2), encoding="utf-8")
-            record["actual"]["persistentStateTrace"] = recorder_path.name
-            require(before == after, f"{name}: persistent PATH or shell profiles changed")
-        except BaseException as error:
-            (output / f"{name}-failure.json").write_text(
-                json.dumps({"case": name, "error": f"{type(error).__name__}: {error}",
-                            "completedCases": [row["case"] for row in records]},
-                           indent=2, allow_nan=False) + "\n",
-                encoding="utf-8",
-            )
-            raise
-        records.append(record)
+        records.append(await observe_case(root, output, platform, name, dispatch[name], records))
 
     records.append(await verify_working_install(working, output, platform, host, project, sdk))
     sdk_run = await run(sdk, ["--version"], cwd=root,

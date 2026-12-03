@@ -14,6 +14,8 @@ import pytest
 from tests.native_install_preservation import (
     CANCELLATION_FAILURES,
     ENC_CONFIG_KEYS,
+    HOST_SCRIPT_CALL,
+    PREBUILT_MARKER,
     PRIVATE_EXIT_CODE,
     PROBE_SCENARIOS,
     PROBE_STAGE,
@@ -27,8 +29,10 @@ from tests.native_install_preservation import (
     environment,
     excluded_secrets,
     interrupt_temp,
+    observe_case,
     proxy_variables,
     profile_state,
+    script_mode,
     seed_profiles,
     read_probe,
     require,
@@ -36,6 +40,8 @@ from tests.native_install_preservation import (
     snapshot,
     stop_on_connection,
     supplied_entries,
+    write_case_failure,
+    write_persistent,
 )
 
 
@@ -305,6 +311,23 @@ def test_transcript_under_the_owned_output_is_not_a_case(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="no observation"):
         rec.record("empty", observed="  ", request={"a": 1}, reference={"b": 2}, actual={"c": 3})
     assert not (tmp_path / "empty.json").exists()
+
+
+def test_case_record_is_written_once_with_the_persistent_state_reference(tmp_path: Path) -> None:
+    rec = Recorder(tmp_path)
+    record = rec.record("collision", observed="a run", request={"c": 1}, reference={"r": 2},
+                        actual={"a": 3})
+    assert not (tmp_path / "collision.json").exists(), "record() does not write"
+
+    trace = write_persistent(tmp_path, "collision", {"before": 1}, {"after": 1}, None)
+    record["actual"]["persistentStateTrace"] = trace.name
+    rec.save(record)
+
+    saved = json.loads((tmp_path / "collision.json").read_text(encoding="utf-8"))
+    assert saved["actual"]["persistentStateTrace"] == "collision-profiles.json"
+    assert saved["reference"] == {"r": 2}
+    assert [path.name for path in tmp_path.glob("collision*.json")] == ["collision-profiles.json",
+                                                                       "collision.json"]
 
 
 def port_of(endpoint: Endpoint) -> int:
@@ -878,3 +901,157 @@ def test_stage_binding_rejects_a_package_whose_member_differs(tmp_path: Path) ->
 
     with pytest.raises(ValueError, match="differs from the observed one"):
         require_stage_binding(record, inputs, digest)
+
+
+class NoKillChild:
+    """A child whose exit is already known and whose kill must never be called."""
+
+    def __init__(self, exit_code: int | None) -> None:
+        self.returncode = exit_code
+        self.calls: list[str] = []
+        self.pid = 4343
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        raise AssertionError("kill was called on a child that already exited")
+
+    async def wait(self) -> int | None:
+        return self.returncode
+
+
+def test_run_reaps_only_a_child_that_has_not_exited_and_keeps_the_failure(monkeypatch) -> None:
+    from tests import native_install_preservation as preservation
+
+    class RacyChild(NoKillChild):
+        # returncode is still unknown when the reap decides, then the kill loses the race.
+        def kill(self) -> None:
+            self.calls.append("kill")
+            self.returncode = -signal.SIGTERM
+            raise ProcessLookupError("no such process")
+
+    async def stalled(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    async def scenario(child) -> None:
+        async def open_child(*_args, **_kwargs):
+            return child
+
+        monkeypatch.setattr(preservation.asyncio, "create_subprocess_exec", open_child)
+        monkeypatch.setattr(child, "communicate", stalled, raising=False)
+        await preservation.run(Path("setup"), [], cwd=Path("."), env={})
+
+    exited = NoKillChild(0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(scenario(exited))
+    assert exited.calls == [], "a known-exited child is not signalled again"
+
+    raced = RacyChild(None)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(scenario(raced))
+    assert raced.calls == ["kill"], "the reap is attempted exactly once"
+    assert raced.returncode == -signal.SIGTERM
+
+
+def test_script_mode_reads_the_prebuilt_branch_from_the_script_output() -> None:
+    observed = script_mode({"stdout": "Downloading EnC-capable netcoredbg: https://example/x.zip\n",
+                            "stderr": "", "argv": ["host", "--legacy-compat", "setup", "--enc"]},
+                           "enc")
+
+    assert observed["branch"] == "pinned-prebuilt-archive"
+    assert observed["observed"] == PREBUILT_MARKER
+    assert observed["outputEvidence"] == "script stdout"
+    assert observed["scriptArguments"] == HOST_SCRIPT_CALL
+    assert "-BuildFromSource" not in HOST_SCRIPT_CALL["arguments"]
+
+
+def test_script_mode_refuses_a_run_that_never_reported_the_prebuilt_branch() -> None:
+    # The old check accepted this: the host argv carries no switch even though no script
+    # printed the prebuilt marker, so argv alone proved nothing about the child.
+    with pytest.raises(ValueError, match="did not report the prebuilt branch"):
+        script_mode({"stdout": "", "stderr": "",
+                     "argv": ["host", "--legacy-compat", "setup", "--enc"]}, "enc")
+
+
+def test_no_build_flag_claim_names_its_source_and_not_the_host_argv() -> None:
+    assert HOST_SCRIPT_CALL["source"].endswith("NativeCommandLine.cs:100")
+    assert "-BuildFromSource" not in HOST_SCRIPT_CALL["arguments"]
+    assert "no switch is passed" in HOST_SCRIPT_CALL["note"]
+
+
+def test_observe_case_saves_before_and_after_when_the_case_succeeds(tmp_path: Path) -> None:
+    async def observe(_store, _env):
+        return Recorder(tmp_path).record("collision", observed="ok", request={"c": 1},
+                                         reference={"r": 2}, actual={"a": 3})
+
+    record = asyncio.run(observe_case(tmp_path, tmp_path, "linux-x64", "collision", observe, []))
+
+    assert record["actual"]["persistentStateTrace"] == "collision-profiles.json"
+    saved = json.loads((tmp_path / "collision.json").read_text(encoding="utf-8"))
+    assert saved["actual"]["persistentStateTrace"] == "collision-profiles.json"
+    trace = json.loads((tmp_path / "collision-profiles.json").read_text(encoding="utf-8"))
+    assert trace["before"] == trace["after"]
+    assert not (tmp_path / "collision-failure.json").exists()
+
+
+def test_observe_case_keeps_the_case_error_and_saves_a_failed_after_state(tmp_path: Path,
+                                                                         monkeypatch) -> None:
+    from tests import native_install_preservation as preservation
+
+    async def observe(_store, _env):
+        raise ValueError("setup returned 9")
+
+    calls: list[str] = []
+
+    def read_persistent(_home, _platform):
+        calls.append("after")
+        return None, "OSError: the account registry is unavailable"
+
+    monkeypatch.setattr(preservation, "persistent_state", lambda *_a: {"profiles": {}})
+    monkeypatch.setattr(preservation, "read_persistent", read_persistent)
+
+    with pytest.raises(ValueError, match="setup returned 9"):
+        asyncio.run(observe_case(tmp_path, tmp_path, "windows-x64", "collision", observe,
+                                 [{"case": "contract"}]))
+
+    assert calls == ["after"], "the after-state is still observed for a failed case"
+    failure = json.loads((tmp_path / "collision-failure.json").read_text(encoding="utf-8"))
+    assert failure["error"] == "ValueError: setup returned 9"
+    assert failure["persistentStateError"] == "OSError: the account registry is unavailable"
+    assert failure["persistentStateTrace"] == "collision-profiles.json"
+    assert failure["completedCases"] == ["contract"]
+    trace = json.loads((tmp_path / "collision-profiles.json").read_text(encoding="utf-8"))
+    assert trace["after"] is None and trace["observationError"] in failure["persistentStateError"]
+
+
+def test_observe_case_saves_the_record_before_a_persistent_state_mismatch(tmp_path: Path) -> None:
+    async def observe(_store, _env):
+        return Recorder(tmp_path).record("collision", observed="ok", request={"c": 1},
+                                         reference={"r": 2}, actual={"a": 3})
+
+    states = iter([{"profiles": {"note": "before"}}, {"profiles": {"note": "after"}}])
+    import tests.native_install_preservation as preservation
+
+    original = preservation.persistent_state
+    preservation.persistent_state = lambda *_args: next(states)
+    try:
+        with pytest.raises(ValueError, match="client store changed|shell profiles changed"):
+            asyncio.run(observe_case(tmp_path, tmp_path, "linux-x64", "collision", observe, []))
+    finally:
+        preservation.persistent_state = original
+
+    saved = json.loads((tmp_path / "collision.json").read_text(encoding="utf-8"))
+    assert saved["reference"] == {"r": 2}
+    assert saved["actual"]["persistentStateTrace"] == "collision-profiles.json"
+    failure = json.loads((tmp_path / "collision-failure.json").read_text(encoding="utf-8"))
+    assert "shell profiles changed" in failure["error"]
+
+
+def test_case_failure_records_the_trace_and_a_snapshot_error_separately(tmp_path: Path) -> None:
+    trace = write_persistent(tmp_path, "reuse", {"before": 1}, None, "OSError: gone")
+    path = write_case_failure(tmp_path, "reuse", RuntimeError("primary"), [], trace,
+                              "OSError: gone")
+
+    failure = json.loads(path.read_text(encoding="utf-8"))
+    assert failure["error"] == "RuntimeError: primary"
+    assert failure["persistentStateTrace"] == trace.name
+    assert failure["persistentStateError"] == "OSError: gone"
