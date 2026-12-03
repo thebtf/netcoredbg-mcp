@@ -756,6 +756,9 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
     require(isinstance(evidence["pinnedSize"], int) and evidence["pinnedSize"] > 0,
             "no pinned size")
     require(len(evidence["pinnedSha256"]) == 64, "no pinned digest")
+    if platform != 'windows-x64':
+        require(evidence.get('localChannel') == {'connected': True, 'privateDirectories': 2, 'remainingDirectories': 0},
+                'private Unix channel connection or cleanup was not observed')
     rows = {row["scenario"]: row for row in evidence["observations"]}
     require(tuple(sorted(rows)) == tuple(sorted(PROBE_SCENARIOS)),
             f"stage scenarios {sorted(rows)} != {list(PROBE_SCENARIOS)}")

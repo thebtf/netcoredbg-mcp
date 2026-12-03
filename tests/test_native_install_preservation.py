@@ -132,6 +132,7 @@ def stage_artifact(tmp_path: Path, platform: str = "linux-x64") -> tuple[Path, P
         "asset": "netcoredbg-linux-amd64.tar.gz",
         "pinnedSize": size,
         "pinnedSha256": "c" * 64,
+        "localChannel": {"connected": True, "privateDirectories": 2, "remainingDirectories": 0},
         "observations": rows,
     }), encoding="utf-8")
     return host, output
@@ -146,6 +147,15 @@ def test_stage_artifact_binds_the_received_assembly(tmp_path: Path) -> None:
     assert stage["serverAssemblySha256Observed"] == stage["serverAssemblySha256"]
     assert sorted(stage["outcomes"]) == sorted(PROBE_SCENARIOS)
     assert stage["inputMapping"]
+
+
+def test_stage_artifact_refuses_live_socket_directory(tmp_path: Path) -> None:
+    host, output = stage_artifact(tmp_path)
+    evidence = json.loads((output / "installer-api.json").read_bytes())
+    evidence["localChannel"]["remainingDirectories"] = 1
+    (output / "installer-api.json").write_text(json.dumps(evidence), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unix channel"):
+        read_probe(output, "linux-x64", host)
 
 
 def test_stage_artifact_from_another_platform_is_refused(tmp_path: Path) -> None:

@@ -118,8 +118,31 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
         clientAfter = Hash(sentinel)
     });
 }
+object? localChannel = null;
+if (!OperatingSystem.IsWindows())
+{
+    // This is a loopback-only connection inside the observer; no target or GUI is started.
+    var channelType = assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneProbeChannel", true)!;
+    var pipeName = channelType.GetProperty("PipeName", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    string first, second;
+    await using (var a = (IAsyncDisposable)Activator.CreateInstance(channelType, nonPublic: true)!)
+    await using (var b = (IAsyncDisposable)Activator.CreateInstance(channelType, nonPublic: true)!)
+    {
+        var path = (string)pipeName.GetValue(a)!;
+        first = Path.GetDirectoryName(path)!;
+        second = Path.GetDirectoryName((string)pipeName.GetValue(b)!)!;
+        if (!Path.IsPathFullyQualified(path) || first == second || File.GetUnixFileMode(first) != (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute))
+            throw new IOException("Expected an independent, private Unix channel directory.");
+        using var client = new System.IO.Pipes.NamedPipeClientStream(".", path, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await client.ConnectAsync(deadline.Token);
+    }
+    if (Directory.Exists(first) || Directory.Exists(second)) throw new IOException("A disposed channel retained its socket directory.");
+    localChannel = new { connected = true, privateDirectories = 2, remainingDirectories = 0 };
+}
 var evidence = new
 {
+    localChannel,
     stage = "installed-server-installer-with-in-memory-http",
     platform = args[1],
     serverAssembly = dll,
