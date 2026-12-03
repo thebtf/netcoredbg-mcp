@@ -59,6 +59,17 @@ public sealed class PythonRegexExecutionTests
     }
 
     [Theory]
+    [InlineData("🛰(", 1, "missing ), unterminated subpattern at position 1")]
+    [InlineData("a\n🛰(", 3, "missing ), unterminated subpattern at position 3 (line 2, column 2)")]
+    public void InvalidPatternsExposeRawReasonAndPythonPosition(string pattern, int position, string diagnostic)
+    {
+        var error = Assert.Throws<PythonRegexException>(() => PythonRegex.Compile(pattern));
+        Assert.Equal(position, error.Position);
+        Assert.Equal("missing ), unterminated subpattern", error.Reason);
+        Assert.Equal(diagnostic, error.Message);
+    }
+
+    [Theory]
     [InlineData("(?i)^[A-Z]+$", "K", true)]
     [InlineData("(?ai)^[A-Z]+$", "k", true)]
     [InlineData("(?ai)^[A-Z]+$", "K", false)]

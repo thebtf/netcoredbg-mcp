@@ -6,24 +6,31 @@ namespace NetCoreDbg.Mcp.CodeSearch.Core;
 /// <summary>CPython <c>re.error</c> equivalent: message, offending pattern and pattern offset.</summary>
 public sealed class PythonRegexException : ArgumentException
 {
-    internal PythonRegexException(string message, string? pattern = null, int? position = null)
-        : base(message)
+    internal PythonRegexException(string reason) : base(reason) { Reason = reason; }
+
+    private PythonRegexException(string reason, string pattern, int position, string description) : base(description)
     {
-        Message = message;
+        Reason = reason;
         Pattern = pattern;
         Position = position;
     }
 
-    public new string Message { get; }
-
-    /// <summary>The pattern that failed to compile, when known.</summary>
+    public string Reason { get; }
     public string? Pattern { get; }
-
-    /// <summary>Index into the pattern where parsing failed, or <see langword="null" />.</summary>
     public int? Position { get; }
 
-    internal static PythonRegexException At(string message, string pattern, int position) =>
-        new(message, pattern, position);
+    internal static PythonRegexException At(string reason, string pattern, int unitOffset)
+    {
+        int point = 0, line = 1, column = 1;
+        for (int i = 0; i < Math.Min(unitOffset, pattern.Length); point++)
+        {
+            if (pattern[i] == '\n') { line++; column = 1; } else { column++; }
+            i += char.IsSurrogatePair(pattern, i) ? 2 : 1;
+        }
+        var detail = FormattableString.Invariant($"{reason} at position {point}");
+        if (pattern.Contains('\n')) detail += FormattableString.Invariant($" (line {line}, column {column})");
+        return new(reason, pattern, point, detail);
+    }
 }
 
 internal enum PythonRegexOp

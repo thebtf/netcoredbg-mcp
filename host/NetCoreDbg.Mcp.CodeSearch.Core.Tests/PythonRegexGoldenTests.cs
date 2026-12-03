@@ -54,7 +54,7 @@ public sealed class PythonRegexGoldenTests
             }
             catch (PythonRegexException exception)
             {
-                invalidMessage = exception.Message;
+                invalidMessage = exception.Reason;
                 invalidPosition = exception.Position;
             }
 
