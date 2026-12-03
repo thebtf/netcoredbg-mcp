@@ -1,0 +1,295 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+using NativeDiscoveryFixture;
+
+namespace ProviderAttachFixture;
+
+/// <summary>
+/// Opt-in focus scene for NCD-029. The fixture activates one of its own two windows and
+/// puts keyboard focus on one named control, then publishes what its own window, control
+/// and input system report. No other process's window is ever activated, and nothing here
+/// reads a control the fixture does not own.
+/// </summary>
+internal sealed class FocusSceneState
+{
+    private const int ControlHeight = 26;
+    private const int ControlWidth = 240;
+
+    private Window? _main;
+    private Window? _second;
+    private TextBox? _controlA;
+    private TextBox? _controlA2;
+    private TextBox? _controlB;
+    private string? _mainHandle;
+    private string? _secondHandle;
+
+    /// <summary>Adds the two main-window controls, so a mismatch inside one root is observable.</summary>
+    internal void AddMainControls(StackPanel panel)
+    {
+        _controlA = CreateControl(
+            DiscoveryContract.FocusControlAAutomationId,
+            DiscoveryContract.FocusControlNameA,
+            DiscoveryContract.FocusControlValueA);
+        _controlA2 = CreateControl(
+            DiscoveryContract.FocusControlA2AutomationId,
+            DiscoveryContract.FocusControlNameA2,
+            DiscoveryContract.FocusControlValueA2);
+        panel.Children.Add(_controlA);
+        panel.Children.Add(_controlA2);
+    }
+
+    internal void Start(Window main)
+    {
+        _main = main;
+        _mainHandle = Handle(main);
+        _second = CreateSecondWindow();
+        _second.SourceInitialized += (_, _) => _secondHandle = Handle(_second);
+        _second.Show();
+        _second.UpdateLayout();
+        _secondHandle ??= Handle(_second);
+    }
+
+    private static TextBox CreateControl(string automationId, string name, string text)
+    {
+        var control = new TextBox
+        {
+            Text = text,
+            Width = ControlWidth,
+            Height = ControlHeight,
+            Margin = new Thickness(0, 8, 0, 0),
+        };
+        AutomationProperties.SetAutomationId(control, automationId);
+        AutomationProperties.SetName(control, name);
+        return control;
+    }
+
+    private Window CreateSecondWindow()
+    {
+        _controlB = CreateControl(
+            DiscoveryContract.FocusControlBAutomationId,
+            DiscoveryContract.FocusControlNameB,
+            DiscoveryContract.FocusControlValueB);
+
+        var root = new GroupBox
+        {
+            Header = "focus",
+            Content = _controlB,
+            Padding = new Thickness(12),
+            Margin = new Thickness(8),
+        };
+        AutomationProperties.SetAutomationId(root, DiscoveryContract.FocusRootAutomationIdB);
+        AutomationProperties.SetName(root, DiscoveryContract.FocusRootAutomationIdB);
+
+        var window = new Window
+        {
+            Title = DiscoveryContract.FocusWindowTitleB,
+            Width = 360,
+            Height = 200,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = 760,
+            Top = 220,
+            Content = root,
+            // The scene's second window must not take activation when it appears: the peer
+            // binds to the window it finds focused, and only an explicit command may move
+            // this fixture's own focus.
+            ShowActivated = false,
+        };
+        AutomationProperties.SetAutomationId(window, DiscoveryContract.FocusWindowAutomationIdB);
+        AutomationProperties.SetName(window, DiscoveryContract.FocusWindowTitleB);
+        return window;
+    }
+
+    /// <summary>
+    /// Activates one owned window and moves keyboard focus onto one of its controls. The
+    /// action is refused when the keyboard focus did not land on that control, so a
+    /// window the desktop did not let us bring forward can never be published as focused.
+    /// </summary>
+    internal bool TryFocus(string key, out string reason)
+    {
+        reason = string.Empty;
+        Window? window;
+        TextBox? control;
+        switch (key)
+        {
+            case "A":
+                (window, control) = (_main, _controlA);
+                break;
+            case "A2":
+                (window, control) = (_main, _controlA2);
+                break;
+            case "B":
+                (window, control) = (_second, _controlB);
+                break;
+            default:
+                (window, control) = (null, null);
+                break;
+        }
+
+        if (window is null || control is null)
+        {
+            reason = $"no owned focus control {key}";
+            return false;
+        }
+
+        window.Activate();
+        window.Focus();
+        window.UpdateLayout();
+        control.Focus();
+        Keyboard.Focus(control);
+        window.Dispatcher.Invoke(() => { }, DispatcherPriority.Input);
+        if (!ReferenceEquals(Keyboard.FocusedElement, control))
+        {
+            reason = $"the owned window holding focus control {key} did not take keyboard focus";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// What the fixture itself observes now: which named control the keyboard is on, and
+    /// for each owned window the handle, rectangle, DPI and every control's own identity,
+    /// value, keyboard focus and physical rectangle.
+    /// </summary>
+    internal JsonObject Snapshot()
+    {
+        var keyboard = Keyboard.FocusedElement;
+        return new JsonObject
+        {
+            ["focused"] = KeyOf(keyboard),
+            ["keyboard"] = AutomationIdOf(keyboard),
+            ["windows"] = new JsonArray(
+                WindowFact("A", _main, _mainHandle, DiscoveryContract.RootAutomationId, _controlA, _controlA2),
+                WindowFact("B", _second, _secondHandle, DiscoveryContract.FocusRootAutomationIdB, _controlB)),
+        };
+    }
+
+    private string? KeyOf(IInputElement? element)
+    {
+        if (ReferenceEquals(element, _controlA))
+            return "A";
+        if (ReferenceEquals(element, _controlA2))
+            return "A2";
+        return ReferenceEquals(element, _controlB) ? "B" : null;
+    }
+
+    private string? AutomationIdOf(IInputElement? element)
+    {
+        if (ReferenceEquals(element, _controlA))
+            return DiscoveryContract.FocusControlAAutomationId;
+        if (ReferenceEquals(element, _controlA2))
+            return DiscoveryContract.FocusControlA2AutomationId;
+        return ReferenceEquals(element, _controlB) ? DiscoveryContract.FocusControlBAutomationId : null;
+    }
+
+    private static JsonArray Controls(params TextBox?[] controls)
+    {
+        var array = new JsonArray();
+        foreach (var control in controls)
+        {
+            if (control is null)
+                continue;
+            array.Add(new JsonObject
+            {
+                ["automationId"] = AutomationProperties.GetAutomationId(control),
+                ["name"] = AutomationProperties.GetName(control),
+                ["controlType"] = DiscoveryContract.FocusControlType,
+                ["value"] = control.Text,
+                ["hasKeyboardFocus"] = control.IsKeyboardFocused,
+                ["rect"] = RectOf(control),
+            });
+        }
+
+        return array;
+    }
+
+    private static JsonObject WindowFact(string role, Window? window, string? handle, string rootId,
+        params TextBox?[] controls)
+    {
+        var windowAutomationId = role == "A"
+            ? DiscoveryContract.MainWindowAutomationId
+            : DiscoveryContract.FocusWindowAutomationIdB;
+        return new JsonObject
+        {
+            ["role"] = role,
+            ["automationId"] = windowAutomationId,
+            ["handle"] = handle,
+            ["visible"] = window?.IsVisible ?? false,
+            ["rootAutomationId"] = rootId,
+            ["rect"] = window is null ? null : WindowRectOf(window),
+            ["dpi"] = window is null ? null : DpiOf(window),
+            ["controls"] = Controls(controls),
+        };
+    }
+
+    private static string? Handle(Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        return handle == IntPtr.Zero ? null : DiscoveryContract.HandleText(handle);
+    }
+
+    private static JsonObject RectOf(FrameworkElement element)
+    {
+        try
+        {
+            var origin = element.PointToScreen(new Point(0, 0));
+            return new JsonObject
+            {
+                ["x"] = Math.Round(origin.X, 2, MidpointRounding.AwayFromZero),
+                ["y"] = Math.Round(origin.Y, 2, MidpointRounding.AwayFromZero),
+                ["width"] = Math.Round(element.ActualWidth, 2, MidpointRounding.AwayFromZero),
+                ["height"] = Math.Round(element.ActualHeight, 2, MidpointRounding.AwayFromZero),
+            };
+        }
+        catch (InvalidOperationException)
+        {
+            return new JsonObject { ["x"] = 0, ["y"] = 0, ["width"] = 0, ["height"] = 0 };
+        }
+    }
+
+    private static JsonObject WindowRectOf(Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        if (handle != IntPtr.Zero && GetWindowRect(handle, out var rect))
+        {
+            return new JsonObject
+            {
+                ["x"] = rect.Left,
+                ["y"] = rect.Top,
+                ["width"] = Math.Max(0, rect.Right - rect.Left),
+                ["height"] = Math.Max(0, rect.Bottom - rect.Top),
+            };
+        }
+
+        return new JsonObject
+        {
+            ["x"] = (int)Math.Round(window.Left),
+            ["y"] = (int)Math.Round(window.Top),
+            ["width"] = (int)Math.Round(window.ActualWidth),
+            ["height"] = (int)Math.Round(window.ActualHeight),
+        };
+    }
+
+    private static int DpiOf(Window window)
+        => (int)Math.Round(VisualTreeHelper.GetDpi(window).PixelsPerInchX);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr handle, out NativeRect rect);
+}

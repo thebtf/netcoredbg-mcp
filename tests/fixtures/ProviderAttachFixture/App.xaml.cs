@@ -16,7 +16,7 @@ public partial class App : Application
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             base.OnStartup(e);
-            DiscoveryScene.Run(discoveryDirectory, DiscoveryContract.IsDecoy());
+            DiscoveryScene.Run(discoveryDirectory, DiscoveryContract.IsDecoy(), DiscoveryContract.IsFocusScene());
             return;
         }
 
