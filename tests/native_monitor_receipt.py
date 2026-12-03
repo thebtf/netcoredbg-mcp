@@ -641,16 +641,6 @@ def answer(call):
     return {"error": reply["error"]}
 
 
-def _cancelled(call, reply):
-    """A wait the client cancelled: acknowledged as an error, never as the released timeout."""
-    text = json.dumps(reply["error"]).lower()
-    require(
-        "cancel" in text,
-        f"{call.name} failed at the transport for another reason: {reply['error']}",
-    )
-    return {"kind": "cancelled", "error": reply["error"]}
-
-
 def shape(call, cell):
     """Classify one reply by what it actually was, then by the tool that produced it.
 
@@ -659,12 +649,7 @@ def shape(call, cell):
     cancelled wait is neither a page nor the released timeout.
     """
     reply = outcome(call)
-    if reply["kind"] != "body":
-        require(
-            call.name == "ui_monitor_wait",
-            f"{cell}: {call.name} failed at the transport: {reply['error']}",
-        )
-        return _cancelled(call, reply)
+    require(reply["kind"] == "body", f"{cell}: unexpected transport failure for {call.name}: {reply['error']}")
 
     body = reply["body"]
     status = body.get("status")
@@ -1014,45 +999,60 @@ def _explained(cell, side, states, pages, transitions, *, forward):
     return explained
 
 
-def _cancellations(capture, cell, side, calls):
-    """This peer's own cancel: its wait, then the cancel for it, then the acknowledgement."""
-    _, frames = capture.wire(cell, side)
-    sent, received, cancels = {}, {}, []
-    for position, frame in enumerate(frames):
+def _cancellations(capture, cell, side):
+    """Keep the real optional reply, and require bounded same-session history AND a new UI read."""
+    index, frames = capture.wire(cell, side)
+    positions, tools, cancels = {}, [], []
+    for pos, frame in enumerate(frames):
         message = json.loads(frame["text"])
-        if frame["direction"] == "sent":
-            if message.get("method") == "notifications/cancelled":
-                cancels.append((position, (message.get("params") or {}).get("requestId")))
-            elif type(message.get("id")) is int:
-                sent[message["id"]] = position
-        elif type(message.get("id")) is int:
-            received[message["id"]] = position
-    waits = {
-        call.request["id"]: shape(call, cell)
-        for call in calls
-        if call.name == "ui_monitor_wait"
-    }
-    found = []
-    for position, target in cancels:
-        require(type(target) is int, f"{cell}/{side}: a cancel named no request")
-        require(
-            waits.get(target, {}).get("kind") == "cancelled",
-            f"{cell}/{side}: the capture cancelled request {target}, which is not this peer's own "
-            f"cancelled wait",
-        )
-        require(target in sent, f"{cell}/{side}: the cancelled wait {target} was never sent")
-        require(
-            sent[target] < position < received.get(target, position),
-            f"{cell}/{side}: the cancel for {target} was not sent after the wait and before its "
-            f"acknowledgement",
-        )
-        found.append(
-            {
-                "request": target,
-                "acknowledged": received.get(target),
-            }
-        )
-    return found
+        direction, key = frame["direction"], message.get("id")
+        if type(key) is int:
+            positions[direction, key] = pos
+        if direction == "sent" and message.get("method") == "tools/call":
+            tools.append((pos, key))
+        if direction == "sent" and message.get("method") == "notifications/cancelled":
+            cancels.append((pos, message))
+    observations = []
+    for pos, cancel in cancels:
+        key = cancel.get("params", {}).get("requestId")
+        request = index.get(("sent", key), {}) if type(key) is int else {}
+        params = request.get("params", {})
+        args = params.get("arguments", {})
+        require(params.get("name") == "ui_monitor_wait" and args.get("timeout_ms") == 30_000,
+                f"{cell}/{side}: not this peer's own cancelled wait: {key}")
+        require(positions["sent", key] < pos < positions.get(("received", key), len(frames)),
+                f"{cell}/{side}: cancellation was not sent after the wait and before any response")
+        ack = index.get(("received", key))
+        if side == "reference" or ack is not None:
+            require(ack == {"jsonrpc": "2.0", "id": key, "error": {"code": 0, "message": "Request cancelled"}},
+                    f"{cell}/{side}: expected the recorded legacy cancellation response, got {ack}")
+        cursor = {"monitor_id": args.get("monitor_id"), "after_cursor": args.get("after_cursor")}
+        require(cursor == {"monitor_id": "monitor", "after_cursor": 4}, "cancelled another monitor or cursor")
+        next_two = [(p, i) for p, i in tools if p > pos][:2]
+        require(len(next_two) == 2, f"{cell}/{side}: no same-session recovery after cancel")
+        start = frames[pos].get("monotonicNs")
+        require(type(start) is int, "cancel has no observed timestamp")
+        last, last_time, recovery = pos, start, []
+        for (sent, rid), name in zip(next_two, ("ui_monitor_events", "ui_monitor_poll"), strict=True):
+            req = index["sent", rid]
+            res = index.get(("received", rid))
+            require(last < sent and req["params"] == {"name": name, "arguments": cursor} and res is not None,
+                    f"{cell}/{side}: cancellation was not followed by a fresh {name} on the same monitor")
+            current = Call(name, cursor, req, res)
+            data = _page(current)["body"]
+            require(data["next_cursor"] == data["cursor"] == 4 and data["retained_event_count"] == 4
+                    and data["event_count"] == data["dropped_count"] == 0 and data["oldest_cursor"] == 1,
+                    f"{cell}/{side}: cancellation lost or duplicated retained history")
+            last = positions["received", rid]
+            when = frames[last].get("monotonicNs")
+            require(sent < last and type(when) is int and last_time <= when <= start + 8_000_000_000,
+                    f"{cell}/{side}: recovery did not complete inside the cancellation observation window")
+            last_time = when
+            recovery.append({"request": req, "response": res})
+        observations.append({"request": request, "notification": cancel, "response": ack,
+                             "recovery": recovery, "elapsedNs": last_time - start})
+    require(len(observations) <= 1, f"{cell}/{side}: repeated cancellation of the owned wait")
+    return observations
 
 
 def _delivered(cell, side, calls):
@@ -1195,7 +1195,7 @@ def _case_boundaries(capture, cell, side):
         f"{cell}/{side}: no live name was ever listed, so retirement cannot be told from an empty store",
     )
 
-    cancelled = _cancellations(capture, cell, side, calls)
+    cancelled = _cancellations(capture, cell, side)
     require(cancelled, f"{cell}/{side}: this peer never cancelled its own bounded wait")
 
     foreign = capture.decoy(cell, side)
@@ -1213,6 +1213,7 @@ def _case_boundaries(capture, cell, side):
         "deliveredEvents": delivered,
         "missingNames": len(missing),
         "cancellations": len(cancelled),
+        "cancellationTrace": cancelled,
         "stops": len(stopped),
         "foreignPid": foreign["pid"],
     }
@@ -1238,6 +1239,7 @@ def peer_calls(capture: "Capture", cell, side):
     of stitching one slice per profile.
     """
     index, frames = capture.wire(cell, side)
+    cancelled = {row["request"]["id"] for row in _cancellations(capture, cell, side)}
     calls = []
     for frame in frames:
         if frame["direction"] != "sent":
@@ -1246,6 +1248,8 @@ def peer_calls(capture: "Capture", cell, side):
         if message.get("method") != "tools/call":
             continue
         identity = message.get("id")
+        if identity in cancelled:
+            continue  # Both transport variants are retained verbatim in the cancellation trace.
         reply = index.get(("received", identity))
         require(reply is not None, f"{cell}/{side}: call {identity} was never answered")
         params = message.get("params") or {}

@@ -282,7 +282,7 @@ def witness(label, seq, controls, next_request):
     })
 
 
-def primary_journey():
+def primary_journey(side="reference"):
     """One installed peer's own journey: a capture pair, a diff, and two polling buffers."""
     wire = Wire()
     wire.call("ui_snapshot", {"snapshot": "initial", "fields": FIELDS, "root_id": ROOT},
@@ -344,17 +344,16 @@ def primary_journey():
         "monitor_id": "flow", "available_buffers": ["by-id", "monitor"],
     })
     # The client cancels an in-flight bounded wait and the retained history survives.
-    identity, request = wire.begin(
-        "ui_monitor_wait",
-        {"monitor_id": "monitor", "after_cursor": 4, "timeout_ms": 9000, "poll_interval_ms": 5},
-    )
+    identity, _ = wire.begin("ui_monitor_wait", {"monitor_id": "monitor", "after_cursor": 4,
+                             "timeout_ms": 30_000, "poll_interval_ms": 5})
     wire.cancel(identity)
-    response = wire.reply(identity, None, error={"code": -32800, "message": "Request cancelled"})
-    wire.rows.append({"request": request, "response": response})
-    wire.calls.append({"id": identity, "name": "ui_monitor_wait", "arguments": request["params"]["arguments"],
-                       "envelope": {}})
-    wire.call("ui_monitor_events", {"monitor_id": "monitor", "after_cursor": 4},
-              monitor("monitor", cursor=4, next_cursor=4, retained=4))
+    wire.frames[-1]["monotonicNs"] = 1_000_000_000
+    if side == "reference":
+        wire.reply(identity, None, error={"code": 0, "message": "Request cancelled"})
+    for number, name in enumerate(("ui_monitor_events", "ui_monitor_poll"), 1):
+        wire.call(name, {"monitor_id": "monitor", "after_cursor": 4},
+                  monitor("monitor", cursor=4, next_cursor=4, retained=4))
+        wire.frames[-1]["monotonicNs"] = (1 + number) * 1_000_000_000
     # The session retires, so every store it held is gone and nothing is listed.
     stop, _ = wire.begin("stop_debug", {})
     wire.reply(stop, {"success": True})
@@ -485,9 +484,9 @@ def _probe_body(tool, prop, unique):
     return monitor("monitor", cursor=4, next_cursor=4, retained=4)
 
 
-def _peer_journey(cell):
+def _peer_journey(cell, side="reference"):
     """One peer's whole wire for one cell, built once so every profile row can share it."""
-    wire = primary_journey() if cell == "primary" else fallback_journey()
+    wire = primary_journey(side) if cell == "primary" else fallback_journey()
     for tool in TOOLS:
         satisfy_properties(wire, tool, refused=cell == "fallback")
     return wire
@@ -547,7 +546,7 @@ def journey_capture(tmp_path, *, keys):
     for cell in CELLS:
         entries = {}
         for side in SIDES:
-            wire = _peer_journey(cell)
+            wire = _peer_journey(cell, side)
             label = ("fallback-" if cell == "fallback" else "") + "wpf-" + side
             (write / f"{label}-wire.json").write_text(json.dumps(wire.frames), encoding="utf-8")
             (write / f"{label}-fixture-witnesses.jsonl").write_text(witnesses, encoding="utf-8")
@@ -956,10 +955,10 @@ def _fake_cancel(capture):
             "jsonrpc": "2.0", "method": "notifications/cancelled",
             "params": {"requestId": 8}})}],
     )
-    return _cancellations(capture, "primary", "candidate", capture.peer_calls("primary", "candidate"))
+    return _cancellations(capture, "primary", "candidate")
 
 
-def test_a_cancelled_reply_is_classified_before_the_success_branch():
+def test_an_uncorrelated_transport_error_is_not_a_cancellation():
     call = Call(
         "ui_monitor_wait",
         {"monitor_id": "monitor", "after_cursor": 4, "timeout_ms": 9000},
@@ -968,7 +967,8 @@ def test_a_cancelled_reply_is_classified_before_the_success_branch():
         {"jsonrpc": "2.0", "id": 20,
          "error": {"code": -32800, "message": "Request cancelled"}},
     )
-    assert shape(call, "primary")["kind"] == "cancelled"
+    with pytest.raises(ValueError, match="unexpected transport failure"):
+        shape(call, "primary")
 
 
 def test_an_idle_diff_is_a_missing_capture_not_a_comparison():
@@ -1100,10 +1100,36 @@ def test_a_trace_whose_provenance_differs_is_refused(tmp_path):
         recheck_record(capture, write, "tool:ui_snapshot")
 
 
+@pytest.mark.parametrize("damage", ["missing-reference-ack", "late-recovery", "wrong-monitor", "unexpected-success"])
+def test_cancel_needs_a_live_recovery_and_never_credits_an_unrelated_response(tmp_path, damage):
+    write, stamp = journey_capture(tmp_path, keys=list(CASES))
+    capture = Capture(write, stamp)
+    side = "reference" if damage == "missing-reference-ack" else "candidate"
+    path = write / f"wpf-{side}-wire.json"
+    frames = load(path)
+    messages = [json.loads(f["text"]) for f in frames]
+    cancel = next(m for m in messages if m.get("method") == "notifications/cancelled")
+    request = cancel["params"]["requestId"]
+    if damage == "missing-reference-ack":
+        frames = [f for f, m in zip(frames, messages) if not (f["direction"] == "received" and m.get("id") == request)]
+    elif damage == "unexpected-success":
+        frames.append({"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": request, "result": {}})})
+    elif damage == "wrong-monitor":
+        got = next(i for i, m in enumerate(messages) if m.get("id") == request + 2 and m.get("method") == "tools/call")
+        messages[got]["params"]["arguments"]["monitor_id"] = "other"
+        frames[got]["text"] = json.dumps(messages[got])
+    else:
+        got = next(i for i, m in enumerate(messages) if m.get("id") == request + 2 and "result" in m)
+        frames[got]["monotonicNs"] += 30_000_000_000
+    path.write_text(json.dumps(frames), encoding="utf-8")
+    with pytest.raises(ValueError):
+        _cancellations(capture, "primary", side)
+
+
 def test_a_forged_cancellation_is_refused_on_the_derived_wire(tmp_path):
     write, stamp = journey_capture(tmp_path, keys=list(CASES))
     capture = Capture(write, stamp)
-    assert _cancellations(capture, "primary", "candidate", capture.peer_calls("primary", "candidate"))
+    assert _cancellations(capture, "primary", "candidate")
     index, frames = capture.wire("primary", "candidate")
     capture._wires[("primary", "candidate")] = (
         index,
@@ -1112,19 +1138,19 @@ def test_a_forged_cancellation_is_refused_on_the_derived_wire(tmp_path):
             "params": {"requestId": 6}})}],
     )
     with pytest.raises(ValueError, match="not this peer's own cancelled wait"):
-        _cancellations(capture, "primary", "candidate", capture.peer_calls("primary", "candidate"))
+        _cancellations(capture, "primary", "candidate")
 
 
 def test_a_cancel_sent_after_its_acknowledgement_is_refused(tmp_path):
     write, stamp = journey_capture(tmp_path, keys=list(CASES))
     capture = Capture(write, stamp)
-    index, frames = capture.wire("primary", "candidate")
+    index, frames = capture.wire("primary", "reference")
     cancels = [frame for frame in frames if "notifications/cancelled" in frame["text"]]
     assert cancels
     rest = [frame for frame in frames if "notifications/cancelled" not in frame["text"]]
-    capture._wires[("primary", "candidate")] = (index, rest + cancels)
+    capture._wires[("primary", "reference")] = (index, rest + cancels)
     with pytest.raises(ValueError, match="was not sent after the wait"):
-        _cancellations(capture, "primary", "candidate", capture.peer_calls("primary", "candidate"))
+        _cancellations(capture, "primary", "reference")
 
 
 def test_the_primary_case_requires_both_directions_of_the_change(tmp_path):

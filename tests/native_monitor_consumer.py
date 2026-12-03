@@ -17,6 +17,7 @@ peer must name it as the debuggee, exactly as the snapshot journey requires.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from .native_window_discovery_consumer import Call, ObservationError, Recorder, call, require
@@ -245,71 +246,21 @@ async def missing(wire, at: str, *, sender=None) -> list[Call]:
     return calls
 
 
-async def await_response(wire, request_id: int) -> tuple[dict, list[dict]]:
-    """Read the answer to one request, keeping every unrelated notification that arrives.
-
-    A frame carrying another request id is a real ordering defect, so it is reported rather
-    than skipped; only id-less notifications are set aside and returned for the record.
-    """
-    extras: list[dict] = []
-    while True:
-        message = await wire.receive()
-        require(message.get("jsonrpc") == "2.0", "non-protocol stdout")
-        if "method" in message and "id" not in message:
-            extras.append(message)
-            continue
-        require(
-            type(message.get("id")) is int and message["id"] == request_id,
-            f"unexpected frame while waiting for {request_id}: {sorted(message)}",
-        )
-        require("result" in message or "error" in message, "response carries no outcome")
-        return message, extras
-
-
 async def cancelled_wait(wire) -> list[Call]:
-    """Cancel an ordinary owned monitor wait on the live wire and prove recovery.
-
-    The wait targets a quiet cursor with a deadline far beyond this journey, so the only
-    thing that can end it early is the cancel. Whatever the server answers is preserved
-    verbatim: a transport error or a tool error is kept as it really arrived and never
-    reported as the released timeout. The returned list is the raw cancelled wait and its
-    recovery read, so a caller can extend a case with real calls rather than keys.
-    """
-    arguments = {"monitor_id": "monitor", "after_cursor": 4, "timeout_ms": CANCELLED_WAIT_MS,
-                 "poll_interval_ms": 5}
-    payload = {"name": "ui_monitor_wait", "arguments": arguments}
-    pending = await wire.begin("tools/call", payload)
-    await wire.send(
-        method="notifications/cancelled",
-        params={"requestId": pending, "reason": "ordinary owned monitor wait"},
-    )
-    response, extras = await await_response(wire, pending)
-    request = {"jsonrpc": "2.0", "id": pending, "method": "tools/call", "params": payload}
-    cancelled = Call("ui_monitor_wait", arguments, request, response)
-    require(
-        not any("id" in message for message in extras),
-        f"a request-shaped frame interrupted the cancelled wait: {extras}",
-    )
-
-    error = response.get("error")
-    if isinstance(error, dict):
-        require(
-            "cancel" in json.dumps(error).lower(),
-            f"the server refused the wait for another reason: {error}",
-        )
-    else:
-        result = response.get("result")
-        require(isinstance(result, dict), "the cancelled wait answered without a result")
-        require(
-            result.get("isError") is True and "cancel" in json.dumps(result).lower(),
-            "the pending wait did not return a cancellation-specific error",
-        )
-
-    recovery = await call(wire, "ui_monitor_events", {"monitor_id": "monitor", "after_cursor": 4})
-    body = checked(recovery, "PASS")
-    monitor_body(body, monitor="monitor", cursor=4, event_count=0, oldest=1, next_cursor=4,
-                 stale=False, dropped=0, retained=4)
-    return [cancelled, recovery]
+    """Abandon the pending ID and recover on the same connection, not by waiting for an ACK."""
+    cursor = {"monitor_id": "monitor", "after_cursor": 4}
+    arguments = {**cursor, "timeout_ms": CANCELLED_WAIT_MS, "poll_interval_ms": 5}
+    pending = await wire.begin("tools/call", {"name": "ui_monitor_wait", "arguments": arguments})
+    await wire.abandon(pending, "ordinary owned monitor wait")
+    responses = []
+    # The history read alone does not require the UI slot. The subsequent poll actually does.
+    async with asyncio.timeout(8):
+        for name in ("ui_monitor_events", "ui_monitor_poll"):
+            recovered = await call(wire, name, cursor)
+            monitor_body(checked(recovered, "PASS"), monitor="monitor", cursor=4, event_count=0,
+                         oldest=1, next_cursor=4, stale=False, dropped=0, retained=4)
+            responses.append(recovered)
+    return responses
 
 
 class EventFlow:
