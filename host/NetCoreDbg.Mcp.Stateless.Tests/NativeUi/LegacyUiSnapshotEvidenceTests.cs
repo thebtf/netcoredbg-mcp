@@ -364,6 +364,81 @@ public sealed class LegacyUiSnapshotEvidenceTests
     }
 
     [Fact]
+    public void AProviderFramePublishesTheWholeSnapshotOrLeavesItsNameUnused()
+    {
+        // No window, pipe or session is opened. The synthetic input starts at the
+        // provider output; framing, decoding and snapshot publication are production code.
+        const int limit = 262_144;
+        string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        string correlation = Guid.NewGuid().ToString("N");
+        var serializer = Host.GetType("FlaUIBridge.Commands.DiscoveryResponseJson", true)!;
+        var frame = Method(serializer, "SerializeObservation");
+        var decoder = Host.GetType(AssemblyName + ".NativeUi.NativeUiInvokeBridgeClient", true)!;
+        var request = new JsonObject { ["operation"] = "legacy_discovery" };
+        var samples = new JsonArray();
+        foreach (var bytes in new[] { limit - 1, limit, limit + 1 })
+        {
+            var scope = Scope();
+            using var store = (IDisposable)StoreOf(scope);
+            var args = new JsonObject { ["fields"] = new JsonArray("text"), ["automation_id"] = "field" };
+            var value = new JsonObject { ["element_id"] = "field", ["text"] = "" };
+            var data = new JsonObject
+            {
+                ["status"] = "PASS",
+                ["fields"] = new JsonArray("text"),
+                ["elements"] = new JsonArray(value),
+                ["returned_count"] = 1,
+                ["element_count"] = 1,
+                ["omitted_count"] = 0,
+                ["evidence_refs"] = new JsonArray(new JsonObject { ["kind"] = "ui_query", ["ref"] = "ui_query:field", ["summary"] = "returned=1 omitted=0 fields=text" })
+            };
+            var observation = new JsonObject
+            {
+                ["kind"] = "legacy_discovery",
+                ["window"] = new JsonObject
+                { ["hwnd"] = "1", ["runtimeId"] = new JsonArray(1, 2) },
+                ["data"] = data
+            };
+            byte[] Encode() => (byte[])frame.Invoke(null, [nonce, correlation, observation])!;
+            var text = new string('x', bytes - Encode().Length);
+            value["text"] = text;
+            Assert.Equal(bytes, JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId = correlation, response = observation }).Length);
+            var wire = JsonNode.Parse(Encode())!.AsObject();
+            var result = Call(decoder, "ObservationResult", request, wire["response"]!.AsObject());
+            var reply = (CallToolResult)Method(Registry, "PublishLegacySnapshot").Invoke(null,
+                ["s", args, "running", scope, (Func<bool>)(() => true), result])!;
+            var body = Envelope(reply);
+            var saved = Get(store, "s");
+            var returned = body["data"]?["elements"]?[0]?["text"]?.GetValue<string>();
+            if (returned is not null)
+            {
+                Assert.Equal(text, returned);
+                Assert.Equal(text, saved!["elements"]![0]!["text"]!.GetValue<string>());
+            }
+            else
+            {
+                Assert.Equal(limit + 1, bytes);
+                Assert.Equal("UI_DISCOVERY_LIMIT_EXCEEDED", result["code"]?.GetValue<string>());
+                Assert.NotNull(body["error"]);
+                Assert.Null(saved);
+            }
+            samples.Add(new JsonObject
+            {
+                ["inputFrameBytes"] = bytes,
+                ["fieldBytes"] = text.Length,
+                ["returnedBytes"] = returned?.Length,
+                ["saved"] = saved is not null,
+                ["error"] = body["error"]?.DeepClone()
+            });
+        }
+        if (Environment.GetEnvironmentVariable("SNAPSHOT_PROVIDER_SAMPLE") is { Length: > 0 } output)
+        {
+            using var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            JsonSerializer.Serialize(stream, samples);
+        }
+    }
+
+    [Fact]
     public void DiffReturnsBothLargeValuesFromIndividuallyAdmittedCaptures()
     {
         string oldText = new('a', 140_000), newText = new('b', 140_000);

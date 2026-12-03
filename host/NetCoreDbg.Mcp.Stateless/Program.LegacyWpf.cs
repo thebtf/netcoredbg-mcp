@@ -187,6 +187,12 @@ internal static partial class Program
                 return invalid;
             var result = await binding.ObserveLegacyDiscoveryAsync("ui_query", arguments, scope.Window, current, token)
                 .ConfigureAwait(false);
+            return PublishLegacySnapshot(name, arguments, state, scope, current, result);
+        }
+
+        private static CallToolResult PublishLegacySnapshot(string name, JsonObject arguments, string state,
+            LegacyWpfScope scope, Func<bool> current, JsonObject result)
+        {
             if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
                 return LegacyError(result["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
             if (result["data"] is not JsonObject data)

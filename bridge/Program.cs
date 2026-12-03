@@ -159,15 +159,7 @@ public static class Program
                 var observation = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request)
                     ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation)
                     : NativeUiWindowTreeCommand.Observe(request, processId, JsonRpcHandler.Automation);
-                var observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
-                if (observationPayload.Length > 262_144)
-                    observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new
-                    {
-                        nonce,
-                        correlationId,
-                        response = new { status = "refused", code = "UI_DISCOVERY_LIMIT_EXCEEDED" },
-                    });
-                await WriteFrameAsync(pipe, observationPayload);
+                await WriteFrameAsync(pipe, DiscoveryResponseJson.SerializeObservation(nonce, correlationId, observation));
                 return; // A read-only exchange never accepts a second frame or enters the action commit.
             }
 

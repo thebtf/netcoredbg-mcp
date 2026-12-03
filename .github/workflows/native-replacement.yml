@@ -65,6 +65,8 @@ jobs:
             8.0.x
             10.0.x
       - name: Exercise named retention and monitor data without starting a GUI or debugger
+        env:
+          SNAPSHOT_PROVIDER_SAMPLE: ${{ runner.temp }}/monitor-provider-frame.json
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests'
       - uses: actions/setup-python@v6
         with:
@@ -95,6 +97,8 @@ jobs:
               host = Path('host/NetCoreDbg.Mcp.Stateless/bin/Debug/net8.0/NetCoreDbg.Mcp.Stateless.exe').resolve(strict=True)
               result = Path(os.environ['RUNNER_TEMP']) / 'monitor-idle-replies'
               subprocess.run([python, '-I', TESTS / 'native_monitor_idle_consumer.py', host, result], cwd=root, check=True, timeout=130)
+              subprocess.run([python, '-I', TESTS / 'native_snapshot_provider_frame.py', result.parent / 'monitor-provider-frame.json',
+                              result / 'provider-frame.json'], cwd=root, check=True, timeout=30)
           PY
       - name: Retain original public idle replies without claiming a desktop observation
         if: always()

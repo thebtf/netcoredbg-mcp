@@ -23,6 +23,19 @@ internal static class DiscoveryResponseJson
     internal static byte[] SerializeToUtf8Bytes<T>(T value) =>
         JsonSerializer.SerializeToUtf8Bytes(value, SerializerOptions);
 
+    internal const int MaximumObservationFrameBytes = 262_144;
+
+    internal static byte[] SerializeObservation(string nonce, string correlationId, JsonObject observation)
+    {
+        var bytes = SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
+        return bytes.Length <= MaximumObservationFrameBytes ? bytes : SerializeToUtf8Bytes(new
+        {
+            nonce,
+            correlationId,
+            response = new { status = "refused", code = "UI_DISCOVERY_LIMIT_EXCEEDED" },
+        });
+    }
+
     internal static string Serialize<T>(T value) => JsonSerializer.Serialize(value, SerializerOptions);
 
     internal static JsonNode? Parse(byte[] payload) =>

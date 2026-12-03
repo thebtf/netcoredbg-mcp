@@ -751,6 +751,27 @@ def test_idle_comparison_rejects_an_answer_for_a_different_public_name():
         check(answers)
 
 
+def test_provider_frame_acceptance_distinguishes_refusal_from_publishing_a_complete_name():
+    from .native_snapshot_provider_frame import compare
+    rows = []
+    for count in (262143, 262144, 262145):
+        size = count - 501
+        outcome = {"returnedBytes": size, "saved": True, "error": None}
+        rows.append({"inputFrameBytes": count, "fieldBytes": size, "reference": outcome, "candidate": dict(outcome)})
+    assert compare(rows)
+    rows[-1]["candidate"] = {"returnedBytes": None, "saved": False, "error": "over limit"}
+    assert not compare(rows)
+    rows[-1]["reference"] = dict(rows[-1]["candidate"])
+    assert compare(rows)
+    rows[-1]["candidate"]["error"] = "different failure"
+    assert not compare(rows)
+    rows[0]["candidate"]["returnedBytes"] = rows[0]["reference"]["returnedBytes"] = 1
+    rows[-1]["candidate"] = dict(rows[-1]["reference"])
+    assert not compare(rows)
+    with pytest.raises(ValueError, match="missing native boundary measurements"):
+        compare(rows[:2])
+
+
 def test_snapshot_cannot_exceed_the_requested_page():
     base = snapshot("s", BASE)
     call = Call("ui_snapshot", {"snapshot": "s", "fields": FIELDS, "max_results": 1}, {},

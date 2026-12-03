@@ -92,17 +92,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
             var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken,
                 NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
-            if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
-            {
-                var code = NativeUiDiscoveryContract.Text(response, "code");
-                FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(code);
-                return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
-                    "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
-            }
-            var expectedKind = NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
-                ? "legacy_discovery" : "ui_window_tree";
-            if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
-            return InvalidObservation(null);
+            return ObservationResult(request, response);
         }
         catch (OperationCanceledException) { throw; }
         catch (NativeUiDiscoveryLimitException)
@@ -118,6 +108,21 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
         }
         finally { ClosePipe(); }
+    }
+
+    private static JsonObject ObservationResult(JsonObject request, JsonObject response)
+    {
+        if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
+        {
+            var code = NativeUiDiscoveryContract.Text(response, "code");
+            FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(code);
+            return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
+                "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
+        }
+        var expectedKind = NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
+            ? "legacy_discovery" : "ui_window_tree";
+        if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
+        return InvalidObservation(null);
     }
 
     public ValueTask DisposeAsync()
