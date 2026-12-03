@@ -367,7 +367,7 @@ public sealed class NativeUiActionContractTests
         Assert.Equal(42.5, (double)parsed!.GetType().GetProperty("Value")!.GetValue(parsed)!);
 
         // An integer is the same published `number`; the transport reads it as a double.
-        var integer = Parse("SetValue", Arguments(("automation_id", "VolumeSlider"), ("value", 7)));
+        var integer = Parse("SetValue", JsonNode.Parse("""{"automation_id":"VolumeSlider","value":7}""")!.AsObject());
         Assert.Equal(7d, (double)integer!.GetType().GetProperty("Value")!.GetValue(integer)!);
 
         // Both published arguments are required, and no other key is accepted.

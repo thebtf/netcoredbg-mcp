@@ -57,9 +57,12 @@ public sealed class NativeUiSelectionContractTests
         return (result, slots[arguments.Length..]);
     }
 
-    private static (bool Result, object? Request) Selector(string kindName, JsonObject selector) =>
-        CallOut(Method(ActionContract, "TryReadSelector", KindType, typeof(JsonObject),
+    private static (bool Result, object? Request) Selector(string kindName, JsonObject selector)
+    {
+        var (result, values) = CallOut(Method(ActionContract, "TryReadSelector", KindType, typeof(JsonObject),
             RequestType.MakeByRefType()), 1, Kind(kindName), selector);
+        return (result, values[0]);
+    }
 
     [Fact]
     public void SelectItemsAndSelectedItemMatchTheFrozenRelease()
@@ -254,7 +257,7 @@ public sealed class NativeUiSelectionContractTests
         var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
             Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
         var program = host.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!;
-        var valid = program.GetNestedType("LegacyWpf", BindingFlags.NonPublic | BindingFlags.Public)!
+        var valid = program.GetNestedType("DebugSessionRegistry", BindingFlags.NonPublic)!
             .GetMethod("ValidSelectedItemArguments", Flags)!;
 
         static Dictionary<string, System.Text.Json.JsonElement> Args(string json) =>
@@ -277,20 +280,12 @@ public sealed class NativeUiSelectionContractTests
             Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
         var catalog = host.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!
             .GetNestedType("ToolCatalog", BindingFlags.NonPublic | BindingFlags.Public)!;
-        var list = catalog.GetMethod("LegacyList", Flags)!.Invoke(null, null)!;
-        var tools = (System.Collections.IEnumerable)list.GetType().GetProperty("Tools")!.GetValue(list)!;
-        var byName = tools.Cast<object>().ToDictionary(
-            tool => (string)tool.GetType().GetProperty("Name")!.GetValue(tool)!,
-            tool => tool);
-
+        var list = (ModelContextProtocol.Protocol.ListToolsResult)catalog.GetMethod("LegacyList", Flags)!.Invoke(null, null)!;
         foreach (var name in new[] { "ui_select_items", "ui_get_selected_item" })
-            Assert.True(byName.ContainsKey(name), $"{name} is not registered in the legacy catalog");
-
-        Assert.Equal(Constant(ActionContract, "SchemaSelectItems"),
-            (string)byName["ui_select_items"].GetType().GetProperty("InputSchema")!.GetValue(
-                byName["ui_select_items"])!);
-        Assert.Equal(Constant(SelectionContract, "SchemaSelectedItem"),
-            (string)byName["ui_get_selected_item"].GetType().GetProperty("InputSchema")!.GetValue(
-                byName["ui_get_selected_item"])!);
+        {
+            var tool = Assert.Single(list.Tools, item => item.Name == name);
+            Assert.True(JsonNode.DeepEquals(Released(name)["inputSchema"], JsonNode.Parse(tool.InputSchema.GetRawText())), name);
+            Assert.Equal(Released(name)["description"]!.GetValue<string>(), tool.Description);
+        }
     }
 }
