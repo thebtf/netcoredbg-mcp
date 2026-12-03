@@ -63,7 +63,7 @@ internal sealed class LegacyUiEventBufferStore
     /// Released <c>start</c>: the first successful observation becomes the baseline, so the
     /// buffer begins with no events and cursor zero.
     /// </summary>
-    internal JsonObject? Start(string bufferId, JsonObject selector, string[] fields, int maxEvents, JsonObject baseline)
+    internal JsonObject Start(string bufferId, JsonObject selector, string[] fields, int maxEvents, JsonObject baseline)
     {
         lock (_gate)
         {
@@ -89,13 +89,15 @@ internal sealed class LegacyUiEventBufferStore
     }
 
     /// <summary>Released <c>monitor_start</c>: the same start plus the id and the baseline size.</summary>
-    internal JsonObject? MonitorStart(string monitorId, JsonObject selector, string[] fields, int maxEvents,
+    internal JsonObject MonitorStart(string monitorId, JsonObject selector, string[] fields, int maxEvents,
         JsonObject baseline)
     {
-        if (Start(monitorId, selector, fields, maxEvents, baseline) is not { } started)
-            return null;
-        started["monitor_id"] = monitorId;
-        started["baseline_count"] = BaselineCount(baseline);
+        var started = Start(monitorId, selector, fields, maxEvents, baseline);
+        if (started["status"]!.GetValue<string>() == "PASS")
+        {
+            started["monitor_id"] = monitorId;
+            started["baseline_count"] = BaselineCount(baseline);
+        }
         return started;
     }
 

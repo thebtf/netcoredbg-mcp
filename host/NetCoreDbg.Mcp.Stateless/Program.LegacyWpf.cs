@@ -403,14 +403,18 @@ internal static partial class Program
             if (data["status"]?.GetValue<string>() != "PASS") return LegacyResponse(data, state);
             if (scope.Window is null) scope.Window = observation["window"]!.DeepClone().AsObject();
 
-            if (name == "ui_monitor_poll")
-                return LegacyResponse(scope.Events.MonitorPoll(id, data, afterCursor)
-                    ?? scope.Events.Missing(id), state);
-            if (name == "ui_events")
-                return LegacyResponse(scope.Events.Read(id, data) ?? scope.Events.Missing(id, includeMonitorId: false), state);
-            return LegacyResponse(scope.Events.Start(id, NativeUi.LegacyUiSnapshotProjection.Selector(arguments),
-                LegacyEventRequestedFields(arguments), arguments["max_events"]?.GetValue<int>() ?? 20, data)
-                ?? NativeUi.LegacyUiEventBufferStore.Duplicate(id), state);
+            if (starting)
+            {
+                var selector = NativeUi.LegacyUiSnapshotProjection.Selector(arguments);
+                var fields = LegacyEventRequestedFields(arguments);
+                var limit = arguments["max_events"]?.GetValue<int>() ?? 20;
+                return LegacyResponse(name == "ui_monitor_start"
+                    ? scope.Events.MonitorStart(id, selector, fields, limit, data)
+                    : scope.Events.Start(id, selector, fields, limit, data), state);
+            }
+            return name == "ui_monitor_poll"
+                ? LegacyResponse(scope.Events.MonitorPoll(id, data, afterCursor) ?? scope.Events.Missing(id), state)
+                : LegacyResponse(scope.Events.Read(id, data) ?? scope.Events.Missing(id, includeMonitorId: false), state);
         }
 
         private static CallToolResult? LegacyDiscoveryInputResult(string name, Dictionary<string, JsonElement> args, string state)

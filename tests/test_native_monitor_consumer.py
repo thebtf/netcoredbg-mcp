@@ -156,39 +156,17 @@ def test_a_monitor_envelope_must_match_every_cursor_and_counter():
 
 
 def test_a_start_envelope_is_quiet_and_the_flow_envelope_names_its_evidence():
-    observer.start_body(
-        {
-            "status": "PASS",
-            "monitor_id": "monitor",
-            "source": "polling",
-            "fields": observer.FIELDS,
-            "event_count": 0,
-            "dropped_count": 0,
-            "cursor": 0,
-            "next_cursor": 0,
-            "oldest_cursor": 1,
-            "stale_cursor": False,
-        },
-        identifier="monitor",
-        key="monitor_id",
-    )
-    with pytest.raises(ObservationError, match="wrong start envelope"):
-        observer.start_body(
-            {
-                "status": "PASS",
-                "monitor_id": "monitor",
-                "source": "polling",
-                "fields": observer.FIELDS,
-                "event_count": 1,
-                "dropped_count": 0,
-                "cursor": 0,
-                "next_cursor": 0,
-                "oldest_cursor": 1,
-                "stale_cursor": False,
-            },
-            identifier="monitor",
-            key="monitor_id",
-        )
+    plain = {"status": "PASS", "buffer_id": "flow", "source": "polling", "fields": observer.FIELDS,
+             "event_count": 0, "dropped_count": 0, "cursor": 0, "next_cursor": 0,
+             "oldest_cursor": 1, "stale_cursor": False}
+    observer.start_body(plain, identifier="flow")
+    monitor_start = dict(plain, monitor_id="flow", baseline_count=3)
+    observer.start_body(monitor_start, identifier="flow", baseline_count=3)
+    for wrong, expected in ((plain, 3), (monitor_start, None), (dict(plain, baseline_count=0), None),
+                            (dict(monitor_start, baseline_count=1), 3),
+                            (dict(monitor_start, buffer_id="other"), 3), (dict(plain, event_count=1), None)):
+        with pytest.raises(ObservationError, match="wrong start envelope"):
+            observer.start_body(wrong, identifier="flow", baseline_count=expected)
 
     flow = {
         "status": "PASS",

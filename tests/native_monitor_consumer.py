@@ -195,10 +195,16 @@ def flow_body(body: dict, *, buffer: str, event_count: int, dropped: int) -> Non
     )
 
 
-def start_body(body: dict, *, identifier: str, key: str) -> None:
+def start_body(body: dict, *, identifier: str, baseline_count: int | None = None) -> None:
+    if baseline_count is None:
+        correct_start = "monitor_id" not in body and "baseline_count" not in body
+    else:
+        correct_start = (body.get("monitor_id") == identifier
+                         and type(body.get("baseline_count")) is int
+                         and body["baseline_count"] == baseline_count)
     require(
         body.get("status") == "PASS"
-        and body.get(key) == identifier
+        and body.get("buffer_id") == identifier and correct_start
         and body.get("source") == "polling"
         and body.get("fields") == FIELDS
         and body.get("event_count") == 0
@@ -323,15 +329,14 @@ class EventFlow:
                 backend_refusal(result)
             else:
                 start_body(checked(result, "PASS"), identifier=arguments["monitor_id"],
-                           key="monitor_id")
+                           baseline_count=3 if arguments["monitor_id"] == "monitor" else 1)
         for _, arguments in BUFFER_STARTS:
             result = await call(self.wire, "ui_events", dict(arguments))
             calls.append(result)
             if self.fallback:
                 backend_refusal(result)
             else:
-                start_body(checked(result, "PASS"), identifier=arguments["buffer_id"],
-                           key="buffer_id")
+                start_body(checked(result, "PASS"), identifier=arguments["buffer_id"])
         return calls
 
     async def after_change(self) -> tuple[list[Call], list[Call]]:

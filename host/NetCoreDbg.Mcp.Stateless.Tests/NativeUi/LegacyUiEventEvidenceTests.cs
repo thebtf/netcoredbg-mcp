@@ -78,14 +78,18 @@ public sealed class LegacyUiEventEvidenceTests
         Assert.Equal(new[] { "flow" }, names);
     }
 
-    [Fact]
-    public void Start_RefusesAnExistingBufferBeforeAnyObservation()
+    [Theory]
+    [InlineData("Start")]
+    [InlineData("MonitorStart")]
+    public void Start_RefusesAnExistingBufferBeforeAnyObservation(string duplicateStart)
     {
         var store = NewStore();
         Assert.NotNull(Call(store, "Start", "flow", Selector(), DefaultFields(), 20, Observation("row-1")));
 
         // A second start answers with the released refusal and leaves the first buffer intact.
-        var duplicate = Call(store, "Start", "flow", Selector(), DefaultFields(), 20, Observation("row-1"))!;
+        var duplicate = Call(store, duplicateStart, "flow", Selector(), DefaultFields(), 20, Observation("row-1"))!;
+        Assert.False(duplicate.ContainsKey("monitor_id"));
+        Assert.False(duplicate.ContainsKey("baseline_count"));
         Assert.Equal("FAIL", duplicate["status"]!.GetValue<string>());
         Assert.Equal("event buffer already exists", duplicate["reason"]!.GetValue<string>());
         Assert.Equal("flow", duplicate["buffer_id"]!.GetValue<string>());
