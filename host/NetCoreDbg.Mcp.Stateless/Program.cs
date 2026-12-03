@@ -5385,7 +5385,9 @@ internal static partial class Program
             try { _provisionDiagnostic(message); }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException)
             {
-                RecordStartCleanupFailure(exception);
+                // The diagnostic destination is not a cleanup resource: a failed write says
+                // nothing about the debugger or staging directory and must not make every
+                // later start report DEBUG_SESSION_CLEANUP_UNCONFIRMED.
             }
         }
 

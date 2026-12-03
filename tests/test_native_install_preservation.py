@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 from tests.native_install_preservation import (
+    CANCELLATION_FAILURES,
+    ENC_CONFIG_KEYS,
     PROBE_SCENARIOS,
     PROBE_STAGE,
     RUNTIME_ASSEMBLY,
     Endpoint,
     Recorder,
+    config_delta,
     compare,
     environment,
     excluded_secrets,
@@ -135,11 +139,12 @@ def stage_artifact(tmp_path: Path, platform: str = "linux-x64") -> tuple[Path, P
     assembly.write_bytes(b"received-server-assembly")
     size = 3_510_717
     mid_body = ("wrong-content", "cancel-after-write")
+    failures = {"occupied-target": "IOException", "cancel-after-write": "TaskCanceledException"}
     rows = []
     for scenario in PROBE_SCENARIOS:
         rows.append({
             "scenario": scenario,
-            "failure": "IOException" if scenario == "occupied-target" else "InvalidDataException",
+            "failure": failures.get(scenario, "InvalidDataException"),
             "Message": f"{scenario} refused",
             "metadataRequests": 0,
             "originalDigest": "sha256:" + "c" * 64 if scenario == "changed-manifest" else None,
@@ -165,7 +170,9 @@ def stage_artifact(tmp_path: Path, platform: str = "linux-x64") -> tuple[Path, P
         "asset": "netcoredbg-linux-amd64.tar.gz",
         "pinnedSize": size,
         "pinnedSha256": "c" * 64,
-        "localChannel": {"connected": True, "privateDirectories": 2, "remainingDirectories": 0},
+        "localChannel": {"connected": True, "privateDirectories": 2,
+                         "directoryModes": ["700", "700"], "distinctDirectories": True,
+                         "remainingDirectories": 0},
         "observations": rows,
     }), encoding="utf-8")
     return host, output
@@ -326,3 +333,187 @@ def test_endpoint_refuses_a_forwards_or_unknown_mode() -> None:
     for mode in ("forward", "tunnel", "mitm", ""):
         with pytest.raises(ValueError, match="unknown endpoint mode"):
             Endpoint(mode)
+
+
+def test_stage_artifact_rejects_a_repeated_scenario_row(tmp_path: Path) -> None:
+    host, output = stage_artifact(tmp_path)
+    evidence = json.loads((output / "installer-api.json").read_text(encoding="utf-8"))
+    # The first row reports leftover staging; the second is clean and would hide it.
+    hidden = dict(evidence["observations"][1], remaining=[".netcoredbg-stage-abc"])
+    evidence["observations"].append(hidden)
+    (output / "installer-api.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="repeats a scenario"):
+        read_probe(output, "linux-x64", host)
+
+
+def test_stage_artifact_rejects_a_non_cancellation_in_the_cancel_scenario(tmp_path: Path) -> None:
+    host, output = stage_artifact(tmp_path)
+    evidence = json.loads((output / "installer-api.json").read_text(encoding="utf-8"))
+    cancel, = [row for row in evidence["observations"] if row["scenario"] == "cancel-after-write"]
+    cancel["failure"] = "InvalidDataException"
+    (output / "installer-api.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="is not a cancellation"):
+        read_probe(output, "linux-x64", host)
+
+
+def test_stage_artifact_accepts_every_producer_cancellation_type(tmp_path: Path) -> None:
+    for name in CANCELLATION_FAILURES:
+        host, output = stage_artifact(tmp_path / name)
+        evidence = json.loads((output / "installer-api.json").read_text(encoding="utf-8"))
+        cancel, = [row for row in evidence["observations"]
+                   if row["scenario"] == "cancel-after-write"]
+        cancel["failure"] = name
+        (output / "installer-api.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+        assert read_probe(output, "linux-x64", host)["outcomes"]["cancel-after-write"] == name
+
+
+def test_stage_artifact_binds_each_scenario_to_its_failure_class(tmp_path: Path) -> None:
+    host, output = stage_artifact(tmp_path)
+    evidence = json.loads((output / "installer-api.json").read_text(encoding="utf-8"))
+    for row in evidence["observations"]:
+        if row["scenario"] == "wrong-content":
+            row["failure"] = "IOException"
+    (output / "installer-api.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="stage wrong-content"):
+        read_probe(output, "linux-x64", host)
+
+
+def test_config_delta_reports_only_relocated_leaves() -> None:
+    before = {"netcoredbg": {"custom": {"keep": 1}}, "other": {"keep": True}}
+    after = {"netcoredbg": {"custom": {"keep": 1}, "version": "3.1.3-1062-enc.2",
+                            "path": "/home/x/netcoredbg.exe", "source": "thebtf/netcoredbg"},
+             "other": {"keep": True}}
+
+    assert config_delta(before, after) == list(ENC_CONFIG_KEYS)
+    assert config_delta(after, after) == []
+
+
+def test_config_delta_notices_a_key_outside_the_released_three() -> None:
+    before = {"netcoredbg": {"custom": {"keep": 1}}, "other": {"keep": True}}
+    after = {"netcoredbg": {"custom": {"keep": 1}, "version": "3.1.3-1062-enc.2",
+                            "path": "/home/x/netcoredbg.exe", "source": "thebtf/netcoredbg",
+                            "installRoot": "/home/x"},
+             "other": {"keep": True, "extra": 1}}
+
+    changed = config_delta(before, after)
+
+    assert sorted(changed) == sorted([*ENC_CONFIG_KEYS, "/netcoredbg/installRoot", "/other/extra"])
+    assert sorted(ENC_CONFIG_KEYS) != changed
+
+
+@pytest.mark.parametrize(("before", "after", "pointer"), [
+    ({}, {"other": None}, "/other"),
+    ({"extra": {}}, {}, "/extra"),
+    ({"allowed.path": 1}, {"allowed.path": 2}, "/allowed.path"),
+    ({"~extra/key": [True]}, {"~extra/key": [1]}, "/~0extra~1key"),
+])
+def test_config_delta_preserves_unrelated_json_members(before, after, pointer):
+    assert config_delta(before, after) == [pointer]
+
+
+def _package(tmp_path: Path, kind: str, members: dict) -> Path:
+    import io
+    import tarfile
+    import zipfile
+
+    archive = tmp_path / ("candidate.zip" if kind == "zip" else "candidate.tar.gz")
+    if kind == "zip":
+        with zipfile.ZipFile(archive, "w") as target:
+            for name, payload in members.items():
+                target.writestr(name, payload)
+        return archive
+    with tarfile.open(archive, "w:gz") as target:
+        for name, payload in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            target.addfile(info, io.BytesIO(payload))
+    return archive
+
+
+@pytest.mark.parametrize("kind", ["zip", "tar"])
+def test_archive_member_hashes_the_package_bytes(tmp_path: Path, kind: str) -> None:
+    from tests.native_install_runner import archive_member
+
+    payload = b"server-assembly-bytes"
+    archive = _package(tmp_path, kind,
+                       {"NetCoreDbg.Mcp.Stateless.dll": payload, "host": b"apphost"})
+
+    assert archive_member(archive, "NetCoreDbg.Mcp.Stateless.dll") == \
+        hashlib.sha256(payload).hexdigest()
+
+
+@pytest.mark.parametrize("kind", ["zip", "tar"])
+def test_archive_member_never_substitutes_another_file(tmp_path: Path, kind: str) -> None:
+    from tests.native_install_runner import archive_member
+
+    archive = _package(tmp_path, kind,
+                       {"NetCoreDbg.Mcp.Stateless.dll": b"real", "decoy.dll": b"other"})
+
+    assert archive_member(archive, "NetCoreDbg.Mcp.Stateless.dll") != \
+        hashlib.sha256(b"other").hexdigest()
+    with pytest.raises(ValueError, match="entries named absent.dll"):
+        archive_member(archive, "absent.dll")
+
+
+def test_archive_member_refuses_a_repeated_member(tmp_path: Path) -> None:
+    import zipfile
+
+    from tests.native_install_runner import archive_member
+
+    archive = tmp_path / "candidate.zip"
+    with zipfile.ZipFile(archive, "w") as target:
+        target.writestr("NetCoreDbg.Mcp.Stateless.dll", b"first")
+        target.writestr("NetCoreDbg.Mcp.Stateless.dll", b"second")
+
+    with pytest.raises(ValueError, match="2 entries named"):
+        archive_member(archive, "NetCoreDbg.Mcp.Stateless.dll")
+
+
+def test_stage_binding_rejects_observations_of_another_server_dll(tmp_path: Path) -> None:
+    from tests.native_install_runner import require_stage_binding
+
+    payload = b"server-assembly-bytes"
+    archive = _package(tmp_path, "zip", {"NetCoreDbg.Mcp.Stateless.dll": payload})
+    digest = hashlib.sha256(payload).hexdigest()
+    inputs = {"package": str(archive), "packageSha256": sha256(archive), "serverSha256": digest}
+    record = {
+        "reference": {"stage": {"serverAssemblySha256": digest,
+                                "serverAssemblySha256Observed": digest}},
+        "actual": {"cases": [{"case": "working-after-rejection",
+                              "actual": {"serverAssemblySha256": digest}}]},
+    }
+
+    require_stage_binding(record, inputs, digest)
+
+    other = dict(record, reference={"stage": {"serverAssemblySha256": "e" * 64,
+                                              "serverAssemblySha256Observed": digest}})
+    with pytest.raises(ValueError, match="not the one this run prepared"):
+        require_stage_binding(other, inputs, digest)
+    with pytest.raises(ValueError, match="different server DLL"):
+        swapped = {"cases": [{"case": "working-after-rejection",
+                              "actual": {"serverAssemblySha256": "f" * 64}}]}
+        require_stage_binding(dict(record, actual=swapped), inputs, digest)
+
+
+def test_stage_binding_rejects_a_package_whose_member_differs(tmp_path: Path) -> None:
+    from tests.native_install_runner import require_stage_binding
+
+    payload = b"server-assembly-bytes"
+    archive = _package(tmp_path, "zip", {"NetCoreDbg.Mcp.Stateless.dll": payload})
+    digest = hashlib.sha256(payload).hexdigest()
+    inputs = {"package": str(archive), "packageSha256": sha256(archive),
+              # The receipt claims another assembly than the one the package carries.
+              "serverSha256": "9" * 64}
+    record = {
+        "reference": {"stage": {"serverAssemblySha256": "9" * 64,
+                                "serverAssemblySha256Observed": "9" * 64}},
+        "actual": {"cases": [{"case": "working-after-rejection",
+                              "actual": {"serverAssemblySha256": "9" * 64}}]},
+    }
+
+    with pytest.raises(ValueError, match="differs from the observed one"):
+        require_stage_binding(record, inputs, digest)

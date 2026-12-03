@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import tempfile
 import subprocess
@@ -39,6 +40,8 @@ MANAGED = ".netcoredbg-mcp"
 PROBE_OUTPUT = "installer-api.json"
 PROBE_STAGE = "installed-server-installer-with-in-memory-http"
 PROBE_SCENARIOS = ("changed-manifest", "wrong-content", "cancel-after-write", "occupied-target")
+# build-netcoredbg-enc.ps1 owns exactly these keys of config.json["netcoredbg"].
+ENC_CONFIG_KEYS = ("/netcoredbg/path", "/netcoredbg/source", "/netcoredbg/version")
 RUNTIME_ASSEMBLY = "NetCoreDbg.Mcp.Stateless.dll"
 STAGE_SOURCE = {
     "fixture": "tests/fixtures/NativeInstallProbe/Program.cs",
@@ -105,6 +108,25 @@ def assert_untouched(before: dict, after: dict, what: str) -> dict:
     difference = compare(before, after)
     require(not any(difference.values()), f"{what} changed: {difference}")
     return difference
+
+
+def config_delta(before: dict, after: dict) -> list[str]:
+    """Changed JSON Pointers; distinguish absent, null, and values such as true and 1."""
+    changes = []
+
+    def visit(left, right, pointer):
+        if isinstance(left, dict) and isinstance(right, dict):
+            for key in left.keys() | right.keys():
+                path = pointer + "/" + key.replace("~", "~0").replace("/", "~1")
+                if key not in left or key not in right:
+                    changes.append(path)
+                else:
+                    visit(left[key], right[key], path)
+        elif json.dumps(left, sort_keys=True) != json.dumps(right, sort_keys=True):
+            changes.append(pointer)
+
+    visit(before, after, "")
+    return sorted(changes)
 
 
 def proxy_variables(url: str) -> dict:
@@ -542,8 +564,10 @@ async def case_reuse(root: Path, output: Path, platform: str, host: Path, store:
     difference = compare(before, snapshot(store))
     require(not difference["removed"] and not difference["changed"],
             f"reuse: store changed {difference}")
+    # snapshot() is store-relative and setup runs with HOME=store/home.
+    cache = f"home/{MANAGED}/dbgshim"
     unexpected = [path for path in difference["added"]
-                  if not path.startswith(f"{MANAGED}/dbgshim/")]
+                  if path != cache and not path.startswith(f"{cache}/")]
     require(not unexpected, f"reuse: unexpected new paths {unexpected}")
     require(endpoint.connections == 0,
             f"reuse: setup reached the endpoint {endpoint.connections} time(s)")
@@ -607,7 +631,37 @@ async def case_missing(root: Path, output: Path, platform: str, host: Path, stor
     )
 
 
-async def stop_on_connection(process, endpoint: Endpoint, *, grace: float = 10.0) -> dict:
+PRIVATE_EXIT_CODE = 0xC0DE01  # Test-only marker: no product path returns this value.
+CANCELLATION_FAILURES = ("OperationCanceledException", "TaskCanceledException")
+
+
+def _windows_force(process, executable: Path) -> dict:
+    """Force the exact child through a retained handle and prove it by the exit code."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    # The pinned CPython driver retains the Popen creation handle. Never reopen a PID.
+    import _winapi
+    child = process._transport.get_extra_info("subprocess")
+    require(child is not None and child.pid == process.pid, "the spawned child is no longer held")
+    handle = int(child._handle)
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = wintypes.DWORD(len(buffer))
+    if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    image = buffer.value
+    require(os.path.samefile(image, executable), "the held child is not the installed setup")
+    running = _winapi.GetExitCodeProcess(handle)
+    require(running == 259, f"setup exited with {running} before interruption")
+    _winapi.TerminateProcess(handle, PRIVATE_EXIT_CODE)
+    return {"image": image, "wasRunning": running}
+
+
+async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
+                             grace: float = 10.0) -> dict:
     """Stop the exact child once the endpoint sees its connection."""
     started = time.monotonic()
     try:
@@ -617,22 +671,23 @@ async def stop_on_connection(process, endpoint: Endpoint, *, grace: float = 10.0
         await process.wait()
         return {"connected": False, "reason": "no connection within 180s"}
     observed = time.monotonic()
-    process.terminate()
-    try:
+    detail = {"connected": True, "connections": endpoint.connections, "pid": process.pid,
+              "secondsFromConnect": round(time.monotonic() - observed, 3),
+              "secondsFromStart": round(time.monotonic() - started, 3)}
+    if os.name == "nt":
+        # An ordinary exit is also 1 on Windows, so the observer forces a private code.
+        detail.update(_windows_force(process, executable), signal="terminate", forced=True)
         await asyncio.wait_for(process.wait(), grace)
-        signal = "terminate"
-    except (TimeoutError, asyncio.TimeoutError):
-        process.kill()
-        await process.wait()
-        signal = "kill"
-    return {
-        "connected": True,
-        "connections": endpoint.connections,
-        "signal": signal,
-        "pid": process.pid,
-        "secondsFromConnect": round(time.monotonic() - observed, 3),
-        "secondsFromStart": round(time.monotonic() - started, 3),
-    }
+    else:
+        process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), grace)
+            detail.update(signal="terminate", forced=True)
+        except (TimeoutError, asyncio.TimeoutError):
+            process.kill()
+            await process.wait()
+            detail.update(signal="kill", forced=True)
+    return detail
 
 
 def interrupt_temp(root: Path):
@@ -653,9 +708,11 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
     with interrupt_temp(root) as directory:
         temp = Path(directory)
         async with Endpoint("hold") as endpoint:
+            child_env = {**env, **endpoint.variables(),
+                         'TEMP': directory, 'TMP': directory, 'TMPDIR': directory}
             result = await run(host, ["--legacy-compat", "setup"], cwd=store,
-                               env={**env, **endpoint.variables(), 'TEMP': directory, 'TMP': directory, 'TMPDIR': directory}, timeout=300,
-                               stop=lambda process: stop_on_connection(process, endpoint))
+                               env=child_env, timeout=300,
+                               stop=lambda process: stop_on_connection(process, host, endpoint))
         pid = (result["stopped"] or {}).get("pid")
         entries = []
         for path in temp.iterdir():
@@ -668,22 +725,33 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
     stopped = result["stopped"] or {}
     require(stopped.get("connected") is True,
             f"interrupt: the child never contacted the held endpoint: {stopped}")
-    require(result["code"] not in (0, None),
-            f"interrupt: the stopped setup exited {result['code']}")
+    if os.name == "nt":
+        # The observer terminated the retained handle of this exact child with a private code.
+        require(stopped.get("forced") is True and stopped.get("wasRunning") == 259,
+                f"interrupt: the held child was not running when the stop was issued: {stopped}")
+        require(result["code"] == PRIVATE_EXIT_CODE,
+                f"interrupt: the setup did not exit with the private code: {result['code']}")
+    else:
+        require(stopped.get("forced") is True and stopped.get("signal") in ("terminate", "kill"),
+                f"interrupt: no signal was delivered to the held child: {stopped}")
+        require(result["code"] in (-signal.SIGTERM, -signal.SIGKILL),
+                f"interrupt: the setup was not terminated by a signal: {result['code']}")
     attempt = rec.stream("interrupt", result)
     require(not (files["managed"] / "netcoredbg").exists(),
             "interrupt: a stopped setup published a debugger")
     difference = assert_untouched(before, snapshot(store), "interrupt store")
     staging = sorted(path.name for path in files["managed"].glob(".netcoredbg-stage-*"))
     require(not staging, f"interrupt: staging survived the stop: {staging}")
+    mechanism = ("the observer's private exit code through the retained handle"
+                 if os.name == "nt" else "a termination signal")
     return rec.record(
         "interrupt",
         observed=(
             f"The setup was {stopped['signal']}d {stopped['secondsFromConnect']}s after the "
-            f"no-forwarding endpoint saw its first connection and exited {result['code']}; no "
-            f"debugger was published, no staging directory remained and the client store "
-            f"stayed byte-identical. Nothing was relayed, so this interrupts the first network "
-            f"exchange rather than an archive body."
+            f"no-forwarding endpoint saw its first connection and exited {result['code']} "
+            f"({mechanism}); no debugger was published, no staging directory remained and the "
+            f"client store stayed byte-identical. Nothing was relayed, so this interrupts the "
+            f"first network exchange rather than an archive body."
         ),
         request={"command": ["--legacy-compat", "setup"],
                  "endpoint": {"kind": "hold", "connections": endpoint.connections},
@@ -691,6 +759,15 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
         reference={"installedRules": "NativeSetup publishes only after a verified download",
                    "releasedWizard": "leaves the chosen path untouched on a failed download"},
         actual={"attempt": attempt, "stop": stopped, "storeDiff": difference,
+                "forcedTermination": {
+                    "mechanism": "retained-handle-private-exit-code" if os.name == "nt"
+                    else "child-process-signal",
+                    "privateExitCode": PRIVATE_EXIT_CODE if os.name == "nt" else None,
+                    "terminatedImage": stopped.get("image"),
+                    "wasRunning": stopped.get("wasRunning"),
+                    "signal": stopped.get("signal"),
+                    "observedExit": result["code"],
+                },
                 "runtimeTempBeforeCleanup": entries, "runtimeTempRemoved": True,
                 "stagingDirectories": staging},
     )
@@ -709,6 +786,7 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
         previous.parent.mkdir(parents=True, exist_ok=True)
         previous.write_bytes(b"previous-debugger")
         before = snapshot(store)
+        config_before = json.loads((managed / "config.json").read_text(encoding="utf-8-sig"))
         result = await run(host, ["--legacy-compat", "setup", "--enc"], cwd=store, env=env,
                            timeout=900)
         expect(result, 0, "EnC-capable netcoredbg installed:", "enc")
@@ -731,9 +809,14 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
         require(config["netcoredbg"]["custom"] == {"keep": 1}, f"enc: keys lost: {config}")
         require(config["netcoredbg"]["version"] == "3.1.3-1062-enc.2",
                 f"enc: unexpected version {config['netcoredbg']['version']}")
+        require(config["netcoredbg"]["source"] == "thebtf/netcoredbg",
+                f"enc: unexpected source {config['netcoredbg'].get('source')}")
         require(Path(config["netcoredbg"]["path"]).resolve() == executable.resolve(),
                 f"enc: wrong configured path {config['netcoredbg']['path']}")
         require(files["keep"].read_bytes() == b"client-owned-file", "enc: client file changed")
+        changed_keys = config_delta(config_before, config)
+        require(sorted(changed_keys) == sorted(ENC_CONFIG_KEYS),
+                f"enc: configuration changed beyond {list(ENC_CONFIG_KEYS)}: {changed_keys}")
         difference = compare(before, snapshot(store))
         return rec.record(
             "enc",
@@ -757,6 +840,8 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
                                   "executableSha256": sha256(executable),
                                   "hookBytes": hook.stat().st_size},
                     "retainedBackup": str(backups[0]), "configuration": config["netcoredbg"],
+                    "changedConfigKeys": changed_keys, "allowedConfigKeys": list(ENC_CONFIG_KEYS),
+                    "configurationBefore": config_before["netcoredbg"],
                     "addedPaths": difference["added"], "changedPaths": difference["changed"],
                     "removedPaths": difference["removed"]},
         )
@@ -821,8 +906,16 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
             "no pinned size")
     require(len(evidence["pinnedSha256"]) == 64, "no pinned digest")
     if platform != 'windows-x64':
-        require(evidence.get('localChannel') == {'connected': True, 'privateDirectories': 2, 'remainingDirectories': 0},
-                'private Unix channel connection or cleanup was not observed')
+        channel = evidence.get('localChannel') or {}
+        require(channel.get('connected') is True and channel.get('privateDirectories') == 2
+                and channel.get('distinctDirectories') is True
+                and channel.get('remainingDirectories') == 0,
+                'private Unix channel connection, independence or cleanup was not observed')
+        require(channel.get('directoryModes') == ['700', '700'],
+                f'not every channel directory was private: {channel.get("directoryModes")}')
+    scenarios = [row["scenario"] for row in evidence["observations"]]
+    require(len(scenarios) == len(set(scenarios)),
+            f"stage artifact repeats a scenario row: {scenarios}")
     rows = {row["scenario"]: row for row in evidence["observations"]}
     require(tuple(sorted(rows)) == tuple(sorted(PROBE_SCENARIOS)),
             f"stage scenarios {sorted(rows)} != {list(PROBE_SCENARIOS)}")
@@ -835,18 +928,26 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
         require(bool(row["failure"]), f"stage {scenario}: no failure was observed")
         require(row["Message"].strip(), f"stage {scenario}: empty failure message")
     changed = rows["changed-manifest"]
+    require(changed["failure"] == "InvalidDataException",
+            f"stage changed-manifest: {changed['failure']}")
     require(changed["originalDigest"] == "sha256:" + evidence["pinnedSha256"]
             and changed["suppliedDigest"] == "sha256:" + "0" * 64
             and changed["originalDigest"] != changed["suppliedDigest"] and changed["archiveRequests"] == 0
             and changed["remaining"] == [], f"stage changed-manifest: {changed}")
     wrong = rows["wrong-content"]
+    require(wrong["failure"] == "InvalidDataException", f"stage wrong-content: {wrong['failure']}")
     require(wrong["archiveRequests"] == 1 and wrong["bytesRead"] == evidence["pinnedSize"]
             and wrong["remaining"] == [], f"stage wrong-content: {wrong}")
     cancel = rows["cancel-after-write"]
+    # Only a cancellation may report this scenario: a validation error would prove the
+    # staged acquisition ended for a different reason.
+    require(cancel["failure"] in CANCELLATION_FAILURES,
+            f"stage cancel-after-write: {cancel['failure']} is not a cancellation")
     require(cancel["stageObserved"] is True
             and 0 < cancel["bytesRead"] < evidence["pinnedSize"]
             and cancel["remaining"] == [], f"stage cancel-after-write: {cancel}")
     occupied = rows["occupied-target"]
+    require(occupied["failure"] == "IOException", f"stage occupied-target: {occupied['failure']}")
     require(occupied["remaining"] == ["netcoredbg"]
             and occupied["metadataRequests"] == 0 and occupied["archiveRequests"] == 0
             and occupied["occupiedBefore"] == occupied["occupiedAfter"],
@@ -874,10 +975,15 @@ async def verify_working_install(working, output, platform, host, project, sdk):
     seed_profiles(home, platform == "windows-x64")
     env = private_env(work, platform, sdk, host, native=True)
     adapter = Path(working["adapter"])
+    # The registration runs the apphost, whose host loads this DLL from its own directory.
+    server_assembly = Path(host).parent / RUNTIME_ASSEMBLY
+    require(server_assembly.is_file(),
+            f"the installed client has no {RUNTIME_ASSEMBLY} beside its apphost")
 
     def state():
         return {"home": snapshot(home), "persistent": persistent_state(home, platform),
-                "registration": sha256(store), "apphost": sha256(host), "adapter": sha256(adapter)}
+                "registration": sha256(store), "apphost": sha256(host),
+                "serverAssembly": sha256(server_assembly), "adapter": sha256(adapter)}
 
     before = state()
     require(before["adapter"] == working["adapterSha256"], "the previously working adapter is not present")
@@ -897,7 +1003,10 @@ async def verify_working_install(working, output, platform, host, project, sdk):
     return recorder.record("working-after-rejection", observed="The same installed client debugged again after rejected setup.",
                            request={"store": str(store), "originalTrace": "../AC-046-1/" + before_run["trace"]},
                            reference={"priorNativeLaunch": before_run},
-                           actual={"attempt": attempt, "replay": replay, "state": "working-state.json"})
+                           actual={"attempt": attempt, "replay": replay,
+                                   "state": "working-state.json",
+                                   "serverAssembly": str(server_assembly),
+                                   "serverAssemblySha256": before["serverAssembly"]})
 
 
 def exit_codes(record: dict) -> list:

@@ -79,11 +79,26 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
     var stageObserved = false;
     if (scenario == "cancel-after-write")
     {
-        var first = await Task.WhenAny(body.ReadingAgain.Task, installing).WaitAsync(stop.Token);
-        if (first == installing) { await installing; throw new InvalidDataException("Installer returned before cancellation."); }
-        stageObserved = Directory.EnumerateDirectories(work, ".netcoredbg-stage-*").Any();
-        if (!stageObserved) throw new InvalidDataException("Cancellation did not reach staged acquisition.");
-        await stop.CancelAsync();
+        try
+        {
+            var first = await Task.WhenAny(body.ReadingAgain.Task, installing).WaitAsync(stop.Token);
+            if (first == installing)
+            {
+                await installing;
+                throw new InvalidDataException("Installer returned before cancellation.");
+            }
+            stageObserved = Directory.EnumerateDirectories(work, ".netcoredbg-stage-*").Any();
+            if (!stageObserved) throw new InvalidDataException("Cancellation did not reach staged acquisition.");
+        }
+        finally
+        {
+            try { await stop.CancelAsync(); }
+            finally
+            {
+                try { await installing; }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            }
+        }
     }
     Exception failure;
     try { await installing; throw new InvalidOperationException("Installer accepted an invalid acquisition."); }
@@ -125,20 +140,33 @@ if (!OperatingSystem.IsWindows())
     var channelType = assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneProbeChannel", true)!;
     var pipeName = channelType.GetProperty("PipeName", BindingFlags.Instance | BindingFlags.NonPublic)!;
     string first, second;
+    string firstMode, secondMode;
     await using (var a = (IAsyncDisposable)Activator.CreateInstance(channelType, nonPublic: true)!)
     await using (var b = (IAsyncDisposable)Activator.CreateInstance(channelType, nonPublic: true)!)
     {
         var path = (string)pipeName.GetValue(a)!;
+        var other = (string)pipeName.GetValue(b)!;
         first = Path.GetDirectoryName(path)!;
-        second = Path.GetDirectoryName((string)pipeName.GetValue(b)!)!;
-        if (!Path.IsPathFullyQualified(path) || first == second || File.GetUnixFileMode(first) != (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute))
-            throw new IOException("Expected an independent, private Unix channel directory.");
+        second = Path.GetDirectoryName(other)!;
+        firstMode = Convert.ToString((int)File.GetUnixFileMode(first), 8);
+        secondMode = Convert.ToString((int)File.GetUnixFileMode(second), 8);
+        if (!Path.IsPathFullyQualified(path) || !Path.IsPathFullyQualified(other) || first == second ||
+            firstMode != "700" || secondMode != "700")
+            throw new IOException("Expected two independent, private Unix channel directories.");
         using var client = new System.IO.Pipes.NamedPipeClientStream(".", path, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await client.ConnectAsync(deadline.Token);
     }
-    if (Directory.Exists(first) || Directory.Exists(second)) throw new IOException("A disposed channel retained its socket directory.");
-    localChannel = new { connected = true, privateDirectories = 2, remainingDirectories = 0 };
+    var remainingDirectories = new[] { first, second }.Count(Directory.Exists);
+    if (remainingDirectories != 0) throw new IOException("A disposed channel retained its socket directory.");
+    localChannel = new
+    {
+        connected = true,
+        privateDirectories = 2,
+        directoryModes = new[] { firstMode, secondMode },
+        distinctDirectories = first != second,
+        remainingDirectories
+    };
 }
 var evidence = new
 {

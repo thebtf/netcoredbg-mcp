@@ -39,6 +39,37 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def archive_member(archive, name):
+    """Read exactly one member of the received package without extracting it.
+
+    Both published layouts prefix the stored name with ``./``; normalise that prefix
+    so the check names one member instead of silently missing it.
+    """
+    if archive.suffix == '.zip':
+        with zipfile.ZipFile(archive) as source:
+            matches = [entry for entry in source.infolist()
+                       if _member_name(entry.filename) == name]
+            require(len(matches) == 1,
+                    f'{archive.name} carries {len(matches)} entries named {name}')
+            with source.open(matches[0]) as entry:
+                return hashlib.sha256(entry.read()).hexdigest()
+    with tarfile.open(archive, 'r:gz') as source:
+        matches = [entry for entry in source.getmembers()
+                   if entry.isfile() and _member_name(entry.name) == name]
+        require(len(matches) == 1,
+                f'{archive.name} carries {len(matches)} entries named {name}')
+        extracted = source.extractfile(matches[0])
+        require(extracted is not None, f'{archive.name} entry {name} is unreadable')
+        with extracted as entry:
+            return hashlib.sha256(entry.read()).hexdigest()
+
+
+def _member_name(stored):
+    while stored.startswith('./'):
+        stored = stored[2:]
+    return stored
+
+
 def run(*args, cwd=REPO, timeout=600):
     subprocess.run(args, cwd=cwd, check=True, timeout=timeout)
 
@@ -89,6 +120,16 @@ def prepare(label):
     host = installed / executable
     require(os.access(host, os.X_OK) and (installed / clr).is_file(), 'self-contained apphost/runtime is incomplete')
     require(sha256(host) == sha256(published / executable), 'received apphost differs from the published one')
+    # The installed server DLL is what the probe loads. Bind its bytes to the received
+    # package and to the published tree before any observation depends on it.
+    server = installed / 'NetCoreDbg.Mcp.Stateless.dll'
+    require(server.is_file(),
+            'received package has no NetCoreDbg.Mcp.Stateless.dll beside the apphost')
+    server_digest = sha256(server)
+    require(sha256(published / 'NetCoreDbg.Mcp.Stateless.dll') == server_digest,
+            'received server DLL differs from the published one')
+    require(archive_member(archive, 'NetCoreDbg.Mcp.Stateless.dll') == server_digest,
+            'received server DLL is not the member carried by the candidate package')
     wheel = fetch_wheel(root)
     _, reference = install_reference(root / 'oracle', wheel, release_dependencies(root))
     require(reference.is_file(), 'released console script missing')
@@ -104,6 +145,7 @@ def prepare(label):
     receipt = {'sourceSha': os.environ['GITHUB_SHA'], 'platform': label, 'rid': rid, 'buildSdk': sdk,
                'runnerImage': f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}",
                'package': str(archive), 'packageSha256': sha256(archive), 'host': str(host), 'hostSha256': sha256(host),
+               'server': str(server), 'serverSha256': server_digest,
                'wheel': str(wheel), 'wheelSha256': DIGEST, 'reference': str(reference), 'project': str(project),
                'runtimeLibrary': clr, 'runtimeSha256': sha256(installed / clr), 'releasedReadmeSha256': hashlib.sha256(readme).hexdigest()}
     (evidence / 'inputs.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
@@ -134,6 +176,26 @@ def trace_identity(inputs):
     return {'card': 'NCD-046', **{key: inputs[key] for key in ('sourceSha', 'platform', 'packageSha256')}}
 
 
+def require_stage_binding(record, inputs, archive_digest):
+    """Bind the stage observations to the package member, not to a hash on disk."""
+    stage = record['reference'].get('stage') or {}
+    require(stage.get('serverAssemblySha256') == inputs['serverSha256'],
+            'stage observed a server DLL that is not the one this run prepared')
+    require(stage.get('serverAssemblySha256Observed') == inputs['serverSha256'],
+            'stage re-read a different server DLL than the receipt records')
+    working = [case for case in record['actual'].get('cases', [])
+               if case.get('case') == 'working-after-rejection']
+    require(len(working) == 1, 'the working-install trace is missing or repeated')
+    require(working[0]['actual'].get('serverAssemblySha256') == inputs['serverSha256'],
+            'the working-install snapshots hashed a different server DLL')
+    member = archive_member(Path(inputs['package']), 'NetCoreDbg.Mcp.Stateless.dll')
+    require(member == inputs['serverSha256'],
+            'the candidate package carries a server DLL that differs from the observed one')
+    require(len(archive_digest) == 64
+            and sha256(Path(inputs['package'])) == inputs['packageSha256'],
+            'the candidate package changed before the receipt')
+
+
 async def capture(label):
     from .native_install_journey import capture as client_journey
     from .native_install_preservation import capture as preservation
@@ -153,7 +215,9 @@ async def capture(label):
             if case == 'AC-046-2':
                 require(positive is not None, 'the known-working candidate is required for the rejection replay')
                 observer = TESTS / 'fixtures/NativeInstallProbe/NativeInstallProbe.csproj'
-                server = paths[0].with_name('NetCoreDbg.Mcp.Stateless.dll')
+                server = Path(inputs['server'])
+                require(sha256(server) == inputs['serverSha256'],
+                        'the received server DLL changed after preparation')
                 run(paths[-1], 'run', '--project', observer, '-c', 'Release', '--', server, label,
                     root / 'installer-api-work', output / 'installer-api.json', timeout=120)
             result = (await observe(work, output, label, *paths, working=positive)
@@ -187,9 +251,15 @@ def receipt(label, job, archive_digest):
         record, = trace['records']
         require(record['id'] == case, 'wrong case')
         case_record(case, record)
+        if case == 'AC-046-2':
+            require_stage_binding(record, inputs, archive_digest)
         cases.append({'id': case, 'observed': record['observed'], 'source': source, 'status': 'PRODUCT_WORKS'})
+    require(sha256(Path(inputs['server'])) == inputs['serverSha256'],
+            'the received server DLL changed after the capture')
     run_id, attempt = int(os.environ['GITHUB_RUN_ID']), int(os.environ['GITHUB_RUN_ATTEMPT'])
-    return {**identity, 'hostSha256': inputs['hostSha256'], 'runId': run_id, 'attempt': attempt, 'jobId': job,
+    return {**identity, 'hostSha256': inputs['hostSha256'], 'server': inputs['server'],
+            'serverSha256': inputs['serverSha256'], 'runId': run_id, 'attempt': attempt,
+            'jobId': job,
             'artifact': f'NCD-046-{label}-{run_id}-{attempt}', 'archiveSha256': archive_digest, 'ownedCleanup': True,
             'coverage': {'tools': [], 'resources': [], 'prompts': []}, 'cases': cases}
 

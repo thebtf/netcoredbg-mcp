@@ -9,9 +9,20 @@ internal sealed class NativeLegacyLogging : ILoggerProvider
     private readonly StreamWriter? _file;
     private readonly TextWriter _stderr;
     private readonly object _gate = new();
+    private bool _fileFailureReported;
     internal LogLevel Minimum { get; }
 
+    // Opening the destination is part of startup: an unusable LOG_FILE must fail the run
+    // before the host is built rather than silently drop the configured destination.
     internal NativeLegacyLogging(string? level, string? path, TextWriter stderr)
+        : this(level, string.IsNullOrEmpty(path) ? null : new StreamWriter(
+            new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete),
+            new UTF8Encoding(false))
+        { AutoFlush = true }, stderr)
+    {
+    }
+
+    internal NativeLegacyLogging(string? level, StreamWriter? file, TextWriter stderr)
     {
         Minimum = level?.ToUpperInvariant() switch
         {
@@ -22,11 +33,8 @@ internal sealed class NativeLegacyLogging : ILoggerProvider
             "CRITICAL" or "FATAL" => LogLevel.Critical,
             _ => LogLevel.Information,
         };
+        _file = file;
         _stderr = stderr;
-        if (!string.IsNullOrEmpty(path))
-            _file = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write,
-                FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false))
-            { AutoFlush = true };
     }
 
     public ILogger CreateLogger(string categoryName) => new Sink(this, categoryName);
@@ -51,11 +59,35 @@ internal sealed class NativeLegacyLogging : ILoggerProvider
             if (exception is not null) line += Environment.NewLine + exception.GetType().Name;
             lock (owner._gate)
             {
-                owner._stderr.WriteLine(line);
-                owner._file?.WriteLine(line);
+                // The hosting pipeline turns a provider exception into a failed start or
+                // stop, which would skip hosted services such as the session disposer.
+                WriteIgnoringFailure(owner._stderr, line);
+                if (owner._file is null) return;
+                try { owner._file.WriteLine(line); }
+                catch (Exception failure) when (IsDestinationFailure(failure))
+                {
+                    if (owner._fileFailureReported) return;
+                    owner._fileFailureReported = true;
+                    WriteIgnoringFailure(owner._stderr,
+                        $"LOG_FILE destination failed ({failure.GetType().Name}); further file output is not reported.");
+                }
             }
+        }
+
+        private static bool IsDestinationFailure(Exception failure) =>
+            failure is IOException or ObjectDisposedException or InvalidOperationException;
+
+        private static void WriteIgnoringFailure(TextWriter writer, string line)
+        {
+            try { writer.WriteLine(line); }
+            catch (Exception failure) when (IsDestinationFailure(failure)) { }
         }
     }
 
-    public void Dispose() => _file?.Dispose();
+    public void Dispose()
+    {
+        // A flush failure during shutdown must not become a failed host stop.
+        try { _file?.Dispose(); }
+        catch (Exception failure) when (failure is IOException or ObjectDisposedException or InvalidOperationException) { }
+    }
 }
