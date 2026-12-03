@@ -71,6 +71,13 @@ public static class DiscoveryContract
         var value = Environment.GetEnvironmentVariable(DirectoryVariable);
         if (string.IsNullOrWhiteSpace(value))
             return null;
+        if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
+            Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") != "thebtf/netcoredbg-mcp")
+        {
+            Console.Error.WriteLine("Discovery fixtures require this repository's isolated hosted Windows runner.");
+            Environment.Exit(2); // Do not fall through to the fixture's normal UI or an exception dialog.
+        }
         var directory = Path.GetFullPath(value);
         Directory.CreateDirectory(directory);
         return directory;

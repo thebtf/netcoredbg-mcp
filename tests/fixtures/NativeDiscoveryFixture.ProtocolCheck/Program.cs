@@ -3,6 +3,9 @@
 using System.Text.Json.Nodes;
 using NativeDiscoveryFixture;
 
+if (args is ["--check-discovery-directory"])
+    return DiscoveryContract.TryGetDirectory() is null ? 1 : 0;
+
 var directory = Path.Combine(Path.GetTempPath(), "ncd028-protocol-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(directory);
 var failures = 0;
@@ -20,6 +23,28 @@ void Check(string name, bool condition, string detail)
 
 try
 {
+    var refusedDirectory = Path.Combine(directory, "must-not-be-created");
+    var child = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!)
+    {
+        UseShellExecute = false,
+        CreateNoWindow = true,
+    };
+    if (Path.GetFileNameWithoutExtension(child.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        child.ArgumentList.Add(typeof(Program).Assembly.Location);
+    child.ArgumentList.Add("--check-discovery-directory");
+    child.Environment[DiscoveryContract.DirectoryVariable] = refusedDirectory;
+    child.Environment["RUNNER_ENVIRONMENT"] = "self-hosted";
+    using (var refusal = System.Diagnostics.Process.Start(child)!)
+    {
+        if (!refusal.WaitForExit(5000))
+        {
+            refusal.Kill(entireProcessTree: true);
+            throw new TimeoutException("The off-runner discovery check did not exit.");
+        }
+        Check("off-runner discovery exits before creating its directory", refusal.ExitCode == 2 &&
+            !Directory.Exists(refusedDirectory), $"exit={refusal.ExitCode}");
+    }
+
     var writer = new DiscoveryObservationWriter(directory);
 
     var main = new DiscoveryWindowFact("main", DiscoveryContract.MainTitle, "111", true, null, null,

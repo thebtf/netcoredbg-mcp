@@ -103,6 +103,9 @@ def installed_entry(host, env, fixture, expected_bridge, output):
 
 def private_environment(workspace, host, debugger, bridge, dotnet):
     env = environment(workspace, host, debugger)
+    for key in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REPOSITORY"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     env.update(
         DOTNET_ROOT=str(dotnet.parent),
         DOTNET_ROOT_X64=str(dotnet.parent),
