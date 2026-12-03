@@ -151,9 +151,7 @@ def _single_window(role: str, *, max_depth: int = 3) -> dict:
 
 
 def _element(name: str, *, marker: bool = True) -> dict:
-    node = _node(name, marker=marker)
-    node.pop("children")
-    return node
+    return _node(name, marker=marker)
 
 
 class FakeWire:
@@ -389,6 +387,16 @@ def test_find_facts_reports_element_fields_and_refusals(peer):
     assert ok["automationId"] == MARKER_ID and ok["controlType"] == "Text"
     assert refusal["found"] is False and refusal["refused"] is True
     assert FIND_MISSING_REASON in refusal["detail"]["reason"]
+
+
+def test_fallback_query_shape_rejects_an_unusable_marker_rectangle():
+    body = _element(MARKERS["main"])
+    body["rectangle"]["right"] = body["rectangle"]["left"]
+    call_ = Call("ui_find_element", {"automation_id": MARKER_ID}, {}, {
+        "result": {"structuredContent": body}
+    })
+    with pytest.raises(ValueError, match="rectangle"):
+        find_facts(call_)
 
 
 def test_query_facts_keep_blocked_and_invalid_field_payloads(peer):

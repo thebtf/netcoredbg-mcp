@@ -15,7 +15,6 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 /// </summary>
 internal static class NativeUiFallbackReader
 {
-    private const int UiaBoundingRectangle = 30001;
     private const int UiaProcessId = 30002;
     private const int UiaControlType = 30003;
     private const int UiaName = 30005;
@@ -324,16 +323,14 @@ internal static class NativeUiFallbackReader
     {
         try
         {
-            if (element.GetCurrentPropertyValue(UiaBoundingRectangle) is double[] bounds && bounds.Length == 4)
+            var bounds = element.CurrentBoundingRectangle;
+            return new JsonObject
             {
-                return new JsonObject
-                {
-                    ["left"] = ToInt(bounds[0]),
-                    ["top"] = ToInt(bounds[1]),
-                    ["right"] = ToInt(bounds[0] + bounds[2]),
-                    ["bottom"] = ToInt(bounds[1] + bounds[3]),
-                };
-            }
+                ["left"] = bounds.left,
+                ["top"] = bounds.top,
+                ["right"] = bounds.right,
+                ["bottom"] = bounds.bottom,
+            };
         }
         catch (COMException)
         {
@@ -343,8 +340,6 @@ internal static class NativeUiFallbackReader
         return new JsonObject { ["left"] = 0, ["top"] = 0, ["right"] = 0, ["bottom"] = 0 };
     }
 
-    private static int ToInt(double value) =>
-        double.IsFinite(value) ? (int)Math.Round(Math.Clamp(value, int.MinValue, int.MaxValue)) : 0;
 
     private static string ReadString(IUIAutomationElement element, int property)
     {

@@ -170,6 +170,18 @@ PRIMARY_ALTERNATE_DIFFERENCES = (
 # ── response facts for the alternate payloads ────────────────────────────────────
 
 
+def visible_bounds(body: dict) -> dict:
+    rect = body.get("rectangle")
+    if not isinstance(rect, dict) or set(rect) != {"left", "top", "right", "bottom"}:
+        raise ObservationError(f"missing fixture rectangle: {rect!r}")
+    require(
+        all(type(value) is int for value in rect.values())
+        and rect["left"] < rect["right"] and rect["top"] < rect["bottom"],
+        f"invalid visible fixture rectangle: {rect!r}",
+    )
+    return rect
+
+
 def single_tree_facts(call_: Call) -> dict:
     """Extract the one-window tree the alternate backend answers, or its refusal."""
     has_wrapper = False
@@ -196,6 +208,7 @@ def single_tree_facts(call_: Call) -> dict:
         "rootName": name,
         "rootAutomationId": body.get("automationId"),
         "rootControlType": body.get("controlType"),
+        "rectangle": visible_bounds(body),
         "markers": named(body, MARKER_ID)[:4],
         "depth": depth(body),
     }
@@ -217,6 +230,12 @@ def find_facts(call_: Call) -> dict:
         "name": body.get("name"),
         "controlType": body.get("controlType"),
         "hasFoundFlag": "found" in body,
+        "rectangle": visible_bounds(body),
+        "isEnabled": body["isEnabled"],
+        "isVisible": body["isVisible"],
+        "hasKeyboardFocus": body["hasKeyboardFocus"],
+        "childCount": body["childCount"],
+        "children": body["children"],
     }
 
 
