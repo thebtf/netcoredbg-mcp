@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     private long _sequence;
     private readonly string _processStartTicks;
     private int _invokeCount;
+    private long _keyEvents, _textInputEvents, _siblingChanges;
     private readonly int? _exitedHelperPid;
     private readonly string? _role;
     private readonly bool _replacementHandled;
@@ -56,6 +57,10 @@ public partial class MainWindow : Window
             PrepareJourneySurface();
         TargetBox.Text = "initial target";
         SiblingBox.Text = "initial sibling";
+        PreviewKeyDown += (_, _) => _keyEvents++;
+        PreviewKeyUp += (_, _) => _keyEvents++;
+        PreviewTextInput += (_, _) => _textInputEvents++;
+        SiblingBox.TextChanged += (_, _) => _siblingChanges++;
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _timer.Tick += Observe;
         Loaded += (_, _) => _timer.Start();
@@ -163,6 +168,9 @@ public partial class MainWindow : Window
             sequence = ++_sequence,
             target = TargetBox.Text,
             sibling = SiblingBox.Text,
+            keyEvents = _keyEvents,
+            textInputEvents = _textInputEvents,
+            siblingChanges = _siblingChanges,
             exiting = exit,
             exitedHelperPid = _exitedHelperPid,
             lifecycle = File.Exists(Path.Combine(_root, "post-close.marker")) ? "post-close" :

@@ -1,0 +1,34 @@
+"""Offline controls for the fixture-side provider observations; no desktop or processes."""
+
+import unittest
+
+from .provider_attach_consumer import provider_transition
+
+
+class ProviderTransitionTests(unittest.TestCase):
+    def setUp(self):
+        self.before = dict(pid=41, processStartTicks="6821", hwnd="400", sequence=7,
+                           target="original", sibling="unchanged", keyEvents=3,
+                           textInputEvents=1, siblingChanges=2)
+        self.after = {**self.before, "sequence": 9, "target": "Ж😀"}
+
+    def test_exact_literal_and_empty_value_preserve_original_observations(self):
+        for value in ("Ж😀", ""):
+            after = {**self.after, "target": value}
+            evidence = provider_transition(self.before, after, value)
+            self.assertEqual(evidence, {"before": self.before, "after": after})
+
+    def test_stale_changed_or_incomplete_receiver_is_not_evidence(self):
+        for key, value in (("pid", 42), ("processStartTicks", "6822"), ("hwnd", "401"),
+                           ("sequence", 7), ("sequence", 6), ("target", "other"),
+                           ("sibling", "other"), ("keyEvents", 4), ("textInputEvents", 2),
+                           ("siblingChanges", 3), ("siblingChanges", 0), ("keyEvents", True)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                provider_transition(self.before, {**self.after, key: value}, "Ж😀")
+        for key in ("keyEvents", "textInputEvents", "siblingChanges"):
+            before, after = self.before.copy(), self.after.copy()
+            del before[key], after[key]
+            with self.subTest(key=key, side="before"), self.assertRaises(ValueError):
+                provider_transition(before, self.after, "Ж😀")
+            with self.subTest(key=key, side="after"), self.assertRaises(ValueError):
+                provider_transition(self.before, after, "Ж😀")
