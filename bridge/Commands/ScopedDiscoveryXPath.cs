@@ -12,6 +12,7 @@ internal static class ScopedDiscoveryXPath
 
     internal const int MaximumMoves = 32_768;
     internal const int MaximumResults = 4_096;
+    internal const int MaximumAncestorSteps = 256;
 
     // Exact attribute equality needs no general XPath navigator. Traverse the same
     // control view once; other expressions keep the released navigator semantics.
@@ -23,14 +24,7 @@ internal static class ScopedDiscoveryXPath
 
         bool Owned(XPathNavigator node)
         {
-            var element = node.UnderlyingObject as AutomationElement;
-            for (var depth = 0; depth < 256 && element is not null; depth++)
-            {
-                if (!element.Properties.ProcessId.IsSupported || element.Properties.ProcessId.Value != pid) return false;
-                if (element.Equals(root)) return true;
-                element = element.Parent;
-            }
-            return false;
+            return node.UnderlyingObject is AutomationElement element && WithinRoot(element, root, pid, null);
         }
 
         bool Separated(XPathNavigator node) =>
@@ -60,6 +54,17 @@ internal static class ScopedDiscoveryXPath
         }
     }
 
+    internal static bool WithinRoot(AutomationElement? element, AutomationElement root, int pid, Func<AutomationElement, bool>? separate)
+    {
+        for (var depth = 0; depth < MaximumAncestorSteps && element is not null; depth++, element = element.Parent)
+        {
+            if (!element.Properties.ProcessId.TryGetValue(out var actualPid) || actualPid != pid) return false;
+            if (element.Equals(root)) return true;
+            if (separate?.Invoke(element) == true) return false;
+        }
+        return false;
+    }
+
     /// <summary>
     /// Answers one descendant attribute equality over the same control-view subtree the
     /// released navigator walks, through that navigator's own child step.
@@ -84,7 +89,8 @@ internal static class ScopedDiscoveryXPath
                 _ => string.Empty,
             },
             expected,
-            firstOnly);
+            firstOnly,
+            element => WithinRoot(element, root, pid, otherRoot));
     }
 
     /// <summary>
@@ -157,12 +163,12 @@ internal static class ScopedExactAttributeTraversal
         Func<T, bool> separated,
         Func<T, string?> readAttribute,
         string expected,
-        bool firstOnly) where T : class
+        bool firstOnly, Func<T, bool> stillRooted) where T : class
     {
         var result = new List<T>();
         var moves = 0;
 
-        T? Move(T from, bool firstChild)
+        T? Move(T from, bool firstChild, int depth)
         {
             while (true)
             {
@@ -170,7 +176,7 @@ internal static class ScopedExactAttributeTraversal
                     throw new InvalidOperationException("XPath traversal exceeds the observation limit.");
                 var next = step(from, firstChild);
                 if (next is null) return null;
-                if (!owned(next)) throw new InvalidOperationException("XPath left the selected owned subtree.");
+                if (depth >= ScopedDiscoveryXPath.MaximumAncestorSteps || !owned(next)) throw new InvalidOperationException("XPath left the selected owned subtree.");
                 if (!separated(next)) return next;
                 from = next;
                 firstChild = false;
@@ -179,24 +185,25 @@ internal static class ScopedExactAttributeTraversal
 
         if (!owned(root)) throw new InvalidOperationException("XPath left the selected owned subtree.");
         var ancestors = new Stack<T>();
-        var node = Move(root, true); // The navigator's root is not an XPath element.
+        var node = Move(root, true, 1); // The navigator's root is not an XPath element.
         while (node is not null)
         {
             if (string.Equals(readAttribute(node), expected, StringComparison.Ordinal))
             {
                 if (result.Count >= ScopedDiscoveryXPath.MaximumResults)
                     throw new InvalidOperationException("XPath result exceeds the observation limit.");
+                if (!stillRooted(node)) throw new InvalidOperationException("XPath left the selected owned subtree.");
                 result.Add(node);
                 if (firstOnly) break;
             }
-            var child = Move(node, true);
+            var child = Move(node, true, ancestors.Count + 2);
             if (child is not null)
             {
                 ancestors.Push(node);
                 node = child;
                 continue;
             }
-            do { node = Move(node, false); }
+            do { node = Move(node, false, ancestors.Count + 1); }
             while (node is null && ancestors.TryPop(out node));
         }
         return result;

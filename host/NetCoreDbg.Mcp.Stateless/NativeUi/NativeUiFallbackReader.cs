@@ -214,8 +214,22 @@ internal static class NativeUiFallbackReader
             // returns it unchanged when no further criterion follows.
             var rootCriteria = NativeUiFallbackDiscovery.CriteriaText(rootId, null, null);
             var root = Search(automation, top, rootId, null, null, envelope.ProcessId, rootHwnd);
-            if (root.Outcome != SearchOutcome.Unique)
-                return NativeUiFallbackDiscovery.Missing(window, rootCriteria);
+            switch (root.Outcome)
+            {
+                // A scope root that could not be decided must not be reported as absent:
+                // the lookup below would then search nothing and publish a miss for it.
+                case SearchOutcome.Unobservable:
+                    return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+                // Two confirmed matches prove the scope is ambiguous; that is not absence.
+                case SearchOutcome.Ambiguous:
+                    return NativeUiFallbackDiscovery.Respond(window, null,
+                        NativeUiFallbackDiscovery.AmbiguousReason(rootCriteria, root.Matches));
+                case SearchOutcome.Unique:
+                    break;
+                default:
+                    return NativeUiFallbackDiscovery.Missing(window, rootCriteria);
+            }
+
             scope = root.Element!;
             if (selector.Count == 0)
                 return NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(scope), null);
@@ -225,6 +239,10 @@ internal static class NativeUiFallbackReader
         return found.Outcome switch
         {
             SearchOutcome.Unique => NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(found.Element!), null),
+            SearchOutcome.Ambiguous => NativeUiFallbackDiscovery.Respond(window, null,
+                NativeUiFallbackDiscovery.AmbiguousReason(criteria, found.Matches)),
+            // An in-scope element the provider could not read is not an absent element.
+            SearchOutcome.Unobservable => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
             _ => NativeUiFallbackDiscovery.Missing(window, criteria),
         };
     }
@@ -321,12 +339,24 @@ internal static class NativeUiFallbackReader
     /// publishes its released default and never aborts the walk; an enumeration or a
     /// boundary read that fails is a refusal of the whole observation instead of a
     /// silently shorter tree.
+    ///
+    /// Every child the walk touches spends one unit of the traversal budget before it is
+    /// decided, so a sibling that is left out as another window's own root is charged
+    /// rather than free: a tree that is mostly foreign neighbours can no longer walk
+    /// unbounded. Only ownership is read for such a sibling — no field, name or control
+    /// type of a foreign element is ever read.
     /// </summary>
     private static JsonObject? BuildTree(ReadContext context, IUIAutomationElement element, int maxDepth,
         int maxChildren, int currentDepth)
     {
         if (!context.Budget.TryTake())
             return null;
+        return BuildTreeNode(context, element, maxDepth, maxChildren, currentDepth);
+    }
+
+    private static JsonObject? BuildTreeNode(ReadContext context, IUIAutomationElement element, int maxDepth,
+        int maxChildren, int currentDepth)
+    {
         var node = BuildElementInfo(element);
         if (currentDepth >= maxDepth)
             return node;
@@ -338,10 +368,12 @@ internal static class NativeUiFallbackReader
         var taken = Math.Min(count, maxChildren);
         for (var index = 0; index < taken; index++)
         {
+            if (!context.Budget.TryTake())
+                return null;
             var child = context.ElementAt(children, index);
             if (context.Classify(child) != ElementScope.Content)
                 continue;
-            var built = BuildTree(context, child, maxDepth, maxChildren, currentDepth + 1);
+            var built = BuildTreeNode(context, child, maxDepth, maxChildren, currentDepth + 1);
             if (built is null)
                 return null;
             array.Add(built);
@@ -423,8 +455,7 @@ internal static class NativeUiFallbackReader
     {
         try
         {
-            value = element.GetCurrentPropertyValue(property) as string ?? string.Empty;
-            return true;
+            return NativeUiFallbackSelection.TryAsText(element.GetCurrentPropertyValue(property), out value);
         }
         catch (COMException)
         {
@@ -438,8 +469,7 @@ internal static class NativeUiFallbackReader
     {
         try
         {
-            value = element.GetCurrentPropertyValue(property) switch { int observed => observed, true => 1, _ => 0 };
-            return true;
+            return NativeUiFallbackSelection.TryAsNumber(element.GetCurrentPropertyValue(property), out value);
         }
         catch (COMException)
         {
@@ -479,7 +509,13 @@ internal static class NativeUiFallbackReader
     /// supplied criterion must hold, and the first match in document order wins while
     /// a second match is an ambiguity rather than a silent choice. Only elements that
     /// belong to the bound root's own window are read; a foreign process's subtree and
-    /// another live top-level window are skipped without being an error.
+    /// another live top-level window are skipped without being an error, and each one is
+    /// charged to the traversal budget before it is left behind.
+    ///
+    /// A property that could not be read is neither a match nor a proven non-match, so an
+    /// element it leaves undecided keeps the whole search unobservable: it can never let a
+    /// single confirmed element look unique, nor a search with no confirmed element look
+    /// empty. Only two confirmed matches prove ambiguity.
     /// </summary>
     private static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
         string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false)
@@ -492,12 +528,12 @@ internal static class NativeUiFallbackReader
             context.EnqueueChildren(scope, pending);
 
         IUIAutomationElement? match = null;
-        var matches = 0;
-        var visited = 0;
+        var confirmed = 0;
+        var unconfirmed = 0;
         while (pending.Count != 0)
         {
             var current = pending.Dequeue();
-            if (++visited > NativeUiFallbackDiscovery.MaximumNodes)
+            if (!context.Budget.TryTake())
                 throw new InvalidOperationException("The search exceeded the observation limit.");
 
             switch (context.Classify(current))
@@ -506,51 +542,67 @@ internal static class NativeUiFallbackReader
                 // the bound process, is outside this root: it is never read and never
                 // descended, and it is not an error. UIA can present an owned dialog as a
                 // child of the window that owns it, so tree position cannot decide this.
+                // It is still a sibling the traversal touched, so it spends one visit
+                // before it is left behind.
                 case ElementScope.Foreign:
                     continue;
 
-                // Released find_elements runs with visible_only=True, so an offscreen
-                // element is not a candidate even when its properties match. An
-                // unreadable visibility is not a visible element: a failed read must not
-                // become the released default 0 and select an unconfirmed element.
-                case ElementScope.Content when IsCandidate(current) && Matches(current, automationId, name, controlType):
-                    match ??= current;
-                    if (++matches > 1)
-                        return new SearchResult(SearchOutcome.Ambiguous, match, matches);
+                case ElementScope.Content:
+                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType)))
+                    {
+                        case FallbackMatch.Confirmed:
+                            match ??= current;
+                            confirmed++;
+                            break;
+                        case FallbackMatch.Unconfirmed:
+                            unconfirmed++;
+                            break;
+                    }
+
+                    // Two confirmed matches prove ambiguity on their own: no unread element
+                    // can undo it, so the walk stops here instead of spending the budget.
+                    if (confirmed > 1)
+                        return new SearchResult(SearchOutcome.Ambiguous, match, confirmed);
+
                     break;
             }
 
             context.EnqueueChildren(current, pending);
         }
 
-        return match is null
-            ? new SearchResult(SearchOutcome.Missing, null, 0)
-            : new SearchResult(SearchOutcome.Unique, match, 1);
+        return NativeUiFallbackSelection.Decide(confirmed, unconfirmed) switch
+        {
+            FallbackSelection.Ambiguous => new SearchResult(SearchOutcome.Ambiguous, match, confirmed),
+            FallbackSelection.Unique => new SearchResult(SearchOutcome.Unique, match, 1),
+            FallbackSelection.Missing => new SearchResult(SearchOutcome.Missing, null, 0),
+            _ => new SearchResult(SearchOutcome.Unobservable, null, confirmed),
+        };
     }
 
-    private static bool IsCandidate(IUIAutomationElement element) =>
-        TryReadInt(element, UiaIsOffscreen, out var offscreen) && offscreen == 0;
-
     /// <summary>
-    /// The released combined-criteria match. A criterion whose value cannot be read is
-    /// not a match either: an unread property is an unconfirmed element, so it can never
-    /// satisfy a criterion by coincidence of a defaulted value.
+    /// The strictly read facts of one in-scope element. Nothing here falls back to a
+    /// released default: the tolerant row reads exist for the published payload, where an
+    /// unread field is reported as its default, and must not decide a match.
     /// </summary>
-    private static bool Matches(IUIAutomationElement element, string? automationId, string? name, string? controlType)
+    private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType)
     {
-        if (automationId is not null &&
-            (!TryReadString(element, UiaAutomationId, out var actualId) ||
-             !string.Equals(actualId, automationId, StringComparison.Ordinal)))
-            return false;
-        if (name is not null &&
-            (!TryReadString(element, UiaName, out var actualName) ||
-             !string.Equals(actualName, name, StringComparison.Ordinal)))
-            return false;
-        if (controlType is not null &&
-            (!TryReadInt(element, UiaControlType, out var actualType) ||
-             !string.Equals(ControlTypeName(actualType), controlType, StringComparison.OrdinalIgnoreCase)))
-            return false;
-        return true;
+        var visible = TryReadInt(element, UiaIsOffscreen, out var offscreen);
+        var actualId = string.Empty;
+        var actualName = string.Empty;
+        var actualType = 0;
+        bool inspect = !visible || offscreen == 0;
+        var automationId = inspect && wantedId is not null && TryReadString(element, UiaAutomationId, out actualId);
+        var name = inspect && wantedName is not null && TryReadString(element, UiaName, out actualName);
+        var controlType = inspect && wantedType is not null && TryReadInt(element, UiaControlType, out actualType);
+        return new NativeUiFallbackSelection.MatchFacts(
+            visible,
+            visible && offscreen == 0,
+            automationId,
+            automationId ? actualId : string.Empty,
+            name,
+            name ? actualName : string.Empty,
+            controlType,
+            controlType ? ControlTypeName(actualType) : string.Empty);
     }
 
     /// <summary>UIA control type id to the released pywinauto control type name.</summary>
@@ -605,6 +657,13 @@ internal static class NativeUiFallbackReader
         Missing,
         Unique,
         Ambiguous,
+
+        /// <summary>
+        /// At least one in-scope element stayed undecided because the provider could not
+        /// answer a property that decides visibility or a criterion. It is neither a match
+        /// nor a proven non-match, so the search published no selection at all.
+        /// </summary>
+        Unobservable,
     }
 
     private readonly record struct SearchResult(SearchOutcome Outcome, IUIAutomationElement? Element, int Matches);

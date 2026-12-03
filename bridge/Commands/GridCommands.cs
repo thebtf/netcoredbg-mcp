@@ -122,8 +122,15 @@ public static partial class GridCommands
         {
             if (++_inspections > MaximumNodes)
                 throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
-            if (!element.Properties.ProcessId.TryGetValue(out var pid) || pid != _pid)
-                throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
+            try
+            {
+                if (!element.Properties.ProcessId.TryGetValue(out var pid) || pid != _pid)
+                    throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
+            }
+            catch (Exception ex) when (ex is not NativeWindowReadException and not OutOfMemoryException)
+            {
+                throw new NativeWindowReadException(WindowReadStage.TreeChildOwner, ex);
+            }
             if (_boundary.IsContentOfRoot(element))
                 return true;
             if (++_excluded > _excludedLimit)
@@ -153,11 +160,13 @@ public static partial class GridCommands
         /// intermediate node admitted as well, so no control is reached through an
         /// ancestor that was never verified and another root's subtree is never entered.
         /// </summary>
-        internal AutomationElement[] PreorderDescendants(AutomationElement root)
+        internal AutomationElement[] PreorderDescendants(AutomationElement root) => PreorderDescendants(Children(root));
+
+        internal AutomationElement[] PreorderDescendants(AutomationElement[] admittedChildren)
         {
             var found = new List<AutomationElement>();
             var pending = new Stack<AutomationElement>();
-            Push(pending, Children(root));
+            Push(pending, admittedChildren);
             while (pending.Count != 0)
             {
                 var current = pending.Pop();
@@ -660,13 +669,14 @@ public static partial class GridCommands
     /// </summary>
     private static AutomationElement[] ScopedGridRows(AutomationElement grid, GridReadScope scope)
     {
-        var directRows = scope.Children(grid)
+        var children = scope.Children(grid);
+        var directRows = children
             .Where(IsRowLike)
             .ToArray();
         if (directRows.Length > 0)
             return directRows;
 
-        var descendants = scope.PreorderDescendants(grid)
+        var descendants = scope.PreorderDescendants(children)
             .Where(IsRowLike)
             .ToArray();
         var selectableRows = descendants

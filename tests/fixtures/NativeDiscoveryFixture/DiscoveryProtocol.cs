@@ -57,6 +57,18 @@ public static class DiscoveryContract
     public const string CloseChild = "close-child";
     public const string Exit = "exit";
 
+    /// <summary>
+    /// A private freshness probe the foreign <em>decoy</em> alone honours. It opens,
+    /// closes, reads and activates nothing: it republishes the decoy's own observation at
+    /// the sequence the caller names, so a consumer can bind the state it compares to a
+    /// moment it chose instead of trusting whatever is already on disk. The exit sequence
+    /// is reserved at <c>2**31</c>, so a sample always stays below it.
+    /// </summary>
+    public const string Sample = "sample";
+
+    /// <summary>The reserved exit sequence; a sample must stay strictly below it.</summary>
+    public const long ExitSequence = 1L << 31;
+
     public const string PhaseMain = "main";
     public const string PhaseModal = "modal";
     public const string PhasePopup = "popup";
@@ -143,7 +155,7 @@ public sealed record DiscoveryInputFact(
     int ExpectedPid = 0)
 {
     public const string TriggerNone = "none";
-    public const string TriggerPostedKey = "posted-key";
+    public const string TriggerWindowKey = "window-key";
 
     public const string CaptureWpfHook = "wpf-hwndsource-hook";
     public const string CaptureWinFormsWndProc = "winforms-wndproc";
@@ -286,6 +298,16 @@ public sealed class DiscoveryInputTracker
     /// generation and the recorded counts are kept: they are evidence about what this
     /// fixture really received.
     /// </summary>
+    public void PopupShown()
+    {
+        lock (_gate)
+        {
+            _popupOpen = true;
+            _pendingPostSequence = null;
+            _fact = _fact with { AwaitingScopedEnter = false };
+        }
+    }
+
     public void Rearm()
     {
         lock (_gate)
@@ -304,8 +326,7 @@ public sealed class DiscoveryInputTracker
     }
 
     /// <summary>
-    /// Records that a scoped Enter was just posted to the armed modal for this command
-    /// sequence. Only a key received afterwards, in this generation, can answer it.
+    /// Opens the correlation window for one synchronous dispatch to the armed modal.
     /// </summary>
     public void ExpectPosted(long sequence)
     {
@@ -318,8 +339,7 @@ public sealed class DiscoveryInputTracker
     }
 
     /// <summary>
-    /// Drops the expectation when the post it was set for never happened, so a later
-    /// Enter cannot be credited to a command that refused.
+    /// Ends correlation when dispatch returns, whether or not the modal answered.
     /// </summary>
     public void ForgetPosted()
     {
@@ -355,7 +375,7 @@ public sealed class DiscoveryInputTracker
             }
             var candidate = _fact with
             {
-                Trigger = DiscoveryInputFact.TriggerPostedKey,
+                Trigger = DiscoveryInputFact.TriggerWindowKey,
                 Capture = capture,
                 Message = messageId == DiscoveryInputFact.MessageKeyDownId
                     ? DiscoveryInputFact.MessageKeyDown
@@ -414,80 +434,50 @@ public static class DiscoveryScopedInput
     private const int VkReturn = 0x0D;
     private const int KeyDownLParam = 0x001C0001;
 
-    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
-    private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendOwnedMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
-    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr window);
 
-    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
-    /// <summary>
-    /// Posts the scoped Enter. <paramref name="modalHandle"/> is the live modal the scene keeps,
-    /// <paramref name="expectedHandle"/> the identity the input tracker armed. The two
-    /// argument checks below need no Win32 call and answer identically on every platform;
-    /// the handle is only then resolved through user32, which exists on Windows alone, so
-    /// elsewhere the call refuses instead of failing with a missing library.
-    /// </summary>
-    public static DiscoveryPostResult PostEnter(string? modalHandle, string? expectedHandle)
-    {
-        if (string.IsNullOrWhiteSpace(modalHandle) || !long.TryParse(modalHandle, out var raw) || raw <= 0)
-            return DiscoveryPostResult.Rejected(modalHandle, expectedHandle, "no live modal handle");
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
 
-        if (!string.Equals(modalHandle, expectedHandle, StringComparison.Ordinal))
-            return DiscoveryPostResult.Rejected(modalHandle, expectedHandle,
-                "the live modal is not the armed scoped target");
-
-        if (!OperatingSystem.IsWindows())
-            return DiscoveryPostResult.Rejected(modalHandle, expectedHandle,
-                "window identity is unavailable on this platform");
-
-        var window = new IntPtr(raw);
-        if (!IsWindow(window))
-            return DiscoveryPostResult.Rejected(modalHandle, expectedHandle, "the modal handle is no longer a window");
-
-        _ = GetWindowThreadProcessId(window, out var owner);
-        if (owner != (uint)Environment.ProcessId)
-            return DiscoveryPostResult.Rejected(modalHandle, expectedHandle,
-                $"the modal handle belongs to process {owner}, not this fixture");
-
-        var posted = PostMessage(window, WmKeyDown, new IntPtr(VkReturn), new IntPtr(KeyDownLParam));
-        return new DiscoveryPostResult(
-            posted,
-            posted ? null : "PostMessage failed",
-            modalHandle,
-            expectedHandle,
-            (int)owner,
-            DiscoveryInputFact.MessageKeyDownId,
-            VkReturn,
-            KeyDownLParam);
-    }
-
-    /// <summary>
-    /// Posts the scoped Enter for one command sequence and records the expectation in the
-    /// same step, so a key can only answer a post that was issued for the modal generation
-    /// it reached and at a sequence at or after the command that issued it. A refused post
-    /// records no expectation at all.
-    /// </summary>
+    // Deliver only to the retained modal on this fixture UI thread. Its window procedure
+    // runs inside this call; a separately queued Enter cannot answer the command later.
     public static DiscoveryPostResult PostEnter(DiscoveryInputTracker tracker, string? modalHandle, long sequence)
     {
         var expected = tracker.Snapshot();
-        var result = PostEnter(modalHandle, expected.ExpectedHandle);
-        if (!result.Posted)
-        {
-            tracker.ForgetPosted();
-            return result;
-        }
-
+        DiscoveryPostResult Refuse(string why) => DiscoveryPostResult.Rejected(modalHandle, expected.ExpectedHandle, why);
+        if (!long.TryParse(modalHandle, out var raw) || raw <= 0) return Refuse("no live modal handle");
+        if (modalHandle != expected.ExpectedHandle) return Refuse("the live modal is not the armed scoped target");
+        if (!OperatingSystem.IsWindows()) return Refuse("window identity is unavailable on this platform");
+        var window = new IntPtr(raw);
+        if (!IsWindow(window)) return Refuse("the modal handle is no longer a window");
+        var thread = GetWindowThreadProcessId(window, out var pid);
+        if (pid != Environment.ProcessId || expected.ExpectedPid != Environment.ProcessId || thread != GetCurrentThreadId())
+            return Refuse("the modal is not on the owning fixture UI thread");
+        if (!expected.AwaitingScopedEnter) return Refuse("an owned popup is already open");
         tracker.ExpectPosted(sequence);
-        return result with { Sequence = sequence, Generation = expected.Generation };
+        try
+        {
+            _ = SendOwnedMessage(window, WmKeyDown, new IntPtr(VkReturn), new IntPtr(KeyDownLParam));
+            var observed = tracker.Snapshot();
+            if (!observed.AnswersPost || observed.Generation != expected.Generation || observed.PostSeq != sequence)
+                return Refuse("the modal did not observe the scoped Enter during dispatch");
+            return new DiscoveryPostResult(true, null, modalHandle, expected.ExpectedHandle, (int)pid,
+                DiscoveryInputFact.MessageKeyDownId, VkReturn, KeyDownLParam, sequence, observed.Generation);
+        }
+        finally { tracker.ForgetPosted(); }
     }
 }
 
 /// <summary>What a <see cref="DiscoveryScopedInput.PostEnter"/> call really did, with raw identity.</summary>
 public sealed record DiscoveryPostResult(
-    bool Posted,
+    bool Dispatched,
     string? Reason,
     string? RecipientHandle,
     string? ExpectedHandle,
@@ -503,8 +493,9 @@ public sealed record DiscoveryPostResult(
 
     public JsonObject ToJson() => new()
     {
-        ["posted"] = Posted,
-        ["refused"] = !Posted,
+        ["dispatched"] = Dispatched,
+        ["delivery"] = "own-ui-thread",
+        ["refused"] = !Dispatched,
         ["reason"] = Reason,
         ["recipientHandle"] = RecipientHandle,
         ["expectedHandle"] = ExpectedHandle,
@@ -535,11 +526,16 @@ public static class DiscoveryCommands
         DiscoveryContract.PostEnter,
         DiscoveryContract.CloseChild,
         DiscoveryContract.Exit,
+        DiscoveryContract.Sample,
     };
 
     /// <summary>
     /// Reads the newest unconsumed command. Returns null when the file is absent,
     /// half-written, malformed or already applied; the caller retries on its next tick.
+    ///
+    /// <paramref name="decoy"/> admits the private <c>sample</c> probe for the foreign
+    /// decoy only: the owned fixture never honours it, and the decoy never honours any UI
+    /// action, so neither host can be driven through the other's file.
     /// </summary>
     public static DiscoveryCommand? TryRead(string directory, long appliedSequence, bool decoy = false)
     {
@@ -572,6 +568,13 @@ public static class DiscoveryCommands
 
             var action = actionProperty.GetString();
             if (action is null || Array.IndexOf(KnownActions, action) < 0 || sequence <= appliedSequence)
+                return null;
+            // Only the decoy may sample at all, and never at the reserved exit sequence: the
+            // runner writes that sequence to stop the decoy, so it stays the exit's alone.
+            if (!decoy && string.Equals(action, DiscoveryContract.Sample, StringComparison.Ordinal))
+                return null;
+            if (sequence == DiscoveryContract.ExitSequence &&
+                !string.Equals(action, DiscoveryContract.Exit, StringComparison.Ordinal))
                 return null;
 
             return new DiscoveryCommand(sequence, action);
@@ -737,6 +740,27 @@ public sealed class DecoySceneState
     public int InvokeCount;
 
     /// <summary>
+    /// The sequence of the last private <c>sample</c> this decoy answered, or -1 before the
+    /// first. A consumer compares its two observations of a refused call only when each is
+    /// the acknowledgement of the sequence it asked for, so an observation left from an
+    /// earlier moment can never be read as the state after the refusal.
+    /// </summary>
+    private long _sampled = -1;
+
+    /// <summary>The last sampled sequence, or -1 when no sample was answered yet.</summary>
+    public long SampledSequence => Interlocked.Read(ref _sampled);
+
+    /// <summary>
+    /// Answers one freshness probe: the sequence advances and is published as the
+    /// acknowledgement, and nothing about the window, its marker or its counters changes.
+    /// </summary>
+    public void AcknowledgeSample(long sequence)
+    {
+        Interlocked.Exchange(ref Sequence, sequence);
+        Interlocked.Exchange(ref _sampled, sequence);
+    }
+
+    /// <summary>
     /// Focus a child control of the decoy window really received. Kept apart from
     /// <see cref="ActivatedCount"/> and <see cref="FocusCount"/>, which describe the window:
     /// a caller that focuses a control must not be able to hide behind window-level counters,
@@ -783,6 +807,7 @@ public sealed class DecoySceneState
             ["focus"] = Volatile.Read(ref ChildFocusCount),
             ["mouse"] = Volatile.Read(ref ChildMouseCount),
         },
+        ["sampledSeq"] = SampledSequence,
         ["exitRequested"] = exitRequested,
     };
 
@@ -834,12 +859,15 @@ public sealed class DiscoveryObservationWriter
 
         Exception? last = null;
         var temporary = _path + ".tmp";
+        var recovered = LastFailure is not null;
         for (var attempt = 0; attempt < 10; attempt++)
         {
             try
             {
                 File.WriteAllText(temporary, text);
                 File.Move(temporary, _path, overwrite: true);
+                if (recovered)
+                    File.Delete(_path + ".failed.json");
                 _last = text;
                 LastFailure = null;
                 return true;
@@ -860,6 +888,7 @@ public sealed class DiscoveryObservationWriter
         Report(text, last);
         return false;
     }
+
 
     /// <summary>
     /// Leaves the observation that could not be published beside the stale one. This is

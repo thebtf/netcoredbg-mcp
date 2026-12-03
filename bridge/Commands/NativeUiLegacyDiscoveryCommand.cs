@@ -285,7 +285,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             fields = (JsonArray)array.DeepClone();
         }
 
-        if (arguments.TryGetPropertyValue("max_results", out var maxResultsNode) && maxResultsNode is not null)
+        if (!IsGridSelectionQuery(arguments) && arguments.TryGetPropertyValue("max_results", out var maxResultsNode) && maxResultsNode is not null)
         {
             // Released clamp: the bridge bounds the page instead of refusing it.
             if (maxResultsNode is not JsonValue maxResultsValue) return false;
@@ -618,7 +618,7 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static AutomationElement? FirstBoundMatch(
         AutomationElement root, string? automationId, string? name, ControlType? controlType, int pid,
-        NativeRootBoundary boundary, DiscoveryWalk walk)
+        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null)
     {
         // Released search is FindFirstDescendant, so the root itself is traversed
         // but never returned as its own match.
@@ -634,6 +634,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             var current = pending.Pop();
             if (MatchesBoundSelector(current, automationId, name, controlType))
                 return current;
+            onMiss?.Invoke(current);
 
             PushBoundChildren(current, pending, pid, boundary, walk);
         }
@@ -713,24 +714,43 @@ internal static class NativeUiLegacyDiscoveryCommand
         DiscoveryWalk walk)
     {
         var automationId = AutomationIdOf(selector);
+        var name = NameOf(selector);
+        var ordinary = name is not null || selector.ContainsKey("controlType");
+        AutomationElement? fallback = null;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? fallbackError = null;
+        ControlType? type = null;
+        bool typeRead = false;
+        void Remember(AutomationElement current)
+        {
+            if (fallback is not null || fallbackError is not null) return;
+            try
+            {
+                if (!typeRead) { type = ControlTypeOf(selector); typeRead = true; }
+                if (MatchesBoundSelector(current, null, name, type)) fallback = current;
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                // A lower-priority property failure matters only if neither ID nor XPath won.
+                fallbackError = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);
+            }
+        }
         if (automationId is not null)
         {
-            var match = FirstBoundMatch(root, automationId, null, null, pid, boundary, walk);
-            if (match is not null)
-                return match;
+            var match = FirstBoundMatch(root, automationId, null, null, pid, boundary, walk, ordinary ? Remember : null);
+            if (match is not null) return match;
         }
-
         if (xpath is not null)
         {
             var matches = ScopedDiscoveryXPath.Select(root, pid, xpath, node => !boundary.IsContentOfRoot(node), firstOnly: true);
             if (matches.Count != 0) return matches[0];
         }
-
-        var name = NameOf(selector);
-        var controlType = ControlTypeOf(selector);
-        return name is null && controlType is null
-            ? null
-            : FirstBoundMatch(root, null, name, controlType, pid, boundary, walk);
+        if (!ordinary) return null;
+        if (automationId is null) return FirstBoundMatch(root, null, name, ControlTypeOf(selector), pid, boundary, walk);
+        fallbackError?.Throw();
+        if (!typeRead) _ = ControlTypeOf(selector);
+        if (fallback is not null && !ScopedDiscoveryXPath.WithinRoot(fallback, root, pid, node => !boundary.IsContentOfRoot(node)))
+            throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
+        return fallback;
     }
 
     /// <summary>
@@ -1208,17 +1228,15 @@ internal static class NativeUiLegacyDiscoveryCommand
         {
             if (live.Count != provenance.Count)
                 return false;
-            for (var index = 0; index < live.Count; index++)
+            var expected = new Dictionary<long, int[]>(provenance.Count);
+            foreach (var (hwnd, runtime) in provenance)
+                if (hwnd == 0 || !expected.TryAdd(hwnd, runtime)) return false;
+            foreach (var window in live)
             {
-                var handle = ElementCommands.SafeHandle(live[index]);
-                if (handle.ToInt64() != provenance[index].Hwnd ||
-                    !NativeUiInvokeCommand.ReadRuntimeId(live[index]).AsSpan()
-                        .SequenceEqual(provenance[index].RuntimeId))
-                {
-                    return false;
-                }
+                var hwnd = ElementCommands.SafeHandle(window).ToInt64();
+                if (!expected.Remove(hwnd, out var runtime) ||
+                    !NativeUiInvokeCommand.ReadRuntimeId(window).AsSpan().SequenceEqual(runtime)) return false;
             }
-
             return true;
         }
         catch (Exception)

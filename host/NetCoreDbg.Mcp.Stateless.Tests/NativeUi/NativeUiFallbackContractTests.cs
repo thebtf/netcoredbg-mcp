@@ -329,3 +329,192 @@ public sealed class NativeUiFallbackContractTests
         Assert.False(ElementArguments(new JsonObject { ["name"] = "main\u0000" }).Accepted);
     }
 }
+
+/// <summary>
+/// The match decisions of the bridge-less find, decided without a desktop. An unread
+/// property is not an observation: it may neither select an element nor prove that the
+/// element is a different one, and it may never leave the search reporting that a single
+/// confirmed element is unique or that no element is there at all.
+/// </summary>
+public sealed class NativeUiFallbackSelectionTests
+{
+    private const string AssemblyName = "NetCoreDbg.Mcp.Stateless";
+
+    private static Type SelectionType
+    {
+        get
+        {
+            var path = TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+                Path.Combine("host", AssemblyName), AssemblyName);
+            var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(path);
+            return assembly.GetType(AssemblyName + ".NativeUi.NativeUiFallbackSelection", throwOnError: true)!;
+        }
+    }
+
+    private static Type FactsType =>
+        SelectionType.GetNestedType("MatchFacts", BindingFlags.NonPublic | BindingFlags.Public)
+        ?? throw new InvalidOperationException("NativeUiFallbackSelection.MatchFacts is missing.");
+
+    /// <summary>One strictly read element: every fact below was actually observed.</summary>
+    private static object Facts(bool visible = true, string automationId = "ScopedMarker", string name = "Main marker",
+        string controlType = "Text") =>
+        Activator.CreateInstance(FactsType, true, visible, true, automationId, true, name, true, controlType)!;
+
+    private static object FactsUnread(string field, bool visible = true, string automationId = "ScopedMarker",
+        string name = "Main marker", string controlType = "Text")
+    {
+        var values = new object?[] { true, visible, true, automationId, true, name, true, controlType };
+        var index = field switch
+        {
+            "visibility" => 0,
+            "automationId" => 2,
+            "name" => 4,
+            "controlType" => 6,
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field, "Unknown match fact."),
+        };
+        values[index] = false;
+        values[index + 1] = field == "visibility" ? false : string.Empty;
+        return Activator.CreateInstance(FactsType, true, values)!;
+    }
+
+    private static string Judge(string? automationId, string? name, string? controlType, object facts) =>
+        SelectionType.GetMethod("Judge", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [automationId, name, controlType, facts])!.ToString()!;
+
+    private static string Decide(int confirmed, int unconfirmed) =>
+        SelectionType.GetMethod("Decide", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [confirmed, unconfirmed])!.ToString()!;
+
+    [Fact]
+    public void AReadableDifferenceDisqualifiesEvenWhenAnotherPropertyCouldNotBeRead()
+    {
+        // An offscreen element is not a candidate: the released find runs visible_only.
+        Assert.Equal("Rejected", Judge("ScopedMarker", null, null,
+            Facts(visible: false)));
+        // A read criterion whose value differs proves this is another element, so the
+        // element is decided even when its visibility was never read.
+        Assert.Equal("Rejected", Judge("ScopedMarker", null, null,
+            FactsUnread("visibility", automationId: "OtherMarker")));
+        Assert.Equal("Rejected", Judge(null, "Modal marker", null,
+            FactsUnread("automationId", name: "Main marker")));
+        Assert.Equal("Rejected", Judge(null, null, "Button",
+            FactsUnread("name", controlType: "Text")));
+    }
+
+    [Fact]
+    public void AnUnreadPropertyThatDecidesTheAnswerMakesTheElementUnconfirmed()
+    {
+        Assert.Equal("Unconfirmed", Judge("ScopedMarker", null, null,
+            FactsUnread("automationId")));
+        Assert.Equal("Unconfirmed", Judge(null, "Main marker", null,
+            FactsUnread("name")));
+        Assert.Equal("Unconfirmed", Judge(null, null, "Text",
+            FactsUnread("controlType")));
+        Assert.Equal("Unconfirmed", Judge("ScopedMarker", "Main marker", "Text",
+            FactsUnread("visibility")));
+    }
+
+    [Fact]
+    public void EveryReadCriterionMustHoldAndControlTypeIgnoresCase()
+    {
+        var facts = Facts(automationId: "ScopedMarker", name: "Main marker", controlType: "Text");
+        Assert.Equal("Confirmed", Judge("ScopedMarker", "Main marker", "Text", facts));
+        Assert.Equal("Confirmed", Judge("ScopedMarker", "Main marker", "text", facts));
+        Assert.Equal("Rejected", Judge("ScopedMarker", "Popup marker", null, facts));
+        Assert.Equal("Rejected", Judge("ScopedMarker", null, "Button", facts));
+        // An element with no supplied criteria is decided by visibility alone.
+        Assert.Equal("Confirmed", Judge(null, null, null, facts));
+    }
+
+    [Fact]
+    public void AnUncertainInScopeSetIsNeverUniqueAndNeverMissing()
+    {
+        // One confirmed element plus one unread potential match: not a unique answer.
+        Assert.NotEqual("Unique", Decide(1, 1));
+        Assert.Equal("Unobservable", Decide(1, 1));
+        // No confirmed element and one unread one: the search cannot claim absence.
+        Assert.NotEqual("Missing", Decide(0, 1));
+        Assert.Equal("Unobservable", Decide(0, 1));
+        Assert.Equal("Unobservable", Decide(0, 2));
+        // Two confirmed matches prove ambiguity whatever else is unread.
+        Assert.Equal("Ambiguous", Decide(2, 0));
+        Assert.Equal("Ambiguous", Decide(2, 1));
+        Assert.Equal("Ambiguous", Decide(3, 0));
+    }
+
+    [Fact]
+    public void OnlyACompleteConfirmedSetIsUniqueOrMissing()
+    {
+        Assert.Equal("Unique", Decide(1, 0));
+        Assert.Equal("Missing", Decide(0, 0));
+    }
+
+    [Fact]
+    public void AnUnmappedControlTypeIsUnreadRatherThanADifferentType()
+    {
+        // A provider's unsupported property answers zero, and the released name table has no
+        // entry for it. Reading that empty name as "another control type" would reject an
+        // element nobody observed; it is an unread fact instead.
+        Assert.Equal("Unconfirmed", Judge(null, null, "Text",
+            Facts(controlType: string.Empty)));
+        // A named type that really differs is still a proven mismatch.
+        Assert.Equal("Rejected", Judge(null, null, "Text", Facts(controlType: "Button")));
+    }
+
+    [Fact]
+    public void ANegativeMatchCountIsRefusedInsteadOfDecided()
+    {
+        Assert.Throws<TargetInvocationException>(() => Decide(-1, 0));
+        Assert.Throws<TargetInvocationException>(() => Decide(0, -1));
+    }
+
+    private static bool TryAsText(object? value, out string text)
+    {
+        var values = new object?[] { value, null };
+        var accepted = (bool)SelectionType.GetMethod("TryAsText", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, values)!;
+        text = (string)values[1]!;
+        return accepted;
+    }
+
+    private static bool TryAsNumber(object? value, out int number)
+    {
+        var values = new object?[] { value, 0 };
+        var accepted = (bool)SelectionType.GetMethod("TryAsNumber", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, values)!;
+        number = (int)values[1]!;
+        return accepted;
+    }
+
+    [Fact]
+    public void AProviderThatCannotAnswerAPropertyIsNotAnEmptyValue()
+    {
+        // An unimplemented property answers an empty VARIANT, which marshals as null.
+        Assert.False(TryAsText(null, out var text));
+        Assert.Equal(string.Empty, text);
+        // A provider that answers another type has not answered the text question either.
+        Assert.False(TryAsText(0, out _));
+        Assert.False(TryAsText(true, out _));
+        // A string it really returned is a read, including the empty one.
+        Assert.True(TryAsText("ScopedMarker", out var marker));
+        Assert.Equal("ScopedMarker", marker);
+        Assert.True(TryAsText(string.Empty, out var empty));
+        Assert.Equal(string.Empty, empty);
+    }
+
+    [Fact]
+    public void AnUnreadableNumberIsNotTheReleasedZero()
+    {
+        Assert.False(TryAsNumber(null, out var none));
+        Assert.Equal(0, none);
+        Assert.False(TryAsNumber("50020", out _));
+        Assert.False(TryAsNumber(50020L, out _));
+
+        Assert.True(TryAsNumber(50020, out var controlType));
+        Assert.Equal(50020, controlType);
+        Assert.True(TryAsNumber(true, out var on));
+        Assert.Equal(1, on);
+        Assert.True(TryAsNumber(false, out var off));
+        Assert.Equal(0, off);
+    }
+}

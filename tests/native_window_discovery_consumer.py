@@ -37,6 +37,7 @@ TITLES = {"main": "Discovery Main", "modal": "Discovery Modal", "popup": "Discov
 ROOT_ID = "ScopedRoot"
 MARKER_ID = "ScopedMarker"
 MARKER_TYPE = "Text"
+WIDE_PAGE_ERROR = "FlaUI bridge error: Internal error: One of the identified items was in an invalid format."
 # FlaUI's AutomationElementXPathNavigator walks the control tree, so a bare
 # descendant step is the form both installed peers can evaluate.
 SUPPORTED_XPATH = f"//*[@AutomationId='{MARKER_ID}']"
@@ -301,7 +302,7 @@ class Oracle:
 def validate_scoped_post(snapshot):
     post, key = snapshot["post"], snapshot["input"]
     hwnd = snapshot["windows"]["modal"]["hwnd"]
-    require(post.get("posted") is True and key.get("scoped") is True and key.get("answersPost") is True
+    require(post.get("dispatched") is True and post.get("delivery") == "own-ui-thread" and key.get("scoped") is True and key.get("answersPost") is True
             and key.get("openedPopup") is True and key.get("count", 0) > 0
             and key.get("generation", 0) > 0 and key["generation"] == post.get("generation")
             and post.get("sequence") == key.get("postSeq") == key.get("atSeq") == snapshot["seq"]
@@ -936,26 +937,132 @@ def normalize(value: Any) -> Any:
 async def decoy_observation(directory: Path) -> dict:
     async with asyncio.timeout(25):
         while True:
-            try:
-                raw = json.loads((directory / "decoy.json").read_text(encoding="utf-8"))
-            except (FileNotFoundError, PermissionError, ValueError):
-                raw = None
-            if raw and raw.get("visible") and raw.get("handle"):
-                require(
-                    raw["role"] == "decoy" and raw["title"] == "Discovery Decoy" and raw["pid"] > 0,
-                    "wrong decoy identity",
-                )
-                require(
-                    raw["marker"]["text"] == "Decoy marker" and not raw["exitRequested"],
-                    "invalid decoy state",
-                )
-                require(
-                    set(raw["events"]) == {"activated", "focus", "key", "mouse", "invoke"},
-                    "missing decoy input counters",
-                )
-                require(set(raw.get("childEvents", {})) == {"focus", "mouse"}, "missing decoy child-event counters")
+            raw = read_decoy(directory)
+            if raw is not None:
                 return raw
             await asyncio.sleep(0.08)
+
+
+def read_decoy(directory: Path) -> dict | None:
+    """The decoy's published observation, or None while it is absent or unreadable."""
+    try:
+        raw = json.loads((directory / "decoy.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, PermissionError, ValueError):
+        return None
+    if not (raw and raw.get("visible") and raw.get("handle")):
+        return None
+    require(
+        raw["role"] == "decoy" and raw["title"] == "Discovery Decoy" and raw["pid"] > 0,
+        "wrong decoy identity",
+    )
+    require(
+        raw["marker"]["text"] == "Decoy marker" and not raw["exitRequested"],
+        "invalid decoy state",
+    )
+    require(
+        set(raw["events"]) == {"activated", "focus", "key", "mouse", "invoke"},
+        "missing decoy input counters",
+    )
+    require(set(raw.get("childEvents", {})) == {"focus", "mouse"}, "missing decoy child-event counters")
+    return raw
+
+
+#: The reserved exit sequence the runner writes; a sample must stay strictly below it.
+DECOY_EXIT_SEQUENCE = 2**31
+
+
+class DecoyOracle:
+    """The decoy's private freshness channel, ``decoy.command.json``.
+
+    A refusal is proved against the decoy's own counters, so the two observations that are
+    compared have to be bound to moments this consumer chose. The decoy honours a private
+    ``sample`` command that opens, closes, reads and activates nothing: it republishes its
+    own state at the sequence it was asked for. Reading ``decoy.json`` without a sample
+    only proves that *some* observation is on disk, which after a refusal is exactly the
+    state that could be stale, so every comparison below is bracketed by two consecutive
+    acknowledged samples.
+    """
+
+    def __init__(self, directory: Path, *, sequence: int = 0):
+        self.directory = directory
+        require(type(sequence) is int and 0 <= sequence < DECOY_EXIT_SEQUENCE,
+                f"invalid decoy sequence {sequence!r}")
+        self.sequence = sequence
+
+    @property
+    def path(self) -> Path:
+        return self.directory / "decoy.command.json"
+
+    def sample(self) -> int:
+        """Ask for one acknowledgement and return the sequence it must carry."""
+        sequence = self.sequence + 1
+        require(sequence < DECOY_EXIT_SEQUENCE, "the decoy sample sequence ran into the reserved exit")
+        payload = json.dumps({"seq": sequence, "action": "sample"}, sort_keys=True).encode("utf-8")
+        staging = self.directory / "decoy.command.tmp"
+        staging.write_bytes(payload)
+        staging.replace(self.path)
+        self.sequence = sequence
+        return sequence
+
+    async def acknowledged(self, sequence: int, *, seconds: float = 25) -> dict:
+        """The decoy's observation once it has acknowledged exactly ``sequence``."""
+        require(type(sequence) is int and sequence > 0, f"invalid decoy sample sequence {sequence!r}")
+        async with asyncio.timeout(seconds):
+            while True:
+                raw = read_decoy(self.directory)
+                if raw is not None and raw.get("sampledSeq") == sequence and raw.get("seq") == sequence:
+                    return raw
+                await asyncio.sleep(0.08)
+
+    async def bracket(self) -> tuple[int, dict]:
+        """One acknowledged sample: the sequence it was asked for and the state it proves."""
+        sequence = self.sample()
+        return sequence, await self.acknowledged(sequence)
+
+
+def require_fresh_pair(before: tuple[int, dict], after: tuple[int, dict], fixture: dict) -> dict:
+    """Refuse unless the two bracketed samples are consecutive acknowledgements of one decoy.
+
+    ``after`` must be the acknowledgement of the sequence that follows ``before``'s, so a
+    missing or stale acknowledgement cannot be read as the state after a refusal. Every
+    other published field has to be identical: a refusal may not change the decoy's pid,
+    birth identity, HWND, marker or any counter, and it may not disturb which sample the
+    decoy is answering.
+    """
+    before_seq, before_state = before
+    after_seq, after_state = after
+    require(after_seq == before_seq + 1, "the decoy samples were not consecutive")
+    require(
+        before_state.get("seq") == before_seq and after_state.get("seq") == after_seq
+        and before_state.get("sampledSeq") == before_seq and after_state.get("sampledSeq") == after_seq,
+        "an observation did not acknowledge the sample it was asked for",
+    )
+
+    # The sampled window is the foreign process, not the fixture under the peer: same birth
+    # identity, its own pid, and a handle outside the owned root set.
+    owned = {window["hwnd"] for window in fixture["windows"].values()}
+    for sample in (before_state, after_state):
+        require(
+            type(sample.get("pid")) is int and sample["pid"] > 0 and sample["pid"] != fixture["pid"],
+            "a sampled window is not another process",
+        )
+        require(
+            isinstance(sample.get("processStartTicks"), str) and sample["processStartTicks"].isdigit(),
+            "a sampled window published no birth identity",
+        )
+        require(
+            isinstance(sample.get("handle"), str) and sample["handle"] not in owned,
+            "a sampled window carries an owned handle",
+        )
+
+    fields = (
+        "pid", "processStartTicks", "handle", "visible", "title", "automationId",
+        "root", "marker", "events", "childEvents", "exitRequested",
+    )
+    for field in fields:
+        require(before_state.get(field) == after_state.get(field),
+                f"the foreign window changed {field} across the refusal")
+    return after_state
 
 
 async def journey(
@@ -1028,7 +1135,7 @@ async def journey(
         "tool:ui_get_window_tree/max_children",
         "max_children=1 returned one child and the correct total",
         {"explicit": 1, "omitted": 50, "returnedChildren": len(page) - 1, "totalChildren": page[1]["total"], "roots": bounded["roots"]},
-        [limited],
+        [limited, tree],
     )
 
     found = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
@@ -1190,7 +1297,7 @@ async def journey(
     )
     wide_limit = await call(wire, "ui_query", {"fields": ["text"], "control_type": MARKER_TYPE, "max_results": 2**31})
     wide_facts = query_facts(wide_limit)
-    require(wide_limit.error is not None and "FlaUI bridge error: Internal error:" in wide_limit.error,
+    require(wide_limit.error == WIDE_PAGE_ERROR,
             f"{side}: the released Int32 bridge page limit did not return its conversion error: {wide_facts}")
     recorder.record(
         "tool:ui_query/max_results",
@@ -1330,8 +1437,9 @@ async def journey(
         query = await call(wire, "ui_query", {"automation_id": MARKER_ID, "fields": ["text"]})
         wait = await call(wire, "ui_wait_for", {"automation_id": MARKER_ID})
         texts = query_facts(query).get("texts")
-        name = wait_facts(wait).get("elementName")
-        require(texts == [MARKERS[role]] and name == MARKERS[role],
+        waited = wait_facts(wait)
+        name = waited.get("elementName")
+        require(texts == [MARKERS[role]] and waited.get("elementFound") is True and name == MARKERS[role],
                 f"{side}: selected {role} returned texts={texts!r}, wait={name!r}")
         scoped_reads.extend((query, wait))
         selected_reads[role] = {"query": texts[0], "wait": name}
@@ -1575,16 +1683,17 @@ async def journey(
         [waited, wait_absent, wait_invalid],
     )
 
-    before = await decoy_observation(decoy_dir)
+    decoy = DecoyOracle(decoy_dir)
+    before_sample = await decoy.bracket()
+    before = before_sample[1]
     witness_log(decoy_dir, "before-foreign-refusal", before, next_request=wire.next_id)
     foreign = await call(
         wire, "ui_switch_window", {"name": before["title"], "automation_id": before["automationId"]}
     )
     require(foreign.error is not None, "another process's window was selected")
-    await asyncio.sleep(0.35)
-    after = await decoy_observation(decoy_dir)
+    after_sample = await decoy.bracket()
+    after = require_fresh_pair(before_sample, after_sample, reopened_state)
     witness_log(decoy_dir, "after-foreign-refusal", after, next_request=wire.next_id)
-    require(after == before, "the decoy received input, activation or a state change")
     require(
         before["handle"] not in {w["hwnd"] for w in reopened_state["windows"].values()},
         "foreign HWND entered the owned set",

@@ -76,9 +76,8 @@ internal sealed class DiscoveryScene
 
     /// <summary>
     /// The modal window is a form that overrides <see cref="Control.WndProc(ref Message)"/>, so
-    /// the scoped Enter is captured where the message really arrives. A key message posted to
-    /// this form's own HWND is dispatched by the modal message loop even when the window does
-    /// not hold keyboard focus, which is what keeps the stimulus scoped to this fixture.
+    /// the scoped Enter is observed during dispatch to this form's own HWND without requiring
+    /// keyboard focus.
     /// </summary>
     private Form CreateModalForm()
         => Populate(new ScopedModalForm(this), "modal", DiscoveryContract.ModalTitle, 380, 220);
@@ -179,7 +178,7 @@ internal sealed class DiscoveryScene
         // The window counters cannot answer for a control: a caller that focuses or
         // clicks the decoy's child must move a child counter, so it cannot hide behind
         // an activation the window reports for any reason.
-        foreach (var child in new Control[] { marker, action })
+        foreach (var child in new Control[] { root, marker, action })
         {
             child.GotFocus += (_, _) => Interlocked.Increment(ref state.ChildFocusCount);
             child.MouseDown += (_, _) => Interlocked.Increment(ref state.ChildMouseCount);
@@ -260,6 +259,16 @@ internal sealed class DiscoveryScene
         _rejectionReason = string.Empty;
         if (_decoy is not null)
         {
+            // The decoy answers the private freshness probe and exit, and refuses every UI
+            // action: a sample republishes its own state at the asked sequence without
+            // touching a window, a marker or a counter.
+            if (command.Action == DiscoveryContract.Sample)
+            {
+                _decoy.AcknowledgeSample(command.Sequence);
+                Publish(force: true);
+                return true;
+            }
+
             Interlocked.Exchange(ref _decoy.Sequence, command.Sequence);
             if (command.Action != DiscoveryContract.Exit)
                 return Refuse("the decoy host only honours exit");
@@ -285,11 +294,12 @@ internal sealed class DiscoveryScene
                 // A refusal never republishes an earlier post's evidence: the answer to
                 // this sequence is a fresh refusal naming why no Enter was posted.
                 _post = null;
+                if (_popup is not null) return Refuse("an owned popup is already open");
                 if (_modal is null)
                     return Refuse("no live modal to receive the scoped Enter");
                 var posted = DiscoveryScopedInput.PostEnter(_input, _modalHandle, command.Sequence);
                 _post = posted;
-                if (!posted.Posted)
+                if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
             case DiscoveryContract.CloseChild:
@@ -349,6 +359,7 @@ internal sealed class DiscoveryScene
                 Publish(force: true);
             }
         };
+        _input.PopupShown();
         _popup = popup;
         popup.Show(_main);
     }

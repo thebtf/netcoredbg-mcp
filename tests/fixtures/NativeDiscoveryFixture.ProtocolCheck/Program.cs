@@ -159,6 +159,46 @@ try
         (string?)snapshot["marker"]!["text"] == DiscoveryContract.DecoyMarkerName,
         snapshot.ToJsonString());
 
+    // The private freshness probe: a decoy publishes the sequence it was asked for as its
+    // acknowledgement, and nothing else about it moves. A consumer brackets a refused call
+    // with two consecutive samples, so it can never compare a state left by an earlier
+    // moment with a state left by the refusal.
+    Check("a decoy starts without an acknowledged sample",
+        state.SampledSequence == -1 && (long?)snapshot["sampledSeq"] == -1, snapshot.ToJsonString());
+    state.AcknowledgeSample(41);
+    var sampled = state.Snapshot("333", true, false);
+    Check("a sample is acknowledged at the sequence it was asked for",
+        state.SampledSequence == 41 && (long?)sampled["sampledSeq"] == 41 && (long?)sampled["seq"] == 41,
+        sampled.ToJsonString());
+    var sampledOnce = sampled.ToJsonString();
+    state.AcknowledgeSample(42);
+    var resampled = state.Snapshot("333", true, false);
+    Check("a sample changes only the acknowledged sequence",
+        (long?)resampled["seq"] == 42 && (long?)resampled["sampledSeq"] == 42 &&
+        JsonNode.DeepEquals(resampled["events"], sampled["events"]) &&
+        JsonNode.DeepEquals(resampled["childEvents"], sampled["childEvents"]) &&
+        JsonNode.DeepEquals(resampled["marker"], sampled["marker"]) &&
+        (string?)resampled["handle"] == (string?)sampled["handle"] &&
+        (int?)resampled["exitRequested"] == 0,
+        sampledOnce + " / " + resampled.ToJsonString());
+
+    // sample is the decoy's own probe: the owned fixture never honours it, and neither host
+    // may act on a UI action through the other's file. The exit sequence stays reserved.
+    var decoyProbePath = Path.Combine(directory, DiscoveryContract.DecoyCommandFileName);
+    File.WriteAllText(decoyProbePath, """{"seq": 41, "action": "sample"}""");
+    Check("the decoy reads its own sample probe",
+        DiscoveryCommands.TryRead(directory, 40, decoy: true) is { Action: DiscoveryContract.Sample, Sequence: 41 },
+        "decoy refused to sample");
+    Check("the owned fixture never honours a sample",
+        DiscoveryCommands.TryRead(directory, 40) is null, "the fixture accepted a sample");
+    File.WriteAllText(decoyProbePath, """{"seq": 42, "action": "open-modal"}""");
+    Check("the decoy still refuses every UI action",
+        DiscoveryCommands.TryRead(directory, 41, decoy: true) is null, "the decoy accepted a UI action");
+    File.WriteAllText(decoyProbePath,
+        $$"""{"seq": {{DiscoveryContract.ExitSequence}}, "action": "sample"}""");
+    Check("the reserved exit sequence is never a sample",
+        DiscoveryCommands.TryRead(directory, 41, decoy: true) is null, "the reserved exit sequence was sampled");
+
     // A child-scoped event must be visible on its own counter: the window counters
     // stay put, so a caller cannot pass a child focus or click off as untouched.
     state.ChildFocusCount++;
@@ -209,7 +249,7 @@ try
         !openedByStranger && !stranger.Scoped && !stranger.OpenedPopup &&
         (string?)stranger.RecipientHandle == "999", Show(stranger));
     Check("a foreign message still counts as an observed message",
-        stranger.Count == 1 && (string?)stranger.Trigger == DiscoveryInputFact.TriggerPostedKey,
+        stranger.Count == 1 && (string?)stranger.Trigger == DiscoveryInputFact.TriggerWindowKey,
         Show(stranger));
 
     var openedByKeyUp = tracker.ReportKey(DiscoveryInputFact.CaptureWpfHook,
@@ -340,14 +380,20 @@ try
         DiscoveryCommands.TryRead(directory, 11) is { Action: DiscoveryContract.PostEnter, Sequence: 12 },
         "post-enter was rejected as unknown");
 
-    var noModal = DiscoveryScopedInput.PostEnter(null, "222");
+    DiscoveryPostResult TryEnter(string? current, string expected)
+    {
+        var armed = new DiscoveryInputTracker();
+        armed.Arm(expected, Environment.ProcessId);
+        return DiscoveryScopedInput.PostEnter(armed, current, 12);
+    }
+    var noModal = TryEnter(null, "222");
     Check("post-enter refuses without a live modal",
-        !noModal.Posted && noModal.Reason == "no live modal handle",
+        !noModal.Dispatched && noModal.Reason == "no live modal handle",
         noModal.ToJson().ToJsonString());
 
-    var wrongModal = DiscoveryScopedInput.PostEnter("333", "222");
+    var wrongModal = TryEnter("333", "222");
     Check("post-enter refuses a handle that is not the armed modal",
-        !wrongModal.Posted && wrongModal.Reason is "the live modal is not the armed scoped target" &&
+        !wrongModal.Dispatched && wrongModal.Reason is "the live modal is not the armed scoped target" &&
         (string?)wrongModal.RecipientHandle == "333" && (string?)wrongModal.ExpectedHandle == "222",
         wrongModal.ToJson().ToJsonString());
 
@@ -355,16 +401,16 @@ try
     // call must refuse through the platform branch instead of failing to load it.
     if (OperatingSystem.IsWindows())
     {
-        var deadWindow = DiscoveryScopedInput.PostEnter("2147483632", "2147483632");
+        var deadWindow = TryEnter("2147483632", "2147483632");
         Check("post-enter refuses a handle that is not a window",
-            !deadWindow.Posted && deadWindow.Reason == "the modal handle is no longer a window",
+            !deadWindow.Dispatched && deadWindow.Reason == "the modal handle is no longer a window",
             deadWindow.ToJson().ToJsonString());
     }
     else
     {
-        var foreignPlatform = DiscoveryScopedInput.PostEnter("333", "333");
+        var foreignPlatform = TryEnter("333", "333");
         Check("post-enter refuses a handle it cannot verify off Windows",
-            !foreignPlatform.Posted && foreignPlatform.Reason == "window identity is unavailable on this platform",
+            !foreignPlatform.Dispatched && foreignPlatform.Reason == "window identity is unavailable on this platform",
             foreignPlatform.ToJson().ToJsonString());
     }
 
@@ -373,7 +419,7 @@ try
         exitRequested: false, rejections: new[] { new DiscoveryRejection(12, DiscoveryContract.PostEnter,
             wrongModal.Reason ?? string.Empty) }, post: wrongModal);
     Check("a refused post is published with its raw identity and the reason",
-        refusedPost["post"]!["posted"]?.GetValue<bool>() == false &&
+        refusedPost["post"]!["dispatched"]?.GetValue<bool>() == false &&
         (string?)refusedPost["post"]!["reason"] == "the live modal is not the armed scoped target" &&
         (string?)refusedPost["rejections"]![0]!["action"] == DiscoveryContract.PostEnter &&
         (string?)refusedPost["phase"] == DiscoveryContract.PhaseModal,
@@ -411,18 +457,23 @@ try
         JsonNode.Parse(File.ReadAllText(failureRecord))!["pendingObservation"]!["seq"]?.GetValue<long>() == 14,
         File.Exists(failureRecord) ? File.ReadAllText(failureRecord) : "no failure record");
 
-    var healthyWriter = new DiscoveryObservationWriter(directory);
-    var healthyWrite = healthyWriter.Write(DiscoveryObservation.Create(15, new[] { main },
+
+    // A blocked writer that later finds its target free must recover: the pending record of
+    // the exhausted write describes a moment that has passed, so it may not outlive it.
+    Directory.Delete(blockedWriter.Path);
+    var recoveredWrite = blockedWriter.Write(DiscoveryObservation.Create(16, new[] { main },
         Array.Empty<DiscoveryWindowFact>(), Array.Empty<string>(), exitRequested: false), force: true);
-    Check("a successful write clears the failure marker",
-        healthyWrite && healthyWriter.LastFailure is null &&
-        JsonNode.Parse(File.ReadAllText(healthyWriter.Path))!["seq"]?.GetValue<long>() == 15,
-        healthyWriter.LastFailure ?? "the write did not land");
+    Check("a writer recovers once its target is publishable again",
+        recoveredWrite && blockedWriter.LastFailure is null &&
+        JsonNode.Parse(File.ReadAllText(blockedWriter.Path))!["seq"]?.GetValue<long>() == 16,
+        blockedWriter.LastFailure ?? "the recovered write did not land");
+    Check("a recovered write clears the pending failure record",
+        !File.Exists(failureRecord), File.Exists(failureRecord) ? File.ReadAllText(failureRecord) : "gone");
 
     var postedShape = new DiscoveryPostResult(true, null, "222", "222", Environment.ProcessId,
         DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, 0x001C0001);
     Check("a posted Enter reports recipient pid and the exact message",
-        postedShape.ToJson()["posted"]?.GetValue<bool>() == true &&
+        postedShape.ToJson()["dispatched"]?.GetValue<bool>() == true &&
         (int?)postedShape.ToJson()["recipientPid"] == Environment.ProcessId &&
         (int?)postedShape.ToJson()["messageId"] == DiscoveryInputFact.MessageKeyDownId &&
         (int?)postedShape.ToJson()["virtualKey"] == DiscoveryInputFact.VirtualKeyReturn,

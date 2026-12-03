@@ -287,6 +287,16 @@ internal sealed class DiscoveryScene
         _rejectionReason = string.Empty;
         if (_decoy is not null)
         {
+            // The decoy answers the private freshness probe and exit, and refuses every UI
+            // action: a sample republishes its own state at the asked sequence without
+            // touching a window, a marker or a counter.
+            if (command.Action == DiscoveryContract.Sample)
+            {
+                _decoy.AcknowledgeSample(command.Sequence);
+                Publish(force: true);
+                return true;
+            }
+
             Interlocked.Exchange(ref _decoy.Sequence, command.Sequence);
             if (command.Action != DiscoveryContract.Exit)
                 return Refuse("the decoy host only honours exit");
@@ -312,11 +322,12 @@ internal sealed class DiscoveryScene
                 // A refusal never republishes an earlier post's evidence: the answer to
                 // this sequence is a fresh refusal naming why no Enter was posted.
                 _post = null;
+                if (_popup is not null) return Refuse("an owned popup is already open");
                 if (_modal is null)
                     return Refuse("no live modal to receive the scoped Enter");
                 var posted = DiscoveryScopedInput.PostEnter(_input, _modalHandle, command.Sequence);
                 _post = posted;
-                if (!posted.Posted)
+                if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
             case DiscoveryContract.CloseChild:
@@ -354,11 +365,9 @@ internal sealed class DiscoveryScene
     }
 
     /// <summary>
-    /// Message-level capture for the modal window. A key message posted to this exact HWND
-    /// reaches this hook whether or not the window holds keyboard focus, so a scoped Enter is
-    /// a message this fixture really received rather than a global keystroke. WPF's routed
-    /// KeyDown may not follow a posted message, so the popup is opened from here and the
-    /// observation reports <c>capture = wpf-hwndsource-hook</c>.
+    /// The modal's own window procedure observes the synchronous fixture message without
+    /// requiring keyboard focus. Opening the popup here records the actual recipient rather
+    /// than assuming WPF will also raise a routed KeyDown.
     /// </summary>
     private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam)
     {
@@ -427,6 +436,7 @@ internal sealed class DiscoveryScene
                 Publish(force: true);
             }
         };
+        _input.PopupShown();
         _popup = popup;
         popup.Show();
     }

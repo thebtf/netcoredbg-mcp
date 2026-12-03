@@ -26,6 +26,7 @@ from .native_replacement_bootstrap import unpack
 from .native_replacement_probe import RecordingWire, environment
 from .native_replacement_verify import identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
+from .native_window_discovery_consumer import DECOY_EXIT_SEQUENCE
 from .native_window_discovery_receipt import (
     CARD,
     CASES,
@@ -204,7 +205,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
             observe()
             if not is_peer and proc.returncode is None:
                 tmp = decoy_dir / "exit.tmp"
-                save(tmp, {"seq": 2**31, "action": "exit"})
+                # The reserved exit sequence is the only command the runner ever writes here;
+                # it is above every sample the consumer can ask for.
+                save(tmp, {"seq": DECOY_EXIT_SEQUENCE, "action": "exit"})
                 tmp.replace(decoy_dir / "decoy.command.json")
             if proc.stdin is not None:
                 proc.stdin.close()
@@ -313,6 +316,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     require(
                         not stopped.get("isError") and not _tool_error(stopped), "stop_debug failed"
                     )
+        for root, name in ((oracle, "observation.json"), (decoy, "decoy.json")):
+            require(not (root / (name + ".failed.json")).exists(),
+                    f"{label}: final {name} was not published")
         images = {Path(path) for path in shares["peer"]["images"]}
         require(debugger in images, "installed peer did not run the stock debugger")
         if bridge is None:
@@ -334,6 +340,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         save(output / f"{label}-wire.json", frames)
         save(output / f"{label}-processes.json", shares)
         for root, file in ((oracle, "observation.json"), (decoy, "decoy.json")):
+            marker = root / (file + ".failed.json")
+            if marker.is_file():
+                shutil.copyfile(marker, output / f"{label}-{marker.name}")
             if (root / file).is_file():
                 shutil.copyfile(root / file, output / f"{label}-{file}")
             if (root / "witnesses.jsonl").is_file():

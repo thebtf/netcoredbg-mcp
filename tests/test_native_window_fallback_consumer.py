@@ -21,6 +21,7 @@ from .native_window_discovery_consumer import (
     ROOT_ID,
     TITLES,
     Call,
+    DecoyOracle,
     state,
     tree_facts,
 )
@@ -102,11 +103,13 @@ def _observation(*, windows: tuple[str, ...] = ("main",), seq: int = 1) -> dict:
     }
 
 
-def _decoy(*, seq: int = 3, events: dict | None = None) -> dict:
+def _decoy(*, seq: int = 3, events: dict | None = None, sampled: int | None = None) -> dict:
+    """The decoy's published observation; ``sampled`` is the acknowledged sample sequence."""
     return {
         "schemaVersion": 1,
         "role": "decoy",
         "seq": seq,
+        "sampledSeq": seq if sampled is None else sampled,
         "pid": DECOY_PID,
         "processStartTicks": "638000000000000001",
         "title": "Discovery Decoy",
@@ -299,6 +302,27 @@ class FakeWire:
         return {"isError": False, "structuredContent": {"error": text, "state": "running"}}
 
 
+class FakeDecoyHost:
+    """The decoy's command loop without a UI: it acknowledges ``sample`` and nothing else.
+
+    A real decoy republishes its own observation at the sampled sequence on its next tick.
+    This host does the same synchronously, so the consumer's real :class:`DecoyOracle` and
+    :func:`require_fresh_pair` decide freshness exactly as they would against the fixture.
+    """
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.state = _decoy(seq=0)
+        self.publish(self.state)
+
+    def publish(self, state: dict) -> None:
+        self.state = state
+        (self.directory / "decoy.json").write_text(json.dumps(state), encoding="utf-8")
+
+    def acknowledge(self, sequence: int) -> None:
+        self.publish({**self.state, "seq": sequence, "sampledSeq": sequence})
+
+
 def make_peer(root, monkeypatch):
     """Build one independent bridge-less peer: its own oracle, decoy and transport."""
     oracle = root / "fixture"
@@ -306,7 +330,7 @@ def make_peer(root, monkeypatch):
     oracle.mkdir(parents=True)
     decoy.mkdir()
     (oracle / "observation.json").write_text(json.dumps(_observation()), encoding="utf-8")
-    (decoy / "decoy.json").write_text(json.dumps(_decoy()), encoding="utf-8")
+    host = FakeDecoyHost(decoy)
     wire = FakeWire()
 
     from . import native_window_fallback_consumer as alternate
@@ -330,10 +354,18 @@ def make_peer(root, monkeypatch):
         self.send(action)
         return _open_modal(oracle, wire)
 
+    original_sample = DecoyOracle.sample
+
+    def sample(self):
+        sequence = original_sample(self)
+        host.acknowledge(sequence)
+        return sequence
+
     monkeypatch.setattr(alternate, "decoy_observation", decoy_now)
     monkeypatch.setattr(alternate, "wait_for_phase", wait_phase)
     monkeypatch.setattr(alternate.Oracle, "settled", settled)
-    return wire, oracle, decoy
+    monkeypatch.setattr(alternate.DecoyOracle, "sample", sample)
+    return wire, oracle, decoy, host
 
 
 def _open_modal(oracle, wire):
@@ -359,13 +391,13 @@ def recorded_pair(tmp_path_factory):
     """One reference/candidate pair of the same backend, built once for comparisons."""
     root = tmp_path_factory.mktemp("pair")
     with pytest.MonkeyPatch.context() as patch:
-        wire, oracle, decoy = make_peer(root / "reference", patch)
+        wire, oracle, decoy, _ = make_peer(root / "reference", patch)
         reference = _journey(wire, root / "reference", oracle, decoy, "reference")
-        wire, oracle, decoy = make_peer(root / "candidate", patch)
+        wire, oracle, decoy, host = make_peer(root / "candidate", patch)
         # Startup activation varies across independent processes; input during the request must not.
         snapshot = _decoy()
         snapshot["events"]["activated"] = 2
-        (decoy / "decoy.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        host.publish(snapshot)
         candidate = _journey(wire, root / "candidate", oracle, decoy, "candidate")
     return reference, candidate
 
@@ -403,7 +435,7 @@ def test_single_tree_facts_names_the_reported_window():
 
 
 def test_find_facts_reports_element_fields_and_refusals(peer):
-    wire, _, _ = peer
+    wire = peer[0]
 
     async def run():
         found = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
@@ -428,7 +460,7 @@ def test_fallback_query_shape_rejects_an_unusable_marker_rectangle():
 
 
 def test_query_facts_keep_blocked_and_invalid_field_payloads(peer):
-    wire, _, _ = peer
+    wire = peer[0]
 
     async def run():
         blocked = await call(wire, "ui_query", {"fields": ["text"], "automation_id": MARKER_ID})
@@ -445,7 +477,7 @@ def test_query_facts_keep_blocked_and_invalid_field_payloads(peer):
 
 
 def test_switch_and_wait_facts_record_the_released_refusals(peer):
-    wire, _, _ = peer
+    wire = peer[0]
 
     async def run():
         switch = await call(wire, "ui_switch_window", {"name": TITLES["main"]})
@@ -488,7 +520,7 @@ def test_timeout_message_must_carry_the_released_last_error_delimiter():
 
 
 def test_fallback_journey_records_the_required_rows(peer, tmp_path):
-    wire, oracle, decoy = peer
+    wire, oracle, decoy, host = peer
     recorder = _journey(wire, tmp_path, oracle, decoy)
     assert set(REQUIRED_KEYS) <= set(recorder.rows)
     for key in REQUIRED_KEYS:
@@ -506,13 +538,24 @@ def test_fallback_journey_records_the_required_rows(peer, tmp_path):
     assert recorder.rows["AC-028-1"]["facts"]["reportedWindowCount"] == 1
     assert recorder.rows["AC-028-1"]["facts"]["secondRoot"] == TITLES["modal"]
     assert recorder.rows["AC-028-2"]["facts"]["foreignMarker"]["refused"] is True
+    # The decoy was bracketed by two consecutive acknowledged samples, and the state it
+    # published after the refusal is the acknowledgement of the second one.
+    witnesses = [
+        json.loads(line)
+        for line in (decoy / "witnesses.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    before = next(item for item in witnesses if item["label"] == "before-foreign-refusal")["observation"]
+    after = next(item for item in witnesses if item["label"] == "after-foreign-refusal")["observation"]
+    assert after["sampledSeq"] == before["sampledSeq"] + 1
+    assert before["seq"] == before["sampledSeq"] and after["seq"] == after["sampledSeq"]
     # The fixture is left alive: the caller issues stop_debug, not this journey.
     assert wire.requests[-1]["params"]["name"] != "stop_debug"
     assert wire.requests[0]["params"]["name"] == "start_debug"
 
 
 def test_fallback_journey_rejects_a_peer_bound_to_another_debuggee(peer, tmp_path, monkeypatch):
-    wire, oracle, decoy = peer
+    wire, oracle, decoy, host = peer
     original = FakeWire._result
 
     async def bound_elsewhere(self, method, params):
@@ -527,25 +570,51 @@ def test_fallback_journey_rejects_a_peer_bound_to_another_debuggee(peer, tmp_pat
 
 
 def test_fallback_journey_refuses_a_decoy_that_received_input(peer, tmp_path, monkeypatch):
-    wire, oracle, decoy = peer
+    wire, oracle, decoy, host = peer
     from . import native_window_fallback_consumer as alternate
 
+    original = DecoyOracle.sample
     calls = {"count": 0}
 
-    async def decoy_now(directory):
+    def sample(self):
+        sequence = original(self)
         calls["count"] += 1
         if calls["count"] == 1:
-            return _decoy()
-        # Identity and sequence stay put; only the counters a refused call must not touch move.
-        return _decoy(events={"activated": 1, "focus": 0, "key": 0, "mouse": 0, "invoke": 0})
+            host.acknowledge(sequence)
+        else:
+            # The identity and the acknowledgement stay put; only a counter the refused call
+            # must not touch moves, exactly as a decoy that received activation would publish.
+            host.publish({**host.state, "seq": sequence, "sampledSeq": sequence,
+                          "events": {"activated": 1, "focus": 0, "key": 0, "mouse": 0, "invoke": 0}})
+        return sequence
 
-    monkeypatch.setattr(alternate, "decoy_observation", decoy_now)
-    with pytest.raises(ValueError, match="delivered input or activation to the decoy"):
+    monkeypatch.setattr(alternate.DecoyOracle, "sample", sample)
+    with pytest.raises(ValueError, match="changed events"):
         _journey(wire, tmp_path, oracle, decoy)
 
 
+def test_fallback_journey_refuses_a_stale_decoy_acknowledgement(peer, tmp_path, monkeypatch):
+    wire, oracle, decoy, host = peer
+    from . import native_window_fallback_consumer as alternate
+
+    # The decoy answers the sample taken before the refusal, then stops republishing: the
+    # file keeps the state of that earlier moment. A reader must not take that unchanged
+    # file for the state after the refusal, so the second bracket has to fail.
+    acknowledge = host.acknowledge
+    monkeypatch.setattr(host, "acknowledge", lambda seq: acknowledge(seq) if seq == 1 else None)
+    wait = alternate.DecoyOracle.acknowledged
+
+    async def brief_wait(self, sequence):
+        return await wait(self, sequence, seconds=0.02)
+
+    monkeypatch.setattr(alternate.DecoyOracle, "acknowledged", brief_wait)
+    with pytest.raises(TimeoutError):
+        _journey(wire, tmp_path, oracle, decoy)
+    assert host.state["sampledSeq"] == 1
+
+
 def test_fallback_journey_refuses_a_foreign_marker_that_resolved(peer, tmp_path, monkeypatch):
-    wire, oracle, decoy = peer
+    wire, oracle, decoy, host = peer
     original = FakeWire._find
 
     def resolves_decoy(self, arguments):
@@ -586,9 +655,9 @@ def test_informational_facts_do_not_force_backend_wording(recorded_pair):
 
 
 def test_compare_refuses_two_sides_of_the_same_role(tmp_path, monkeypatch):
-    wire, oracle, decoy = make_peer(tmp_path / "first", monkeypatch)
+    wire, oracle, decoy, _ = make_peer(tmp_path / "first", monkeypatch)
     first = _journey(wire, tmp_path / "first", oracle, decoy, "reference")
-    wire, oracle, decoy = make_peer(tmp_path / "second", monkeypatch)
+    wire, oracle, decoy, _ = make_peer(tmp_path / "second", monkeypatch)
     second = _journey(wire, tmp_path / "second", oracle, decoy, "reference")
     with pytest.raises(ValueError, match="cannot pair reference with reference"):
         compare(first, second)

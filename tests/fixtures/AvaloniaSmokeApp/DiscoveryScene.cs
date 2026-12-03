@@ -160,7 +160,7 @@ internal sealed class DiscoveryScene
             child.AddHandler(
                 InputElement.PointerPressedEvent,
                 (_, _) => Interlocked.Increment(ref state.ChildMouseCount),
-                Avalonia.Interactivity.RoutingStrategies.Direct,
+                Avalonia.Interactivity.RoutingStrategies.Tunnel,
                 handledEventsToo: true);
         }
         return window;
@@ -213,6 +213,16 @@ internal sealed class DiscoveryScene
         _rejectionReason = string.Empty;
         if (_decoy is not null)
         {
+            // The decoy answers the private freshness probe and exit, and refuses every UI
+            // action: a sample republishes its own state at the asked sequence without
+            // touching a window, a marker or a counter.
+            if (command.Action == DiscoveryContract.Sample)
+            {
+                _decoy.AcknowledgeSample(command.Sequence);
+                Publish(force: true);
+                return true;
+            }
+
             Interlocked.Exchange(ref _decoy.Sequence, command.Sequence);
             if (command.Action != DiscoveryContract.Exit)
                 return Refuse("the decoy host only honours exit");
@@ -238,11 +248,12 @@ internal sealed class DiscoveryScene
                 // A refusal never republishes an earlier post's evidence: the answer to
                 // this sequence is a fresh refusal naming why no Enter was posted.
                 _post = null;
+                if (_popup is not null) return Refuse("an owned popup is already open");
                 if (_modal is null)
                     return Refuse("no live modal to receive the scoped Enter");
                 var posted = DiscoveryScopedInput.PostEnter(_input, _modalHandle, command.Sequence);
                 _post = posted;
-                if (!posted.Posted)
+                if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
             case DiscoveryContract.CloseChild:
@@ -286,8 +297,8 @@ internal sealed class DiscoveryScene
 
     /// <summary>
     /// Arms the scoped expectation with the modal's own HWND and hooks that window's WndProc, so
-    /// a key message posted to this exact handle is observed even though Avalonia filters posted
-    /// key messages before its input pipeline. The popup is therefore opened from the message
+    /// the synchronously dispatched key is observed without relying on Avalonia's input
+    /// pipeline or keyboard focus. The popup is therefore opened from the message
     /// capture itself; the observation reports <c>capture = avalonia-win32-wndproc-hook</c>.
     /// </summary>
     private void AttachInputHook(Window window)
@@ -335,6 +346,7 @@ internal sealed class DiscoveryScene
                 Publish(force: true);
             }
         };
+        _input.PopupShown();
         _popup = popup;
         popup.Show(_main);
     }

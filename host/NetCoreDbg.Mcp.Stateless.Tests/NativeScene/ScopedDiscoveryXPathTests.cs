@@ -138,7 +138,7 @@ public sealed class ScopedDiscoveryXPathTests
         Func<string, string?> read,
         Func<string, bool>? separated = null,
         bool firstOnly = false,
-        string expected = "ScopedMarker") =>
+        string expected = "ScopedMarker", Func<string, bool>? stillRooted = null) =>
         (IReadOnlyList<string>)ExactSelect().Invoke(null,
         [
             "ScopedRoot",
@@ -148,6 +148,7 @@ public sealed class ScopedDiscoveryXPathTests
             read,
             expected,
             firstOnly,
+            stillRooted ?? (_ => true),
         ])!;
 
     private static Dictionary<string, string[]> Scene() => new()
@@ -222,12 +223,40 @@ public sealed class ScopedDiscoveryXPathTests
             node => node == "MarkerDeep" ? "ScopedMarker" : null, firstOnly: true);
 
         Assert.Equal(["MarkerDeep"], matches);
-        Assert.Contains("first:head", asked);
+        Assert.Equal(["first:ScopedRoot", "first:head"], asked);
+    }
 
-        // The first match ends the read: no later sibling of its level was requested, so
-        // a directory-wide level is never walked to the end for one answer.
-        Assert.DoesNotContain("next:ScopedRoot", asked);
-        Assert.DoesNotContain("first:tail1", asked);
+    [Fact]
+    public void APositiveMatchMustStillBelongToTheSelectedRoot()
+    {
+        var graph = Scene();
+        var (children, siblings) = Relations(graph);
+        var observed = new List<string>();
+        var failure = Assert.Throws<TargetInvocationException>(() => Run(graph, Traversal(children, siblings, []),
+            node => node == "MarkerTop" ? "ScopedMarker" : null, firstOnly: true,
+            stillRooted: node => { observed.Add(node); return false; }));
+        Assert.IsType<InvalidOperationException>(failure.InnerException);
+        Assert.Equal(["MarkerTop"], observed);
+    }
+
+    [Theory]
+    [InlineData(255, true)]
+    [InlineData(256, false)]
+    public void ExactPredicatesUseTheSameAncestryLimitAsTheNavigator(int depth, bool reachable)
+    {
+        var graph = new Dictionary<string, string[]>();
+        var parent = "ScopedRoot";
+        for (var i = 0; i < depth; i++)
+        {
+            var next = $"level{i}";
+            graph[parent] = [next];
+            parent = next;
+        }
+        graph[parent] = [];
+        var (children, siblings) = Relations(graph);
+        IReadOnlyList<string> Select() => Run(graph, Traversal(children, siblings, []), node => node == parent ? "ScopedMarker" : null, firstOnly: true);
+        if (reachable) Assert.Equal([parent], Select());
+        else Assert.IsType<InvalidOperationException>(Assert.Throws<TargetInvocationException>(() => Select()).InnerException);
     }
 
     [Fact]

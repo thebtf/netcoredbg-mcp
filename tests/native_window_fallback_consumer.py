@@ -49,6 +49,7 @@ from .native_window_discovery_consumer import (
     SUPPORTED_XPATH,
     TITLES,
     Call,
+    DecoyOracle,
     ObservationError,
     Oracle,
     Recorder,
@@ -57,6 +58,7 @@ from .native_window_discovery_consumer import (
     depth,
     named,
     require,
+    require_fresh_pair,
     wait_for_phase,
     witness_log,
 )
@@ -857,12 +859,14 @@ async def fallback_journey(
         f"{side} did not report the absent element as a find error: {absent_facts}",
     )
 
-    before_foreign = await decoy_observation(decoy_dir)
+    decoy = DecoyOracle(decoy_dir)
+    before_sample = await decoy.bracket()
+    before_foreign = before_sample[1]
     witness_log(decoy_dir, "before-foreign-refusal", before_foreign, next_request=wire.next_id)
     foreign = await call(wire, "ui_find_element", {"name": DECOY_MARKER})
-    after_foreign = await decoy_observation(decoy_dir)
+    after_sample = await decoy.bracket()
+    after_foreign = require_fresh_pair(before_sample, after_sample, main_state)
     witness_log(decoy_dir, "after-foreign-refusal", after_foreign, next_request=wire.next_id)
-    require(after_foreign == before_foreign, f"{side} delivered input or activation to the decoy")
     foreign_facts = find_facts(foreign)
     require(
         foreign_facts.get("refused") is True,
@@ -975,9 +979,12 @@ async def fallback_journey(
         f"{side} lost the main window's marker after the modal closed: {survivor_facts}",
     )
 
-    after = await decoy_observation(decoy_dir)
+    # The state recorded at the end of the journey is a fresh acknowledgement too: a decoy
+    # file left from an earlier moment could otherwise hide input the peer delivered later.
+    final_sample = await decoy.bracket()
+    after = final_sample[1]
     require(
-        (after["pid"], after["handle"], after["seq"]) == decoy_identity[:3],
+        (after["pid"], after["handle"]) == decoy_identity[:2],
         f"{side} changed the foreign decoy: {after['seq']} vs {witness['seq']}",
     )
     require(after["processStartTicks"] == witness["processStartTicks"], "the decoy process was replaced")

@@ -22,6 +22,7 @@ from .native_window_discovery_consumer import (
     CASE_DELTA,
     DELTA_CELLS,
     MARKERS,
+    WIDE_PAGE_ERROR,
     TITLES,
     EMPTY_GRID_ID,
     GRID_TYPE,
@@ -270,12 +271,26 @@ def _ground_foreign(calls, events, fixture, fallback):
     before_id, before = _event(events, "before-foreign-refusal")
     after_id, after = _event(events, "after-foreign-refusal")
     require(type(before_id) is int and after_id == before_id + 1, "foreign refusal request was not bracketed")
-    require(before == after and before.get("role") == "decoy" and before.get("visible") is True
+    require(before.get("role") == "decoy" and before.get("visible") is True
             and before.get("pid") != fixture["pid"] and before.get("processStartTicks")
             and before.get("handle") not in {w["hwnd"] for w in fixture["windows"].values()}
             and set(before.get("events", {})) == {"activated", "focus", "invoke", "key", "mouse"}
             and set(before.get("childEvents", {})) == {"focus", "mouse"}
             and before.get("marker", {}).get("text") == "Decoy marker", "foreign window changed or is not a distinct decoy")
+    # Both observations must be the decoy's acknowledgement of the sample it was asked for,
+    # and the second must follow the first: a stale or missing acknowledgement is exactly
+    # what a reader would mistake for "unchanged since the refusal".
+    before_seq, after_seq = before.get("sampledSeq"), after.get("sampledSeq")
+    require(type(before_seq) is int and type(after_seq) is int and after_seq == before_seq + 1,
+            "the decoy samples were not consecutive acknowledgements")
+    require(before.get("seq") == before_seq and after.get("seq") == after_seq,
+            "a decoy observation did not acknowledge the sample it was asked for")
+    # Only the sampled sequence may differ: every identity field and every counter the
+    # refused call must not touch is compared, including pid, birth identity and HWND.
+    sequence_fields = {"seq", "sampledSeq"}
+    require({k: v for k, v in before.items() if k not in sequence_fields}
+            == {k: v for k, v in after.items() if k not in sequence_fields},
+            "the foreign window changed its identity, marker or counters")
     method, selector = (("ui_find_element", {"name": before["marker"]["text"]}) if fallback else
                         ("ui_switch_window", {"name": before["title"], "automation_id": before["automationId"]}))
     matching = [c for c in calls if c.request["id"] == before_id and c.name == method and c.arguments == selector]
@@ -486,15 +501,17 @@ def _grounded_tree(key, calls, alternate):
     measured = depth(target.body["windows"][0])
     if parameter == "max_depth":
         return {"explicit": explicit, "measured": measured, "roots": facts["roots"]}, target
-    page = target.body["windows"][0]["children"]
-    require(
-        isinstance(page, list) and len(page) > 1 and page[-1].get("truncated") is True,
-        f"{key}: the response carried no omission sentinel",
-    )
-    require(
-        page[-1]["total"] >= len(page) - 1,
-        f"{key}: the omission sentinel reports fewer children than the page returned",
-    )
+    default = _one([c for c in calls if not c.arguments], f"{key}: the default tree")
+    page_root, = target.body["windows"]
+    full_root, = default.body["windows"]
+    page, full = page_root["children"], full_root["children"]
+    def identity(node):
+        return node.get("automationId"), node.get("controlType"), node.get("name")
+    require(explicit == 1 and identity(full_root) == identity(page_root)
+            and len(full) > explicit and not any(c.get("truncated") for c in full)
+            and len(page) == explicit + 1 and identity(page[0]) == identity(full[0])
+            and page[-1] == {"truncated": True, "total": len(full)},
+            f"{key}: the page did not match the full tree")
     return ({"explicit": explicit, "returnedChildren": len(page) - 1,
              "totalChildren": page[-1]["total"], "roots": facts["roots"]}, target)
 
@@ -531,7 +548,8 @@ def _grounded_query(key, calls, alternate):
             require(len(requested) == len(limited), f"{key}: duplicate max_results probe")
             return {"requestedLimits": requested}, limited[0]
         bounded = _one([c for c in limited if c.arguments["max_results"] == 1], f"{key}: the bounded projection")
-        wide = _one([c for c in limited if c.arguments["max_results"] != 1], f"{key}: the out-of-range probe")
+        wide = _one([c for c in limited if c.arguments["max_results"] == 2**31], f"{key}: the out-of-range probe")
+        require(wide.error == WIDE_PAGE_ERROR, f"{key}: the released conversion error was not observed")
         return ({"explicit": 1, "outOfRange": _response(tool, wide, alternate),
                  **_response(tool, bounded, alternate)}, bounded)
     target = _pick(calls, f"{key}: {parameter}", parameter)

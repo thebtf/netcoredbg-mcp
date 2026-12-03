@@ -170,7 +170,7 @@ def _popup_generations():
         observation = _observation(windows=roles, seq=seq)
         observation["phase"] = phase
         if seq == 2:
-            observation["post"] = {"posted": True, "sequence": seq, "generation": 1, "messageId": 256,
+            observation["post"] = {"dispatched": True, "delivery": "own-ui-thread", "sequence": seq, "generation": 1, "messageId": 256,
                                    "virtualKey": 13, "recipientPid": observation["pid"], "recipientHandle": "1001"}
             observation["input"] = {"generation": 1, "postSeq": seq, "atSeq": seq, "answersPost": True,
                                     "scoped": True, "openedPopup": True, "count": 1, "messageId": 256, "virtualKey": 13,
@@ -216,19 +216,27 @@ def test_reopen_requires_ordered_refusal_and_fresh_read_from_wire(fault):
             _ground_candidate("AC-028-2", {"calls": calls}, events)
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "answered_success", "changed_counter", "wrong_request"])
+@pytest.mark.parametrize("fault", [None, "missing", "answered_success", "changed_counter", "wrong_request",
+                                   "stale_acknowledgement", "repeated_acknowledgement", "missing_acknowledgement",
+                                   "changed_pid", "changed_birth", "changed_handle"])
 def test_foreign_refusal_needs_the_decoys_own_observation_and_correlated_reply(fault):
     from .test_native_window_fallback_consumer import _decoy
-    decoy = _decoy()
-    after = _decoy()
-    if fault == "changed_counter": after["events"]["focus"] += 1
-    events = [{"label": "before-foreign-refusal", "nextRequest": 19, "observation": decoy},
+    before = _decoy(seq=11)
+    after = {**before, "seq": 12, "sampledSeq": 12}
+    if fault == "changed_counter": after = {**after, "events": {**after["events"], "focus": 1}}
+    if fault == "changed_pid": after = {**after, "pid": after["pid"] + 1}
+    if fault == "changed_birth": after = {**after, "processStartTicks": "638000000000000009"}
+    if fault == "changed_handle": after = {**after, "handle": "9002"}
+    if fault == "stale_acknowledgement": after = {**after, "sampledSeq": 10, "seq": 10}
+    if fault == "repeated_acknowledgement": after = {**before}
+    if fault == "missing_acknowledgement": after = {k: v for k, v in after.items() if k != "sampledSeq"}
+    events = [{"label": "before-foreign-refusal", "nextRequest": 19, "observation": before},
               {"label": "after-foreign-refusal", "nextRequest": 20, "observation": after}]
     req = {"id": 18 if fault == "wrong_request" else 19, "params": {"name": "ui_switch_window", "arguments": {
-        "name": decoy["title"], "automation_id": decoy["automationId"]}}}
+        "name": before["title"], "automation_id": before["automationId"]}}}
     body = {"data": {"switched": True}} if fault == "answered_success" else {"error": "No top-level window matches"}
     calls = [] if fault == "missing" else [_captured_call({"request": req, "response": {"result": {"structuredContent": body}}})]
-    target = {"pid": decoy["pid"] + 1, "windows": {"main": {"hwnd": "1000"}}}
+    target = {"pid": before["pid"] + 1, "windows": {"main": {"hwnd": "1000"}}}
     if fault is None: _ground_foreign(calls, events, target, False)
     else:
         with pytest.raises(ValueError): _ground_foreign(calls, events, target, False)
@@ -312,6 +320,10 @@ def _window(title, children):
             "rect": dict(_BOUNDS), "controlType": "Window", "children": children}
 
 
+def _tree_body(children, title="Discovery Main"):
+    return {"count": 1, "primary": True, "windows": [_window(title, children)]}
+
+
 def _primary(profile):
     if profile == "tool:ui_find_element":
         return [_pair(1, "ui_find_element", {"automation_id": "ScopedMarker"},
@@ -319,14 +331,16 @@ def _primary(profile):
     if profile == "tool:ui_get_window_tree/max_children":
         page = [_marker("Main marker"), {"truncated": True, "total": 2}]
         body = {"count": 1, "primary": True, "windows": [_window("Discovery Main", page)]}
-        return [_pair(2, "ui_get_window_tree", {"max_depth": 1, "max_children": 1}, body)]
+        return [_pair(2, "ui_get_window_tree", {"max_depth": 1, "max_children": 1}, body),
+                _pair(1, "ui_get_window_tree", {}, _tree_body([
+                    _marker("Main marker"), {"automationId": "Other", "name": "Other", "controlType": "Button"}]))]
     if profile == "tool:ui_query/max_results":
         bounded = {"status": "PASS", "fields": ["text"], "returned_count": 1, "omitted_count": 2,
                    "invalid_fields": [], "elements": [{"text": "Main marker"}]}
         return [
             _pair(3, "ui_query", {"fields": ["text"], "control_type": "Text", "max_results": 1}, bounded),
             _pair(4, "ui_query", {"fields": ["text"], "control_type": "Text", "max_results": 2**31},
-                  error="FlaUI bridge error: Internal error: Value was either too large or too small"),
+                  error="FlaUI bridge error: Internal error: One of the identified items was in an invalid format."),
         ]
     if profile == "tool:ui_switch_window/automation_id":
         return [
@@ -467,6 +481,26 @@ def test_a_profile_fact_must_be_reproduced_by_its_own_response(profile, cell, ca
         _ground_profile("candidate", profile, calls, {"cell": cell, "facts": other})
 
 
+def test_pagination_must_match_the_original_tree_even_if_the_summary_agrees_with_the_page():
+    profile = "tool:ui_get_window_tree/max_children"
+    calls = _primary(profile)
+    calls[0]["response"]["result"]["structuredContent"]["data"]["windows"][0]["children"][-1]["total"] += 1
+    with pytest.raises(ValueError, match="did not match the full tree"):
+        _ground_profile("candidate", profile, calls, {"cell": "primary", "facts": _derived(profile, calls, "primary")})
+
+
+@pytest.mark.parametrize("changed", ["limit", "error"])
+def test_page_conversion_error_is_bound_to_its_input_and_released_error(changed):
+    profile = "tool:ui_query/max_results"
+    calls = _primary(profile)
+    if changed == "limit":
+        calls[1]["request"]["params"]["arguments"]["max_results"] = 2
+    else:
+        calls[1]["response"]["result"]["structuredContent"]["error"] = "FlaUI bridge error: Internal error: unrelated"
+    with pytest.raises(ValueError, match="out-of-range probe|released conversion error"):
+        _ground_profile("candidate", profile, calls, {"cell": "primary", "facts": _derived(profile, calls, "primary")})
+
+
 def test_a_selector_the_request_never_carried_cannot_be_claimed():
     calls = [_pair(21, "ui_switch_window", {"name": "Discovery Main"},
                    {"switched": True, "title": "Discovery Main", "automationId": "DiscoveryMainWindow"})]
@@ -499,10 +533,6 @@ def test_the_blocked_payloads_own_detail_is_grounded_not_dropped():
     del dropped["detail"]
     with pytest.raises(ValueError, match=r"did not ground \['detail'\]"):
         _ground_profile("candidate", "tool:ui_query", calls, {"cell": "fallback", "facts": dropped})
-
-
-def _tree_body(children, title="Discovery Main"):
-    return {"count": 1, "primary": True, "windows": [_window(title, children)]}
 
 
 def _query_pass(texts):
