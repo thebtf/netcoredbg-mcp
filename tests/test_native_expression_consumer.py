@@ -65,6 +65,15 @@ def test_captured_jsonpath_rows_are_internally_consistent(case: dict) -> None:
     assert consumer.golden_jsonpath_consistency(_golden_jsonpath(case["id"])) == []
 
 
+@pytest.mark.parametrize("field, wrong", [("message", None), ("message", 12), ("errorType", ""), ("errorType", 12)])
+def test_empty_message_does_not_waive_the_error_record(field, wrong):
+    row = _golden_jsonpath("undefined-intersection")
+    assert row["message"] == "" and row["errorType"] == "NotImplementedError"
+    row.pop(field)
+    assert consumer.golden_jsonpath_consistency(row)
+    assert consumer.golden_jsonpath_consistency({**row, field: wrong})
+
+
 def test_substituted_capture_text_is_rejected() -> None:
     case = _case("astral-capture-offsets")
     row = copy.deepcopy(_golden_regex("astral-capture-offsets"))
@@ -324,11 +333,12 @@ def test_jsonpath_norm_treats_a_missing_tool_as_unavailable() -> None:
 
 
 @pytest.mark.parametrize("change", ["none", "protocol", "missing-actions", "state", "detail", "is-error", "probe", "conflicting-mirror", "parser"])
-def test_evaluation_error_must_match_the_released_application_reply(change):
-    golden = {"status": "invalid", "errorType": "IndexError", "message": "list index out of range"}
+@pytest.mark.parametrize("case_id", ["minimum-signed-index", "undefined-intersection"])
+def test_evaluation_error_must_match_the_released_application_reply(change, case_id):
+    golden = _golden_jsonpath(case_id)
     envelope = {"error": golden["message"], "state": "idle",
                 "next_actions": ["start_debug", "attach_debug", "get_progress"],
-                "message": "Error: list index out of range. Try one of the suggested next_actions."}
+                "message": f"Error: {golden['message']}. Try one of the suggested next_actions."}
 
     def wire(body):
         return {"result": {"isError": False, "content": [{"type": "text", "text": json.dumps(body)}]}}
@@ -951,6 +961,7 @@ def test_a_reopen_timeout_keeps_the_rows_already_observed(monkeypatch, tmp_path)
 
     class Python310Timeout(Exception):
         """Stands in for the 3.10 ``asyncio.TimeoutError``: not an ``OSError``."""
+        opening: dict
 
     monkeypatch.setattr(consumer.asyncio, "TimeoutError", Python310Timeout)
 
@@ -1047,10 +1058,10 @@ def test_a_timeout_shaped_message_without_a_refusal_is_not_a_deadline() -> None:
 
 def test_a_failed_output_open_keeps_its_frames_and_cleanup() -> None:
     error = asyncio.TimeoutError("initialize exceeded")
-    error.opening = {
+    setattr(error, "opening", {
         "frames": [{"direction": "sent", "text": "initialize"}, {"direction": "received", "text": "{}"}],
         "cleanup": {"exit_code": 0, "stderr_closed": True, "remaining": 0},
-    }
+    })
     record = consumer.failed_journey_record(error)
     assert record["complete"] is False
     assert [frame["text"] for frame in record["frames"]] == ["initialize", "{}"]
@@ -1060,12 +1071,12 @@ def test_a_failed_output_open_keeps_its_frames_and_cleanup() -> None:
 
 def test_a_broken_journey_keeps_its_calls_and_does_not_claim_completion() -> None:
     error = RuntimeError("stop_debug never answered")
-    error.journey = {
+    setattr(error, "journey", {
         "launched": True,
         "output_ready": True,
         "calls": [{"request": {"id": 1}, "response": {"result": {}}}],
         "frames": [{"direction": "sent", "text": "{}"}],
-    }
+    })
     record = consumer.failed_journey_record(error)
     assert record["complete"] is False
     assert len(record["calls"]) == 1

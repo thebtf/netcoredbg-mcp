@@ -254,8 +254,9 @@ def golden_jsonpath_consistency(row: dict) -> list[str]:
     """Reject a golden selection whose flattened value contradicts its matches."""
     status = row.get("status")
     if status == "invalid":
-        problems = [] if str(row.get("message") or "").strip() else ["invalid row has no message"]
-        if not str(row.get("errorType") or "").strip():
+        # NotImplementedError() has a real, empty message in jsonpath-ng.
+        problems = [] if isinstance(row.get("message"), str) else ["invalid row has no string message"]
+        if not isinstance(row.get("errorType"), str) or not row["errorType"].strip():
             problems.append("invalid row lacks errorType")
         return problems
     if status != "selected":
@@ -1192,7 +1193,8 @@ async def capture_regex_sources(
                 index += 1
     except asyncio.CancelledError as error:
         error.partial_rows = rows
-        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
+        if (opening := getattr(error, "opening", None)) is not None:
+            rows["_failed_open"] = opening
         raise
     # ``asyncio.TimeoutError`` is not ``OSError`` on Python 3.10, so a replacement
     # server whose ``initialize`` never answered escapes the tuple above. Cancellation
@@ -1202,7 +1204,8 @@ async def capture_regex_sources(
         for case in plan:
             if case["id"] not in rows:
                 rows[case["id"]] = {"request": None, "response": None, "norm": {"outcome": "transport_error", "detail": str(error)}}
-        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
+        if (opening := getattr(error, "opening", None)) is not None:
+            rows["_failed_open"] = opening
     finally:
         rows["_tools"] = list(peer.tools or [])
         rows["_frames"] = frames + (list(peer.frames or []) if process is not None else [])
@@ -1320,7 +1323,8 @@ async def capture_jsonpath_cases(
             index += 1
     except asyncio.CancelledError as error:
         error.partial_rows = rows
-        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
+        if (opening := getattr(error, "opening", None)) is not None:
+            rows["_failed_open"] = opening
         raise
     # Same reason as the source route: a replacement peer whose ``initialize`` expired
     # raises ``asyncio.TimeoutError``, which is not an ``OSError`` on Python 3.10. The
@@ -1329,7 +1333,8 @@ async def capture_jsonpath_cases(
         for case in cases:
             if case["id"] not in rows:
                 rows[case["id"]] = {"request": None, "response": None, "norm": {"outcome": "transport_error", "detail": str(error)}}
-        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
+        if (opening := getattr(error, "opening", None)) is not None:
+            rows["_failed_open"] = opening
     finally:
         if process is None:
             rows["_cleanup"] = restarts[-1]["cleanup"]
@@ -1593,7 +1598,7 @@ def failed_journey_record(error: BaseException) -> dict[str, Any]:
     peer that said nothing, not as one that timed out while opening.
     """
     partial = getattr(error, "journey", None)
-    record = dict(partial) if isinstance(partial, dict) else {"failedOpen": getattr(error, "opening", None)}
+    record: dict[str, Any] = dict(partial) if isinstance(partial, dict) else {"failedOpen": getattr(error, "opening", None)}
     record.update(
         {
             "available": record.get("available"),
