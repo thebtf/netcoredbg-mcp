@@ -12,8 +12,10 @@ What the stage is built to keep honest:
 * The only target is the repository ``NativePauseApp`` console fixture, copied
   into this run's scratch directory and compiled once there. No GUI, no foreign
   process, no guessed PID: the debuggee identity comes from the peer's own
-  ``debug://state`` payload and is pinned by PID *and* creation time before the
-  stop, then re-observed after it.
+  ``debug://state`` payload, but is only bound to a process that is a descendant
+  of this peer, was created after the launch request was written, and carries the
+  staged fixture in its command line. The first successful state read that names a
+  PID binds it, so a later failure still allows the stop to be checked.
 * A refusal is data. A peer that refuses a launch, a breakpoint or an idle thread
   read keeps its raw request, reply and error in the record; :func:`compare`
   names it as a one-sided or shared refusal and never turns it into a success.
@@ -32,6 +34,7 @@ import hashlib
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import psutil
@@ -49,7 +52,10 @@ FIXTURE = ("Program.cs", "NativePauseApp.csproj")
 ASSEMBLY = "NativePauseApp.dll"
 READY = "NATIVE_PAUSE_READY"
 HEARTBEAT = "NATIVE_PAUSE_HEARTBEAT iteration="
-MARKER = "if (iteration % 20 == 0)"
+LOOP_CONDITION = "if (iteration % 20 == 0)"
+MARKER = 'Console.WriteLine($"NATIVE_PAUSE_HEARTBEAT iteration={iteration}");'
+GUARD_WINDOW = 4
+BIRTH_TOLERANCE = 1.0
 WINDOWS = ("start", "breakpoint", "continue", "stop")
 BUILD_TIMEOUT = 1800
 SETTLE_ATTEMPTS = 60
@@ -77,9 +83,10 @@ LIMITATIONS = (
     "Both sides are compared as observations; neither is declared correct. A read both "
     "peers refused is a shared characteristic of the session, and a one-sided refusal is "
     "reported as that peer's own refusal rather than as a candidate regression.",
-    "The debuggee identity comes from the peer's own state payload and is pinned by PID and "
-    "creation time. A process that a peer launched and never reported cannot be re-observed "
-    "here, and that gap is recorded instead of being assumed away.",
+    "The debuggee identity comes from the peer's own state payload and is bound to one of this "
+    "peer's own descendants, born after the launch request and carrying the staged fixture in "
+    "its command line. A launch whose process is never reported, or is reported but does not "
+    "match that binding, is recorded as a gap instead of being assumed away.",
 )
 
 
@@ -96,14 +103,25 @@ def tail(data: bytes) -> str:
 
 
 def source_line(text: str) -> int:
-    """The one line the breakpoint is requested at, taken from the copied source."""
+    """The breakpoint line: the fixture's own heartbeat ``Console.WriteLine``.
+
+    The stop must land on the write, not on the loop condition that guards it. A
+    stop at the condition re-hits on the next iteration before any heartbeat is
+    written, so a resume from it never advances the output this stage reads. The
+    guard may sit several lines above the write, so the search skips blank lines
+    and lone braces rather than requiring an adjacent one-line ``if``.
+    """
     lines = text.splitlines()
     found = [index for index, line in enumerate(lines, 1) if MARKER in line]
     require(len(found) == 1, f"the owned fixture must contain exactly one {MARKER!r} line")
+    above = [
+        line
+        for line in lines[max(0, found[0] - 1 - GUARD_WINDOW) : found[0] - 1]
+        if line.strip() not in ("", "{", "}")
+    ]
     require(
-        f'Console.WriteLine($"NATIVE_PAUSE_HEARTBEAT iteration={{iteration}}");'
-        in "\n".join(lines[found[0] - 1 : found[0] + 3]),
-        "the breakpoint line must be followed by the fixture's own heartbeat write",
+        bool(above) and LOOP_CONDITION in above[-1],
+        f"the heartbeat write must be guarded by the fixture's {LOOP_CONDITION!r} condition",
     )
     return found[0]
 
@@ -153,14 +171,21 @@ def project_state(text: str) -> dict:
 
     ``currentThreadId``, ``debuggeePid`` and friends are volatile, so only the
     relationship is kept: whether the selected thread is one the payload lists.
+    A peer that is not stopped may report no thread list at all, since there is no
+    thread set to report; a *stopped* payload without one is refused, because a
+    stop is exactly when the thread list has to be there.
     """
     payload = json.loads(text)
     require(isinstance(payload, dict), "debug://state is not a JSON object")
     threads = payload.get("threads")
-    require(isinstance(threads, list), "debug://state carries no thread list")
-    ids = [row.get("id") for row in threads if isinstance(row, dict)]
     require(
-        len(ids) == len(threads) and all(type(value) is int for value in ids),
+        isinstance(threads, list) or (threads is None and payload.get("state") != "stopped"),
+        "a stopped debug://state carries no thread list",
+    )
+    rows = threads or []
+    ids = [row.get("id") for row in rows if isinstance(row, dict)]
+    require(
+        len(ids) == len(rows) and all(type(value) is int for value in ids),
         "debug://state lists a thread without an integer id",
     )
     current = payload.get("currentThreadId")
@@ -395,15 +420,71 @@ def verify(record: dict, exchanges: list[dict]) -> dict:
 # ── the owned debuggee identity ──────────────────────────────────────────
 
 
-def identify(payload: dict) -> dict:
-    """Pin the debuggee by PID and creation time, from the peer's own state value."""
+def candidate_pid(payload: dict) -> int | None:
+    """The debuggee PID a state value names, or ``None`` when it names none."""
     pid = payload.get("debuggeePid") or payload.get("processId")
-    if type(pid) is not int:
+    return pid if type(pid) is int else None
+
+
+def born_after(created: float | None, launched_at: float) -> bool:
+    """Whether a process was created at or after the launch request was written."""
+    return created is not None and created >= launched_at - BIRTH_TOLERANCE
+
+
+def fixture_command(argv, prepared: dict) -> bool:
+    """Whether a command line names the staged fixture program, not another binary."""
+    stem = Path(prepared["program"]).stem.lower()
+    for raw in argv or ():
+        text = str(raw).strip().strip('"')
+        if not text:
+            continue
+        if Path(text.replace("\\", "/")).name.rsplit(".", 1)[0].lower() == stem:
+            return True
+    return False
+
+
+def bind_identity(payload: dict, peer, prepared: dict, launched_at: float) -> dict:
+    """Bind the reported PID to this peer's own descendant running the staged fixture.
+
+    The PID in a state value is only an observation until it is checked: it must be
+    one of the peer's live descendants, created no earlier than the launch request,
+    whose command line names the staged program. A PID that fails any of those is
+    reported as a gap and never opened or signalled on its own.
+    """
+    pid = candidate_pid(payload)
+    if pid is None:
         return {"pid": None, "createTime": None, "error": "the state carried no integer pid"}
     try:
-        return {"pid": pid, "createTime": psutil.Process(pid).create_time(), "error": None}
+        descended = {child.pid for child in peer.children(recursive=True)}
     except psutil.Error as error:
         return {"pid": pid, "createTime": None, "error": f"{type(error).__name__}: {error}"}
+    if pid not in descended:
+        return {
+            "pid": pid,
+            "createTime": None,
+            "error": f"pid {pid} is not a descendant of the peer's own process tree",
+        }
+    try:
+        process = psutil.Process(pid)
+        created, argv = process.create_time(), process.cmdline()
+        alive = process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error as error:
+        return {"pid": pid, "createTime": None, "error": f"{type(error).__name__}: {error}"}
+    if not alive:
+        return {"pid": pid, "createTime": created, "error": "the reported process is already gone"}
+    if not born_after(created, launched_at):
+        return {
+            "pid": pid,
+            "createTime": created,
+            "error": "the reported process predates the launch request",
+        }
+    if not fixture_command(argv, prepared):
+        return {
+            "pid": pid,
+            "createTime": created,
+            "error": "the reported process does not run the staged fixture",
+        }
+    return {"pid": pid, "createTime": created, "error": None}
 
 
 async def termination(identity: dict | None) -> dict:
@@ -472,9 +553,68 @@ def payload(reply: dict) -> dict:
     return json.loads(text)
 
 
-def refusal(payload_value: dict, label: str) -> None:
-    if payload_value.get("success") is False or payload_value.get("isError") is True:
-        raise ValueError(f"{label} was refused: {json.dumps(payload_value, sort_keys=True)[:400]}")
+def named_errors(reply: dict | None, payload_value: dict) -> list:
+    """Every error name a tool reply carries, from each channel that can carry one.
+
+    A native tool can answer a failed call inside a transport-successful reply with
+    ``isError`` false, so the structured content and the text item are both read.
+    """
+    found = []
+    named = payload_value.get("error")
+    if isinstance(named, str) and named.strip():
+        found.append(named)
+    elif isinstance(named, dict):
+        found.append(named.get("message") or named.get("code") or "no reason given")
+    item = ((reply or {}).get("result") or {}).get("content")
+    if isinstance(item, list) and len(item) == 1 and isinstance(item[0], dict):
+        text = item[0].get("text")
+        if isinstance(text, str):
+            try:
+                inner = json.loads(text)
+            except ValueError:
+                inner = None
+            if isinstance(inner, dict):
+                named = inner.get("error")
+                if isinstance(named, str) and named.strip() and named not in found:
+                    found.append(named)
+    return found
+
+
+def refusal(payload_value: dict, label: str, reply: dict | None = None) -> None:
+    """Stop on a refusal the peer returned inside a successful transport reply.
+
+    A native tool reports a failure as a top-level ``error`` with ``isError`` false,
+    so every channel is inspected: the payload's own ``error``, its ``success`` and
+    ``isError`` fields, the text item's ``error``, and the outer MCP ``isError``
+    flag. The refusal keeps the error name it carried instead of being read as a
+    successful call.
+    """
+    result = (reply or {}).get("result")
+    outer = result.get("isError") is True if isinstance(result, dict) else False
+    names = named_errors(reply, payload_value)
+    stopped = (
+        outer
+        or payload_value.get("success") is False
+        or payload_value.get("isError") is True
+        or bool(names)
+    )
+    if not stopped:
+        return
+    reason = names[0] if names else (payload_value.get("message") or "no reason given")
+    raise ValueError(
+        f"{label} was refused: {reason} ({json.dumps(payload_value, sort_keys=True)[:400]})"
+    )
+
+
+def peer_process(wire):
+    """The peer's own process handle, the only tree the debuggee may come from."""
+    pid = getattr(getattr(wire, "process", None), "pid", None)
+    if type(pid) is not int:
+        return None
+    try:
+        return psutil.Process(pid)
+    except psutil.Error:
+        return None
 
 
 async def observe(wire, prepared: dict) -> dict:
@@ -483,6 +623,10 @@ async def observe(wire, prepared: dict) -> dict:
     Every exchange is kept as the peer recorded it, so a refusal or a partial run
     stays diagnosable. Only the peer's transport failing escapes as an error the
     caller cannot inspect; a protocol refusal is recorded and the stage stops.
+
+    The debuggee identity is bound while the target is still alive: the first
+    successful ``debug://state`` read that names a PID binds it, so a failure in
+    any later step still leaves the stop checkable instead of orphaned.
     """
     record = {
         "card": CARD,
@@ -502,12 +646,14 @@ async def observe(wire, prepared: dict) -> dict:
         "binding": None,
     }
     calls = record["calls"]
+    launched_at = None
+    peer = peer_process(wire)
 
     async def call(label: str, name: str, arguments: dict) -> dict:
         exchange = await wire.call("tools/call", {"name": name, "arguments": arguments})
         calls[label] = exchange
         value = payload(exchange["response"])
-        refusal(value, label)
+        refusal(value, label, exchange["response"])
         return value
 
     async def method(label: str, name: str, params: dict) -> dict:
@@ -526,6 +672,27 @@ async def observe(wire, prepared: dict) -> dict:
         if not isinstance(result, dict):
             raise ValueError(f"{label} returned no result object")
         return result
+
+    def bind_state(label: str) -> None:
+        """Bind the reported PID once, from the first state value that names one."""
+        if record["identity"] is not None or launched_at is None:
+            return
+        text = record["payloads"].get(label)
+        if text is None:
+            return
+        value = json.loads(text)
+        if candidate_pid(value) is None:
+            return
+        if peer is not None:
+            bound = bind_identity(value, peer, prepared, launched_at)
+        else:
+            bound = {
+                "pid": candidate_pid(value),
+                "createTime": None,
+                "error": "the peer process tree is unknown, so the pid cannot be bound",
+            }
+        bound["from"] = label
+        record["identity"] = bound
 
     async def read(label: str, uri: str) -> dict:
         exchange = await wire.call("resources/read", {"uri": uri})
@@ -546,6 +713,8 @@ async def observe(wire, prepared: dict) -> dict:
                 raise ValueError(f"{uri} returned no text")
             record["payloads"][label] = text
             item["facts"] = project(uri, text)
+            if uri == STATE:
+                bind_state(label)
         record["reads"][label] = item
         return item
 
@@ -573,6 +742,7 @@ async def observe(wire, prepared: dict) -> dict:
             slug = uri.rsplit("/", 1)[1]
             await method(f"subscribe-{slug}", "resources/subscribe", {"uri": uri})
             await method(f"subscribe-{slug}-again", "resources/subscribe", {"uri": uri})
+        launched_at = time.time()
         await call(
             "start",
             "start_debug",
@@ -591,7 +761,11 @@ async def observe(wire, prepared: dict) -> dict:
             {"file": prepared["source"], "line": prepared["breakpointLine"]},
         )
         await until("state-breakpoint", STATE, state_is("stopped"), "the breakpoint stop")
-        await read("threads-live", THREADS)
+        stopped_threads = await read("threads-live", THREADS)
+        require(
+            (stopped_threads["facts"] or {}).get("countNonZero") is True,
+            "the stopped session reported no live thread",
+        )
         live = await read("output-live", OUTPUT)
         stopped_at = (live["facts"] or {}).get("latest") or 0
         await call("continue", "continue_execution", {})
@@ -602,9 +776,6 @@ async def observe(wire, prepared: dict) -> dict:
             "the fixture advance past the stop it was resumed from",
         )
         await read("threads-heartbeat", THREADS)
-        record["identity"] = record["identity"] or identify(
-            json.loads(record["payloads"][record["settled"]["state-breakpoint"]])
-        )
         for uri in STAGE_URIS:
             await method(f"unsubscribe-{uri.rsplit('/', 1)[1]}", "resources/unsubscribe", {"uri": uri})
         await method("drain", "ping", {})
@@ -647,104 +818,6 @@ async def observe(wire, prepared: dict) -> dict:
 # ── comparison ───────────────────────────────────────────────────────────
 
 
-def counts(record: dict) -> dict:
-    facts = {}
-    for label, item in record.get("reads", {}).items():
-        if item.get("error") is not None:
-            continue
-        data = item.get("facts") or {}
-        if item["uri"] == THREADS:
-            facts[label] = data.get("countNonZero")
-    return facts
-
-
-def compare(reference: dict, candidate: dict) -> dict:
-    """Name the active-stage differences from the two peers' own records.
-
-    A read both peers refused is a shared characteristic of their state, not a
-    candidate regression; a read refused by one side is reported as that side's
-    refusal. No field here is a qualification of the product.
-    """
-    reads = {side: record.get("reads") or {} for side, record in
-             (("reference", reference), ("candidate", candidate))}
-    labels = sorted(set(reads["reference"]) | set(reads["candidate"]))
-    differing, refusals, missing = [], {}, {}
-    for label in labels:
-        left, right = reads["reference"].get(label), reads["candidate"].get(label)
-        if left is None or right is None:
-            missing[label] = {"reference": left is not None, "candidate": right is not None}
-            differing.append(label)
-            continue
-        left_refused, right_refused = left.get("error") is not None, right.get("error") is not None
-        if left_refused or right_refused:
-            if left_refused != right_refused:
-                differing.append(label)
-            refusals[label] = {"reference": left.get("error"), "candidate": right.get("error")}
-            continue
-        if left.get("facts") != right.get("facts"):
-            differing.append(label)
-
-    def side(record: dict) -> dict:
-        return {
-            "launched": "state-entry" in (record.get("settled") or {}),
-            "error": record.get("error"),
-            "settled": dict(record.get("settled") or {}),
-            "liveThreads": counts(record),
-            "output": {
-                label: item.get("facts")
-                for label, item in (record.get("reads") or {}).items()
-                if item["uri"] == OUTPUT and item.get("facts") is not None
-            },
-            "postStopState": {
-                label: item.get("facts")
-                for label, item in (record.get("reads") or {}).items()
-                if item["uri"] == STATE and label.startswith("state-stopped")
-                and item.get("facts") is not None
-            },
-            "deliveries": record.get("deliveries"),
-            "unbound": record.get("unbound"),
-            "afterUnsubscribe": record.get("afterUnsubscribe"),
-            "silenced": record.get("silenced"),
-            "binding": record.get("binding"),
-            "bindingError": record.get("bindingError"),
-            "deliveryError": record.get("deliveryError"),
-            "refusedReads": sorted(
-                label for label, item in (record.get("reads") or {}).items()
-                if item.get("error") is not None
-            ),
-            "cleanup": record.get("cleanup"),
-        }
-
-    delivery = {name: dict(record.get("deliveries") or {}) for name, record in
-                (("reference", reference), ("candidate", candidate))}
-    delivery_differences = sorted(
-        label
-        for label in set(delivery["reference"]) | set(delivery["candidate"])
-        if set(delivery["reference"].get(label) or []) != set(delivery["candidate"].get(label) or [])
-    )
-    return {
-        "supported": {
-            "reference": reference.get("error") is None,
-            "candidate": candidate.get("error") is None,
-        },
-        "errors": {
-            "reference": reference.get("error"),
-            "candidate": candidate.get("error"),
-        },
-        "readLabels": labels,
-        "readDifferences": differing,
-        "readsMissing": missing,
-        "refusals": refusals,
-        "deliveries": delivery,
-        "deliveryDifferences": delivery_differences,
-        "state": {"reference": side(reference), "candidate": side(candidate)},
-        "complete": reference.get("error") is None and candidate.get("error") is None,
-        "limits": list(LIMITATIONS),
-        "note": (
-            "An active-stage difference is an observation of this owned session, not a "
-            "qualification of NCD-043; a refusal is reported where it was observed."
-        ),
-    }
 def comparable(record: dict) -> dict:
     """The reads two peers can be compared on, without settle-attempt counts.
 
@@ -766,15 +839,101 @@ def comparable(record: dict) -> dict:
 
 
 def counts(record: dict) -> dict:
-    """Whether each live thread read held a nonempty, well-formed list."""
+    """The facts of every thread read that returned a list, settled polls collapsed."""
     facts = {}
     for label, item in comparable(record).items():
         if item.get("error") is not None:
             continue
         data = item.get("facts") or {}
         if item["uri"] == THREADS:
-            facts[label] = data.get("countNonZero")
+            facts[label] = data
     return facts
+
+
+def shapes(uris: list) -> dict:
+    """How one change's deliveries are shaped, keeping counts and order as data.
+
+    Two peers can deliver the same URIs a different number of times or in a
+    different order without disagreeing about *what* the change published, and the
+    repeat count depends on how many intermediate stops the peer reported. The set
+    is the claim; the counts and the first-seen order are observations beside it.
+    """
+    order, seen = [], set()
+    for uri in uris:
+        if uri not in seen:
+            seen.add(uri)
+            order.append(uri)
+    return {
+        "set": sorted(seen),
+        "order": order,
+        "counts": {uri: uris.count(uri) for uri in sorted(seen)},
+    }
+
+
+def barriers(record: dict) -> dict:
+    """Whether the wire carried the unsubscribe acknowledgement and its barriers."""
+    calls = record.get("calls") or {}
+    return {
+        "unsubscribed": sorted(
+            label for label in calls if label.startswith("unsubscribe-") and "again" not in label
+        ),
+        "drain": "drain" in calls,
+        "barrier": "barrier" in calls,
+    }
+
+
+def post_stop(record: dict) -> dict:
+    """The reads taken after the stop, and whether each still produced valid data.
+
+    ``observed`` is true only when the post-stop state value itself was read and
+    projected: an absent read is ``None``, never a satisfied condition.
+    """
+    rows = comparable(record)
+    state = rows.get("state-idle-after") or {}
+    facts = state.get("facts")
+    reads = {}
+    for label in ("state-idle-after", "threads-idle-after", "output-idle-after"):
+        item = rows.get(label)
+        if item is None:
+            reads[label] = "absent"
+        elif item.get("error") is not None:
+            reads[label] = "refused"
+        elif item.get("facts") is not None:
+            reads[label] = "valid"
+        else:
+            reads[label] = "unreadable"
+    return {
+        "observed": facts is not None,
+        "state": (facts or {}).get("state"),
+        "gone": None if facts is None else (facts or {}).get("state") in ("idle", "terminated"),
+        "reads": reads,
+    }
+
+
+def requirements(record: dict) -> dict:
+    """What this stage must actually have observed, named so a gap cannot pass.
+
+    Every entry is an observation the run made. ``False`` (or ``None``) means the
+    stage did not see it, which is reported instead of being counted as a pass.
+    """
+    settled = record.get("settled") or {}
+    threads = counts(record)
+    stop = post_stop(record)
+    shape = barriers(record)
+    cleanup = record.get("cleanup") or {}
+    return {
+        "launched": "state-running" in settled,
+        "stopped": "state-breakpoint" in settled,
+        "liveThreadsNonEmpty": any(
+            (facts or {}).get("countNonZero") is True for facts in threads.values()
+        ),
+        "laterOutput": "output-heartbeat" in settled,
+        "unsubscribeBarrier": bool(shape["unsubscribed"]) and shape["drain"],
+        "cleanupTerminated": cleanup.get("terminated") is True,
+        "postStopStateObserved": stop["observed"],
+        "postStopDataValid": stop["observed"] and stop["reads"]["state-idle-after"] == "valid",
+        "finalBarrier": shape["barrier"],
+    }
 
 
 def compare(reference: dict, candidate: dict) -> dict:
@@ -782,7 +941,9 @@ def compare(reference: dict, candidate: dict) -> dict:
 
     A read both peers refused is a shared characteristic of their state, not a
     candidate regression; a read refused by one side is reported as that side's
-    refusal. No field here is a qualification of the product.
+    refusal. ``complete`` is true only when both sides observed every live fact in
+    :func:`requirements`; an absent read never satisfies one. No field here is a
+    qualification of the product.
     """
     reads = {side: comparable(record) for side, record in
              (("reference", reference), ("candidate", candidate))}
@@ -806,14 +967,10 @@ def compare(reference: dict, candidate: dict) -> dict:
     def side(record: dict) -> dict:
         rows = comparable(record)
         return {
-            "launched": "state-entry" in (record.get("settled") or {}),
+            "requirements": requirements(record),
             "error": record.get("error"),
             "settled": sorted(record.get("settled") or {}),
-            "liveThreads": {
-                label: item.get("facts")
-                for label, item in rows.items()
-                if item["uri"] == THREADS and item.get("facts") is not None
-            },
+            "liveThreads": counts(record),
             "output": {
                 label: item.get("facts")
                 for label, item in rows.items()
@@ -824,15 +981,12 @@ def compare(reference: dict, candidate: dict) -> dict:
                 for label, item in rows.items()
                 if item["uri"] == STATE and item.get("facts") is not None
             },
-            "postStopIdle": all(
-                (item.get("facts") or {}).get("state") == "idle"
-                for label, item in rows.items()
-                if label == "state-stopped" and item.get("facts") is not None
-            ),
+            "postStop": post_stop(record),
             "deliveries": record.get("deliveries"),
             "unbound": record.get("unbound"),
             "afterUnsubscribe": record.get("afterUnsubscribe"),
             "silenced": record.get("silenced"),
+            "barriers": barriers(record),
             "binding": record.get("binding"),
             "bindingError": record.get("bindingError"),
             "deliveryError": record.get("deliveryError"),
@@ -842,13 +996,36 @@ def compare(reference: dict, candidate: dict) -> dict:
             "cleanup": record.get("cleanup"),
         }
 
-    delivery = {name: dict(record.get("deliveries") or {}) for name, record in
+    shaped = {name: {label: shapes(uris) for label, uris in (record.get("deliveries") or {}).items()}
+              for name, record in (("reference", reference), ("candidate", candidate))}
+    common = sorted(set(shaped["reference"]) | set(shaped["candidate"]))
+    delivery_differences = [
+        label for label in common
+        if set(shaped["reference"].get(label, {}).get("set") or [])
+        != set(shaped["candidate"].get(label, {}).get("set") or [])
+    ]
+    order_differences = {
+        label: {
+            "reference": shaped["reference"].get(label, {}).get("order"),
+            "candidate": shaped["candidate"].get(label, {}).get("order"),
+        }
+        for label in common
+        if label not in delivery_differences
+        and shaped["reference"].get(label, {}).get("order")
+        != shaped["candidate"].get(label, {}).get("order")
+    }
+    count_differences = {
+        label: {
+            "reference": shaped["reference"].get(label, {}).get("counts"),
+            "candidate": shaped["candidate"].get(label, {}).get("counts"),
+        }
+        for label in common
+        if label not in delivery_differences
+        and shaped["reference"].get(label, {}).get("counts")
+        != shaped["candidate"].get(label, {}).get("counts")
+    }
+    observed = {name: requirements(record) for name, record in
                 (("reference", reference), ("candidate", candidate))}
-    delivery_differences = sorted(
-        label
-        for label in set(delivery["reference"]) | set(delivery["candidate"])
-        if set(delivery["reference"].get(label) or []) != set(delivery["candidate"].get(label) or [])
-    )
     return {
         "supported": {
             "reference": reference.get("error") is None,
@@ -862,13 +1039,25 @@ def compare(reference: dict, candidate: dict) -> dict:
         "readDifferences": differing,
         "readsMissing": missing,
         "refusals": refusals,
-        "deliveries": delivery,
+        "deliveries": {name: dict(record.get("deliveries") or {}) for name, record in
+                       (("reference", reference), ("candidate", candidate))},
         "deliveryDifferences": delivery_differences,
+        "deliveryOrderDifferences": order_differences,
+        "deliveryCountDifferences": count_differences,
+        "requirements": observed,
+        "unmet": {name: sorted(key for key, held in held.items() if not held)
+                  for name, held in observed.items()},
         "state": {"reference": side(reference), "candidate": side(candidate)},
-        "complete": reference.get("error") is None and candidate.get("error") is None,
+        "complete": all(
+            record.get("error") is None and all(held.values())
+            for record, held in ((reference, observed["reference"]),
+                                 (candidate, observed["candidate"]))
+        ),
         "limits": list(LIMITATIONS),
         "note": (
             "An active-stage difference is an observation of this owned session, not a "
-            "qualification of NCD-043; a refusal is reported where it was observed."
+            "qualification of NCD-043; a refusal is reported where it was observed. "
+            "Delivery counts and first-seen order are recorded beside the delivered set "
+            "because how many intermediate stops a peer reported is not a contract."
         ),
     }
