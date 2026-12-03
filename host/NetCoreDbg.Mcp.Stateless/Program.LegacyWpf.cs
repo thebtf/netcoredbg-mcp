@@ -23,6 +23,7 @@ internal static partial class Program
             internal JsonObject? Window;
             internal LegacyWpfSelection? Selection;
             internal NativeUi.LegacyUiSnapshotStore Snapshots { get; } = new();
+            internal NativeUi.LegacyUiEventBufferStore Events { get; } = new();
         }
 
         private sealed record LegacyWpfSelection(string AutomationId, JsonObject Target, JsonObject Element);
@@ -32,8 +33,12 @@ internal static partial class Program
 
         private static bool IsLegacySnapshotTool(string name) => name is "ui_snapshot" or "ui_diff";
 
+        private static bool IsLegacyEventTool(string name) => name is
+            "ui_events" or "ui_monitor_start" or "ui_monitor_poll" or "ui_monitor_wait" or "ui_monitor_events";
+
         private static bool IsLegacyWpfTool(string name) =>
-            IsLegacyDiscoveryTool(name) || IsLegacySnapshotTool(name) || name is "ui_invoke" or "ui_take_screenshot";
+            IsLegacyDiscoveryTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
+            name is "ui_invoke" or "ui_take_screenshot";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
@@ -60,6 +65,7 @@ internal static partial class Program
                         _ => false,
                     });
             if (name == "ui_query" && !args.ContainsKey("fields")) return false;
+            if (IsLegacyEventTool(name)) return ValidLegacyEventArguments(name, args);
             return args.All(pair => pair.Key switch
             {
                 "name" or "automation_id" => name != "ui_get_window_tree" && pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
@@ -76,6 +82,46 @@ internal static partial class Program
 
         private static bool IsLegacyUiFields(JsonElement value) => value.ValueKind == JsonValueKind.Array &&
             value.EnumerateArray().All(static item => item.ValueKind == JsonValueKind.String);
+
+        /// <summary>
+        /// The released argument shapes: a selector subset, an optional string-or-null field
+        /// list, an integer page size, and for the two monitor readers just an integer cursor.
+        /// </summary>
+        private static bool ValidLegacyEventArguments(string name, Dictionary<string, JsonElement> args)
+        {
+            if (name is "ui_monitor_poll" or "ui_monitor_events")
+                return args.TryGetValue("monitor_id", out var polled) && IsNonEmptyString(polled) &&
+                    args.All(pair => pair.Key switch
+                    {
+                        "monitor_id" => IsNonEmptyString(pair.Value),
+                        "after_cursor" => TryReadOutputLineCount(pair.Value, out _),
+                        _ => false,
+                    });
+            if (name == "ui_monitor_wait")
+                return args.TryGetValue("monitor_id", out var waited) && IsNonEmptyString(waited) &&
+                    args.All(pair => pair.Key switch
+                    {
+                        "monitor_id" => IsNonEmptyString(pair.Value),
+                        "after_cursor" or "timeout_ms" or "poll_interval_ms" => TryReadOutputLineCount(pair.Value, out _),
+                        _ => false,
+                    });
+            var identifier = name == "ui_monitor_start" ? "monitor_id" : "buffer_id";
+            if (!args.TryGetValue(identifier, out var id) || !IsNonEmptyString(id)) return false;
+            if (name == "ui_events" && (!args.TryGetValue("action", out var action) || !IsNonEmptyString(action))) return false;
+            return args.All(pair => pair.Key switch
+            {
+                "monitor_id" or "buffer_id" => IsNonEmptyString(pair.Value),
+                "action" => name == "ui_events" && pair.Value.ValueKind == JsonValueKind.String,
+                "fields" => pair.Value.ValueKind == JsonValueKind.Null || IsLegacyUiFields(pair.Value),
+                "automation_id" or "control_type" or "name" or "root_id" or "xpath" =>
+                    pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
+                "max_events" => TryReadOutputLineCount(pair.Value, out _),
+                _ => false,
+            });
+        }
+
+        private static bool IsNonEmptyString(JsonElement value) =>
+            value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 };
 
         private static bool TryReadLegacyWpfWidth(Dictionary<string, JsonElement> args, out int width)
         {
@@ -179,8 +225,188 @@ internal static partial class Program
                 ? scope.Snapshots
                 : new NativeUi.LegacyUiSnapshotStore();
 
+        /// <summary>Released buffer visibility: only the current session's own owner scope.</summary>
+        private static NativeUi.LegacyUiEventBufferStore EventStoreFor(LegacyWpfScope? scope, string? sessionId, string? muxId) =>
+            scope is not null && scope.SessionId == sessionId && scope.Owner == muxId
+                ? scope.Events
+                : new NativeUi.LegacyUiEventBufferStore();
+
+        private NativeUi.LegacyUiEventBufferStore CurrentEventStore(string? muxId) =>
+            EventStoreFor(Volatile.Read(ref _legacyWpfScope), _legacySessionId, muxId);
+
+        /// <summary>
+        /// Released event answers that never need a window: an unknown field list, an existing
+        /// name, an unknown action, retained history, a stop, and any read or wait for a buffer
+        /// that is not here. Null means the call needs a real observation.
+        /// </summary>
+        private static CallToolResult? LegacyEventInputResult(string name, JsonObject arguments, string state,
+            NativeUi.LegacyUiEventBufferStore events)
+        {
+            if (name is "ui_events" or "ui_monitor_start")
+            {
+                if (LegacyEventFields(name, arguments) is { } invalid) return LegacyResponse(invalid, state);
+                // Only a start claims the name; a read or stop of an existing buffer is decided
+                // below, and the released stop removes it.
+                var starting = name == "ui_monitor_start" || arguments["action"]!.GetValue<string>() == "start";
+                var requested = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
+                if (starting && events.Contains(requested))
+                    return LegacyResponse(NativeUi.LegacyUiEventBufferStore.Duplicate(requested), state);
+                if (starting) return null;
+            }
+
+            if (LegacyEventWithoutWindow(name, arguments, state, events) is { } answered) return answered;
+
+            var id = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
+            var known = events.Contains(id);
+            var afterCursor = arguments["after_cursor"]?.GetValue<int>() ?? 0;
+            if (name == "ui_monitor_events")
+                return LegacyResponse(events.MonitorEvents(id, afterCursor) ?? events.Missing(id), state);
+            if (name == "ui_monitor_wait")
+            {
+                if (!known) return LegacyResponse(events.Missing(id), state);
+                // A wait answers at once when history already holds something above the cursor.
+                if (events.MonitorEvents(id, afterCursor) is { } history && history["events"]!.AsArray().Count != 0)
+                    return LegacyResponse(history, state);
+                var timeout = Math.Max(0, arguments["timeout_ms"]?.GetValue<int>() ?? 1000);
+                return timeout == 0
+                    ? LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(
+                        events.MonitorEvents(id, afterCursor) ?? events.Missing(id)), state)
+                    : null;
+            }
+
+            return known ? null : LegacyResponse(events.Missing(id, includeMonitorId: name != "ui_events"), state);
+        }
+
         private NativeUi.LegacyUiSnapshotStore CurrentSnapshotStore(string? muxId) =>
             SnapshotStoreFor(Volatile.Read(ref _legacyWpfScope), _legacySessionId, muxId);
+
+        /// <summary>
+        /// The released field refusal for a buffer or monitor start, decided before any window
+        /// is read. The requested list defaults to focus, selection and text.
+        /// </summary>
+        private static JsonObject? LegacyEventFields(string name, JsonObject arguments)
+        {
+            if (name is not ("ui_events" or "ui_monitor_start")) return null;
+            var requested = arguments["fields"] is JsonArray fields
+                ? fields.Select(static field => field?.GetValue<string>() ?? string.Empty).ToArray()
+                : NativeUi.LegacyUiEventBufferStore.DefaultFields;
+            var candidate = new JsonObject { ["fields"] = JsonSerializer.SerializeToNode(requested) };
+            return FlaUIBridge.Commands.LegacyQueryProjection.InvalidFields(candidate);
+        }
+
+        private static string[] LegacyEventRequestedFields(JsonObject arguments) =>
+            arguments["fields"] is JsonArray fields
+                ? [.. fields.Select(static field => field?.GetValue<string>() ?? string.Empty)]
+                : [.. NativeUi.LegacyUiEventBufferStore.DefaultFields];
+
+        /// <summary>
+        /// The released answers that need no window observation: history, stop, an unknown
+        /// action, and a wait with nothing retained yet. A retired or foreign scope yields an
+        /// empty store, so these still answer from data alone.
+        /// </summary>
+        private static CallToolResult? LegacyEventWithoutWindow(string name, JsonObject arguments,
+            string state, NativeUi.LegacyUiEventBufferStore events)
+        {
+            if (name == "ui_monitor_events")
+                return LegacyResponse(events.MonitorEvents(arguments["monitor_id"]!.GetValue<string>(),
+                    arguments["after_cursor"]?.GetValue<int>() ?? 0) ?? events.Missing(arguments["monitor_id"]!.GetValue<string>()), state);
+            if (name != "ui_events") return null;
+
+            var bufferId = arguments["buffer_id"]!.GetValue<string>();
+            var action = arguments["action"]!.GetValue<string>();
+            if (action == "stop")
+                return LegacyResponse(events.Stop(bufferId) ?? events.Missing(bufferId, includeMonitorId: false), state);
+            if (action is not ("start" or "read"))
+                return LegacyResponse(NativeUi.LegacyUiEventBufferStore.UnknownAction(action), state);
+            return null;
+        }
+
+        /// <summary>
+        /// Every event tool answers from its own scope's buffers. A start or a read observes the
+        /// stored selector once through the same owned <c>ui_query</c> route; a wait repeats that
+        /// observation until an event appears or its own deadline passes.
+        /// </summary>
+        private async Task<CallToolResult> CallLegacyEventAsync(string name, Dictionary<string, JsonElement> args, string state,
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
+        {
+            var arguments = LegacySnapshotArguments(args);
+            if (LegacyEventWithoutWindow(name, arguments, state, scope.Events) is { } answered) return answered;
+
+            if (name is "ui_events" or "ui_monitor_start")
+            {
+                if (LegacyEventFields(name, arguments) is { } invalid) return LegacyResponse(invalid, state);
+                var bufferId = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
+                if (scope.Events.Contains(bufferId))
+                    return LegacyResponse(NativeUi.LegacyUiEventBufferStore.Duplicate(bufferId), state);
+            }
+
+            var id = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
+            var afterCursor = arguments["after_cursor"]?.GetValue<int>() ?? 0;
+            if (name is "ui_monitor_poll" or "ui_monitor_wait" or "ui_events" && arguments["action"]!.GetValue<string>() == "read" &&
+                !scope.Events.Contains(id))
+                return LegacyResponse(scope.Events.Missing(id, includeMonitorId: name != "ui_events"), state);
+
+            if (name == "ui_monitor_wait")
+            {
+                // Released: answer immediately when history already holds something above the cursor.
+                if (scope.Events.MonitorEvents(id, afterCursor) is not { } history)
+                    return LegacyResponse(scope.Events.Missing(id), state);
+                if (history["status"]!.GetValue<string>() != "PASS" || history["events"]!.AsArray().Count != 0)
+                    return LegacyResponse(history, state);
+
+                // Released bounds: a zero timeout answers at once, and the interval never drops
+                // below one millisecond.
+                var deadline = Math.Max(0, arguments["timeout_ms"]?.GetValue<int>() ?? 1000);
+                var interval = Math.Max(1, arguments["poll_interval_ms"]?.GetValue<int>() ?? 100);
+                var elapsed = Stopwatch.GetTimestamp();
+                while (true)
+                {
+                    if (Stopwatch.GetElapsedTime(elapsed).TotalMilliseconds >= deadline || token.IsCancellationRequested)
+                        return LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(
+                            scope.Events.MonitorEvents(id, afterCursor) ?? scope.Events.Missing(id)), state);
+                    if (scope.Events.QueryArguments(id) is not { } waitedQuery)
+                        return LegacyResponse(scope.Events.Missing(id), state);
+                    var observed = await binding.ObserveLegacyDiscoveryAsync("ui_query", waitedQuery, scope.Window, current, token)
+                        .ConfigureAwait(false);
+                    if (!current() || observed["kind"]?.GetValue<string>() != "legacy_discovery")
+                        return LegacyError(observed["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
+                    if (observed["data"] is not JsonObject waitedData)
+                        return LegacyError(observed["error"]?.GetValue<string>() ?? "No observation was returned.", state);
+                    if (waitedData["status"]?.GetValue<string>() != "PASS") return LegacyResponse(waitedData, state);
+                    if (scope.Window is null) scope.Window = observed["window"]!.DeepClone().AsObject();
+                    if (scope.Events.MonitorPoll(id, waitedData, afterCursor) is not { } polled)
+                        return LegacyResponse(scope.Events.Missing(id), state);
+                    if (polled["events"]!.AsArray().Count != 0) return LegacyResponse(polled, state);
+                    var remaining = deadline - (int)Stopwatch.GetElapsedTime(elapsed).TotalMilliseconds;
+                    if (remaining <= 0) return LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(polled), state);
+                    try { await Task.Delay(Math.Min(interval, remaining), token).ConfigureAwait(false); }
+                    catch (OperationCanceledException)
+                    {
+                        return LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(polled), state);
+                    }
+                }
+            }
+
+            var query = name is "ui_events" or "ui_monitor_poll" ? scope.Events.QueryArguments(id) : null;
+            if (query is null) return LegacyResponse(scope.Events.Missing(id, includeMonitorId: name != "ui_events"), state);
+            var observation = await binding.ObserveLegacyDiscoveryAsync("ui_query", query, scope.Window, current, token)
+                .ConfigureAwait(false);
+            if (!current() || observation["kind"]?.GetValue<string>() != "legacy_discovery")
+                return LegacyError(observation["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
+            if (observation["data"] is not JsonObject data)
+                return LegacyError(observation["error"]?.GetValue<string>() ?? "No observation was returned.", state);
+            if (data["status"]?.GetValue<string>() != "PASS") return LegacyResponse(data, state);
+            if (scope.Window is null) scope.Window = observation["window"]!.DeepClone().AsObject();
+
+            if (name == "ui_monitor_poll")
+                return LegacyResponse(scope.Events.MonitorPoll(id, data, afterCursor)
+                    ?? scope.Events.Missing(id), state);
+            if (name == "ui_events")
+                return LegacyResponse(scope.Events.Read(id, data) ?? scope.Events.Missing(id, includeMonitorId: false), state);
+            return LegacyResponse(scope.Events.Start(id, NativeUi.LegacyUiSnapshotProjection.Selector(arguments),
+                LegacyEventRequestedFields(arguments), arguments["max_events"]?.GetValue<int>() ?? 20, data)
+                ?? NativeUi.LegacyUiEventBufferStore.Duplicate(id), state);
+        }
 
         private static CallToolResult? LegacyDiscoveryInputResult(string name, Dictionary<string, JsonElement> args, string state)
         {
@@ -195,7 +421,7 @@ internal static partial class Program
         }
 
         private static async Task<CallToolResult> CallLegacyDiscoveryAsync(string name, Dictionary<string, JsonElement> args,
-            string state, LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
+        string state, LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
         {
             var arguments = JsonSerializer.SerializeToNode(args)!.AsObject();
             foreach (var key in new[] { "max_depth", "max_children", "max_results" })
@@ -253,6 +479,9 @@ internal static partial class Program
             {
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                if (IsLegacyEventTool(name))
+                    return await CallLegacyEventAsync(name, args, state, scope, binding, Current, cancellation.Token)
+                        .ConfigureAwait(false);
                 if (name == "ui_snapshot")
                     return await CallLegacySnapshotAsync(LegacySnapshotArguments(args), state, scope, binding, Current,
                         cancellation.Token).ConfigureAwait(false);

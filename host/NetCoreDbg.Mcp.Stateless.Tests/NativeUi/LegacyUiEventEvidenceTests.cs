@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
 
@@ -272,4 +273,146 @@ public sealed class LegacyUiEventEvidenceTests
         Assert.Equal(2, read["event_count"]!.GetValue<int>());
         Assert.Equal(0, read["dropped_count"]!.GetValue<int>());
     }
+
+    private static Type Registry => Host.GetType(AssemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+
+    private static MethodInfo RegistryMethod(string name) =>
+        Registry.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public)
+        ?? throw new InvalidOperationException($"DebugSessionRegistry.{name} is missing.");
+
+    private static object NewScope(string sessionId = "session", string? owner = "owner") =>
+        Activator.CreateInstance(Registry.GetNestedType("LegacyWpfScope", BindingFlags.NonPublic)!,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, binder: null, args: [sessionId, owner],
+            culture: null)!;
+
+    private static object EventsOf(object scope) =>
+        scope.GetType().GetProperty("Events", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scope)!;
+
+    private static JsonObject Envelope(CallToolResult result) =>
+        JsonNode.Parse(result.StructuredContent!.Value.GetRawText())!.AsObject();
+
+    [Fact]
+    public void Host_RefusesUnknownFieldsBeforeAnyWindowForBothStartTools()
+    {
+        var invalid = (JsonObject)RegistryMethod("LegacyEventFields").Invoke(null,
+            ["ui_monitor_start", new JsonObject { ["fields"] = new JsonArray("text", "bogus") }])!;
+
+        Assert.Equal("FAIL", invalid["status"]!.GetValue<string>());
+        Assert.Equal("unknown UI fields", invalid["reason"]!.GetValue<string>());
+        Assert.Equal(new[] { "bogus" }, invalid["invalid_fields"]!.AsArray().Select(node => node!.GetValue<string>()));
+        Assert.Null(RegistryMethod("LegacyEventFields").Invoke(null,
+            ["ui_monitor_start", new JsonObject { ["fields"] = new JsonArray("text", "focus") }]));
+        // ui_events validates its own selector fields with the same released list.
+        Assert.NotNull(RegistryMethod("LegacyEventFields").Invoke(null,
+            ["ui_events", new JsonObject { ["action"] = "start", ["fields"] = new JsonArray("nope") }]));
+    }
+
+    [Fact]
+    public void Host_AnswersHistoryAndStopFromDataAlone()
+    {
+        var scope = NewScope();
+        var events = EventsOf(scope);
+        Call(events, "Start", "first", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
+        Call(events, "Start", "second", Selector(), new[] { "text" }, 20, Observation("row-9", ("text", "Z")));
+
+        var history = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_monitor_events", new JsonObject { ["monitor_id"] = "first" }, "idle", events])!);
+        Assert.Equal("PASS", history["data"]!["status"]!.GetValue<string>());
+        Assert.Empty(history["data"]!["events"]!.AsArray());
+
+        var stopped = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_events", new JsonObject { ["action"] = "stop", ["buffer_id"] = "first" }, "idle", events])!);
+        Assert.Equal("PASS", stopped["data"]!["status"]!.GetValue<string>());
+        Assert.Equal(new[] { "second" }, (string[])Method("Names").Invoke(events, [])!);
+
+        var unknownAction = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_events", new JsonObject { ["action"] = "pause", ["buffer_id"] = "second" }, "idle", events])!);
+        Assert.Equal("unknown UI events action", unknownAction["data"]!["reason"]!.GetValue<string>());
+
+        // A known buffer still needs an observation; an unknown one is answered here.
+        Assert.Null(RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_monitor_poll", new JsonObject { ["monitor_id"] = "second" }, "idle", events]));
+        var missing = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_monitor_poll", new JsonObject { ["monitor_id"] = "gone" }, "idle", events])!);
+        Assert.Equal("event buffer not found", missing["data"]!["reason"]!.GetValue<string>());
+        Assert.Equal("gone", missing["data"]!["monitor_id"]!.GetValue<string>());
+        Assert.Equal(new[] { "second" },
+            missing["data"]!["available_buffers"]!.AsArray().Select(node => node!.GetValue<string>()));
+    }
+
+    [Fact]
+    public void Host_AnswersAWaitAtOnceWhenHistoryAlreadyHasEventsOrTimeoutIsZero()
+    {
+        var scope = NewScope();
+        var events = EventsOf(scope);
+        Call(events, "Start", "monitor", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
+        Call(events, "MonitorPoll", "monitor", Observation("row-1", ("text", "B")), 0);
+
+        var immediate = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_monitor_wait", new JsonObject { ["monitor_id"] = "monitor", ["after_cursor"] = 0 }, "idle", events])!);
+        Assert.Equal("PASS", immediate["data"]!["status"]!.GetValue<string>());
+        Assert.Equal(1, immediate["data"]!["event_count"]!.GetValue<int>());
+
+        var timedOut = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_monitor_wait", new JsonObject
+            {
+                ["monitor_id"] = "monitor", ["after_cursor"] = 1, ["timeout_ms"] = 0,
+            }, "idle", events])!);
+        Assert.Equal("BLOCKED", timedOut["data"]!["status"]!.GetValue<string>());
+        Assert.Equal("ui monitor wait timed out", timedOut["data"]!["reason"]!.GetValue<string>());
+        Assert.Equal("monitor", timedOut["data"]!["monitor_id"]!.GetValue<string>());
+
+        // A positive timeout with no retained event needs a real observation.
+        Assert.Null(RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_monitor_wait", new JsonObject { ["monitor_id"] = "monitor", ["after_cursor"] = 1 }, "idle", events]));
+    }
+
+    [Fact]
+    public void Host_HidesAnotherSessionOrAnotherOwnerAndForgetsARetiredScope()
+    {
+        var scope = NewScope("session", "owner");
+        Call(EventsOf(scope), "Start", "kept", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
+        var select = RegistryMethod("EventStoreFor");
+
+        Assert.Same(EventsOf(scope), select.Invoke(null, [scope, "session", "owner"]));
+        foreach (var (sessionId, owner) in new (string?, string?)[] { ("other", "owner"), ("session", "other"), (null, null) })
+        {
+            var isolated = select.Invoke(null, [scope, sessionId, owner])!;
+            Assert.Empty((string[])Method("Names").Invoke(isolated, [])!);
+            Assert.False((bool)Method("Contains").Invoke(isolated, ["kept"])!);
+        }
+
+        // A retired session clears the scope; the selector then yields an empty store, so the
+        // released missing-buffer answer lists no available buffers.
+        var retired = select.Invoke(null, [null, "session", "owner"])!;
+        var missing = (JsonObject)Method("Missing").Invoke(retired, ["kept", true])!;
+        Assert.Empty(missing["available_buffers"]!.AsArray());
+    }
+
+    [Fact]
+    public void Catalog_PublishesTheFiveReleasedEventToolsWithTheirSchemas()
+    {
+        var released = JsonNode.Parse(File.ReadAllText(Path.Combine(RepositoryLayout.Root,
+            "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!["catalog"]!["tools"]!;
+        var listed = Host.GetType(AssemblyName + ".Program+ToolCatalog", throwOnError: true)!
+            .GetMethod("LegacyList", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)!.Invoke(null, null)!;
+
+        foreach (var name in new[] { "ui_events", "ui_monitor_start", "ui_monitor_poll", "ui_monitor_wait", "ui_monitor_events" })
+        {
+            var tool = Assert.Single(((System.Collections.IEnumerable)listed.GetType().GetProperty("Tools")!.GetValue(listed)!)
+                .Cast<object>(), entry => Text(entry, "Name") == name);
+            Assert.True(JsonNode.DeepEquals(released[name]!["inputSchema"],
+                JsonNode.Parse(((System.Text.Json.JsonElement)tool.GetType().GetProperty("InputSchema")!.GetValue(tool)!).GetRawText())), name);
+            Assert.Equal(released[name]!["description"]!.GetValue<string>(), Text(tool, "Description"));
+
+            var annotations = tool.GetType().GetProperty("Annotations")!.GetValue(tool)!;
+            Assert.Equal(false, (bool?)annotations.GetType().GetProperty("OpenWorldHint")!.GetValue(annotations));
+            Assert.Equal(name == "ui_monitor_events",
+                (bool?)annotations.GetType().GetProperty("ReadOnlyHint")!.GetValue(annotations) ?? false);
+            Assert.Null(annotations.GetType().GetProperty("IdempotentHint")!.GetValue(annotations));
+        }
+    }
+
+    private static string Text(object instance, string property) =>
+        instance.GetType().GetProperty(property)!.GetValue(instance) as string ?? string.Empty;
 }
