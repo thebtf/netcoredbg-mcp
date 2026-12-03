@@ -98,8 +98,19 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (!ConnectedTo(helper)) return Failed("The window state helper could not be authenticated before dispatch.");
             await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
             var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
-            if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError) return Failed(beforeError);
             var focus = (string?)request["tool"] == "ui_set_focus";
+            if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
+            {
+                if (ready.Count != 2 || ready["window"] is not JsonObject minimized || !NativeUiDiscoveryContract.IsWindowIdentity(minimized) ||
+                    !JsonNode.DeepEquals(request["selectedWindow"], minimized) || !authorizeWindow(minimized))
+                    return Failed("The selected window changed before restoration.");
+                token.ThrowIfCancellationRequested();
+                commitStarted = true;
+                await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "prepare_focus_window", ["window"] = minimized.DeepClone() }, token).ConfigureAwait(false);
+                ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            }
+            if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError)
+                return Failed(commitStarted ? "Window preparation was requested. " + beforeError : beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||

@@ -11,6 +11,7 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 // Unlike discovery, this private process accepts exactly one identity-bound commit. It never sends keyboard input.
 internal static class NativeControlFocus
 {
+    private const string XPathRefusal = "This focus backend cannot confirm the requested XPath; control focus was not dispatched.";
     internal const string Mode = "--native-ui-control-focus-pipe";
     internal static NativeUiHelperLaunch? ResolveLaunch(string mode = Mode)
     {
@@ -22,6 +23,8 @@ internal static class NativeControlFocus
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
 
@@ -35,8 +38,12 @@ internal static class NativeControlFocus
     {
         if (!Fits(args)) return "Invalid control focus selector.";
         bool Has(string key) => !string.IsNullOrEmpty((string?)args[key]);
-        if (Has("xpath")) return !primary && !Has("root_id") && !Has("name") && !Has("control_type") && !Has("automation_id")
-            ? NativeUiFallbackDiscovery.EmptyCriteriaReason : "This focus backend cannot confirm the requested XPath; no focus was changed.";
+        if (Has("xpath"))
+        {
+            if (!Has("name") && !Has("automation_id") && (!Has("control_type") || primary))
+                return !primary && !Has("control_type") && !Has("root_id") ? NativeUiFallbackDiscovery.EmptyCriteriaReason : XPathRefusal;
+            if (!FlaUIBridge.Commands.ScopedDiscoveryXPath.TryReadExactAttributePredicate((string)args["xpath"]!, out _, out _)) return XPathRefusal;
+        }
         if (!Has("automation_id") && !Has("name"))
         {
             if (primary && (Has("control_type") || Has("root_id"))) return "This focus backend requires an AutomationId or name for a scoped element; no focus was changed.";
@@ -97,6 +104,8 @@ internal static class NativeControlFocus
             string? Arg(string key) => (string?)args[key] is { Length: > 0 } value ? value : null;
             var autoId = Arg("automation_id"); var name = Arg("name"); var type = Arg("control_type"); var rootKey = Arg("root_id");
             var scopeIsWindow = autoId is null && name is null && type is null && rootKey is null;
+            string? attribute = null, attributeValue = null;
+            if (Arg("xpath") is { } xpath && !FlaUIBridge.Commands.ScopedDiscoveryXPath.TryReadExactAttributePredicate(xpath, out attribute, out attributeValue)) return Fail(XPathRefusal);
             string? refused = null;
             var missing = false;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
@@ -116,7 +125,20 @@ internal static class NativeControlFocus
             IUIAutomationElement? Resolve(IUIAutomationElement top)
             {
                 var scope = rootKey is null ? top : Find(top, rootKey, null, null);
-                return scope is null || autoId is null && name is null && type is null ? scope : Find(scope, autoId, name, type);
+                if (scope is null || autoId is null && name is null && type is null) return scope;
+                var ordinary = Find(scope, autoId, name, type);
+                if (ordinary is null || attribute is null) return ordinary;
+                var walker = automation.ControlViewWalker;
+                var matches = FlaUIBridge.Commands.ScopedExactAttributeTraversal.Select<IUIAutomationElement>(scope,
+                    (e, child) => child ? walker.GetFirstChildElement(e) : walker.GetNextSiblingElement(e),
+                    e => e.CurrentProcessId == launch.ProcessId,
+                    e => { var local = e.CurrentNativeWindowHandle; return local != 0 && GetAncestor(new IntPtr(local), 2) != hwnd; },
+                    e => attribute switch { "AutomationId" => e.CurrentAutomationId, "Name" => e.CurrentName, "ClassName" => e.CurrentClassName, _ => throw new InvalidOperationException() },
+                    attributeValue!, false, InPinnedRoot);
+                if (matches.Count == 1 && automation.CompareElements(ordinary, matches[0]) != 0) return ordinary;
+                missing = false;
+                refused = XPathRefusal;
+                return null;
             }
             bool InPinnedRoot(IUIAutomationElement element)
             {
@@ -129,9 +151,31 @@ internal static class NativeControlFocus
                 }
                 return false;
             }
+            var minimized = primary && IsIconic(hwnd);
+            var element = minimized ? null : Resolve(root);
+            var preparedWindow = primary && (minimized || element is null && missing && GetForegroundWindow() != hwnd);
+            if (preparedWindow)
+            {
+                Send(new JsonObject { ["status"] = "focus_window_required", ["window"] = window.DeepClone() });
+                if (Read(id, out _) is not { Count: 2 } permission || (string?)permission["operation"] != "prepare_focus_window" ||
+                    !JsonNode.DeepEquals(window, permission["window"])) return 1;
+                bool SameRoot() => SessionHolds() && HoldsRoot(root) && rootId.AsSpan().SequenceEqual(root.GetRuntimeId());
+                if (!SameRoot()) return Fail("The selected window changed before it could be restored.");
+                if (IsIconic(hwnd) && !ShowWindowAsync(hwnd, 9)) return Fail("Windows did not accept the restore request.");
+                var settle = Stopwatch.StartNew();
+                while (IsIconic(hwnd) && SameRoot() && settle.ElapsedMilliseconds < 750) Thread.Sleep(15);
+                if (!SameRoot() || IsIconic(hwnd)) return Fail("The original window did not confirm restoration.");
+                if (GetForegroundWindow() != hwnd)
+                {
+                    _ = SetForegroundWindow(hwnd);
+                    settle.Restart();
+                    while (GetForegroundWindow() != hwnd && SameRoot() && settle.ElapsedMilliseconds < 750) Thread.Sleep(15);
+                    if (!SameRoot() || GetForegroundWindow() != hwnd) return Fail("The original window did not confirm activation.");
+                }
+                element = Resolve(root);
+            }
             var start = Stopwatch.StartNew();
             var lookupDeadline = TimeSpan.FromSeconds(primary ? 2.65 : 5);
-            var element = Resolve(root);
             while (element is null && missing && start.Elapsed < lookupDeadline)
             {
                 var remaining = lookupDeadline - start.Elapsed;
@@ -153,6 +197,7 @@ internal static class NativeControlFocus
             if (live is null || !eid.AsSpan().SequenceEqual(live.GetRuntimeId()) || !InPinnedRoot(live) || !SessionHolds()) return Fail("The requested control changed before dispatch.");
             if (primary && GetForegroundWindow() != hwnd)
             {
+                if (preparedWindow) return Fail("The prepared window lost foreground before focus dispatch.");
                 // The FlaUI route requests ordinary activation once. Across input queues its visible effect may be asynchronous.
                 _ = SetForegroundWindow(hwnd);
                 var wait = Stopwatch.StartNew();

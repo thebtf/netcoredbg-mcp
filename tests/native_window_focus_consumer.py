@@ -85,7 +85,7 @@ CONTROLS = {
 }
 KEYBOARD = {"A": CONTROL_A, "A2": CONTROL_A2, "B": CONTROL_B}
 SAMPLE = "focus-sample"
-COMMANDS = (FOCUS_A, FOCUS_A2, FOCUS_B, SAMPLE)
+COMMANDS = (FOCUS_A, FOCUS_A2, FOCUS_B, SAMPLE, "defer-control-a2")
 #: Which focus key each command must leave keyboard focus on.
 ACTION_ROLE = {FOCUS_A: "A", FOCUS_A2: "A2", FOCUS_B: "B"}
 

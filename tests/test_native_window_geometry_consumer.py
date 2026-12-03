@@ -53,6 +53,21 @@ def test_geometry_change_of_sibling_is_detected_before_comparing_reply():
     with pytest.raises(ObservationError, match='parent'): same_windows(before, after)
 
 
+@pytest.mark.parametrize('change', ['x', 'width', 'dpi', 'missing', 'unobserved'])
+def test_foreign_window_cannot_move_or_lose_physical_evidence(change):
+    from .native_window_geometry_consumer import fixed_decoy
+    from .test_native_window_focus_consumer import _decoy
+    a, b = _decoy(1), _decoy(2)
+    for v in (a, b): v.update(rect={'x': 31, 'y': -17, 'width': 320, 'height': 200}, dpi=144)
+    fixture = snapshot(scene())
+    assert fixed_decoy((1, a), (2, b), fixture)['physicalRect']['y'] == -17
+    if change == 'missing': b.pop('dpi')
+    elif change == 'unobserved': a['rect'] = b['rect'] = None
+    elif change == 'dpi': b['dpi'] = 96
+    else: b['rect'][change] += 1
+    with pytest.raises(ObservationError): fixed_decoy((1, a), (2, b), fixture)
+
+
 def test_only_closed_event_and_original_surviving_parent_confirm_destruction():
     raw = scene(); before = snapshot(raw)
     b = raw['focus']['windows'][1]; b.update(visible=False, rect=None, closedEvents=1)

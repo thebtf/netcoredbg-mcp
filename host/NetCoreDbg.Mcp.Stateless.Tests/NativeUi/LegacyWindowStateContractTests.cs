@@ -43,6 +43,9 @@ public sealed class LegacyWindowStateContractTests
     [InlineData(false, "{\"root_id\":\"Root\",\"xpath\":\"//Edit\"}", "cannot confirm the requested XPath")]
     [InlineData(true, "{\"automation_id\":\"one\",\"xpath\":\"//Button\"}", "cannot confirm the requested XPath")]
     [InlineData(true, "{\"control_type\":\"Edit\"}", "requires an AutomationId or name")]
+    [InlineData(true, "{\"automation_id\":\"one\",\"xpath\":\"//*[@AutomationId='one']\"}", null)]
+    [InlineData(false, "{\"automation_id\":\"one\",\"xpath\":\"//*[@Name='first']\"}", null)]
+    [InlineData(true, "{\"xpath\":\"//*[@AutomationId='one']\"}", "cannot confirm the requested XPath")]
     [InlineData(true, "{}", null)]
     [InlineData(false, "{\"root_id\":\"Root\"}", null)]
     public void UnsupportedSelectorCannotBecomeAWindowFocus(bool primary, string selector, string? expected)

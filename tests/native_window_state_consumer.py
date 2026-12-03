@@ -33,14 +33,14 @@ def snapshot(raw):
     return {'pid': header['pid'], 'windows': windows}
 
 
-async def sample_raw(oracle, next_request):
-    seq = oracle.focus(SAMPLE)
+async def sample_raw(oracle, next_request, action=SAMPLE):
+    seq = oracle.focus(action)
     async with asyncio.timeout(15):
         while True:
             raw = read_observation(oracle.directory)
             if raw is not None and raw.get('seq') == seq:
                 require(not any(r['seq'] == seq for r in raw.get('rejections', [])), 'fixture rejected the sample')
-                witness_log(oracle.directory, SAMPLE, raw, next_request=next_request)
+                witness_log(oracle.directory, action, raw, next_request=next_request)
                 return raw
             await asyncio.sleep(0.06)
 
@@ -60,6 +60,17 @@ def transition(before, after, role=None, wanted=None):
             require(old['state'] != wanted and new['state'] == wanted and new['changes'] > old['changes'],
                     'the claimed transition did not occur')
     return {key: val['state'] for key, val in after['windows'].items()}
+
+
+async def before_first_window(directory):
+    ready = directory / 'no-window.ready'
+    async with asyncio.timeout(20):
+        while not ready.is_file(): await asyncio.sleep(0.08)
+    return {'pid': int(ready.read_text()), 'hasWindow': False}
+
+
+def show_first_window(directory):
+    (directory / 'show-window').touch(exist_ok=False)
 
 
 async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False, control_focus=False, foreground=False, combined=False):
@@ -83,17 +94,28 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             recorder.record(name + '/idle', 'checked validation order before the fixture was launched', idle.envelope, [idle])
     foreign = await decoy_observation(decoy_dir)
     fixture_env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), FOCUS_FLAG: '1'}
+    delayed = combined and side == 'candidate'
+    if delayed: fixture_env['NATIVE_DISCOVERY_DEFER_WINDOW'] = '1'
     denial = foreground and os.environ.get('PARITY_STATE_CASE') == 'foreground-denial'
     if denial:
         fixture_env.update({k: os.environ[k] for k in ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'GITHUB_REPOSITORY')})
         fixture_env['NATIVE_DISCOVERY_FOREGROUND_GUARD'] = 'background-target'
     started = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
                          'env': fixture_env,
-                         'pre_build': False, 'stop_at_entry': False, **({'stealth_mode': False} if foreground else {})})
+                         'pre_build': False, 'stop_at_entry': False, **({'stealth_mode': False} if foreground or combined or control_focus else {})})
     require(started.error is None and started.body.get('success') is True, 'fixture launch refused')
+    if delayed:
+        unavailable = await before_first_window(oracle_dir)
+        try:
+            witness_log(oracle_dir, 'before-first-window', unavailable, next_request=wire.next_id)
+            early = await call(wire, 'ui_get_window_tree', {'max_depth': 1, 'max_children': 1})
+            require(early.error and not early.body.get('windows'), 'a tree was returned before any fixture window existed')
+        finally:
+            show_first_window(oracle_dir)
     async with asyncio.timeout(40):
         while (raw := read_observation(oracle_dir)) is None or len((raw.get('focus') or {}).get('windows', [])) != 2:
             await asyncio.sleep(0.08)
+    if delayed: require(unavailable['pid'] == raw['pid'], 'window creation changed the fixture process')
     witness_log(oracle_dir, 'initial-fixture', raw, next_request=wire.next_id)
     witness_log(decoy_dir, 'initial-decoy', foreign)
     before = await sample(oracle, wire.next_id)
@@ -130,11 +152,14 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             if key == 'tool:ui_maximize_window':
                 area = lambda r: r['rect']['width'] * r['rect']['height']
                 require(area(before['windows']['B']) > area(before['windows']['A']), 'named B did not become larger than A')
+                retained = await call(wire, 'ui_focus', {'action': 'assert', 'automation_id': 'FocusControlA2'})
+                require(retained.error is None and (retained.body.get('expected') or {}).get('automationId') == 'FocusControlA2' and
+                        retained.body.get('status') in ('PASS','FAIL'), 'implicit focus assertion did not keep the original A after B became larger')
                 focus = await call(wire, 'ui_focus', {'action': 'assert', 'automation_id': 'absentDefaultWindowControl'})
                 require(focus.error is None and focus.body.get('status') == 'BLOCKED' and focus.body.get('reason') == 'selector not found',
                         'implicit focus read did not report the missing control')
                 recorder.record('focus-before-default', 'the ordinary implicit focus assertion identified the missing control',
-                                {'status': focus.body['status'], 'reason': focus.body['reason']}, [focus])
+                                {'status': focus.body['status'], 'reason': focus.body['reason'], 'retained': retained.body['expected']['automationId']}, [retained, focus])
             if key == 'switched-b':
                 switched = await call(wire, 'ui_switch_window', {'automation_id': WINDOW_IDS['B']})
                 require(switched.error is None and switched.body.get('automationId') == WINDOW_IDS['B'] and
@@ -160,6 +185,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     if combined:
         from .native_control_focus_consumer import observe as observe_control
         await observe_control(wire, recorder, oracle, decoy, before, profile)
+        before = await sample(oracle, wire.next_id)
     cases = [('ui_maximize_window', {'window_title': 'oVeRy MaIn'}, 'A', 'Maximized', ''),
              ('ui_restore_window', {'window_title': TITLES['A']}, 'A', 'Normal', ''),
              ('ui_minimize_window', {'window_title': 'fOcUs SeCoNd'}, 'B', 'Minimized', ''),

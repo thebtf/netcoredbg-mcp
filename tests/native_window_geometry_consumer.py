@@ -55,6 +55,17 @@ def closed_secondary(before, raw):
             'the original secondary window did not report its Closed event')
 
 
+def fixed_decoy(before, after, fixture):
+    require_fresh_pair(before, after, fixture)
+    first, last = before[1], after[1]
+    rect = first.get('rect')
+    require(isinstance(rect, dict) and set(rect) == {'x', 'y', 'width', 'height'} and
+            all(type(n) is int for n in rect.values()) and rect['width'] > 0 and rect['height'] > 0 and
+            type(first.get('dpi')) is int and first['dpi'] > 0 and rect == last.get('rect') and first['dpi'] == last.get('dpi'),
+            'foreign physical rectangle or DPI changed or was not measured')
+    return {'physicalRect': rect, 'dpi': first['dpi']}
+
+
 async def observe(wire, recorder, oracle, decoy, before, profile):
     title = TITLES['B']
     for label, name, args in (
@@ -93,6 +104,20 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         before = after
 
     guard = await decoy.bracket()
+    witness_log(decoy.directory, 'before-foreign-move', guard[1], next_request=wire.next_id)
+    rect = guard[1]['rect']
+    move_args = {'x': rect['x'] + 40, 'y': rect['y'] + 15, 'window_title': guard[1]['title']}
+    foreign = await call(wire, 'ui_move_window', move_args)
+    original = snapshot(await sample_raw(oracle, wire.next_id))
+    end = await decoy.bracket()
+    witness_log(decoy.directory, 'after-foreign-move', end[1], next_request=wire.next_id)
+    unchanged = fixed_decoy(guard, end, before)
+    require(original == before and foreign.error and
+            ('No window with title containing' in foreign.error and move_args['window_title'] in foreign.error if profile == 'primary'
+             else foreign.error == 'FlaUI bridge required for TransformPattern'), 'foreign move not refused without changing either owned window')
+    recorder.record('refused-foreign-geometry', 'a move naming the live decoy left its physical bounds and DPI unchanged',
+                    {'reply': foreign.envelope, **unchanged}, [foreign])
+    guard = await decoy.bracket()
     answer = await call(wire, 'ui_close_window', {'window_title': title})
     raw = await sample_raw(oracle, wire.next_id)
     if profile == 'primary':
@@ -109,7 +134,7 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         closed_secondary(before, await sample_raw(oracle, wire.next_id))
         recorder.record('stale-secondary', 'an action naming the closed window neither resolved nor moved A', stale.envelope, [stale])
     end = await decoy.bracket()
-    require_fresh_pair(guard, end, before)
+    fixed_decoy(guard, end, before)
     require(guard[1]['visualState'] == end[1]['visualState'] == 'Normal' and guard[1]['stateChanges'] == end[1]['stateChanges'], 'the foreign window changed')
     witness_log(decoy.directory, 'before-close', guard[1]); witness_log(decoy.directory, 'after-close', end[1])
     return recorder

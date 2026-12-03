@@ -81,6 +81,11 @@ def reconstruct(stage, profile, side, originals, samples, file):
         for module in (focus, state):
             stack.enter_context(patch.multiple(module, FocusOracle=Receiver, DecoyOracle=Decoy,
                                                decoy_observation=first_decoy, read_observation=lambda _: latest, witness_log=log))
+        async def before_window(directory):
+            row = journals[directory][0]
+            require(row['label'] == 'before-first-window' and row['observation']['hasWindow'] is False, 'no original windowless receipt')
+            return row['observation']
+        stack.enter_context(patch.multiple(state, before_first_window=before_window, show_first_window=lambda _: None))
         for module in (control, geometry):
             stack.enter_context(patch.object(module, 'witness_log', log))
         kwargs = {'profile': profile}

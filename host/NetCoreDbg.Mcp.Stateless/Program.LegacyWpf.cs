@@ -23,7 +23,7 @@ internal static partial class Program
             internal JsonObject? Window;
             internal bool WindowExplicitlySelected;
             internal NativeSceneSessionBinding.InitialStateRoot? InitialStateWindow;
-            internal bool InitialStateWindowKnown;
+
             internal LegacyWpfSelection? Selection;
         }
 
@@ -163,10 +163,8 @@ internal static partial class Program
 
         private static async Task BindInitialWindowOnceAsync(LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
         {
-            if (scope.InitialStateWindowKnown) return;
-            // Scope.Busy serializes the first real UI connection; do not re-rank after a later focus or size change.
-            scope.InitialStateWindowKnown = true;
-            scope.InitialStateWindow = await binding.BindInitialStateRootAsync(current, token).ConfigureAwait(false);
+            // A request can arrive before the first HWND exists. Only a successful observation fixes the original root.
+            scope.InitialStateWindow ??= await binding.BindInitialStateRootAsync(current, token).ConfigureAwait(false);
         }
 
         private static async Task<CallToolResult> CallLegacyDiscoveryAsync(string name, Dictionary<string, JsonElement> args,
@@ -187,9 +185,11 @@ internal static partial class Program
             string? lastError;
             do
             {
+                // An implicit focus observation must neither inherit a discovery selection nor create one.
+                var implicitFocus = name is "ui_focus" or "ui_get_focused_element" && !scope.WindowExplicitlySelected;
                 var elapsed = Stopwatch.GetElapsedTime(start);
                 var result = await binding.ObserveLegacyDiscoveryAsync(waiting ? "ui_find_element" : name, arguments,
-                    name == "ui_get_focused_element" && !scope.WindowExplicitlySelected ? null : scope.Window, scope.InitialStateWindow, current, token).ConfigureAwait(false);
+                    implicitFocus ? null : scope.Window, scope.InitialStateWindow, current, token).ConfigureAwait(false);
                 if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
                 {
                     scope.Selection = null;
@@ -197,7 +197,8 @@ internal static partial class Program
                 }
                 if (result["data"] is JsonObject data)
                 {
-                    if (scope.Window is null || name == "ui_switch_window") scope.Window = result["window"]!.DeepClone().AsObject();
+                    if (name == "ui_switch_window" || scope.Window is null && !implicitFocus)
+                        scope.Window = result["window"]!.DeepClone().AsObject();
                     if (name == "ui_switch_window") scope.WindowExplicitlySelected = true;
                     if (waiting) return LegacyResponse(new { found = true, elapsed = Math.Round(elapsed.TotalSeconds, 2), element = data }, state);
                     if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&

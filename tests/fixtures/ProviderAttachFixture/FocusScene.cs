@@ -28,6 +28,7 @@ internal sealed class FocusSceneState
     private TextBox? _controlA;
     private TextBox? _controlA2;
     private TextBox? _controlB;
+    private Panel? _deferredParent;
     private int _mainStateChanges, _secondStateChanges, _secondClosed;
     private string? _mainHandle;
     private string? _secondHandle;
@@ -55,6 +56,13 @@ internal sealed class FocusSceneState
         _second = CreateSecondWindow();
         _second.SourceInitialized += (_, _) => _secondHandle = Handle(_second);
         main.StateChanged += (_, _) => _mainStateChanges++;
+        main.Activated += (_, _) =>
+        {
+            if (_deferredParent is not { } parent) return;
+            _deferredParent = null;
+            parent.Children.Add(_controlA2!);
+            parent.UpdateLayout();
+        };
         _second.StateChanged += (_, _) => _secondStateChanges++;
         _second.Closed += (_, _) => _secondClosed++;
         _second.Show();
@@ -63,6 +71,19 @@ internal sealed class FocusSceneState
     }
 
 
+
+    internal bool DeferControlUntilActivated()
+    {
+        if (_main is null || _main.IsActive || _second?.IsActive != true || _controlA2?.Parent is not Panel parent || _deferredParent is not null) return false;
+        _deferredParent = parent;
+        parent.Children.Remove(_controlA2);
+        return true;
+    }
+
+    internal void CloseRemainingWindow()
+    {
+        if (_second is not null && _secondClosed == 0) _second.Close();
+    }
 
     private static TextBox CreateControl(string automationId, string name, string text)
     {
@@ -177,6 +198,7 @@ internal sealed class FocusSceneState
         return new JsonObject
         {
 
+            ["focusFieldDeferred"] = _deferredParent is not null,
             ["observedForegroundHwnd"] = foreground == IntPtr.Zero ? null : foreground.ToInt64(),
             ["observedForegroundPid"] = foreground != IntPtr.Zero && GetWindowThreadProcessId(foreground, out var fgPid) != 0 ? fgPid : null,
             ["foregroundRole"] = foregroundText == _mainHandle ? "A" : foregroundText == _secondHandle ? "B" : null,
@@ -280,7 +302,7 @@ internal sealed class FocusSceneState
         }
     }
 
-    private static JsonObject? WindowRectOf(Window window)
+    internal static JsonObject? WindowRectOf(Window window)
     {
         var handle = new WindowInteropHelper(window).Handle;
         if (handle != IntPtr.Zero && GetWindowRect(handle, out var rect))
@@ -297,7 +319,7 @@ internal sealed class FocusSceneState
         return null;
     }
 
-    private static int DpiOf(Window window)
+    internal static int DpiOf(Window window)
         => (int)Math.Round(VisualTreeHelper.GetDpi(window).PixelsPerInchX);
 
     [StructLayout(LayoutKind.Sequential)]

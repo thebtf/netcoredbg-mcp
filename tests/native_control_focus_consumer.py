@@ -73,7 +73,7 @@ async def observe_optional(wire, recorder, oracle, decoy, before):
     # Send identical inputs in identical order to both installations. Foreground keyboard focus does not select the fallback's search root.
     cases = [
         ('tool:ui_set_focus', 'id', {'automation_id':CONTROL_A2}, CONTROL_A2),
-        ('optional-id-b', 'id', {'automation_id':CONTROL_B}, CONTROL_B),
+        ('optional-id-b', 'id', {'automation_id':CONTROL_B, 'xpath':f"//*[@AutomationId='{CONTROL_B}']"}, CONTROL_B),
         ('optional-name-a', 'name', {'name':NAME_A}, CONTROL_A),
         ('optional-name-b', 'name', {'name':'Focus control B'}, CONTROL_B),
         ('optional-text-title-b', 'name', {'name':'focus control B value'}, CONTROL_B),
@@ -155,7 +155,7 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
     if profile == 'fallback':
         return await observe_optional(wire, recorder, oracle, decoy, before)
     current = CONTROL_A
-    cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2}, CONTROL_A2),
+    cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2, 'xpath':f"//*[@AutomationId='{CONTROL_A2}']"}, CONTROL_A2),
                                 ('focus-by-name', {'name':NAME_A}, CONTROL_A),
                                 ('focus-inside-root', {'root_id':MAIN_ROOT_ID, 'automation_id':CONTROL_A2, 'control_type':'Edit'}, CONTROL_A2)]
     for key, args, expected in cases:
@@ -168,13 +168,43 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         require(readback.error is None and readback.body.get('automationId') == expected, 'subsequent focused-element read did not identify the fixture receiver')
         recorder.record(key, 'requested the control once and confirmed its independent keyboard-focus event/state',
                         {'reply': reply.envelope, 'keyboard': current, 'publicRead': readback.body.get('automationId')}, [reply, readback])
+    if profile == 'primary':
+        from .native_window_state_consumer import TITLES, transition
+        minimize = await call(wire, 'ui_minimize_window', {'window_title': TITLES['A']})
+        minimized = snapshot(await sample_raw(oracle, wire.next_id))
+        require(minimize.error is None, 'fixture did not minimize the selected window')
+        transition(before, minimized, 'A', 'Minimized')
+        restored = await call(wire, 'ui_set_focus', {'automation_id': CONTROL_A})
+        raw = await sample_raw(oracle, wire.next_id)
+        normal = snapshot(raw)
+        transition(minimized, normal, 'A', 'Normal')
+        require(restored.error is None and restored.body.get('focused') is True and normal['windows']['A']['rect'] == before['windows']['A']['rect'],
+                'control focus did not restore the original window and report success')
+        current = observed_control(raw, CONTROL_A, normal)
+        before = normal
+        witness_log(oracle.directory, f'confirmed-focus:{restored.request["id"]}', raw)
+        recorder.record('minimized-control-focus', 'the selected minimized A restored before focus; B retained its bounds and state',
+                        {'reply': restored.envelope, 'keyboard': current, 'state': normal['windows']['A']['state']}, [minimize, restored])
+        from .native_window_focus_consumer import FOCUS_B
+        await oracle.moved(FOCUS_B, next_request=wire.next_id)
+        armed = await sample_raw(oracle, wire.next_id, 'defer-control-a2')
+        require(armed['focus']['foregroundRole'] == 'B' and armed['focus']['focusFieldDeferred'] is True and snapshot(armed) == before,
+                'A2 must be absent until the owned background window A is activated')
+        lazy = await call(wire, 'ui_set_focus', {'automation_id': CONTROL_A2})
+        raw = await sample_raw(oracle, wire.next_id)
+        require(lazy.error is None and lazy.body.get('focused') is True and raw['focus']['focusFieldDeferred'] is False,
+                'A2 did not realize on activation')
+        current = focus_transition(CONTROL_B, raw, CONTROL_A2, before)
+        witness_log(oracle.directory, f'confirmed-focus:{lazy.request["id"]}', raw)
+        recorder.record('realized-control-focus', 'actual window activation realized A2, which received focus once',
+                        {'reply': lazy.envelope, 'keyboard': current}, [lazy])
     # Both peers must refuse this absent control. Supplying an empty XPath is not an XPath observation.
     selector = {'automation_id': 'MissingControlOutsideFocusScene', 'xpath': "//*[@AutomationId='MissingControlOutsideFocusScene']"}
     refused = await call(wire, 'ui_set_focus', selector)
     raw = await sample_raw(oracle, wire.next_id)
     require(refused.error and snapshot(raw) == before and raw['focus']['keyboard'] == current, 'unresolvable XPath focus request was not refused without effects')
-    recorder.record('tool:ui_set_focus/xpath', 'a real XPath and missing ID did not move focus; retain both provider diagnostics',
-                    {'refused': True, 'keyboard': current}, [refused])
+    recorder.record('missing-control-with-xpath', 'a real XPath and missing ID did not move focus',
+                    {'reply': refused.envelope, 'keyboard': current}, [refused])
     if recorder.side == 'candidate':
         other = CONTROL_A if current == CONTROL_A2 else CONTROL_A2
         for field, value in [('root_id', 'ScopedFocusRootB'), ('control_type', 'Button'), ('name', 'No such edit name'), ('xpath', '//Button')]:

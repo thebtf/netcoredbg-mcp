@@ -89,6 +89,9 @@ internal static class NativeUiFocusObservation
     internal static bool MatchesRuntimeIdentity(int[]? actual, int[] expected) =>
         actual is { Length: > 0 } && actual.AsSpan().SequenceEqual(expected);
 
+    internal static bool? AccumulateIdentity(bool? earlier, int[]? actual, int[]? expected) =>
+        earlier == true ? true : actual is null || expected is null ? null : MatchesRuntimeIdentity(actual, expected) ? true : earlier;
+
     /// <summary>Released payload for an action outside the one read-only action.</summary>
     internal static JsonObject UnknownAction(string? action) => new()
     {

@@ -15,9 +15,10 @@ internal sealed partial class NativeSceneSessionBinding
             if (NativeUiDiscoveryContract.Text(route, "route") == NativeUiFallbackDiscovery.RouteRefused)
                 return Task.FromResult(NativeUiDiscoveryResult.Error(NativeUiFallbackDiscovery.RefusedUnavailable));
             var root = selectedWindow;
-            if (tool == "ui_get_window_tree" && root is null && initial is { Packaged: true })
+            if (tool is "ui_get_window_tree" or "ui_focus" && root is null && _bridgePath is not null)
             {
-                if (!target.Equals(initial.Target)) return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED"));
+                if (initial is null || !target.Equals(initial.Target) ||
+                    !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(System.Globalization.CultureInfo.InvariantCulture)) return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED"));
                 root = initial.Window;
             }
             return _uiInvoke.ObserveLegacyAsync(bridge, target, hwnd, tool, arguments, root, current, cancellationToken, helper);

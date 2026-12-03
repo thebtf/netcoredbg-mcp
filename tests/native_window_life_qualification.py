@@ -181,7 +181,13 @@ def assemble(output, stamp, *, store):
                 matches = [r for r in pool if r[0] == stage and any(p['request']['params']['name'] == tool and
                            (arg is None or p['request']['params']['arguments'].get(arg) is not None) for p in r[2]['actual']['calls'])]
                 require(matches, f'no paired {profile} call for {key}')
-                rows[profile] = sorted(matches, key=lambda r: (r[1] != key, not r[1].startswith('tool:'), r[1]))[:1]
+                if key == 'tool:ui_set_focus/xpath':
+                    positive = 'optional-id-b' if profile == 'fallback' else 'tool:ui_set_focus'
+                    wanted = {positive, 'tool:ui_set_focus/xpath' if profile == 'fallback' else 'missing-control-with-xpath'}
+                    rows[profile] = [r for r in matches if r[1] in wanted]
+                    require({r[1] for r in rows[profile]} == wanted, 'missing confirming or refused XPath focus call')
+                else:
+                    rows[profile] = sorted(matches, key=lambda r: (r[1] != key, not r[1].startswith('tool:'), r[1]))[:1]
             profiles.append(emit(key, rows))
     case_rows = []
     for case in CASES:
@@ -189,10 +195,10 @@ def assemble(output, stamp, *, store):
         for profile, pool in pools.items():
             needed = ({'tool:ui_maximize_window','tool:ui_minimize_window','tool:ui_restore_window','tool:ui_move_window','tool:ui_resize_window',
                        'tool:ui_close_window','tool:ui_set_focus','tool:ui_get_focused_element','AC-029-1'} if case == CASES[0] else
-                      {'invalid-width', 'invalid-height', 'refused:Discovery', 'refused:Discovery Decoy', 'AC-029-2'})
+                      {'invalid-width', 'invalid-height', 'refused:Discovery', 'refused:Discovery Decoy', 'refused-foreign-geometry', 'AC-029-2'})
             if case == CASES[0] and profile == 'primary':
                 needed.update(('default-before-selection','initial/named-b','focus-before-default','initial/tool:ui_maximize_window',
-                               'initial/tool:ui_restore_window','initial/switched-b','initial/reselected-a'))
+                               'initial/tool:ui_restore_window','initial/switched-b','initial/reselected-a','minimized-control-focus','realized-control-focus'))
             if case == CASES[1] and profile == 'primary': needed.add('stale-secondary')
             selected = [r for r in pool if r[1] in needed]
             require({r[1] for r in selected} == needed, 'missing transition or refusal witnesses for ' + case)

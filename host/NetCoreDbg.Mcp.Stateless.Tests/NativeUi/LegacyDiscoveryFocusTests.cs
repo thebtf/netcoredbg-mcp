@@ -130,6 +130,18 @@ public sealed class LegacyDiscoveryFocusTests
     }
 
     [Fact]
+    public void AProvenMatchButNotAMismatchResolvesAnUnreadAncestorIdentity()
+    {
+        var method = HostContract.GetMethod("AccumulateIdentity", BindingFlags.NonPublic | BindingFlags.Static)!;
+        bool? Add(bool? old, int[]? actual, int[]? expected) => (bool?)method.Invoke(null, [old, actual, expected]);
+        Assert.Null(Add(false, [4], null));
+        Assert.Null(Add(false, null, [4]));
+        Assert.Null(Add(null, [6], [4]));
+        Assert.False(Add(false, [6], [4]));
+        Assert.True(Add(null, [4], [4]));
+    }
+
+    [Fact]
     public void AssertResult_NeverPublishesAnUnadmittedActual()
     {
         var expected = new JsonObject { ["found"] = true, ["automationId"] = "cue" };

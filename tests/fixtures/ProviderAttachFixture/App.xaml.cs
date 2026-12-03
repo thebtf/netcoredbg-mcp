@@ -16,6 +16,25 @@ public partial class App : Application
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             base.OnStartup(e);
+            if (DiscoveryContract.IsFocusScene() && !DiscoveryContract.IsDecoy() && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_DEFER_WINDOW") == "1")
+            {
+                var ready = System.IO.Path.Combine(discoveryDirectory, "no-window.ready");
+                System.IO.File.WriteAllText(ready + ".tmp", Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                System.IO.File.Move(ready + ".tmp", ready);
+                var deadline = System.Diagnostics.Stopwatch.StartNew();
+                var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+                timer.Tick += (_, _) =>
+                {
+                    if (System.IO.File.Exists(System.IO.Path.Combine(discoveryDirectory, "show-window")))
+                    {
+                        timer.Stop();
+                        DiscoveryScene.Run(discoveryDirectory, false, true);
+                    }
+                    else if (deadline.Elapsed >= TimeSpan.FromSeconds(35)) { timer.Stop(); Shutdown(2); }
+                };
+                timer.Start();
+                return;
+            }
             DiscoveryScene.Run(discoveryDirectory, DiscoveryContract.IsDecoy(), DiscoveryContract.IsFocusScene());
             return;
         }

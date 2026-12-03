@@ -354,6 +354,8 @@ internal sealed class DiscoveryScene
             case DiscoveryContract.FocusControlB:
                 return ApplyFocus(command.Action);
 
+            case DiscoveryContract.DeferFocusField:
+                return _focus?.DeferControlUntilActivated() == true || Refuse("the original field was not deferred in its background window");
             case DiscoveryContract.FocusSample:
                 return _focus is not null || Refuse("the focus scene is not enabled");
             case DiscoveryContract.Exit:
@@ -515,6 +517,7 @@ internal sealed class DiscoveryScene
 
         _popup?.Close();
         _modal?.Close();
+        _focus?.CloseRemainingWindow();
         _main?.Close();
         _popup = null;
         _modal = null;
@@ -536,6 +539,11 @@ internal sealed class DiscoveryScene
             var snapshot = _decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested);
             snapshot["visualState"] = _main?.WindowState.ToString();
             snapshot["stateChanges"] = _decoyStateChanges;
+            if (_main is { IsVisible: true } window)
+            {
+                snapshot["rect"] = FocusSceneState.WindowRectOf(window);
+                snapshot["dpi"] = FocusSceneState.DpiOf(window);
+            }
             if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
             _writer.Write(snapshot, force);
             return;

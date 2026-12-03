@@ -1144,7 +1144,7 @@ internal static class NativeUiLegacyDiscoveryCommand
         {
             expectedInfo = ElementCommands.BuildElementInfo(expected, includePatterns: false);
             var focused = ReadFocused(automation);
-            var decision = ClassifyFocus(focused, scope, boundary, pid, false, ReadRuntimeIdOrNull(expected), out admitted, out matched);
+            var decision = ClassifyFocus(focused, scope, boundary, pid, false, true, ReadRuntimeIdOrNull(expected), out admitted, out matched);
             if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
                 return ToolOutcome.Refused(RefusedUnreadable);
         }
@@ -1174,7 +1174,7 @@ internal static class NativeUiLegacyDiscoveryCommand
         try
         {
             var focused = ReadFocused(automation);
-            var decision = ClassifyFocus(focused, scope, boundary, pid, implicitWindow, null, out var admitted, out _);
+            var decision = ClassifyFocus(focused, scope, boundary, pid, implicitWindow, false, null, out var admitted, out _);
             if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
                 return ToolOutcome.Refused(RefusedUnreadable);
             data = admitted is null
@@ -1206,12 +1206,12 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static NativeUiFocusObservation.FocusScope ClassifyFocus(
         AutomationElement? focused, WindowScope selected, NativeRootBoundary boundary, int pid,
-        bool allowOtherOwnedWindows, int[]? expected, out JsonObject? info, out bool matched)
+        bool allowOtherOwnedWindows, bool comparing, int[]? expected, out JsonObject? info, out bool matched)
     {
         info = null;
         matched = false;
         if (focused is null) return NativeUiFocusObservation.FocusScope.Absent;
-        var containsExpected = false;
+        bool? containsExpected = false;
         var current = focused;
         for (var depth = 0; current is not null && depth < NativeUiFocusObservation.MaximumAncestorDepth; depth++)
         {
@@ -1222,14 +1222,15 @@ internal static class NativeUiLegacyDiscoveryCommand
             if (ownership == RootOwnership.Unknown) return NativeUiFocusObservation.FocusScope.Undecidable;
             if (ownership == RootOwnership.SeparateRoot && !allowOtherOwnedWindows)
                 return NativeUiFocusObservation.FocusScope.Absent;
-            if (!containsExpected && expected is not null)
-                containsExpected = NativeUiFocusObservation.MatchesRuntimeIdentity(ReadRuntimeIdOrNull(current), expected);
+            if (comparing && containsExpected != true)
+                containsExpected = NativeUiFocusObservation.AccumulateIdentity(containsExpected, ReadRuntimeIdOrNull(current), expected);
             // A node not itself in the window list is not proof of ancestry: ascend until an
             // actual admitted root is reached. Never read or publish a foreign control's data.
             if (current.Equals(selected.Root) || ownership == RootOwnership.SeparateRoot)
             {
+                if (comparing && containsExpected is null) return NativeUiFocusObservation.FocusScope.Undecidable;
                 info = ElementCommands.BuildElementInfo(focused, includePatterns: false);
-                matched = containsExpected;
+                matched = containsExpected == true;
                 return NativeUiFocusObservation.FocusScope.Admitted;
             }
             current = current.Parent;
