@@ -673,25 +673,13 @@ def _windows_force(process, executable: Path) -> dict:
     return {"image": image, "wasRunning": _interrupt_held_setup(_winapi, handle)}
 
 
-def attribute_stop(attempts: list, observed_exit: int | None) -> dict:
-    """Credit the stop request the observed exit actually explains.
-
-    ``send_signal`` on an already-exited child is a no-op that still returns normally,
-    so a request recorded at that moment cannot explain the exit. The credited request
-    is the last one that ran against a live child and whose signal matches the observed
-    exit code. Anything else is reported as unattributed rather than guessed.
-    """
-    for attempt in reversed(attempts):
-        if attempt.get("wasRunning") is not True:
-            continue
-        expected = -signal.SIGTERM if attempt["signal"] == "terminate" \
-            else -getattr(signal, "SIGKILL", 9)
-        if observed_exit == expected:
-            return {"credit": attempt["signal"], "expectedExit": expected,
-                    "secondsFromConnect": attempt["secondsFromConnect"], "attributed": True}
-    return {"credit": None, "expectedExit": None,
-            "secondsFromConnect": attempts[-1]["secondsFromConnect"] if attempts else None,
-            "attributed": False}
+def matching_stop_request(attempts: list[dict], exit_code: int | None) -> dict | None:
+    """Find a returned request consistent with the wait status, without inferring delivery."""
+    expected = {-signal.SIGTERM: "terminate", -getattr(signal, "SIGKILL", 9): "kill"}.get(exit_code)
+    if expected is None:
+        return None
+    return next((row for row in reversed(attempts) if row["signal"] == expected
+                 and row["outcome"] == "returned"), None)
 
 
 async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
@@ -699,13 +687,9 @@ async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
                              force=None) -> dict:
     """Stop the exact child once the endpoint sees its connection.
 
-    Every request is timestamped against the endpoint's first observed connection and
-    recorded whether or not it ran against a live child. A child the retained handle
-    already reports as exited is never signalled again, and an exit that lands between
-    the liveness check and the request is tolerated rather than credited. The credited
-    mechanism is decided by :func:`attribute_stop` from the recorded attempts and the
-    observed exit, so a request that raced an exit is never reported as having ended
-    the child.
+    Windows verifies its retained handle and private exit code. POSIX records only
+    what asyncio reported before each request, whether it returned, and the wait
+    status observed later; a normal return does not prove that a signal was delivered.
 
     ``windows`` and ``force`` exist so the two platform paths can be exercised with
     inert fakes; production callers pass neither.
@@ -727,7 +711,6 @@ async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
         return {"connected": False, "reason": "no connection within 180s"}
     observed = endpoint.connected_at if endpoint.connected_at is not None else time.monotonic()
     detail = {"connected": True, "connections": endpoint.connections, "pid": process.pid,
-              "secondsFromConnect": round(time.monotonic() - observed, 3),
               "secondsFromStart": round(time.monotonic() - started, 3),
               "attempts": []}
 
@@ -792,50 +775,32 @@ async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
         }
         return detail
 
-    terminated_at = time.monotonic()
-    if process.returncode is not None:
-        # Known exit before the request: nothing is signalled and nothing is credited.
-        record("terminate", False, terminated_at, requested=False,
-               noted="not-requested: the child was already reported exited")
-    else:
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            # An ordinary exit won the race between the liveness check and the request.
-            # The request reached no live child, so it cannot explain the exit.
-            record("terminate", False, terminated_at, noted="no-op: the child exited as the request was made")
+    def request_posix(name: str) -> bool:
+        before = process.returncode
+        at = None
+        if before is not None:
+            outcome = "not-requested"
         else:
-            record("terminate", True, terminated_at)
-            if not await reaped_within(grace) and process.returncode is None:
-                killed_at = time.monotonic()
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    record("kill", False, killed_at, noted="no-op: the child exited as the request was made")
-                else:
-                    record("kill", True, killed_at)
-                await reaped_within(grace)
+            at = round(time.monotonic() - observed, 3)
+            try:
+                (process.terminate if name == "terminate" else process.kill)()
+            except ProcessLookupError:
+                outcome = "no-process"
+            else:
+                outcome = "returned"
+        detail["attempts"].append({"signal": name, "beforeReturnCode": before,
+                                   "outcome": outcome, "requestSecondsFromConnect": at})
+        return outcome == "returned"
+
+    if request_posix("terminate") and not await reaped_within(grace) and process.returncode is None:
+        request_posix("kill")
     if process.returncode is None:
-        # Bounded: a child that survives everything is reported unattributed instead of
-        # blocking the observation forever.
         await reaped_within(grace)
-    credited = attribute_stop(detail["attempts"], process.returncode)
-    detail.update(signal=credited["credit"],
-                  # "forced" means a request was recorded against a live child. A child that
-                  # had already exited was neither signalled nor forced.
-                  forced=any(item["wasRunning"] is True and item["requested"] for item in detail["attempts"]),
-                  secondsFromConnect=credited["secondsFromConnect"],
-                  attributed=credited["attributed"], observedExit=process.returncode)
-    # What the observer can and cannot claim: the request it issued, the liveness asyncio
-    # reported at that instant, whether the request could have reached a live child, and
-    # the exit actually observed. It never claims independent proof of signal delivery.
-    detail["evidence"] = {
-        "requested": [item["signal"] for item in detail["attempts"] if item["requested"]],
-        "reportedLiveness": [item["reported"] for item in detail["attempts"]],
-        "possibleNoOp": any(item["wasRunning"] is not True for item in detail["attempts"]),
-        "observedExit": process.returncode,
-        "attributedSignal": credited["credit"],
-    }
+    exit_code = process.returncode
+    detail.update(matchingRequest=matching_stop_request(detail["attempts"], exit_code),
+                  observedExit=exit_code, delivery="unverified",
+                  exitObservedSecondsFromConnect=(round(time.monotonic() - observed, 3)
+                                                  if exit_code is not None else None))
     return detail
 
 
@@ -883,41 +848,30 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
         require(result["code"] == PRIVATE_EXIT_CODE,
                 f"interrupt: the setup did not exit with the private code: {result['code']}")
     else:
-        # The observer proves what it asked for, what asyncio reported, and the exit it
-        # read. A request is not independent proof that the signal was delivered, and a
-        # request may have been a no-op on a child that had already gone. So the claim is
-        # limited to a signalled exit that the recorded request can explain.
-        require(stopped.get("forced") is True and stopped.get("signal") in ("terminate", "kill"),
-                f"interrupt: the setup did not exit by a recorded termination request: {stopped}")
-        delivered = stopped["signal"]
-        expected_signal = -signal.SIGTERM if delivered == "terminate" else -getattr(signal, "SIGKILL", 9)
-        require(result["code"] == expected_signal,
-                f"interrupt: exit {result['code']} is not explained by the recorded {delivered} request")
-        require(stopped.get("attributed") is True,
-                f"interrupt: the exit was not attributable to a recorded live-child request: {stopped}")
-        require(stopped.get("observedExit") == result["code"],
-                f"interrupt: the recorded exit {stopped.get('observedExit')} != {result['code']}")
-        evidence = stopped.get("evidence") or {}
-        require(delivered in evidence.get("requested", []),
-                f"interrupt: the credited request is not among those issued: {evidence}")
-        require(any(item["signal"] == delivered and item["wasRunning"] is True
-                    and item["secondsFromConnect"] == stopped["secondsFromConnect"]
-                    for item in stopped["attempts"]),
-                f"interrupt: the credited request was not recorded against a live child: {stopped['attempts']}")
+        matched = stopped.get("matchingRequest")
+        require(isinstance(matched, dict) and matched in stopped["attempts"]
+                and matched == matching_stop_request(stopped["attempts"], result["code"]),
+                f"interrupt: no requested signal matches the observed setup exit: {stopped}")
+        require(stopped["observedExit"] == result["code"] and stopped["delivery"] == "unverified",
+                f"interrupt: inconsistent request or wait status: {stopped}")
     attempt = rec.stream("interrupt", result)
     require(not (files["managed"] / "netcoredbg").exists(),
             "interrupt: a stopped setup published a debugger")
     difference = assert_untouched(before, snapshot(store), "interrupt store")
     staging = sorted(path.name for path in files["managed"].glob(".netcoredbg-stage-*"))
     require(not staging, f"interrupt: staging survived the stop: {staging}")
-    mechanism = ("the observer's private exit code through the retained handle of this exact child"
-                 if os.name == "nt" else "the recorded termination request, which the signalled exit matches")
+    if os.name == "nt":
+        description = (f"The observer forced the retained setup handle {stopped['secondsFromConnect']}s "
+                       f"after connection and observed its private exit code {result['code']}")
+    else:
+        matched = stopped["matchingRequest"]
+        description = (f"The observer requested {matched['signal']} at +{matched['requestSecondsFromConnect']}s "
+                       f"from connection and observed wait status {result['code']} at "
+                       f"+{stopped['exitObservedSecondsFromConnect']}s; delivery is not independently known")
     return rec.record(
         "interrupt",
         observed=(
-            f"The setup issued {stopped['signal']} and the child exited {result['code']} "
-            f"{stopped['secondsFromConnect']}s after the no-forwarding endpoint saw its first "
-            f"connection ({mechanism}); no debugger was published, no staging directory remained "
+            f"{description}; no debugger was published, no staging directory remained "
             f"and the client store stayed byte-identical. Nothing was relayed, so this interrupts "
             f"the first network exchange rather than an archive body."
         ),
@@ -927,18 +881,12 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
         reference={"installedRules": "NativeSetup publishes only after a verified download",
                    "releasedWizard": "leaves the chosen path untouched on a failed download"},
         actual={"attempt": attempt, "stop": stopped, "storeDiff": difference,
-                "forcedTermination": {
-                    "mechanism": "retained-handle-private-exit-code" if os.name == "nt"
-                    else "recorded-termination-request-matching-the-exit",
-                    "privateExitCode": PRIVATE_EXIT_CODE if os.name == "nt" else None,
-                    "terminatedImage": stopped.get("image"),
-                    "wasRunning": stopped.get("wasRunning"),
-                    "signal": stopped.get("signal"),
-                    "observedExit": result["code"],
-                    "attempts": stopped.get("attempts"),
-                    "evidence": stopped.get("evidence"),
-                    "secondsFromConnect": stopped.get("secondsFromConnect"),
-                },
+                **({"forcedTermination": {"mechanism": "retained-handle-private-exit-code",
+                    "privateExitCode": PRIVATE_EXIT_CODE, "terminatedImage": stopped["image"],
+                    "wasRunning": stopped["wasRunning"], "signal": stopped["signal"],
+                    "observedExit": result["code"], "attempts": stopped["attempts"],
+                    "evidence": stopped["evidence"], "secondsFromConnect": stopped["secondsFromConnect"],
+                }} if os.name == "nt" else {}),
                 "runtimeTempBeforeCleanup": entries, "runtimeTempRemoved": True,
                 "stagingDirectories": staging},
     )

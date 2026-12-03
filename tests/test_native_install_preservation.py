@@ -21,7 +21,7 @@ from tests.native_install_preservation import (
     Endpoint,
     Recorder,
     _interrupt_held_setup,
-    attribute_stop,
+    matching_stop_request,
     config_delta,
     compare,
     environment,
@@ -557,54 +557,21 @@ def test_archive_member_accepts_a_single_prefixed_tar_member(tmp_path: Path) -> 
         hashlib.sha256(payload).hexdigest()
 
 
-def test_attribute_stop_credits_the_signal_that_explains_the_exit_not_the_last_call() -> None:
-    import signal as signal_module
-
-    # The child died from SIGTERM after the grace window but before kill() ran, so the kill
-    # call recorded a dead child. The exit is explained by the terminate request, and the
-    # reported delay must be that request's, not the no-op kill's.
-    attempts = [
-        {"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.4},
-        {"signal": "kill", "wasRunning": False, "secondsFromConnect": 10.4},
-    ]
-    attributed = attribute_stop(attempts, -signal_module.SIGTERM)
-
-    assert attributed["credit"] == "terminate" and attributed["attributed"] is True
-    assert attributed["secondsFromConnect"] == 0.4
-
-
-def test_attribute_stop_leaves_an_unexplained_exit_unattributed() -> None:
-    import signal as signal_module
-
-    # No recorded request matches the observed exit, so nothing may be credited.
-    attributed = attribute_stop(
-        [{"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.4}], 0)
-
-    assert attributed["credit"] is None and attributed["attributed"] is False
-
-
-def test_attribute_stop_credits_the_matching_live_request() -> None:
-    import signal as signal_module
-
-    terminated = attribute_stop(
-        [{"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.25}],
-        -signal_module.SIGTERM)
-    killed = attribute_stop(
-        [{"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.1},
-         {"signal": "kill", "wasRunning": True, "secondsFromConnect": 10.1}],
-        -getattr(signal_module, "SIGKILL", 9))
-
-    assert terminated == {"credit": "terminate", "expectedExit": -signal_module.SIGTERM,
-                          "secondsFromConnect": 0.25, "attributed": True}
-    assert killed["credit"] == "kill" and killed["secondsFromConnect"] == 10.1
-    assert killed["attributed"] is True
-
-
-def test_attribute_stop_reports_an_already_exited_child_as_unattributed() -> None:
-    killed = attribute_stop(
-        [{"signal": "kill", "wasRunning": False, "secondsFromConnect": 10.2}], -9)
-
-    assert killed["credit"] is None and killed["attributed"] is False
+@pytest.mark.parametrize("code,outcome,match", [
+    (-signal.SIGTERM, "returned", "terminate"),
+    (-getattr(signal, "SIGKILL", 9), "returned", "kill"),
+    (-getattr(signal, "SIGKILL", 9), "no-process", None),
+    (-getattr(signal, "SIGKILL", 9), "not-requested", None),
+    (0, "returned", None),
+])
+def test_exit_status_can_match_only_a_request_that_returned(code, outcome, match):
+    attempts = [{"signal": "terminate", "outcome": "returned", "requestSecondsFromConnect": 0.4},
+                {"signal": "kill", "outcome": outcome, "requestSecondsFromConnect": 10.4}]
+    result = matching_stop_request(attempts, code)
+    if match is None:
+        assert result is None
+    else:
+        assert result == next(row for row in attempts if row["signal"] == match)
 
 
 class InertChild:
@@ -663,10 +630,9 @@ def test_stop_on_connection_never_signals_a_known_exited_child() -> None:
 
     assert child.calls == []
     assert detail["attempts"] == [{
-        "signal": "terminate", "wasRunning": False, "requested": False, "reported": "exited",
-        "note": "not-requested: the child was already reported exited",
-        "secondsFromConnect": detail["secondsFromConnect"]}]
-    assert detail["attributed"] is False and detail["signal"] is None
+        "signal": "terminate", "beforeReturnCode": 0, "outcome": "not-requested",
+        "requestSecondsFromConnect": None}]
+    assert detail["matchingRequest"] is None
     assert detail["observedExit"] == 0
 
 
@@ -688,11 +654,12 @@ def test_stop_on_connection_tolerates_an_exit_that_raced_the_request() -> None:
     detail, child = asyncio.run(scenario())
 
     assert child.calls == ["terminate"]
-    assert detail["attributed"] is False and detail["signal"] is None
+    assert detail["attempts"][0]["outcome"] == "no-process"
+    assert detail["matchingRequest"] is None
     assert detail["observedExit"] == 0
 
 
-def test_stop_on_connection_credits_a_live_sigterm_exit() -> None:
+def test_stop_on_connection_reports_matching_status_without_claiming_delivery() -> None:
     class Terminated(InertChild):
         def terminate(self) -> None:
             self.calls.append("terminate")
@@ -708,8 +675,10 @@ def test_stop_on_connection_credits_a_live_sigterm_exit() -> None:
     detail, child = asyncio.run(scenario())
 
     assert child.calls == ["terminate"]
-    assert detail["attributed"] is True and detail["signal"] == "terminate"
-    assert detail["observedExit"] == -signal.SIGTERM
+    matched = detail["matchingRequest"]
+    assert matched["signal"] == "terminate" and matched["beforeReturnCode"] is None
+    assert matched["requestSecondsFromConnect"] <= detail["exitObservedSecondsFromConnect"]
+    assert detail["delivery"] == "unverified" and detail["observedExit"] == -signal.SIGTERM
 
 
 def test_stop_on_connection_windows_path_never_forces_a_known_exited_child() -> None:
@@ -794,77 +763,48 @@ def test_stop_on_connection_windows_path_credits_only_its_private_exit_code() ->
     assert ambiguous["attributed"] is False and ambiguous["signal"] is None
 
 
-def test_stop_on_connection_reports_only_what_it_observed() -> None:
-    async def definite() -> dict:
-        # A clean SIGTERM exit with the request recorded against a live child: the receipt
-        # may attribute that request, but it still reports it as a request, not proof.
-        return await stop_on_connection(TerminatedSigterm(None), Path("netcoredbg"),
-                                        ReadyEndpoint(at=time.monotonic() - 0.2).ready(),
-                                        windows=False, grace=0.2)
+@pytest.mark.parametrize("exit_status,matched", [(0, False), (-signal.SIGTERM, True)])
+def test_normal_return_cannot_establish_delivery_even_if_another_sender_caused_the_exit(exit_status, matched):
+    class AlreadyEnded(InertChild):
+        def terminate(self):
+            self.calls.append("terminate")  # The OS child exited before this no-op; asyncio learns at wait.
 
-    evidence = asyncio.run(definite())["evidence"]
+        async def wait(self):
+            self._exit = exit_status
+            return self._exit
 
-    assert evidence["requested"] == ["terminate"]
-    assert evidence["reportedLiveness"] == ["running"]
-    assert evidence["possibleNoOp"] is False
-    assert evidence["observedExit"] == -signal.SIGTERM
-    assert evidence["attributedSignal"] == "terminate"
-
-
-def test_stop_on_connection_names_a_noop_request_as_possible_not_as_cause() -> None:
-    class Raced(InertChild):
-        def terminate(self) -> None:
-            self.calls.append("terminate")
-            self._exit = 0
-            raise ProcessLookupError("no such process")
-
-    async def scenario() -> dict:
-        return await stop_on_connection(Raced(None), Path("netcoredbg"),
-                                        ReadyEndpoint(at=time.monotonic() - 0.3).ready(),
-                                        windows=False, grace=0.2)
-
-    detail = asyncio.run(scenario())
-
-    # The request was issued, but it cannot be credited: the recorded liveness was the
-    # asyncio view at that instant, and a clean exit is not a signalled one.
-    assert detail["attempts"][0]["requested"] is True
-    assert detail["attempts"][0]["note"] == "no-op: the child exited as the request was made"
-    assert detail["evidence"]["possibleNoOp"] is True
-    assert detail["evidence"]["attributedSignal"] is None
-    assert detail["observedExit"] == 0
+    child = AlreadyEnded(None)
+    async def observe():
+        return await stop_on_connection(child, Path("setup"), ReadyEndpoint().ready(), windows=False)
+    detail = asyncio.run(observe())
+    assert detail["delivery"] == "unverified" and detail["observedExit"] == exit_status
+    assert (detail["matchingRequest"] is not None) == matched
+    assert detail["attempts"][0]["beforeReturnCode"] is None
+    assert detail["attempts"][0]["outcome"] == "returned"
+    assert detail["exitObservedSecondsFromConnect"] >= detail["attempts"][0]["requestSecondsFromConnect"]
 
 
-class TerminatedSigterm(InertChild):
-    def terminate(self) -> None:
-        self.calls.append("terminate")
-        self._exit = -signal.SIGTERM
+def test_endpoint_records_its_first_connection_instant(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from tests import native_install_preservation as preservation
 
-
-def test_endpoint_records_its_first_connection_instant() -> None:
-    async def scenario() -> dict:
-        async with Endpoint("hold") as endpoint:
+    async def scenario():
+        clock = SimpleNamespace(monotonic=lambda: 0.0)
+        monkeypatch.setattr(preservation, "time", clock)
+        async with Endpoint("refuse") as endpoint:
             assert endpoint.connected_at is None
-            first, writer = await asyncio.open_connection("127.0.0.1", port_of(endpoint))
-            await asyncio.wait_for(endpoint.connected.wait(), 5)
-            recorded = endpoint.connected_at
-            assert recorded is not None
-            await asyncio.sleep(0.2)
-            second, second_writer = await asyncio.open_connection("127.0.0.1", port_of(endpoint))
-            await asyncio.sleep(0.2)
-            # A later connection must not move the instant: the delay that is reported is
-            # measured from the first observed exchange.
-            assert endpoint.connected_at == recorded
+            for now in (10.0, 20.0):
+                clock.monotonic = lambda value=now: value
+                reader, writer = await asyncio.open_connection("127.0.0.1", port_of(endpoint))
+                try:
+                    assert await asyncio.wait_for(reader.read(1), 5) == b""  # accept callback closed it
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                assert endpoint.connected_at == 10.0
             assert endpoint.connections == 2
-            for stream in (first, second):
-                stream.feed_eof()
-            for handle in (writer, second_writer):
-                handle.close()
-                await handle.wait_closed()
-            return {"age": time.monotonic() - recorded}
 
-    observed = asyncio.run(scenario())
-
-    assert observed["age"] >= 0.4
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("kind", ["zip", "tar"])

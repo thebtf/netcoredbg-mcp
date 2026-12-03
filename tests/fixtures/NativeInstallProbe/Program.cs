@@ -78,10 +78,6 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
     }
     else installing = (Task)install.Invoke(null, [client, destination, key, stop.Token])!;
     var stageObserved = false;
-    // Cleanup faults are named separately from the observation error. Awaited twice, a
-    // faulted installer rethrows the same exception object, so that repeat is not a
-    // second, independent cleanup failure.
-    var cleanupFaults = new List<Exception>();
     if (scenario == "cancel-after-write")
     {
         // The missing-stage observation is the primary result. Cancellation is still
@@ -100,19 +96,7 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
             if (!stageObserved) throw new InvalidDataException("Cancellation did not reach staged acquisition.");
         }
         catch (Exception error) { observation = error; }
-        try { await stop.CancelAsync(); }
-        catch (Exception error) { cleanupFaults.Add(error); }
-        try { await installing; }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        catch (Exception error) when (!ReferenceEquals(error, observation)) { cleanupFaults.Add(error); }
-        if (cleanupFaults.Count > 0)
-        {
-            if (observation is null) throw new AggregateException(
-                $"{scenario}: cancellation cleanup failed.", cleanupFaults);
-            throw new AggregateException(
-                $"{scenario}: cancellation cleanup also failed.", [observation, .. cleanupFaults]);
-        }
-        if (observation is not null) ExceptionDispatchInfo.Capture(observation).Throw();
+        await ProbeCancellation.CancelAndJoinAsync(installing, stop, observation);
     }
     Exception failure;
     try { await installing; throw new InvalidOperationException("Installer accepted an invalid acquisition."); }
@@ -197,6 +181,30 @@ var evidence = new
 };
 await using var artifact = new FileStream(output, FileMode.CreateNew);
 await JsonSerializer.SerializeAsync(artifact, evidence);
+
+internal static class ProbeCancellation
+{
+    internal static async Task CancelAndJoinAsync(Task installing, CancellationTokenSource stop, Exception? observation)
+    {
+        List<Exception>? additional = null;
+        try { await stop.CancelAsync(); }
+        catch (Exception error) { (additional ??= []).Add(error); }
+        try { await installing; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            // A second await rethrows the original object. Filtering it out of the catch
+            // would let it escape here and discard an independent cancellation fault.
+            if (!ReferenceEquals(error, observation)) (additional ??= []).Add(error);
+        }
+        if (additional is not null)
+        {
+            if (observation is not null) additional.Insert(0, observation);
+            throw new AggregateException("Installer cancellation cleanup failed.", additional);
+        }
+        if (observation is not null) ExceptionDispatchInfo.Capture(observation).Throw();
+    }
+}
 
 sealed class Responses(Uri download, long size, StagedContent body) : HttpMessageHandler
 {
