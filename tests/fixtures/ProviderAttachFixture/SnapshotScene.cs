@@ -1,0 +1,45 @@
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+
+namespace ProviderAttachFixture;
+
+internal sealed class SnapshotScene
+{
+    private readonly StackPanel _panel = new();
+    private readonly Button _changed = Item("SnapshotChanged");
+    internal GroupBox Root { get; } = new();
+
+    internal SnapshotScene()
+    {
+        AutomationProperties.SetAutomationId(Root, "SnapshotGroup");
+        Root.Content = _panel;
+        _panel.Children.Add(_changed);
+        _panel.Children.Add(Item("SnapshotKept"));
+    }
+
+    private static Button Item(string id)
+    {
+        var item = new Button { Content = id };
+        AutomationProperties.SetAutomationId(item, id);
+        return item;
+    }
+
+    internal bool Change()
+    {
+        if (!_changed.IsEnabled) return false;
+        _changed.IsEnabled = false;
+        _panel.Children.Add(Item("SnapshotAdded"));
+        Root.UpdateLayout();
+        return true;
+    }
+
+    internal JsonObject Observe()
+    {
+        var rows = new JsonObject { [AutomationProperties.GetAutomationId(Root)] = Root.IsEnabled };
+        foreach (UIElement element in _panel.Children)
+            rows.Add(AutomationProperties.GetAutomationId(element), element.IsEnabled);
+        return rows;
+    }
+}

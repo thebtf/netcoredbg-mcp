@@ -34,6 +34,7 @@ internal sealed class DiscoveryScene
     private const string EmptyGridAutomationId = "DiscoveryEmptyGrid";
 
     private DiscoveryPostResult? _post;
+    private SnapshotScene? _snapshotScene;
 
     private long _sequence;
     private bool _exitRequested;
@@ -98,6 +99,11 @@ internal sealed class DiscoveryScene
             // whose row is selected when the scene is built and one that never is.
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
+            {
+                _snapshotScene = new SnapshotScene();
+                content.Children.Add(_snapshotScene.Root);
+            }
         }
 
         var root = new GroupBox
@@ -330,6 +336,10 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.SnapshotSample:
+                return _snapshotScene is not null || Refuse("snapshot scene not enabled");
+            case DiscoveryContract.SnapshotChange:
+                return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.Exit:
@@ -503,6 +513,7 @@ internal sealed class DiscoveryScene
 
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
         _writer.Write(observation, force);
     }
 }
