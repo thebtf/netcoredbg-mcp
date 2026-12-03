@@ -5018,7 +5018,7 @@ internal static partial class Program
         {
             "idle" => OperatingSystem.IsWindows() ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
             "stopped" => ["get_debug_state", "get_threads", "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "step_over", "step_into", "step_out", "continue_execution", "get_progress", "apply_code_change", "get_output", "get_output_tail", "search_output", "stop_debug"],
-            "running" => ["get_debug_state", "debuggee_activity", "pause_execution", "get_output", "get_output_tail", "search_output", "get_progress", "stop_debug"],
+            "running" => ["pause_execution", "get_output", "get_output_tail", "search_output", "get_debug_state", "debuggee_activity", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
             _ => ["get_debug_state", "get_output", "get_output_tail", "stop_debug"],
         };
 
