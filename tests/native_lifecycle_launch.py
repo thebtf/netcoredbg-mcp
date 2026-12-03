@@ -771,8 +771,9 @@ class Owned:
         ]
 
     async def gone(self, generation: str, timeout: float = EXIT_TIMEOUT) -> bool:
-        bound = self.generations.get(generation)
-        require(bound is not None, f"Generation {generation} was never retained")
+        bound = need(
+            self.generations.get(generation), f"Generation {generation} was never retained"
+        )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if live(*bound) is None:
@@ -1391,7 +1392,9 @@ async def stop_and_confirm(peer: Peer, owned: Owned, generation: str) -> dict[st
     }
 
 
-async def inspect_before_start(peer: Peer, program: Path) -> dict[str, Any]:
+async def inspect_before_start(
+    peer: Peer, program: Path, inputs: Inputs
+) -> dict[str, Any]:
     """The compatibility verdict for the owned assembly, read before anything starts."""
     is_error, body = await peer.call(
         observations.INSPECT, observations.request_inspection(program)
@@ -1402,7 +1405,14 @@ async def inspect_before_start(peer: Peer, program: Path) -> dict[str, Any]:
         state_event(body) == "idle",
         f"The inspection ran outside an idle session: {state_event(body)!r}",
     )
-    return observations.require_inspection(observations.inspection(body), program)
+    return observations.require_inspection(
+        observations.inspection(body),
+        program,
+        # Only the released wheel replaces the shared debugger copy. The native host stages a
+        # session-private copy under its own install receipt, so its verdict may not claim a
+        # shared mutation even when the released tree would.
+        mutates_shared=inputs.peer != "native",
+    )
 
 
 async def observe_launched(
@@ -1669,7 +1679,7 @@ async def journey(
 
     # Read before this side starts anything: the verdict is about the assembly the launch
     # will run, taken from an idle session, and it may not report a mutation.
-    stages["inspection"] = await inspect_before_start(peer, program)
+    stages["inspection"] = await inspect_before_start(peer, program, inputs)
 
     nonce = secrets.token_hex(6)
     first = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g1")

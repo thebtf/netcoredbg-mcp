@@ -210,7 +210,9 @@ def test_freshness_entries_must_carry_a_kind() -> None:
 def test_a_compatible_verdict_that_mutated_nothing_is_accepted(tmp_path: Path) -> None:
     program = tmp_path / "NativePauseApp.dll"
     body = inspection_body(program=str(program))
-    record = observations.require_inspection(observations.inspection(body), program)
+    record = observations.require_inspection(
+        observations.inspection(body), program, mutates_shared=True
+    )
     assert record["verdict"] == "compatible"
     assert record["mutationPerformed"] is False
     assert record["targetRuntime"]["major"] == 8
@@ -220,7 +222,9 @@ def test_a_verdict_about_another_program_is_refused(tmp_path: Path) -> None:
     body = inspection_body(program=str(tmp_path / "Other.dll"))
     with pytest.raises(ValueError, match="not the owned"):
         observations.require_inspection(
-            observations.inspection(body), tmp_path / "NativePauseApp.dll"
+            observations.inspection(body),
+            tmp_path / "NativePauseApp.dll",
+            mutates_shared=True,
         )
 
 
@@ -228,18 +232,240 @@ def test_an_inspection_that_mutated_is_refused(tmp_path: Path) -> None:
     body = inspection_body(program=str(tmp_path / "a.dll"), mutationPerformed=True)
     with pytest.raises(ValueError, match="mutationPerformed=True"):
         observations.require_inspection(
-            observations.inspection(body), tmp_path / "a.dll"
+            observations.inspection(body), tmp_path / "a.dll", mutates_shared=True
         )
 
 
 def test_an_unclear_verdict_must_explain_itself(tmp_path: Path) -> None:
     body = inspection_body(
-        program=str(tmp_path / "a.dll"), verdict="unknown", compatible=None, warning=None
+        program=str(tmp_path / "a.dll"),
+        verdict="unknown",
+        compatible=None,
+        warning=None,
+        activeDbgshim={
+            "version": None,
+            "major": None,
+            "path": "/debugger/libdbgshim.so",
+            "source": "unsupported_platform",
+            "status": "unsupported_platform",
+        },
     )
     with pytest.raises(ValueError, match="no warning"):
         observations.require_inspection(
-            observations.inspection(body), tmp_path / "a.dll"
+            observations.inspection(body), tmp_path / "a.dll", mutates_shared=True
         )
+
+
+def _evidence(
+    *,
+    target: tuple[str, int | None] = ("known", 8),
+    active: tuple[str, int | None] = ("known", 9),
+    candidate: tuple[str, str | None] = ("missing", None),
+) -> dict[str, Any]:
+    """One inspection record shaped like the normalizer output, from evidence tuples."""
+    return {
+        "verdict": "compatible",
+        "program": "/run/project/bin/Debug/net8.0/NativePauseApp.dll",
+        "targetRuntime": {"status": target[0], "major": target[1]},
+        "activeDbgshim": {"status": active[0], "major": active[1]},
+        "cachedCandidate": {
+            "status": candidate[0],
+            "path": candidate[1],
+            "selection": "same_major_highest_numeric_tuple",
+        },
+    }
+
+
+_PROVEN_WINDOWS = _evidence(target=("known", 8), active=("known", 9), candidate=("missing", None))
+_PROVEN_LINUX = _evidence(
+    target=("known", 8),
+    active=("unsupported_platform", None),
+    candidate=("missing", None),
+)
+
+
+def test_the_proven_windows_evidence_blocks_for_both_peers() -> None:
+    """Run 47115760563-1: target 8, active shim 9, no cache entry.
+
+    The wheel has always reported blocked_no_matching_shim for this; the native host must
+    agree on the verdict and compatibility, because no peer can run .NET 8 on a 9.x shim.
+    """
+    expected = observations.expected_inspection(_PROVEN_WINDOWS, mutates_shared=False)
+    assert expected == {
+        "verdict": "blocked_no_matching_shim",
+        "compatible": False,
+        "willMutateSharedDebugger": False,
+    }
+    assert observations.expected_inspection(_PROVEN_WINDOWS, mutates_shared=True) == expected
+
+
+def test_the_proven_linux_evidence_is_unknown_for_both_peers() -> None:
+    """Run 47115760563-1: the active shim is unreadable off Windows, so nothing is decided."""
+    expected = observations.expected_inspection(_PROVEN_LINUX, mutates_shared=False)
+    assert expected == {
+        "verdict": "unknown",
+        "compatible": None,
+        "willMutateSharedDebugger": False,
+    }
+    assert observations.expected_inspection(_PROVEN_LINUX, mutates_shared=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("target", "active", "candidate", "verdict", "compatible"),
+    [
+        (("missing", None), ("known", 8), ("missing", None), "unknown", None),
+        (("known", 8), ("known", 8), ("missing", None), "compatible", True),
+        (("known", 8), ("known", 9), ("unreadable", None), "unknown", None),
+        (
+            ("known", 8),
+            ("known", 9),
+            ("known", "/cache/9/dbgshim.dll"),
+            "compatible_after_swap",
+            True,
+        ),
+        (("known", 8), ("missing", None), ("known", "/cache/8/dbgshim.dll"), "unknown", None),
+    ],
+)
+def test_the_released_decision_tree_for_a_peer_that_swaps(
+    target, active, candidate, verdict, compatible
+) -> None:
+    evidence = _evidence(target=target, active=active, candidate=candidate)
+    expected = observations.expected_inspection(evidence, mutates_shared=True)
+    assert expected["verdict"] == verdict
+    assert expected["compatible"] == compatible
+
+
+def test_a_selected_candidate_for_another_major_stays_unknown_for_native() -> None:
+    """The one legitimate difference: native never swaps, so it cannot promise a swap."""
+    evidence = _evidence(
+        target=("known", 8), active=("known", 9), candidate=("known", "/cache/8/dbgshim.dll")
+    )
+    wheel = observations.expected_inspection(evidence, mutates_shared=True)
+    native = observations.expected_inspection(evidence, mutates_shared=False)
+    assert wheel["verdict"] == "compatible_after_swap"
+    assert wheel["willMutateSharedDebugger"] is True
+    assert native == {
+        "verdict": "unknown",
+        "compatible": None,
+        "willMutateSharedDebugger": False,
+    }
+
+
+@pytest.mark.parametrize("mutates_shared", [True, False])
+def test_a_peer_that_claims_the_wrong_verdict_is_refused(
+    tmp_path: Path, mutates_shared: bool
+) -> None:
+    """The archived native reply reported unknown for evidence that blocks."""
+    program = tmp_path / "NativePauseApp.dll"
+    body = inspection_body(
+        program=str(program),
+        verdict="unknown",
+        compatible=None,
+        warning=(
+            "Target and adjacent dbgshim major versions differ; "
+            "native launch may select a cached candidate."
+        ),
+        activeDbgshim={
+            "version": "9.0.13.11903",
+            "major": 9,
+            "path": "/debugger/dbgshim.dll",
+            "source": "windows_file_version",
+            "status": "known",
+        },
+    )
+    with pytest.raises(ValueError, match="released verdict is 'blocked_no_matching_shim'"):
+        observations.require_inspection(
+            observations.inspection(body), program, mutates_shared=mutates_shared
+        )
+
+
+def test_a_peer_that_claims_a_shared_mutation_it_never_performs_is_refused(
+    tmp_path: Path,
+) -> None:
+    program = tmp_path / "NativePauseApp.dll"
+    body = inspection_body(
+        program=str(program),
+        verdict="compatible_after_swap",
+        compatible=True,
+        willMutateSharedDebugger=True,
+        activeDbgshim={
+            "version": "9.0.13.11903",
+            "major": 9,
+            "path": "/debugger/dbgshim.dll",
+            "source": "windows_file_version",
+            "status": "known",
+        },
+        cachedCandidate={
+            "version": "8.0.1",
+            "major": 8,
+            "path": "/cache/8/dbgshim.dll",
+            "provenance": "download",
+            "selection": "same_major_highest_numeric_tuple",
+            "status": "known",
+        },
+    )
+    with pytest.raises(ValueError, match="released verdict is 'unknown'"):
+        observations.require_inspection(
+            observations.inspection(body), program, mutates_shared=False
+        )
+
+
+def test_the_archived_windows_native_verdict_is_now_judged_a_defect() -> None:
+    """Offline regression for the exact archived reply of run 47115760563-1.
+
+    The reply is copied field by field from
+    .work/runs/NCD-037/47115760563-1/diagnostic-NCD-037-windows-x64-47115760563-1/raw/candidate/observation.json
+    (inlined so this test does not read the archive). Its evidence is target 8, active shim
+    9.0.13.11903, candidate missing: the released tree blocks, and the native reply said
+    unknown. This must fail on that reply and pass once the host agrees.
+    """
+    archived = {
+        "verdict": "unknown",
+        "program": "D:\\a\\run\\candidate\\root\\project\\bin\\Debug\\net8.0\\NativePauseApp.dll",
+        "targetRuntime": {
+            "version": "8.0.0",
+            "major": 8,
+            "status": "known",
+            "source": "runtimeconfig_framework",
+        },
+        "activeDbgshim": {
+            "version": "9.0.13.11903",
+            "major": 9,
+            "path": "D:\\a\\run\\stock\\netcoredbg\\dbgshim.dll",
+            "source": "windows_file_version",
+            "status": "known",
+        },
+        "cachedCandidate": {
+            "version": None,
+            "major": None,
+            "path": None,
+            "provenance": None,
+            "selection": "same_major_highest_numeric_tuple",
+            "status": "missing",
+        },
+        "compatible": None,
+        "willMutateSharedDebugger": False,
+        "mutationPerformed": False,
+        "warning": (
+            "Target and adjacent dbgshim major versions differ; native launch may select a "
+            "cached candidate for a verified managed Windows installation. The loaded shim and "
+            "runtime compatibility are not verified."
+        ),
+    }
+    with pytest.raises(ValueError, match="blocked_no_matching_shim"):
+        observations.require_inspection(
+            archived, Path(archived["program"]), mutates_shared=False
+        )
+    # The same evidence, corrected to the released verdict, is accepted.
+    corrected = dict(archived)
+    corrected["verdict"] = "blocked_no_matching_shim"
+    corrected["compatible"] = False
+    corrected["warning"] = (
+        "No cached dbgshim matches the target runtime; start_debug remains fail-open."
+    )
+    assert observations.require_inspection(
+        corrected, Path(corrected["program"]), mutates_shared=False
+    )["verdict"] == "blocked_no_matching_shim"
 
 
 def test_matching_freshness_on_the_owned_target_is_accepted(tmp_path: Path) -> None:
@@ -376,8 +602,8 @@ def test_a_running_window_with_output_is_accepted() -> None:
 
 
 def test_a_window_shorter_than_requested_is_refused() -> None:
-    body = activity_body(window_ms=2500, elapsedMs=100.0)
-    with pytest.raises(ValueError, match="is below the window"):
+    body = activity_body(window_ms=2500, elapsedMs=2000.0, startedAt=1000.0, endedAt=1002.0)
+    with pytest.raises(ValueError, match="outside the"):
         observations.require_activity(observations.activity(body), 4242, 2500)
 
 
@@ -389,6 +615,63 @@ def test_a_window_on_another_pid_is_refused() -> None:
 
 def test_a_window_without_output_is_not_activity() -> None:
     body = activity_body(output_events=0)
+    with pytest.raises(ValueError, match="no activity"):
+        observations.require_activity(observations.activity(body), 4242, 2500)
+
+
+def test_a_window_one_timer_tick_early_is_accepted() -> None:
+    """Windows reported 2499.9265 ms for a 2500 ms window in run 47115760563-1.
+
+    The released tool reports the real interval between two readings, so a timer may return
+    just under the request. That is a bounded window, not a short one: the same evidence plus
+    a real heartbeat is activity. The exact archived float is used as the regression value.
+    """
+    body = activity_body(
+        window_ms=2500,
+        startedAt=337.5408563,
+        endedAt=340.0407828,
+        elapsedMs=2499.926500000015,
+    )
+    record = observations.require_activity(observations.activity(body), 4242, 2500)
+    assert record["elapsedMs"] == 2499.926500000015
+    assert observations.TIMER_GRANULARITY_MS == 15.625
+
+
+def test_a_window_more_than_one_tick_short_is_refused() -> None:
+    body = activity_body(
+        window_ms=2500, startedAt=1000.0, endedAt=1002.4, elapsedMs=2400.0
+    )
+    with pytest.raises(ValueError, match="outside the"):
+        observations.require_activity(observations.activity(body), 4242, 2500)
+
+
+def test_an_elapsed_that_disagrees_with_its_own_readings_is_refused() -> None:
+    """A peer that reports 2500 ms between readings 100 ms apart did not wait it out."""
+    body = activity_body(
+        window_ms=2500, startedAt=1000.0, endedAt=1000.1, elapsedMs=2500.0
+    )
+    with pytest.raises(ValueError, match="disagrees with its own readings"):
+        observations.require_activity(observations.activity(body), 4242, 2500)
+
+
+def test_a_non_positive_or_non_finite_interval_is_refused() -> None:
+    for value in (0.0, -2500.0, float("inf"), float("nan")):
+        body = activity_body(
+            window_ms=2500, startedAt=1000.0, endedAt=1000.0, elapsedMs=value
+        )
+        with pytest.raises(ValueError, match="positive duration|disagrees"):
+            observations.require_activity(observations.activity(body), 4242, 2500)
+
+
+def test_a_window_missing_its_readings_is_refused() -> None:
+    body = activity_body(window_ms=2500, startedAt=None, endedAt=None, elapsedMs=2500.0)
+    with pytest.raises(ValueError, match="no start/end readings"):
+        observations.require_activity(observations.activity(body), 4242, 2500)
+
+
+def test_an_interval_that_is_merely_a_counter_is_not_activity() -> None:
+    """The clock bracket cannot substitute for new output: both are required."""
+    body = activity_body(window_ms=2500, output_events=0)
     with pytest.raises(ValueError, match="no activity"):
         observations.require_activity(observations.activity(body), 4242, 2500)
 

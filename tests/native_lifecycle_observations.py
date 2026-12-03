@@ -15,6 +15,7 @@ filled in from the other peer.
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,20 @@ MISMATCH_LABEL = "ncd037-not-this-target"
 # at least one even when the reading starts just after one.
 ACTIVITY_WINDOW_MS = 2500
 HEARTBEAT_PREFIX = "NATIVE_PAUSE_HEARTBEAT iteration="
+
+# ``debuggee_activity`` promises a bounded window, not a minimum: the released tool sleeps
+# ``window_ms / 1000`` and reports the unrounded monotonic difference, and the native host
+# awaits ``Task.Delay((int)windowMs)`` between two Stopwatch readings. Both therefore report
+# the real interval, which a timer may cut short. On Windows the default timer resolution is
+# 15.625 ms (64 Hz), and a wait that rounds to the nearest tick can return up to that much
+# early; on Unix the kernel wakes a sleep at or after its deadline. The bound below is that
+# documented granularity, so it admits a real timer tick while still rejecting a window that
+# was not actually waited out - it is not a tolerance fitted to an observation.
+TIMER_GRANULARITY_MS = 15.625
+# A real wait always exceeds the requested window by less than one tick. The check also
+# requires the reported interval to agree with the peer's own start and end readings, so a
+# fabricated ``elapsedMs`` cannot pass even when it sits inside the bracket.
+ELAPSED_CONSISTENCY_MS = 1e-6
 
 VERDICTS = frozenset(
     {
@@ -227,8 +242,71 @@ def activity(payload: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------- judges
 
 
-def require_inspection(record: dict[str, Any], program: Path) -> dict[str, Any]:
-    """A read-only verdict that names this program and changed nothing."""
+def expected_inspection(
+    record: dict[str, Any], *, mutates_shared: bool
+) -> dict[str, Any]:
+    """The verdict this evidence must produce under the released decision tree.
+
+    The tree is the released ``build_debug_launch_compatibility``
+    (src/netcoredbg_mcp/setup/dbgshim.py). It is reproduced here rather than called so the
+    expectation stays pure: the observer has no product import and this module starts
+    nothing. ``mutates_shared`` is the one branch where the two peers legitimately differ.
+    Native launch stages a copy inside the session and never replaces the shared debugger
+    directory, so a selected candidate cannot make it claim ``compatible_after_swap``; it
+    reports ``unknown`` with a warning that names the reason. The wheel replaces the shared
+    copy, so the same evidence is ``compatible_after_swap`` for it.
+    """
+    target_known = record["targetRuntime"].get("status") == "known"
+    active_known = record["activeDbgshim"].get("status") == "known"
+    candidate_status = record["cachedCandidate"].get("status")
+    selected = record["cachedCandidate"].get("path") is not None
+    same_major = (
+        target_known
+        and active_known
+        and record["targetRuntime"].get("major") == record["activeDbgshim"].get("major")
+    )
+
+    if not target_known:
+        return {"verdict": "unknown", "compatible": None, "willMutateSharedDebugger": False}
+    if selected and candidate_status != "known":
+        return {
+            "verdict": "unknown",
+            "compatible": None,
+            "willMutateSharedDebugger": mutates_shared,
+        }
+    if not active_known:
+        return {
+            "verdict": "unknown",
+            "compatible": None,
+            "willMutateSharedDebugger": selected and mutates_shared,
+        }
+    if same_major:
+        return {
+            "verdict": "compatible",
+            "compatible": True,
+            "willMutateSharedDebugger": selected and mutates_shared,
+        }
+    if selected and mutates_shared:
+        return {
+            "verdict": "compatible_after_swap",
+            "compatible": True,
+            "willMutateSharedDebugger": True,
+        }
+    if selected:
+        return {"verdict": "unknown", "compatible": None, "willMutateSharedDebugger": False}
+    if candidate_status == "unreadable":
+        return {"verdict": "unknown", "compatible": None, "willMutateSharedDebugger": False}
+    return {
+        "verdict": "blocked_no_matching_shim",
+        "compatible": False,
+        "willMutateSharedDebugger": False,
+    }
+
+
+def require_inspection(
+    record: dict[str, Any], program: Path, *, mutates_shared: bool
+) -> dict[str, Any]:
+    """A read-only verdict that names this program, matches its evidence, changed nothing."""
     require(record["verdict"] in VERDICTS, f"Unknown inspection verdict {record['verdict']!r}")
     require(
         isinstance(record["program"], str) and same_path(record["program"], program),
@@ -241,6 +319,24 @@ def require_inspection(record: dict[str, Any], program: Path) -> dict[str, Any]:
     require(
         record["targetRuntime"].get("status") in {"known", "unknown"},
         f"The inspection target status is {record['targetRuntime'].get('status')!r}",
+    )
+    expected = expected_inspection(record, mutates_shared=mutates_shared)
+    require(
+        record["verdict"] == expected["verdict"],
+        f"The inspection returned {record['verdict']!r} for evidence whose released "
+        f"verdict is {expected['verdict']!r}",
+    )
+    require(
+        record["compatible"] == expected["compatible"],
+        f"The inspection returned compatible={record['compatible']!r} with verdict "
+        f"{record['verdict']!r}; the released tree returns {expected['compatible']!r}",
+    )
+    require(
+        record["willMutateSharedDebugger"] == expected["willMutateSharedDebugger"],
+        f"The inspection returned willMutateSharedDebugger="
+        f"{record['willMutateSharedDebugger']!r}; this peer performs no shared mutation, so "
+        f"the verdict for this evidence must be "
+        f"{expected['willMutateSharedDebugger']!r}",
     )
     if record["verdict"] != "compatible":
         require(
@@ -369,16 +465,41 @@ def require_mismatched_freshness(
     }
 
 
+def _elapsed_bracket(window_ms: int) -> tuple[float, float]:
+    """The closed interval a real bounded wait can report for this window."""
+    return (window_ms - TIMER_GRANULARITY_MS, window_ms + TIMER_GRANULARITY_MS)
+
+
 def require_activity(record: dict[str, Any], pid: int, window_ms: int) -> dict[str, Any]:
     """A running window of the requested length on the owned PID that emitted output."""
     require(
         record["windowMs"] == window_ms,
         f"The activity reply observed {record['windowMs']} ms, not {window_ms}",
     )
+    elapsed = record["elapsedMs"]
     require(
-        isinstance(record["elapsedMs"], (int, float))
-        and record["elapsedMs"] >= window_ms,
-        f"The measured interval {record['elapsedMs']!r} ms is below the window",
+        isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool),
+        f"The activity reply carries no numeric elapsedMs: {elapsed!r}",
+    )
+    require(
+        math.isfinite(elapsed) and elapsed > 0,
+        f"The measured interval {elapsed!r} ms is not a real positive duration",
+    )
+    started, ended = record["startedAt"], record["endedAt"]
+    require(
+        isinstance(started, (int, float)) and isinstance(ended, (int, float)),
+        f"The activity reply carries no start/end readings: {started!r} to {ended!r}",
+    )
+    require(
+        abs(elapsed - (ended - started) * 1000) <= ELAPSED_CONSISTENCY_MS,
+        f"The reported interval {elapsed!r} ms disagrees with its own readings "
+        f"{started!r} to {ended!r}",
+    )
+    low, high = _elapsed_bracket(window_ms)
+    require(
+        low <= elapsed <= high,
+        f"The measured interval {elapsed!r} ms is outside the {low:g}-{high:g} ms bracket "
+        f"a real {window_ms} ms wait can report",
     )
     require(
         record["start"]["state"] == "running",
