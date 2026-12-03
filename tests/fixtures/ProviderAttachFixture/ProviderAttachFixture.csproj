@@ -9,4 +9,8 @@
     <Deterministic>true</Deterministic>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="../NativeDiscoveryFixture/NativeDiscoveryFixture.csproj" />
+  </ItemGroup>
+
 </Project>

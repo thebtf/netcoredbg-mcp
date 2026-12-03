@@ -1031,7 +1031,7 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     if (_legacyAttachSession is not null || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
-                        return LegacyError("An owned local launch is required.", state);
+                        return LegacyDiscoveryInputResult(name, arguments, state) ?? LegacyError("An owned local launch is required.", state);
                     if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
                         Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
                     if (Interlocked.CompareExchange(ref scope.Busy, 1, 0) != 0)
@@ -5229,6 +5229,32 @@ internal static partial class Program
 
         private static CallToolResult LegacyResponseWithMessage(object data, string state, string message) =>
             Result(new { state, next_actions = LegacyActions(state), message, data }, false);
+
+        /// <summary>
+        /// The released public shape for a legacy window tree: one text block holding the
+        /// complete data envelope, and no structured content. A tree writes an object and a
+        /// children array per level, so the advertised <c>max_depth=32</c> nests past the
+        /// serializer default of 64; the bounded depth covers the response only and no
+        /// request, byte, node or depth bound changes.
+        /// </summary>
+        private static CallToolResult LegacyTreeResponse(JsonObject data, string state) => new()
+        {
+            ResultType = "complete",
+            IsError = false,
+            Content =
+            [
+                new TextContentBlock
+                {
+                    Text = FlaUIBridge.Commands.DiscoveryResponseJson.Serialize(new
+                    {
+                        state,
+                        next_actions = LegacyActions(state),
+                        message = LegacyStateMessage(state),
+                        data,
+                    }),
+                },
+            ],
+        };
 
         private CallToolResult LegacyError(string error) => LegacyError(error, LegacySnapshot().State);
 
@@ -9675,7 +9701,11 @@ internal static partial class Program
         {
             Tools =
             [
-                Tool("ui_find_element", "Find one exact AutomationId in the owned main window and retain its observed identity. Other selectors are not supported in this profile.", ExactUiId, new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("ui_get_window_tree", "Read the top-level windows and bounded UI trees of the original debuggee without taking focus.", """{"properties":{"max_children":{"default":50,"title":"Max Children","type":"integer"},"max_depth":{"default":3,"title":"Max Depth","type":"integer"}},"title":"ui_get_window_treeArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_switch_window", "Select an owned top-level window by AutomationId or name for subsequent discovery.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"}},"title":"ui_switch_windowArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
+                Tool("ui_query", "Read selected fields of matching elements in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["fields"],"title":"ui_queryArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_find_element", "Find an element by selector inside the selected owned window. Observe the element before an action.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_find_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_wait_for", "Wait for a matching element in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"timeout":{"default":5,"title":"Timeout","type":"number"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_wait_forArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_invoke", "Invoke the last matching observed element via InvokePattern. Never sends physical input.", ExactUiId, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode true is unsupported.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"const":false}},"required":["program"],"additionalProperties":false}"""),

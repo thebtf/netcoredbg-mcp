@@ -1,0 +1,529 @@
+"""Run the released and native discovery journeys on the same disposable runner."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import psutil
+
+from .installed_python_reference import (
+    REFERENCE,
+    compare,
+    fetch_wheel,
+    install_and_capture,
+    release_dependencies,
+)
+from .installed_reference_consumer import PROTOCOL
+from .native_replacement_bootstrap import unpack
+from .native_replacement_probe import RecordingWire, environment
+from .native_replacement_verify import identity, load, require, save, sha256
+from .native_target_binding_consumer import require_runner
+from .native_window_discovery_consumer import DECOY_EXIT_SEQUENCE
+from .native_window_discovery_receipt import (
+    CARD,
+    CASES,
+    FRAMEWORKS,
+    TOOLS,
+    profiles,
+    receipt,
+    write_evidence,
+)
+
+
+def fixture_runtime(installed_dotnet, directory):
+    directory.mkdir()
+    cli = directory / installed_dotnet.name
+    shutil.copyfile(installed_dotnet, cli)
+    for relative in (
+        Path("host/fxr"),
+        Path("shared/Microsoft.NETCore.App"),
+        Path("shared/Microsoft.WindowsDesktop.App"),
+    ):
+        versions = [
+            p
+            for p in (installed_dotnet.parent / relative).glob("8.*")
+            if p.is_dir() and all(x.isdecimal() for x in p.name.split("."))
+        ]
+        require(versions, f".NET 8 runtime component missing: {relative}")
+        version = max(versions, key=lambda p: tuple(map(int, p.name.split("."))))
+        shutil.copytree(version, directory / relative / version.name)
+    result = subprocess.run(
+        [cli, "--list-sdks"],
+        cwd=directory,
+        env={**os.environ, "DOTNET_MULTILEVEL_LOOKUP": "0"},
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    require(not result.stdout.strip(), "fixture runtime can still build the release bridge")
+    return cli
+
+
+def installed_entry(host, env, fixture, expected_bridge, output):
+    setup = subprocess.run(
+        [host, "--legacy-compat", "--setup"],
+        cwd=fixture.parent,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    require(
+        setup.returncode == 0,
+        f"native setup failed: {setup.stderr.decode(errors='replace')[-800:]}",
+    )
+    config = json.loads(setup.stdout)
+    entry = config["mcpServers"]["netcoredbg"]
+    require(Path(entry["command"]).resolve(strict=True) == host, "setup selected another host")
+    require(
+        entry["args"] == ["--legacy-compat", "--project-from-cwd"],
+        "setup did not select the released client surface",
+    )
+    emitted = entry["env"]
+    require(
+        set(emitted) <= {"NETCOREDBG_PATH", "FLAUI_BRIDGE_PATH"}
+        and Path(emitted["NETCOREDBG_PATH"]) == Path(env["NETCOREDBG_PATH"]),
+        "setup selected another adapter",
+    )
+    bridge = emitted.get("FLAUI_BRIDGE_PATH")
+    require(
+        (Path(bridge) if bridge else None) == expected_bridge, "setup selected the wrong bridge"
+    )
+    save(output, config)
+    return [entry["command"], *entry["args"]], {**env, **emitted}
+
+
+def private_environment(workspace, host, debugger, bridge, dotnet):
+    env = environment(workspace, host, debugger)
+    for key in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REPOSITORY"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env.update(
+        DOTNET_ROOT=str(dotnet.parent),
+        DOTNET_ROOT_X64=str(dotnet.parent),
+        DOTNET_MULTILEVEL_LOOKUP="0",
+        DOTNET_CLI_HOME=str(workspace),
+        DOTNET_NOLOGO="1",
+        DOTNET_CLI_TELEMETRY_OPTOUT="1",
+    )
+    env["PATH"] += os.pathsep + str(dotnet.parent)
+    if bridge is not None:
+        env["FLAUI_BRIDGE_PATH"] = str(bridge)
+    return env
+
+
+def _confirm_windows_wait(processes, inventory):
+    """Resolve psutil's PID-based timeout against the original process incarnation."""
+    import _winapi
+
+    remaining, evidence = [], []
+    for process in processes:
+        record = dict(inventory.get(process, {"pid": process.pid}))
+        handle = None
+        try:
+            handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, process.pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+            status = _winapi.WaitForSingleObject(handle, 0)
+            if status == _winapi.WAIT_OBJECT_0:
+                record.update(state="exited", exit_code=_winapi.GetExitCodeProcess(handle))
+            elif status == _winapi.WAIT_TIMEOUT:
+                current = psutil.Process(process.pid)
+                birth = current.create_time()
+                record.update(current_birth=birth, state="pid_reused" if record.get("birth") not in (None, birth) else "running")
+            else:
+                record.update(state="unknown", wait_result=status)
+        except psutil.NoSuchProcess:
+            record["state"] = "gone"
+        except (OSError, psutil.AccessDenied) as error:
+            # No such PID (ERROR_INVALID_PARAMETER) is distinct from missing rights.
+            record.update(state="gone" if getattr(error, "winerror", None) == 87 else "unknown",
+                          error=getattr(error, "winerror", None) or type(error).__name__)
+        finally:
+            if handle is not None:
+                _winapi.CloseHandle(handle)
+        if record["state"] not in ("exited", "gone", "pid_reused"):
+            remaining.append(process)
+        evidence.append(record)
+    return remaining, evidence
+
+
+@asynccontextmanager
+async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
+    is_peer = decoy_dir is None
+    proc = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=cwd,
+        env=env,
+        stdin=-1 if is_peer else subprocess.DEVNULL,
+        stdout=-1 if is_peer else subprocess.DEVNULL,
+        stderr=stderr,
+        limit=8 * 1024**2,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    owner = psutil.Process(proc.pid)
+    seen = {owner}
+    images = set()
+    inventory = {}
+    waits = {}
+
+    def observe():
+        if owner.is_running():
+            try:
+                seen.update(owner.children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
+        for process in tuple(seen):
+            if process.is_running():
+                try:
+                    image = process.exe()
+                    images.add(image)
+                    if process not in inventory:
+                        inventory[process] = {"pid": process.pid, "birth": process.create_time(),
+                                              "parent": process.ppid(), "image": Path(image).name}
+                except psutil.NoSuchProcess:
+                    pass
+
+    async def watch():
+        while True:
+            observe()
+            await asyncio.sleep(0.08)
+
+    monitor = asyncio.create_task(watch())
+    forced = False
+    try:
+        yield proc, seen
+    finally:
+        try:
+            observe()
+            if not is_peer and proc.returncode is None:
+                tmp = decoy_dir / "exit.tmp"
+                # The reserved exit sequence is the only command the runner ever writes here;
+                # it is above every sample the consumer can ask for.
+                save(tmp, {"seq": DECOY_EXIT_SEQUENCE, "action": "exit"})
+                tmp.replace(decoy_dir / "decoy.command.json")
+            if proc.stdin is not None:
+                proc.stdin.close()
+            tail, _ = await asyncio.wait_for(proc.communicate(), 20)
+            require(not tail or not tail.strip(), "unexpected MCP messages on EOF")
+            _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
+            remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
+            require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")
+        finally:
+            monitor.cancel()
+            try:
+                await monitor
+            except asyncio.CancelledError:
+                pass
+            finally:
+                for process in seen:
+                    if process.is_running():
+                        try:
+                            process.kill()
+                            forced = True
+                        except psutil.NoSuchProcess:
+                            pass
+                await asyncio.wait_for(proc.wait(), 10)
+                _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
+                remaining, waits["afterForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
+                proof.update(
+                    inventory=list(inventory.values()),
+                    wait_outcomes=waits,
+                    exit_code=proc.returncode,
+                    forced=forced,
+                    remaining_observed_processes=len(remaining),
+                    images=sorted(images),
+                    pid=owner.pid,
+                )
+
+
+async def capture_side(side, framework, paths, workspace, output, proof, cell="primary"):
+    from .native_window_discovery_consumer import journey
+
+    if cell == "fallback":
+        from .native_window_fallback_consumer import fallback_journey as journey
+
+    fixture, host, bridge, debugger, dotnet = paths
+    oracle, decoy = workspace / "fixture", workspace / "decoy"
+    oracle.mkdir(parents=True)
+    decoy.mkdir()
+    env = private_environment(
+        workspace, host, debugger, bridge if side == "reference" else None, dotnet
+    )
+    label = f"{framework}-{side}" if cell == "primary" else f"{cell}-{framework}-{side}"
+    if side == "candidate":
+        require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
+        command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
+    else:
+        command = [host, "--project", fixture.parent]
+    shares = {"peer": {}, "decoy": {}}
+    frames = []
+    try:
+        with (
+            (workspace / "decoy.stderr").open("wb") as de,
+            (workspace / "peer.stderr").open("wb") as pe,
+        ):
+            async with managed(
+                [fixture.with_suffix(".exe")],
+                workspace,
+                {
+                    **env,
+                    "NATIVE_DISCOVERY_ROLE": "decoy",
+                    "NATIVE_DISCOVERY_ORACLE_DIR": str(decoy),
+                },
+                de,
+                shares["decoy"],
+                decoy_dir=decoy,
+            ) as (decoy_proc, _):
+                async with managed(command, fixture.parent, env, pe, shares["peer"]) as (
+                    proc,
+                    seen,
+                ):
+                    wire = RecordingWire(proc)
+                    frames = wire.frames
+                    hello = await wire.request(
+                        "initialize",
+                        {
+                            "protocolVersion": PROTOCOL,
+                            "clientInfo": {"name": "window-discovery", "version": "1"},
+                            "capabilities": {},
+                        },
+                    )
+                    require(hello.get("protocolVersion") == PROTOCOL, "wrong negotiated protocol")
+                    await wire.send(method="notifications/initialized", params={})
+                    catalog, _, _ = await wire.catalog("tools/list", "tools", "name")
+                    require(set(TOOLS) <= catalog.keys(), "incomplete installed discovery surface")
+                    async with asyncio.timeout(240):
+                        observations = await journey(wire, fixture, oracle, decoy, framework, side)
+                    target = published_observation(oracle / "observation.json")
+                    witness = published_observation(decoy / "decoy.json")
+                    require(witness["pid"] == decoy_proc.pid, "wrong decoy process")
+                    seen.update(psutil.Process(proc.pid).children(recursive=True))
+                    require(
+                        psutil.Process(target["pid"]) in seen,
+                        "fixture was not launched by the installed peer",
+                    )
+                    stopped = await wire.request(
+                        "tools/call", {"name": "stop_debug", "arguments": {}}
+                    )
+                    require(
+                        not stopped.get("isError") and not _tool_error(stopped), "stop_debug failed"
+                    )
+        for root, name in ((oracle, "observation.json"), (decoy, "decoy.json")):
+            require(not (root / (name + ".failed.json")).exists(),
+                    f"{label}: final {name} was not published")
+        images = {Path(path) for path in shares["peer"]["images"]}
+        require(debugger in images, "installed peer did not run the stock debugger")
+        if bridge is None:
+            require(
+                not any(p.name.lower() == "flauibridge.exe" for p in images),
+                "bridge-less cell launched FlaUIBridge",
+            )
+        else:
+            require(bridge in images, "installed peer did not run its selected bridge")
+        if side == "candidate":
+            require(
+                not any(p.name.lower().startswith(("python", "pypy")) for p in images),
+                "candidate launched Python",
+            )
+        proof[side] = shares["peer"]
+        proof[side + "Decoy"] = shares["decoy"]
+        return observations
+    finally:
+        save(output / f"{label}-wire.json", frames)
+        save(output / f"{label}-processes.json", shares)
+        for root, file in ((oracle, "observation.json"), (decoy, "decoy.json")):
+            marker = root / (file + ".failed.json")
+            if marker.is_file():
+                shutil.copyfile(marker, output / f"{label}-{marker.name}")
+            if (root / file).is_file():
+                shutil.copyfile(root / file, output / f"{label}-{file}")
+            if (root / "witnesses.jsonl").is_file():
+                shutil.copyfile(
+                    root / "witnesses.jsonl", output / f"{label}-{root.name}-witnesses.jsonl"
+                )
+        for peer in ("peer", "decoy"):
+            error = workspace / (peer + ".stderr")
+            if error.is_file():
+                shutil.copyfile(error, output / f"{label}-{peer}.stderr")
+
+
+def published_observation(path):
+    marker = path.with_name(path.name + ".failed.json")
+    require(not marker.exists(), f"{path.name}: fixture has an unpublished observation")
+    value = load(path)
+    require(not marker.exists(), f"{path.name}: fixture could not publish its latest observation")
+    return value
+
+
+def _tool_error(result):
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured.get("error")
+    for block in result.get("content", []):
+        if block.get("type") == "text":
+            return json.loads(block["text"]).get("error")
+    raise ValueError("No stop_debug response envelope")
+
+
+def capture(args, stamp):
+    require_runner(args.source_sha)
+    temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    scratch = args.scratch_parent.resolve(strict=True)
+    require(scratch.is_relative_to(temp) and scratch != temp, "invalid run scratch")
+    for key in ("output", "package", "debugger", "reference_bridge", *sorted(FRAMEWORKS)):
+        path = getattr(args, key).resolve(strict=key != "output")
+        require(path.is_relative_to(scratch) and path != scratch, f"{key} outside run scratch")
+        setattr(args, key, path)
+    args.output.mkdir()
+    raw = args.output / "raw"
+    raw.mkdir()
+    dotnet = Path(shutil.which("dotnet") or "").resolve(strict=True)
+    require(dotnet.is_file(), "fixture runtime not found")
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="installed-windows-") as staging:
+        root = Path(staging)
+        wheel = fetch_wheel(root)
+        captured = install_and_capture(
+            root / "released", wheel, release_dependencies(root), args.debugger
+        )
+        compare(REFERENCE, captured)
+        reference = root / "released" / "env" / "Scripts" / "netcoredbg-mcp.exe"
+        candidate = unpack(args.package, root / "candidate")
+        native_bridge = candidate.parent / "bridge" / "FlaUIBridge.exe"
+        require(sha256(candidate) == stamp["hostSha256"], "extracted native host digest mismatch")
+        require(
+            native_bridge.resolve() != args.reference_bridge,
+            "comparison used one bridge for both peers",
+        )
+        save(
+            raw / "identity.json",
+            {
+                **stamp,
+                "candidateBridgeSha256": sha256(native_bridge),
+                "referenceBridgeSha256": sha256(args.reference_bridge),
+                "stockDebuggerSha256": sha256(args.debugger),
+                "fixtureSha256": {f: sha256(getattr(args, f)) for f in FRAMEWORKS},
+            },
+        )
+        runtime = fixture_runtime(dotnet, root / "runtime")
+        keys = [*CASES, *profiles()]
+        observations = {key: [] for key in keys}
+        cleanup = {framework: {} for framework in FRAMEWORKS}
+
+        failures = {}
+
+        def run(framework, side, host, bridge, cell):
+            label = f"{framework}-{side}" if cell == "primary" else f"{cell}-{framework}-{side}"
+            paths = (getattr(args, framework), host, bridge, args.debugger, runtime)
+            try:
+                return asyncio.run(
+                    capture_side(
+                        side,
+                        framework,
+                        paths,
+                        root / f"{cell}-{framework}-{side}",
+                        raw,
+                        cleanup[framework].setdefault(cell, {}),
+                        cell,
+                    )
+                )
+            except Exception as exc:
+                failures[label] = f"{type(exc).__name__}: {exc}"
+                save(raw / f"{label}-failure.json", {"error": failures[label]})
+                print(f"FAILED {label}: {failures[label][:600]}", flush=True)
+                process_log = raw / f"{label}-processes.json"
+                if not process_log.is_file():
+                    raise
+                observed = load(process_log)
+                require(
+                    all(p.get("remaining_observed_processes") == 0 for p in observed.values()),
+                    f"cannot start another desktop cell after unconfirmed cleanup in {label}",
+                )
+                return None
+
+        def collect(left, right, rows, left_cell, right_cell):
+            if left is None or right is None:
+                return
+            try:
+                merged = left.merge(right, rows)
+            except ValueError as exc:
+                label = f"{right.framework}-{right_cell}-comparison"
+                failures[label] = str(exc)
+                save(raw / f"{label}-failure.json", {"error": str(exc)})
+                return
+            for key, samples in merged.items():
+                for sample in samples:
+                    sample["reference"]["cell"] = left_cell
+                    sample["actual"]["cell"] = right_cell
+                observations[key].extend(samples)
+
+        from .native_window_fallback_consumer import compare as compare_backends
+
+        references = {}
+        primaries = {}
+        for framework in sorted(FRAMEWORKS):
+            references[framework] = run(
+                framework, "reference", reference, args.reference_bridge, "primary"
+            )
+            primaries[framework] = run(framework, "candidate", candidate, native_bridge, "primary")
+            collect(references[framework], primaries[framework], keys, "primary", "primary")
+        alternate = unpack(args.package, root / "alternate")
+        require(sha256(alternate) == stamp["hostSha256"], "wrong alternate host")
+        original = alternate.parent / "bridge" / "FlaUIBridge.exe"
+        parked = root / "optional-bridge.exe"
+        original.rename(parked)
+        try:
+            for framework in sorted(FRAMEWORKS):
+                left = run(framework, "reference", reference, None, "fallback")
+                right = run(framework, "candidate", alternate, None, "fallback")
+                collect(left, right, keys, "fallback", "fallback")
+                if left is not None and primaries[framework] is not None:
+                    save(
+                        raw / f"{framework}-no-external-bridge.json",
+                        compare_backends(left, primaries[framework], require_equal=False),
+                    )
+        finally:
+            parked.rename(original)
+        require(sha256(original) == sha256(native_bridge), "restored bridge differs from package")
+        restored = run("wpf", "candidate", alternate, original, "restored")
+        collect(references["wpf"], restored, keys, "primary", "restored")
+        require(not failures, "Failed installed comparisons: " + ", ".join(failures))
+    write_evidence(args.output, stamp, observations, cleanup)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in ("capture", "receipt"):
+        options = sub.add_parser(command)
+        for key in ("package", "output"):
+            options.add_argument("--" + key, type=Path, required=True)
+        for key in ("source-sha", "runner-image"):
+            options.add_argument("--" + key, required=True)
+        for key in ("run-id", "attempt", "job-id"):
+            options.add_argument("--" + key, type=int, required=True)
+        if command == "capture":
+            for key in ("scratch-parent", "debugger", "reference-bridge", *sorted(FRAMEWORKS)):
+                options.add_argument("--" + key, type=Path, required=True)
+        else:
+            options.add_argument("--archive-sha256", required=True)
+    args = parser.parse_args()
+    stamp = identity(
+        args.package, args.source_sha, args.runner_image, args.run_id, args.attempt, args.job_id
+    )
+    stamp["card"] = CARD
+    if args.command == "capture":
+        capture(args, stamp)
+    else:
+        receipt(args.output, stamp, args.archive_sha256)
+
+
+if __name__ == "__main__":
+    main()
