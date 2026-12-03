@@ -70,6 +70,15 @@ def load_cell(raw, stage, profile, side):
     return wire_pairs(frames), frames, samples, file
 
 
+def guard_samples(witnesses):
+    require([s['label'] for s in witnesses] == ['initial-decoy', 'before-foreground', 'after-foreground', 'released-foreground'],
+            'missing ordered foreground guard witnesses')
+    initial, *samples = (s['observation'] for s in witnesses)
+    require(all(all(sample[k] == initial[k] for k in ('pid', 'processStartTicks', 'handle')) for sample in samples),
+            'the foreground guard does not belong to the original receiver')
+    return samples
+
+
 def foreground_side(originals, frames, samples, file, profile, side, denied):
     calls = [pair for pair in originals.values() if pair['request']['params']['name'] == FRONT[0]]
     require(len(calls) == 1, 'no unique foreground request')
@@ -87,8 +96,7 @@ def foreground_side(originals, frames, samples, file, profile, side, denied):
     facts = classify(data, before['pid'], handles, pre['focus'], end['focus'])
     if denied:
         witnesses = [json.loads(line) for line in file('decoy-witnesses.jsonl').read_text(encoding='utf-8').splitlines()]
-        require([s['label'] for s in witnesses] == ['before-foreground','after-foreground','released-foreground'], 'missing ordered foreground guard witnesses')
-        confirmed_guarded_refusal(data, pre, end, [s['observation'] for s in witnesses])
+        confirmed_guarded_refusal(data, pre, end, guard_samples(witnesses))
         facts.update(guardedRefusal=True, logicalTargetWindowBefore=pre['focus']['keyboardWindowRole'],
                      logicalTargetWindowAfter=end['focus']['keyboardWindowRole'])
     else:

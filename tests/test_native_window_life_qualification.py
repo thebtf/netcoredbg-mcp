@@ -2,7 +2,19 @@ import json
 
 import pytest
 
-from .native_window_life_qualification import bind_pairs, wire_pairs
+from .native_window_life_qualification import bind_pairs, guard_samples, wire_pairs
+
+
+def test_denial_cannot_be_attested_by_a_replacement_or_missing_original_owner():
+    witness = {'pid': 12, 'processStartTicks': '100', 'handle': '34'}
+    labels = ['initial-decoy', 'before-foreground', 'after-foreground', 'released-foreground']
+    rows = [{'label': label, 'observation': {**witness, 'seq': i}} for i, label in enumerate(labels)]
+    assert [sample['seq'] for sample in guard_samples(rows)] == [1, 2, 3]
+    with pytest.raises(ValueError, match='missing ordered'):
+        guard_samples(rows[1:])
+    rows[2]['observation']['processStartTicks'] = '101'
+    with pytest.raises(ValueError, match='original receiver'):
+        guard_samples(rows)
 
 
 def exchange(value):
