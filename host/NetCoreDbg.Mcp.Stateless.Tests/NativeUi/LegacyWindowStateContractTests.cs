@@ -23,7 +23,40 @@ public sealed class LegacyWindowStateContractTests
     public void OnlyTheRequestedOutcomeCanBeReturned(string name, string body, bool expected) =>
         Assert.Equal(expected, (bool)Client.GetMethod("IsWindowStateReply", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [name, JsonNode.Parse(body)])!);
 
+    private sealed class WindowsPipeTheoryAttribute : TheoryAttribute
+    {
+        public WindowsPipeTheoryAttribute() { if (!OperatingSystem.IsWindows()) Skip = "Requires Windows named-pipe peer identity."; }
+    }
+
     [Theory]
+    [InlineData(null, true, 7, true)]
+    [InlineData("", true, 8, false)]
+    [InlineData(null, false, 7, false)]
+    [InlineData("abc", false, 8, true)]
+    [InlineData("abc", true, 7, false)]
+    public void UntitledCommitCanOnlyUseTheCapturedRuntimeIdentity(string? title, bool pinned, int preparedId, bool expected)
+    {
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeSession", true)!
+            .GetMethod("MatchesWindowStateRequest", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var request = new JsonObject { ["windowTitle"] = title, ["selectedWindow"] = pinned ? Window(7) : null };
+        Assert.Equal(expected, (bool)method.Invoke(null, [request, Window(preparedId)])!);
+    }
+
+    [WindowsPipeTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PipePeerMustBeTheLaunchedProcess(bool sameProcess)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var client = new NamedPipeClientStream(".", key, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await Task.WhenAll(server.WaitForConnectionAsync(deadline.Token), client.ConnectAsync(deadline.Token));
+        var method = Client.GetMethod("IsExpectedPipeServer", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Assert.Equal(sameProcess, (bool)method.Invoke(null, [client.SafePipeHandle, sameProcess ? Environment.ProcessId : 0])!);
+    }
+
+    [WindowsPipeTheory]
     [InlineData(false, false, false)]
     [InlineData(true, true, false)]
     [InlineData(true, false, false)]
@@ -48,9 +81,10 @@ public sealed class LegacyWindowStateContractTests
             await server.WriteAsync(size, deadline.Token); await server.WriteAsync(data, deadline.Token); await server.FlushAsync(deadline.Token);
         }
         var prepare = new JsonObject { ["operation"] = "prepare_window_state", ["tool"] = "ui_restore_window" };
-        Func<JsonObject, JsonObject?, bool> authorize = (actual, initial) => admit && JsonNode.DeepEquals(actual, Window(7)) && JsonNode.DeepEquals(initial, Window(7));
+        using var expectedHelper = System.Diagnostics.Process.GetCurrentProcess();
+        Func<JsonObject, bool> authorize = actual => admit && JsonNode.DeepEquals(actual, Window(7));
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["test-nonce", prepare, authorize, deadline.Token])!;
+            .Invoke(client, ["test-nonce", prepare, authorize, expectedHelper, deadline.Token])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var frame = await Read();
         if (contradictoryFailure)
@@ -62,7 +96,7 @@ public sealed class LegacyWindowStateContractTests
             Assert.Contains("before dispatch", (string?)refusal["message"]);
             return;
         }
-        await Send(frame, new JsonObject { ["status"] = "ready", ["window"] = Window(7), ["defaultWindow"] = Window(7) });
+        await Send(frame, new JsonObject { ["status"] = "ready", ["window"] = Window(7) });
         if (!admit)
         {
             Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));

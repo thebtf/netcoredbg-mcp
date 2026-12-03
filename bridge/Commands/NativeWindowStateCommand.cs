@@ -32,6 +32,27 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
         GetAncestor(hwnd, 2) == hwnd && ElementCommands.GetWindowThreadProcessId(hwnd, out var owner) != 0 &&
         owner == (uint)pid && NativeUiInvokeCommand.IsRootBound(root, pid, hwnd);
 
+    // A private, read-only connection step; its process exits before an action helper can start.
+    internal static JsonObject ObservePrimary(JsonObject request, int boundPid, UIA3Automation automation)
+    {
+        if (request.Count != 4 || (string?)request["operation"] != "bind_window_state_primary" ||
+            (int?)request["processId"] != boundPid || (string?)request["processIdentity"] is not { Length: > 0 } birth ||
+            (long?)request["hwnd"] is not > 0) return Changed();
+        using var retained = Process.GetProcessById(boundPid);
+        _ = retained.SafeHandle;
+        var launchWindow = new IntPtr((long)request["hwnd"]!);
+        if (!NativeUiInvokeCommand.IsTargetCurrent(retained, birth, launchWindow)) return Changed();
+        var primary = ElementCommands.SelectPrimaryWindow(automation.GetDesktop().FindAllChildren(automation.ConditionFactory.ByProcessId(boundPid)));
+        if (primary is null) return Changed();
+        var actual = ElementCommands.SafeHandle(primary);
+        if (!Owned(primary, boundPid, actual)) return Changed();
+        var id = NativeUiInvokeCommand.ReadRuntimeId(primary);
+        var again = automation.FromHandle(actual);
+        if (!Owned(again, boundPid, actual) || !NativeUiInvokeCommand.ReadRuntimeId(again).SequenceEqual(id) ||
+            !NativeUiInvokeCommand.IsTargetCurrent(retained, birth, launchWindow)) return Changed();
+        return new JsonObject { ["kind"] = "window_state_primary", ["window"] = NativeUiLegacyDiscoveryCommand.WindowIdentity(actual.ToInt64().ToString(CultureInfo.InvariantCulture), id) };
+    }
+
     internal static JsonObject Prepare(JsonObject request, int boundPid, UIA3Automation automation, out NativeWindowStateCommand? command)
     {
         command = null;
@@ -55,16 +76,10 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             if (!NativeUiInvokeCommand.IsTargetCurrent(process, identity, anchor)) return Changed();
             var defaultRoot = automation.FromHandle(anchor);
             if (!Owned(defaultRoot, boundPid, anchor)) return Changed();
-            var roots = automation.GetDesktop().FindAllChildren(automation.ConditionFactory.ByProcessId(boundPid));
-            var primary = ElementCommands.SelectPrimaryWindow(roots);
-            var anchorId = NativeUiInvokeCommand.ReadRuntimeId(defaultRoot);
-            var defaultWindow = primary is not null && ElementCommands.SafeHandle(primary) == anchor &&
-                NativeUiInvokeCommand.ReadRuntimeId(primary).SequenceEqual(anchorId)
-                ? NativeUiLegacyDiscoveryCommand.WindowIdentity(anchor.ToInt64().ToString(CultureInfo.InvariantCulture), anchorId) : null;
             AutomationElement root;
             if (!string.IsNullOrEmpty(fragment))
             {
-                var matches = FindNamed(roots, fragment);
+                var matches = FindNamed(automation.GetDesktop().FindAllChildren(automation.ConditionFactory.ByProcessId(boundPid)), fragment);
                 if (matches.Count != 1)
                 {
                     var reason = matches.Count == 0 ? $"No window with title containing '{fragment}' found for the connected process." :
@@ -74,19 +89,14 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
                 root = matches[0].Root;
             }
             else if (selectedHandle != 0) root = selectedHandle == anchor.ToInt64() ? defaultRoot : automation.FromHandle(new IntPtr(selectedHandle));
-            else
-            {
-                if (defaultWindow is null)
-                    return Failure("The primary window differs from the bound window. Supply its unique window_title or explicitly select the owned window first.");
-                root = defaultRoot;
-            }
+            else return Failure("No initial or explicitly selected window is bound.");
             var hwnd = ElementCommands.SafeHandle(root);
-            if (!Owned(root, boundPid, hwnd) || (string.IsNullOrEmpty(fragment) && hwnd != (selectedHandle == 0 ? anchor : new IntPtr(selectedHandle)))) return Changed();
+            if (!Owned(root, boundPid, hwnd) || (selectedHandle != 0 && hwnd.ToInt64() != selectedHandle)) return Changed();
             var id = NativeUiInvokeCommand.ReadRuntimeId(root);
             if (selectedId.Length != 0 && !selectedId.SequenceEqual(id)) return Changed();
             command = new(process, identity, anchor, automation, tool, fragment, hwnd, id);
             process = null;
-            return new JsonObject { ["status"] = "ready", ["defaultWindow"] = defaultWindow, ["window"] = NativeUiLegacyDiscoveryCommand.WindowIdentity(hwnd.ToInt64().ToString(CultureInfo.InvariantCulture), id) };
+            return new JsonObject { ["status"] = "ready", ["window"] = NativeUiLegacyDiscoveryCommand.WindowIdentity(hwnd.ToInt64().ToString(CultureInfo.InvariantCulture), id) };
         }
         finally { process?.Dispose(); }
     }

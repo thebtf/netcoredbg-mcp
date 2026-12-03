@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
 using System.IO.Pipes;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -74,8 +77,16 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+
+    internal static bool IsExpectedPipeServer(SafePipeHandle pipe, int expectedPid) => OperatingSystem.IsWindows() &&
+        GetNamedPipeServerProcessId(pipe, out var actual) && actual == (uint)expectedPid;
+
+    private bool ConnectedTo(Process expected) => !expected.HasExited && IsExpectedPipeServer(_pipe.SafePipeHandle, expected.Id) && !expected.HasExited;
+
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
-        Func<JsonObject, JsonObject?, bool> authorizeWindow, CancellationToken token)
+        Func<JsonObject, bool> authorizeWindow, Process helper, CancellationToken token)
     {
         static JsonObject Failed(string message) => new() { ["message"] = message };
         var commitStarted = false;
@@ -84,13 +95,12 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         {
             var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
             await _pipe.ConnectAsync(token).ConfigureAwait(false);
+            if (!ConnectedTo(helper)) return Failed("The window state helper could not be authenticated before dispatch.");
             await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
             var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError) return Failed(beforeError);
-            if (ready.Count != 3 || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window || !ready.ContainsKey("defaultWindow") ||
-                !NativeUiDiscoveryContract.IsWindowIdentity(window) || ready["defaultWindow"] is not (null or JsonObject) ||
-                ready["defaultWindow"] is JsonObject initial && !NativeUiDiscoveryContract.IsWindowIdentity(initial) ||
-                !authorizeWindow(window, ready["defaultWindow"] as JsonObject)) return Failed("The owned window changed before dispatch.");
+            if (ready.Count != 2 || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
+                !NativeUiDiscoveryContract.IsWindowIdentity(window) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "commit_window_state", ["window"] = window.DeepClone() }, token).ConfigureAwait(false);
@@ -121,17 +131,26 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
     }
 
-    internal async Task<JsonObject> ObserveAsync(string authorizationNonce, JsonObject request, CancellationToken cancellationToken)
+    internal Task<JsonObject> ObserveAsync(string authorizationNonce, JsonObject request, CancellationToken cancellationToken) =>
+        ObserveCoreAsync(authorizationNonce, request, null, cancellationToken);
+
+    internal Task<JsonObject> ObserveInitialStateWindowAsync(string nonce, JsonObject request, Process helper, CancellationToken token) =>
+        ObserveCoreAsync(nonce, request, helper, token);
+
+    private async Task<JsonObject> ObserveCoreAsync(string authorizationNonce, JsonObject request, Process? helper, CancellationToken cancellationToken)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
         try
         {
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            var primary = (string?)request["operation"] == "bind_window_state_primary";
+            if (primary != (helper is not null)) return InvalidObservation(null);
             await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            if (helper is not null && !ConnectedTo(helper)) return InvalidObservation(null);
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
             var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken,
-                NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
+                primary ? MaximumFrameBytes : NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
             if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
             {
                 var code = NativeUiDiscoveryContract.Text(response, "code");
@@ -139,7 +158,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
                 return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
                     "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
             }
-            var expectedKind = NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
+            var expectedKind = primary ? "window_state_primary" : NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
                 ? "legacy_discovery" : "ui_window_tree";
             if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
             return InvalidObservation(null);

@@ -38,6 +38,11 @@ on:
         description: Backends to compare in a window-read diagnostic only
         default: both
         options: [both, primary, fallback]
+      state_case:
+        type: choice
+        description: Only for window states; the initial-default case requires the primary profile
+        options: [transitions, initial-default]
+        default: transitions
       mode:
         type: choice
         description: Expression check mode (auto checks without starting installed peers)
@@ -517,6 +522,7 @@ jobs:
         if: env.PARITY_MODE == 'owned-window-states'
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
+          PARITY_STATE_CASE: ${{ inputs.state_case || 'transitions' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

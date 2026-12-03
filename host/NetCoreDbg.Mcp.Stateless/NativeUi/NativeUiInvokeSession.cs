@@ -70,8 +70,12 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken, fallback: fallback);
     }
 
+    internal Task<JsonObject> ReadInitialStateWindowAsync(string bridge, NativeSceneTargetIdentity target, long anchor,
+        bool packaged, Func<bool> current, CancellationToken token) => RunAsync(bridge, target, anchor,
+            TargetRequest("bind_window_state_primary", target, anchor), true, current, token, packagedObserver: packaged);
+
     internal Task<JsonObject> WindowStateAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, string tool,
-        string? title, JsonObject? selected, Action<JsonObject?> rememberInitial, Func<bool> authorize, CancellationToken token)
+        string? title, JsonObject? selected, Func<bool> authorize, CancellationToken token)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -79,29 +83,20 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         request["selectedWindow"] = selected?.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(new JsonObject { ["message"] = "The window request exceeds the private frame limit." });
-        return RunAsync(bridgePath, target, hwnd, request, false, authorize, token, rememberInitial: rememberInitial);
+        return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
-        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null, Action<JsonObject?>? rememberInitial = null)
+        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null, bool packagedObserver = false)
     {
         var windowState = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
-        bool ApproveWindow(JsonObject window, JsonObject? initial)
-        {
-            if (!authorizeDispatch() || !long.TryParse(NativeUiDiscoveryContract.Text(window, "hwnd"), NumberStyles.None,
-                    CultureInfo.InvariantCulture, out var number) || number <= 0) return false;
-            if (request["selectedWindow"] is JsonObject selected && !JsonNode.DeepEquals(selected, window)) return false;
-            if (request["selectedWindow"] is null && string.IsNullOrEmpty((string?)request["windowTitle"]) && number != hwnd) return false;
-            var handle = new IntPtr(number);
-            if ((initial is not null && NativeUiDiscoveryContract.Text(initial, "hwnd") != hwnd.ToString(CultureInfo.InvariantCulture)) ||
-                !IsWindow(handle) || GetWindowThreadProcessId(handle, out var owner) == 0 || owner != (uint)target.ProcessId || GetAncestor(handle, GetAncestorRoot) != handle) return false;
-            if (initial is not null && number == hwnd && !JsonNode.DeepEquals(initial, window)) return false;
-            if (initial is null && request["selectedWindow"] is null && string.IsNullOrEmpty((string?)request["windowTitle"])) return false;
-            if (!authorizeDispatch()) return false;
-            rememberInitial!(initial);
-            return true;
-        }
+        var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
+        bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
+            long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
+            IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
+        bool ApproveWindow(JsonObject window) => authorizeDispatch() && OwnedWindow(window) &&
+            MatchesWindowStateRequest(request, window) && authorizeDispatch();
         JsonObject Refused(string suffix) => windowState ? new JsonObject
         {
             ["message"] = suffix switch
@@ -166,15 +161,19 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
-                result = observation
-                    ? await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
-                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApproveWindow, operation.Token).ConfigureAwait(false)
+                result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
+                    : observation ? await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
+                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApproveWindow, launch.Process, operation.Token).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
                 {
                     operation.Token.ThrowIfCancellationRequested();
                     if (!authorizeDispatch())
                         result = Refused("TARGET_CHANGED");
+                    else if (bindPrimary && (result.Count != 2 || (string?)result["kind"] != "window_state_primary" ||
+                        result["window"] is not JsonObject bound || !OwnedWindow(bound) ||
+                        !packagedObserver && (string?)bound["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture)))
+                        result = Refused("UNREADABLE");
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "ui_window_tree" &&
                         !NativeUiDiscoveryContract.IsObservation(result, target, hwnd,
                             request["maxDepth"]!.GetValue<int>(), request["maxChildren"]!.GetValue<int>()))
@@ -315,6 +314,14 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             return null;
         return hwnd;
     }
+
+    internal static bool MatchesWindowStateRequest(JsonObject request, JsonObject prepared) =>
+        string.IsNullOrEmpty((string?)request["windowTitle"])
+            ? request["selectedWindow"] is JsonObject pin && NativeUiDiscoveryContract.IsWindowIdentity(pin) && JsonNode.DeepEquals(pin, prepared)
+            : request["selectedWindow"] is null;
+
+    private static bool IsOwnedTopLevel(IntPtr handle, int pid) => IsWindow(handle) && GetWindowThreadProcessId(handle, out var owner) != 0 &&
+        owner == (uint)pid && GetAncestor(handle, GetAncestorRoot) == handle;
 
     private static async Task CompleteDrainsAsync(Task drains, Func<Task, Task> drainCompletion)
     {

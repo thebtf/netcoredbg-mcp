@@ -1,6 +1,7 @@
 """Observe the three public WindowPattern operations in a single owned session per installed backend."""
 
 import asyncio
+import os
 from functools import partial
 
 from .native_window_discovery_consumer import (
@@ -58,10 +59,11 @@ def transition(before, after, role=None, wanted=None):
     return {key: val['state'] for key, val in after['windows'].items()}
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False):
+    require(not initial_only or profile == 'primary', 'initial binding requires the primary bridge')
     require(framework == 'wpf' and profile in ('primary', 'fallback') and oracle_dir != decoy_dir, 'wrong window-state scene')
     recorder, oracle, decoy = Recorder(framework, side), FocusOracle(oracle_dir), DecoyOracle(decoy_dir)
-    for name in TOOLS:
+    for name in (() if initial_only else TOOLS):
         idle = await call(wire, name, {})
         require(idle.error == 'No debug session is active. Start debugging first.' and idle.envelope.get('state') == 'idle', 'incorrect no-session reply')
         recorder.record(name + '/idle', 'no window or session was available', idle.envelope, [idle])
@@ -85,6 +87,42 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     recorder.record('default-before-selection', 'observed the untouched default and both initially normal windows',
                     {'reply': first.envelope, 'states': states}, [first])
     before = first_sample
+    if initial_only:
+        require(first.error is None and first.body == {'restored': True, 'window_title': TITLES['A']},
+                f'the first title-less request did not restore the released primary A: {first.envelope}')
+        guard = await decoy.bracket()
+        for key, name, args, role, wanted in (
+            ('named-b', 'ui_maximize_window', {'window_title': TITLES['B']}, 'B', 'Maximized'),
+            ('tool:ui_maximize_window', 'ui_maximize_window', {}, 'A', 'Maximized'),
+            ('tool:ui_restore_window', 'ui_restore_window', {'window_title': None}, 'A', 'Normal'),
+            ('switched-b', 'ui_restore_window', {'window_title': ''}, 'B', 'Normal'),
+        ):
+            if key == 'tool:ui_maximize_window':
+                area = lambda r: r['rect']['width'] * r['rect']['height']
+                require(area(before['windows']['B']) > area(before['windows']['A']), 'named B did not become larger than A')
+                focus = await call(wire, 'ui_focus', {'action': 'assert', 'automation_id': 'absentDefaultWindowControl'})
+                require(focus.error is None and focus.body.get('status') == 'BLOCKED' and focus.body.get('reason') == 'selector not found',
+                        'implicit focus read did not report the missing control')
+                recorder.record('focus-before-default', 'the ordinary implicit focus assertion identified the missing control',
+                                {'status': focus.body['status'], 'reason': focus.body['reason']}, [focus])
+            if key == 'switched-b':
+                switched = await call(wire, 'ui_switch_window', {'automation_id': WINDOW_IDS['B']})
+                require(switched.error is None and switched.body.get('automationId') == WINDOW_IDS['B'] and
+                        switched.body.get('switched') is True, 'explicit switch failed')
+            answer = await call(wire, name, args)
+            after = await sample(oracle, wire.next_id)
+            require(answer.error is None and answer.body == {FLAGS[name]: True, 'window_title': TITLES[role]}, f'{key}: {answer.envelope}')
+            states = transition(before, after, role, wanted)
+            recorder.record(key, 'both window identities, states and change counters were sampled',
+                            {'states': states, 'reply': answer.envelope}, [answer])
+            before = after
+        end = await decoy.bracket()
+        require_fresh_pair(guard, end, before)
+        require(guard[1]['stateChanges'] == end[1]['stateChanges'] and guard[1]['visualState'] == end[1]['visualState'] == 'Normal',
+                'the foreign window changed')
+        witness_log(decoy_dir, 'before-default-sequence', guard[1])
+        witness_log(decoy_dir, 'after-default-sequence', end[1])
+        return recorder
     cases = [('ui_maximize_window', {'window_title': 'oVeRy MaIn'}, 'A', 'Maximized', ''),
              ('ui_restore_window', {'window_title': TITLES['A']}, 'A', 'Normal', ''),
              ('ui_minimize_window', {'window_title': 'fOcUs SeCoNd'}, 'B', 'Minimized', ''),
@@ -146,5 +184,8 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
 
 if __name__ == '__main__':
     from .native_window_read_pair import run
-    run('NCD-029', TOOLS, partial(journey, profile='primary'), fallback=partial(journey, profile='fallback'),
+    initial_only = os.environ.get('PARITY_STATE_CASE') == 'initial-default'
+    require(not initial_only or os.environ.get('PARITY_READ_PROFILE') == 'primary', 'do not replay the fallback backend for primary binding')
+    run('NCD-029', ('ui_maximize_window', 'ui_restore_window') if initial_only else TOOLS,
+        partial(journey, profile='primary', initial_only=initial_only), fallback=partial(journey, profile='fallback'),
         scope='owned-window-states')

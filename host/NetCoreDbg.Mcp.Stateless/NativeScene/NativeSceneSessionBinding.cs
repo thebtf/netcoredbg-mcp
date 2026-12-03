@@ -132,14 +132,39 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             cancellationToken, expectedTarget, observed);
     }
 
-    internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected, Action<JsonObject?> rememberInitial, Func<bool> current, CancellationToken token)
+    internal sealed record InitialStateRoot(NativeSceneTargetIdentity Target, JsonObject Window, bool Packaged);
+
+    internal async Task<InitialStateRoot?> BindInitialStateRootAsync(Func<bool> current, CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows() || !TryGetBridgePath(out var configured) || _session is not { } session ||
+            !current() || !session.TryGetNativeUiInvokeTargetIdentity(out var target)) return null;
+        // Installer-owned path, never a path in the request, home directory or PATH. A custom provider can
+        // corroborate only the original OS main HWND; it cannot grant an implicit alternate root.
+        var bundled = Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe");
+        var packaged = File.Exists(bundled) && (File.GetAttributes(bundled) & FileAttributes.ReparsePoint) == 0 &&
+            (File.GetAttributes(Path.GetDirectoryName(bundled)!) & FileAttributes.ReparsePoint) == 0;
+        var result = await ObserveBoundAsync(current, token, (_, live, anchor, authorized) =>
+            target.Equals(live) ? _uiInvoke.ReadInitialStateWindowAsync(packaged ? bundled : configured, live, anchor,
+                packaged, authorized, token) : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED"))).ConfigureAwait(false);
+        return (string?)result["kind"] == "window_state_primary" && result["window"] is JsonObject window && current() &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var still) && still.Equals(target) ? new(target, window, packaged) : null;
+    }
+
+    internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected,
+        InitialStateRoot? initial, Func<bool> current, CancellationToken token)
     {
         static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current()) return Deny("The debug session is unavailable or retired.");
         if (!TryGetBridgePath(out var bridge)) return Deny(_bridgePath is null ? "FlaUI bridge required for WindowPattern" : "The configured window provider is unavailable.");
         if (_session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
             return Deny("The bound debuggee process or window cannot be established.");
-        return _uiInvoke.WindowStateAsync(bridge, target, hwnd, tool, title, selected, rememberInitial,
+        if (string.IsNullOrEmpty(title) && selected is null)
+        {
+            if (initial is null || !initial.Target.Equals(target) || !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture))
+                return Deny("The connection's original window could not be verified. Supply a unique window title or explicitly select an owned window.");
+            selected = initial.Window;
+        }
+        return _uiInvoke.WindowStateAsync(bridge, target, hwnd, tool, title, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
                 TryGetBoundWindowHandle(out var bound) && bound == hwnd, token);
     }

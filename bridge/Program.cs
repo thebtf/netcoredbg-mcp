@@ -156,7 +156,9 @@ public static class Program
             var correlationId = envelope["correlationId"]!.GetValue<string>();
             if (observationOnly)
             {
-                var observation = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request)
+                var observation = (string?)request["operation"] == "bind_window_state_primary"
+                    ? NativeWindowStateCommand.ObservePrimary(request, processId, JsonRpcHandler.Automation)
+                    : NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request)
                     ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation)
                     : NativeUiWindowTreeCommand.Observe(request, processId, JsonRpcHandler.Automation);
                 var observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });

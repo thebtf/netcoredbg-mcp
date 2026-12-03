@@ -22,7 +22,7 @@ internal static partial class Program
             internal int Busy;
             internal JsonObject? Window;
             internal bool WindowExplicitlySelected;
-            internal JsonObject? InitialStateWindow;
+            internal NativeSceneSessionBinding.InitialStateRoot? InitialStateWindow;
             internal bool InitialStateWindowKnown;
             internal LegacyWpfSelection? Selection;
         }
@@ -136,6 +136,14 @@ internal static partial class Program
                 : FlaUIBridge.Commands.NativeUiFocusObservation.Bounded(data, selector);
         }
 
+        private static async Task BindInitialWindowOnceAsync(LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
+        {
+            if (scope.InitialStateWindowKnown) return;
+            // Scope.Busy serializes the first real UI connection; do not re-rank after a later focus or size change.
+            scope.InitialStateWindowKnown = true;
+            scope.InitialStateWindow = await binding.BindInitialStateRootAsync(current, token).ConfigureAwait(false);
+        }
+
         private static async Task<CallToolResult> CallLegacyDiscoveryAsync(string name, Dictionary<string, JsonElement> args,
             string state, LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
         {
@@ -146,6 +154,7 @@ internal static partial class Program
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
             if (name == "ui_focus" && FocusInputResult(args, state) is { } focusInvalid) return focusInvalid;
+            await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
             var waiting = name == "ui_wait_for";
             var seconds = waiting && args.TryGetValue("timeout", out var timeout) ? Math.Clamp(timeout.GetDouble(), 0.5, 30) : 5;
             arguments.Remove("timeout");
@@ -200,16 +209,9 @@ internal static partial class Program
                 if (IsWindowStateTool(name))
                 {
                     var title = args.TryGetValue("window_title", out var raw) ? raw.GetString() : null;
-                    if (string.IsNullOrEmpty(title) && !scope.WindowExplicitlySelected && scope.InitialStateWindowKnown && scope.InitialStateWindow is null)
-                        return LegacyError("The primary window differs from the bound window. Supply its unique window_title or explicitly select the owned window first.", state);
-                    void RememberInitial(JsonObject? root)
-                    {
-                        if (scope.InitialStateWindowKnown) return;
-                        scope.InitialStateWindow = root?.DeepClone().AsObject();
-                        scope.InitialStateWindowKnown = true;
-                    }
-                    var stateWindow = string.IsNullOrEmpty(title) ? (scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow) : null;
-                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, RememberInitial, Current, cancellation.Token).ConfigureAwait(false);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
+                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
                     return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }
