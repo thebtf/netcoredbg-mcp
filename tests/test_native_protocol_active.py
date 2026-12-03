@@ -634,6 +634,37 @@ def test_a_heartbeat_write_without_its_guard_is_refused():
         )
 
 
+def test_a_resume_from_the_chosen_line_reaches_a_write_before_it_rehits():
+    """The whole fault: a stop on the guard re-hits before any write, so nothing advances.
+
+    The chosen line must be the heartbeat write itself and the last statement inside
+    its guard, so resuming from it completes one write before the breakpoint can hit
+    again. A stop on the loop condition satisfies neither.
+    """
+    source = Path(__file__).parent / "fixtures/NativePauseApp/Program.cs"
+    lines = source.read_text(encoding="utf-8-sig").splitlines()
+    chosen = active.source_line("\n".join(lines))
+    guard = chosen - 2
+    assert lines[guard].strip() == "{", "the guard opens a block above the write"
+    closing = guard + 1
+    while lines[closing].strip() != "}":
+        closing += 1
+    assert closing == chosen, "no statement follows the write inside its guard"
+    assert sum("NATIVE_PAUSE_HEARTBEAT" in row for row in lines) == 1, (
+        "the fixture writes a heartbeat from exactly one statement"
+    )
+
+
+def test_the_old_condition_marker_would_not_satisfy_the_resume_property():
+    """Naming the guard instead of the write is what stopped every hosted capture."""
+    source = Path(__file__).parent / "fixtures/NativePauseApp/Program.cs"
+    lines = source.read_text(encoding="utf-8-sig").splitlines()
+    guard = [index for index, row in enumerate(lines, 1) if "iteration % 20 == 0" in row][0]
+    assert guard != active.source_line("\n".join(lines))
+    following = lines[guard].strip()
+    assert following == "{", "a stop on the guard lands before the block, not on its write"
+
+
 def test_the_breakpoint_write_must_appear_exactly_once():
     with pytest.raises(ValueError, match="exactly one"):
         active.source_line("class Nothing {}\n")
