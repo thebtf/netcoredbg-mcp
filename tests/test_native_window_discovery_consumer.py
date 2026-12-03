@@ -1,15 +1,25 @@
+import copy
 import json
 
 import pytest
 
 from .native_window_discovery_consumer import (
+    MARKER_ID,
+    MARKERS,
+    NESTED_REASON,
+    ROLES,
+    TITLES,
     Call,
     ObservationError,
     Recorder,
+    compare_facts,
     find_facts,
+    nested_selector,
     query_facts,
     wait_facts,
 )
+
+DIALOGS = {"modal": "DiscoveryModalWindow", "popup": "DiscoveryPopupWindow"}
 
 
 def result(name, envelope, *, text_only=False):
@@ -25,6 +35,123 @@ def result(name, envelope, *, text_only=False):
         "params": {"name": name, "arguments": {}},
     }
     return Call(name, {}, request, {"jsonrpc": "2.0", "id": 8, "result": content})
+
+
+def stub(name="ui_get_window_tree", identity=1):
+    request = {"jsonrpc": "2.0", "id": identity, "method": "tools/call", "params": {"name": name}}
+    response = {"jsonrpc": "2.0", "id": identity, "result": {"structuredContent": {"count": 1}}}
+    return Call(name, {}, request, response)
+
+
+def refusal_frames():
+    calls = []
+    for identity, selector in enumerate(
+        [
+            {"name": TITLES["modal"]},
+            {"automation_id": DIALOGS["modal"]},
+            {"name": TITLES["popup"]},
+            {"automation_id": DIALOGS["popup"]},
+        ],
+        1,
+    ):
+        error = nested_selector(selector)
+        calls.append(
+            {
+                "selector": selector,
+                "request": {
+                    "jsonrpc": "2.0",
+                    "id": identity,
+                    "method": "tools/call",
+                    "params": {"name": "ui_switch_window", "arguments": selector},
+                },
+                "response": {
+                    "jsonrpc": "2.0",
+                    "id": identity,
+                    "result": {"content": [{"type": "text", "text": json.dumps({"error": error})}]},
+                },
+                "error": error,
+            }
+        )
+    return calls
+
+
+def refusal():
+    return {
+        "calls": refusal_frames(),
+        "roots": [TITLES["main"]],
+        "nestedMarkers": {
+            role: {"automationId": MARKER_ID, "name": MARKERS[role]}
+            for role in ("modal", "popup")
+        },
+        "dialogs": dict(DIALOGS),
+        "fixture": {
+            "count": len(ROLES),
+            "distinctWindows": True,
+            "windows": {
+                role: {"hwnd": str(900 + index), "title": TITLES[role], "marker": MARKERS[role]}
+                for index, role in enumerate(ROLES)
+            },
+        },
+    }
+
+
+def addressing():
+    """The reference's real refused nesting and a working candidate's answer."""
+    reference = {
+        "roots": [TITLES["main"]],
+        "markers": {},
+        "reads": [],
+        "switches": {"main": TITLES["main"]},
+        "escalation": [1, 1, 1],
+        "nestedDialogs": dict(DIALOGS),
+        "refusal": refusal(),
+    }
+    actual = {
+        "roots": sorted(TITLES.values()),
+        "markers": dict(MARKERS),
+        "reads": [
+            {"window": TITLES["modal"], "name": MARKERS["modal"]},
+            {"window": TITLES["popup"], "name": MARKERS["popup"]},
+            {"window": TITLES["main"], "name": MARKERS["main"]},
+        ],
+        "switches": dict(TITLES),
+        "escalation": [1, 2, 3],
+        "nestedDialogs": {},
+        "refusal": None,
+    }
+    return reference, actual
+
+
+def closure():
+    shared = {
+        "absent_element": {"found": False, "topLevelWindowCount": 1},
+        "absent_wait": {"wrapped": True, "elementFound": False, "bounded": True},
+        "empty_find_rejected": True,
+        "empty_switch_rejected": True,
+        "bad_field": {"status": "FAIL", "invalid": ["bogusDiscoveryField"], "reason": "unknown"},
+        "invalid_xpath_rejected": True,
+        "lower_timeout_clamped": {"requested": 0.1, "clamped": 0.5},
+        "key": "Enter",
+        "key_recipient_was_modal": True,
+        "capture": "wpf-hwndsource-hook",
+        "decoy_marker": "Decoy marker",
+        "decoy_event_deltas": {"activated": 0, "focus": 0},
+    }
+    reference = {
+        **shared,
+        "popup": {"selected": None, "marker": None, "nested": True},
+        "stale": {"observed": False, "reason": NESTED_REASON},
+        "reopened": {"observed": False, "reason": NESTED_REASON},
+        "refusal": refusal(),
+    }
+    actual = {
+        **shared,
+        "popup": {"selected": TITLES["popup"], "marker": MARKERS["popup"], "nested": False},
+        "stale": {"observed": True, "readName": None},
+        "reopened": {"observed": True, "switch": TITLES["popup"], "marker": MARKERS["popup"]},
+        "refusal": None,
+    }
+    return reference, actual
 
 
 @pytest.mark.parametrize("text_only", [True, False])
@@ -80,3 +207,67 @@ def test_comparison_rejects_same_id_read_from_the_wrong_window():
         recorders.append(record)
     with pytest.raises(ObservationError, match="Modal marker.*Main marker"):
         recorders[0].merge(recorders[1], ["tool:ui_find_element"])
+
+
+def test_retained_nesting_is_accepted_once_against_a_working_candidate():
+    reference, actual = addressing()
+    compare_facts("AC-028-1", reference, actual)
+    reference, actual = closure()
+    compare_facts("AC-028-2", reference, actual)
+
+
+def test_candidate_reproducing_the_nesting_is_rejected():
+    reference, _ = addressing()
+    with pytest.raises(ObservationError, match="refusal"):
+        compare_facts("AC-028-1", reference, copy.deepcopy(reference))
+    reference, _ = closure()
+    with pytest.raises(ObservationError, match="refusal"):
+        compare_facts("AC-028-2", reference, copy.deepcopy(reference))
+
+
+def test_candidate_reading_another_windows_marker_is_rejected():
+    reference, actual = addressing()
+    actual["reads"][1] = {"window": TITLES["popup"], "name": MARKERS["main"]}
+    with pytest.raises(ObservationError, match="own marker"):
+        compare_facts("AC-028-1", reference, actual)
+
+
+def test_candidate_claiming_a_dialog_selection_it_did_not_read_is_rejected():
+    reference, actual = addressing()
+    actual["markers"] = {"main": MARKERS["main"]}
+    with pytest.raises(ObservationError, match="own marker"):
+        compare_facts("AC-028-1", reference, actual)
+
+
+def test_altered_reference_refusal_text_is_rejected():
+    reference, actual = addressing()
+    reference["refusal"]["calls"][0]["error"] = "Element not found"
+    with pytest.raises(ObservationError, match="retained refusal"):
+        compare_facts("AC-028-1", reference, actual)
+
+
+def test_reference_claiming_a_successful_dialog_selection_is_rejected():
+    reference, actual = addressing()
+    reference["switches"]["modal"] = TITLES["modal"]
+    with pytest.raises(ObservationError, match="selection it could not make"):
+        compare_facts("AC-028-1", reference, actual)
+
+
+def test_retained_nesting_is_not_comparable_in_the_fallback_cell():
+    reference, actual = addressing()
+    restored = Recorder("wpf", "candidate", "restored")
+    restored.record("AC-028-1", "working", actual, [stub()])
+    frozen = Recorder("wpf", "reference", "primary")
+    frozen.record("AC-028-1", "nested dialog refused", reference, [stub()])
+    frozen.merge(restored, ["AC-028-1"])
+    fallback = Recorder("wpf", "candidate", "fallback")
+    fallback.record("AC-028-1", "working", actual, [stub()])
+    with pytest.raises(ObservationError, match="only comparable between"):
+        frozen.merge(fallback, ["AC-028-1"])
+
+
+def test_fallback_facts_without_the_retained_record_stay_strict():
+    reference, _ = addressing()
+    strict = {key: value for key, value in reference.items() if key != "refusal"}
+    with pytest.raises(ObservationError, match="observed facts differ"):
+        compare_facts("AC-028-1", strict, {**strict, "roots": sorted(TITLES.values())})

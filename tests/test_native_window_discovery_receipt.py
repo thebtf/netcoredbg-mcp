@@ -5,6 +5,7 @@ import pytest
 from .native_window_discovery_receipt import (
     CASES,
     FRAMEWORKS,
+    _ground_candidate,
     profiles,
     verify_evidence,
     write_evidence,
@@ -152,3 +153,30 @@ def test_default_only_call_cannot_cover_supplied_selector(tmp_path, captured):
         }
     with pytest.raises(ValueError, match="no matching public call for tool:ui_find_element/xpath"):
         write_evidence(tmp_path, stamp, samples, cleanup)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-stale-window", "missing-reopen", "late-stale", "wrong-marker"])
+def test_reopen_requires_ordered_refusal_and_fresh_read_from_wire(fault):
+    popup = {"switched": True, "title": "Discovery Popup"}
+    selector = {"automation_id": "ScopedMarker"}
+    steps = [(11, "ui_switch_window", {"name": "Discovery Popup"}, popup),
+             (12, "ui_find_element", selector, {"found": False}),
+             (13, "ui_switch_window", {"name": "Discovery Popup"}, popup),
+             (14, "ui_find_element", selector, {"found": True, "name": "Popup marker"})]
+    if fault == "wrong-stale-window":
+        steps[1][3].update(found=True, name="Main marker")
+    if fault == "missing-reopen":
+        del steps[2]
+    if fault == "late-stale":
+        steps[1] = (15, *steps[1][1:])
+    if fault == "wrong-marker":
+        steps[-1][3]["name"] = "Modal marker"
+    calls = [{"request": {"id": i, "params": {"name": name, "arguments": args}},
+              "response": {"id": i, "result": {"structuredContent": {"data": data}}}}
+             for i, name, args, data in steps]
+    if fault is None:
+        _ground_candidate("AC-028-2", {"calls": calls})
+    else:
+        with pytest.raises(ValueError):
+            _ground_candidate("AC-028-2", {"calls": calls})
+

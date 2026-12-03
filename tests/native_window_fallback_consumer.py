@@ -413,7 +413,7 @@ async def fallback_journey(
     the facts derived from them for both acceptance cases and each of the five tools.
     """
     oracle = Oracle(oracle_dir)
-    recorder = Recorder(framework, side)
+    recorder = Recorder(framework, side, cell="fallback")
     require(oracle_dir != decoy_dir, "the oracle and the decoy must be different directories")
     witness = await decoy_observation(decoy_dir)
     require(witness["marker"]["text"] == DECOY_MARKER, "the decoy reads an unexpected marker")

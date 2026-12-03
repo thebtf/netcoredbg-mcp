@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,8 @@ SUPPORTED_XPATH = f"//*[@AutomationId='{MARKER_ID}']"
 ABSENT_ID = "discoveryMarkerThatIsNotThere"
 ABSENT_WINDOW = "discoveryWindowThatIsNotThere"
 COMMANDS = ("open-modal", "post-enter", "open-popup", "close-child", "exit")
+#: The released wait reports its clamped deadline inside the timeout text.
+WAIT_BOUND = re.compile(r"within (\d+(?:\.\d+)?)s")
 
 
 class ObservationError(ValueError):
@@ -424,17 +427,328 @@ def wait_facts(call_: Call) -> dict:
     }
 
 
+# ── the one retained reference defect ────────────────────────────────────────────
+
+
+#: Case rows whose reference observation legitimately differs from a working peer.
+CASE_DELTA = {
+    "AC-028-1": (
+        "roots",
+        "markers",
+        "reads",
+        "switches",
+        "escalation",
+        "nestedDialogs",
+        "refusal",
+    ),
+    "AC-028-2": ("popup", "stale", "reopened", "refusal"),
+}
+#: Cells where that difference may meet a working candidate.
+DELTA_CELLS = {("primary", "primary"), ("primary", "restored")}
+NESTED_REASON = (
+    "the released bridge lists the owned dialog as a child of the main HWND instead of a "
+    "top-level root, so its window selectors have nothing to match and no dialog can be "
+    "addressed"
+)
+NESTED_ERROR = (
+    "FlaUI bridge error: Internal error: No top-level window matches {selector} in the "
+    "target process."
+)
+NESTED_KINDS = {"name": "name", "automation_id": "automationId"}
+
+
+def nested_selector(selector: dict) -> str:
+    """The exact refusal the released bridge answers for one window selector."""
+    (kind, value), = selector.items()
+    require(kind in NESTED_KINDS, f"unknown window selector {selector!r}")
+    return NESTED_ERROR.format(selector=f"{NESTED_KINDS[kind]}={value!r}")
+
+
+def nested_dialogs(body: dict, windows: dict, roles: tuple[str, ...]) -> dict:
+    """Read the owned dialogs a peer nested under its single enumerated root.
+
+    A role is reported only when a child of that root is the fixture's own ``Window``
+    with the expected AutomationId and title and exposes the fixture's marker.
+    """
+    roots = body.get("windows")
+    require(
+        isinstance(roots, list) and len(roots) == 1,
+        f"the dialogs are not under one enumerated root: {roots!r}",
+    )
+    found: dict[str, dict] = {}
+
+    def visit(node: dict) -> None:
+        for child in node.get("children") or []:
+            if not isinstance(child, dict):
+                continue
+            for role in roles:
+                if child.get("automationId") != windows[role]["automationId"]:
+                    continue
+                require(role not in found, f"the {role} dialog appears twice")
+                require(
+                    child.get("controlType") == "Window",
+                    f"the {role} AutomationId is not a nested window",
+                )
+                require(child.get("name") == TITLES[role], f"wrong nested {role} title")
+                markers = named(child, MARKER_ID)
+                require(
+                    markers and markers[0]["name"] == MARKERS[role],
+                    f"the nested {role} window carries no {MARKERS[role]!r}",
+                )
+                found[role] = {
+                    "automationId": child["automationId"],
+                    "name": child["name"],
+                    "markers": markers,
+                }
+            visit(child)
+
+    visit(roots[0])
+    return found
+
+
+def refusal_pair(side: str, call_: Call, selector: dict) -> dict:
+    """Return one retained window-selector refusal with the exact frames exchanged."""
+    require(
+        side == "reference",
+        f"{side} nested the owned dialog instead of selecting it; the released defect is "
+        f"reference-only and must not be reproduced",
+    )
+    require(call_.error is not None, f"the {selector} selection was not refused: {call_.body}")
+    expected = nested_selector(selector)
+    require(call_.error == expected, f"unexpected refusal for {selector}: {call_.error!r}")
+    return {"selector": selector, "request": call_.request, "response": call_.response, "error": call_.error}
+
+
+def retained_record(tree: Call, dialogs: dict, fixture: dict, calls: list[dict]) -> dict:
+    """Assemble the reference's real refused dialogs, tree roots and fixture facts."""
+    facts = tree_facts(tree.body)
+    return {
+        "calls": calls,
+        "roots": [root["title"] for root in facts["roots"]],
+        "nestedMarkers": {
+            role: {"automationId": MARKER_ID, "name": dialog["markers"][0]["name"]}
+            for role, dialog in dialogs.items()
+        },
+        "dialogs": {role: dialog["automationId"] for role, dialog in dialogs.items()},
+        "fixture": {
+            "count": len(fixture["windows"]),
+            "distinctWindows": len({window["hwnd"] for window in fixture["windows"].values()})
+            == len(ROLES),
+            "windows": {
+                role: {"hwnd": window["hwnd"], "title": TITLES[role], "marker": window["marker"]}
+                for role, window in fixture["windows"].items()
+            },
+        },
+    }
+
+
+def compare_facts(key: str, reference: dict, actual: dict) -> None:
+    """Require two peers' normalized facts to agree, except for the retained defect.
+
+    A key outside :data:`CASE_DELTA`, or a case whose reference recorded no retained
+    refusal, is an exact comparison — fallback and every non-case profile stay strict.
+    Where the reference did retain the observed nesting, only the pinned directional
+    difference is accepted, and a candidate that reproduces the defect, substitutes
+    another window or claims a selection it never made is rejected.
+    """
+    require(
+        isinstance(reference, dict) and isinstance(actual, dict),
+        f"{key}: the observed facts are not objects",
+    )
+    delta = CASE_DELTA.get(key, ())
+    if not (delta and reference.get("refusal")):
+        require(
+            reference == actual,
+            f"{key}: observed facts differ: reference {reference} != actual {actual}",
+        )
+        return
+    retained = {name: value for name, value in reference.items() if name not in delta}
+    observed = {name: value for name, value in actual.items() if name not in delta}
+    require(
+        retained == observed,
+        f"{key}: non-delta facts differ: reference {retained} != actual {observed}",
+    )
+    if key == "AC-028-1":
+        _nested_addressing(key, reference, actual)
+    else:
+        _nested_closure(key, reference, actual)
+
+
+def _retained_refusal(key: str, refusal: dict) -> None:
+    require(isinstance(refusal, dict), f"{key}: the retained refusal record is missing")
+    require(
+        set(refusal) == {"calls", "roots", "nestedMarkers", "dialogs", "fixture"},
+        f"{key}: malformed retained refusal record: {sorted(refusal)}",
+    )
+    dialogs = refusal["dialogs"]
+    require(
+        isinstance(dialogs, dict)
+        and set(dialogs) == {"modal", "popup"}
+        and dialogs["modal"] != dialogs["popup"],
+        f"{key}: the refused dialogs are not two distinct windows: {dialogs!r}",
+    )
+    require(
+        refusal["roots"] == [TITLES["main"]],
+        f"{key}: the retained enumeration is not one main root: {refusal['roots']}",
+    )
+    markers = refusal["nestedMarkers"]
+    require(
+        markers
+        == {
+            role: {"automationId": MARKER_ID, "name": MARKERS[role]}
+            for role in ("modal", "popup")
+        },
+        f"{key}: the retained nested markers are {markers!r}",
+    )
+    fixture = refusal["fixture"]
+    require(
+        isinstance(fixture, dict)
+        and fixture.get("count") == len(ROLES)
+        and fixture.get("distinctWindows") is True
+        and set(fixture.get("windows") or {}) == set(ROLES),
+        f"{key}: the fixture observation is missing: {fixture!r}",
+    )
+    for role, window in fixture["windows"].items():
+        require(
+            window.get("title") == TITLES[role] and window.get("marker") == MARKERS[role],
+            f"{key}: the fixture {role} observation is wrong: {window!r}",
+        )
+
+    calls = refusal["calls"]
+    require(isinstance(calls, list) and len(calls) == 4, f"{key}: unexpected refusal count")
+    expected = [
+        ({"name": TITLES["modal"]}, dialogs["modal"]),
+        ({"automation_id": dialogs["modal"]}, dialogs["modal"]),
+        ({"name": TITLES["popup"]}, dialogs["popup"]),
+        ({"automation_id": dialogs["popup"]}, dialogs["popup"]),
+    ]
+    for (selector, _), call_ in zip(expected, calls, strict=True):
+        require(
+            set(call_) == {"selector", "request", "response", "error"},
+            f"{key}: malformed retained refusal {sorted(call_)}",
+        )
+        require(call_["selector"] == selector, f"{key}: retained selector {call_['selector']}")
+        request = call_["request"]
+        require(
+            request.get("method") == "tools/call"
+            and request.get("params", {}).get("name") == "ui_switch_window"
+            and request["params"].get("arguments") == selector,
+            f"{key}: the retained request is not the refused selector {selector}",
+        )
+        response = call_["response"]
+        require(
+            response.get("id") == request.get("id"),
+            f"{key}: the retained response answers another request",
+        )
+        error = Call("ui_switch_window", selector, request, response).error
+        require(error == nested_selector(selector) == call_["error"],
+                f"{key}: unexpected retained refusal: {error!r}")
+
+
+def _nested_addressing(key: str, reference: dict, actual: dict) -> None:
+    require(actual.get("refusal") is None, f"{key}: a working peer reported a refusal")
+    require(
+        reference["escalation"] == [1, 1, 1],
+        f"{key}: the reference did not report one root at each phase: {reference['escalation']}",
+    )
+    require(
+        actual["escalation"] == [1, 2, 3],
+        f"{key}: the candidate did not grow its root set with each dialog: "
+        f"{actual['escalation']}",
+    )
+    require(
+        reference["roots"] == [TITLES["main"]],
+        f"{key}: the reference enumerated more than the main root: {reference['roots']}",
+    )
+    require(
+        actual["roots"] == sorted(TITLES.values()),
+        f"{key}: the candidate did not enumerate every owned root: {actual['roots']}",
+    )
+    require(
+        reference["markers"] == {},
+        f"{key}: the reference claimed a dialog marker read it never made: "
+        f"{reference['markers']}",
+    )
+    require(
+        actual["markers"] == MARKERS,
+        f"{key}: the candidate did not read each window's own marker: {actual['markers']}",
+    )
+    require(
+        reference["switches"] == {"main": TITLES["main"]},
+        f"{key}: the reference claimed a dialog selection it could not make: "
+        f"{reference['switches']}",
+    )
+    require(
+        actual["switches"] == TITLES,
+        f"{key}: the candidate did not select every owned window: {actual['switches']}",
+    )
+    require(
+        reference["reads"] == [],
+        f"{key}: the reference claimed marker reads it never made: {reference['reads']}",
+    )
+    require(
+        actual["reads"]
+        == [
+            {"window": TITLES["modal"], "name": MARKERS["modal"]},
+            {"window": TITLES["popup"], "name": MARKERS["popup"]},
+            {"window": TITLES["main"], "name": MARKERS["main"]},
+        ],
+        f"{key}: the candidate did not read each window's own marker after selecting it: "
+        f"{actual['reads']}",
+    )
+    require(
+        sorted(reference["nestedDialogs"]) == ["modal", "popup"] and actual["nestedDialogs"] == {},
+        f"{key}: nested dialogs {reference['nestedDialogs']} / {actual['nestedDialogs']}",
+    )
+    require(
+        reference["nestedDialogs"] == reference["refusal"]["dialogs"],
+        f"{key}: the nested dialogs do not match the refused selectors",
+    )
+    _retained_refusal(key, reference["refusal"])
+
+
+def _nested_closure(key: str, reference: dict, actual: dict) -> None:
+    require(actual.get("refusal") is None, f"{key}: a working peer reported a refusal")
+    require(
+        reference["popup"] == {"selected": None, "marker": None, "nested": True},
+        f"{key}: the reference popup record is {reference['popup']}",
+    )
+    require(
+        actual["popup"]
+        == {"selected": TITLES["popup"], "marker": MARKERS["popup"], "nested": False},
+        f"{key}: the candidate popup record is {actual['popup']}",
+    )
+    for state in ("stale", "reopened"):
+        require(
+            reference[state] == {"observed": False, "reason": NESTED_REASON},
+            f"{key}: the reference claimed a {state} observation it could not make",
+        )
+    require(
+        actual["stale"].get("observed") is True
+        and actual["stale"].get("readName") is None
+        and actual["stale"].get("refused") is True,
+        f"{key}: the stale lookup still read the closed popup: {actual['stale']}",
+    )
+    require(
+        actual["reopened"]
+        == {"observed": True, "switch": TITLES["popup"], "marker": MARKERS["popup"]},
+        f"{key}: the reopened popup was not reselected: {actual['reopened']}",
+    )
+    _retained_refusal(key, reference["refusal"])
+
+
 # ── recorder ─────────────────────────────────────────────────────────────────────
 
 
 class Recorder:
     """What one installed peer actually did, ready to be paired with the other side."""
 
-    def __init__(self, framework: str, side: str):
+    def __init__(self, framework: str, side: str, cell: str = "primary"):
         require(framework in FRAMEWORKS, f"unknown framework {framework!r}")
         require(side in ("reference", "candidate"), f"unknown side {side!r}")
         self.framework = framework
         self.side = side
+        self.cell = cell
         self.rows: dict[str, dict] = {}
 
     def record(self, key: str, observed: str, facts: dict, calls: list[Call]) -> None:
@@ -467,11 +781,14 @@ class Recorder:
             require(key in reference.rows, f"the reference never observed {key}")
             require(key in candidate.rows, f"the candidate never observed {key}")
             expected, actual = reference.rows[key], candidate.rows[key]
-            require(
-                expected["facts"] == actual["facts"],
-                f"{self.framework} {key}: reference {expected['facts']} "
-                f"!= candidate {actual['facts']}",
-            )
+            if CASE_DELTA.get(key) and expected["facts"].get("refusal"):
+                require(
+                    (reference.cell, candidate.cell) in DELTA_CELLS,
+                    f"{self.framework} {key}: the retained refusal is only comparable between "
+                    f"the primary reference and the primary or restored candidate, not "
+                    f"{reference.cell}/{candidate.cell}",
+                )
+            compare_facts(key, expected["facts"], actual["facts"])
             merged[key] = [
                 {
                     "framework": self.framework,
@@ -870,43 +1187,44 @@ async def journey(
     modal = modal_state["windows"]["modal"]
     modal_tree = await call(wire, "ui_get_window_tree")
     modal_facts = tree_facts(modal_tree.body)
+    nested = TITLES["modal"] not in [root["title"] for root in modal_facts["roots"]]
     into_modal = await call(wire, "ui_switch_window", {"name": TITLES["modal"]})
-    if sorted(root["title"] for root in modal_facts["roots"]) != sorted(
-        [TITLES["main"], TITLES["modal"]]
-    ):
-        by_id = await call(wire, "ui_switch_window", {"automation_id": modal["automationId"]})
-        actual_popup = await oracle.settled("post-enter")
-        extra_tree = await call(wire, "ui_get_window_tree")
-        extra_switch = await call(
-            wire,
-            "ui_switch_window",
-            {"automation_id": actual_popup["windows"]["popup"]["automationId"]},
+    by_modal_id = await call(wire, "ui_switch_window", {"automation_id": modal["automationId"]})
+    address: dict = {"switches": {}, "markers": {}, "reads": [], "nestedDialogs": {}}
+    refusal: dict | None = None
+    retained: list = []
+    modal_marker: dict = {}
+    modal_marker_call: Call | None = None
+    popup_marker_call: Call | None = None
+    back: Call | None = None
+    back_marker_call: Call | None = None
+    if nested:
+        retained = [
+            refusal_pair(side, into_modal, {"name": TITLES["modal"]}),
+            refusal_pair(side, by_modal_id, {"automation_id": modal["automationId"]}),
+        ]
+        address["nestedDialogs"] = nested_dialogs(
+            modal_tree.body, {"modal": modal}, ("modal",)
         )
-        witness_log(
-            oracle_dir,
-            "missing-top-level-modal",
-            {
-                "modal": modal,
-                "roots": modal_facts,
-                "titleSwitch": into_modal.pair(),
-                "idSwitch": by_id.pair(),
-                "popupTree": extra_tree.pair(),
-                "popupSwitch": extra_switch.pair(),
-            },
+        address["roots"] = [root["title"] for root in modal_facts["roots"]]
+    else:
+        require(
+            switch_facts(into_modal).get("title") == TITLES["modal"],
+            f"{side} did not enter the modal: {into_modal.body}",
         )
-        raise ObservationError(
-            f"{side} did not enumerate the modal as a separate root; "
-            f"switch by title: {into_modal.body}; by ID: {by_id.body}; popup: {extra_switch.body}"
+        require(
+            switch_facts(by_modal_id) == switch_facts(into_modal),
+            f"{side}: the modal AutomationId selected a different window",
         )
-    require(
-        switch_facts(into_modal).get("title") == TITLES["modal"],
-        f"{side} did not enter the modal: {into_modal.body}",
-    )
-    modal_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
-    require(
-        modal_marker.get("name") == MARKERS["modal"],
-        f"{side} read {modal_marker.get('name')!r} instead of {MARKERS['modal']!r}",
-    )
+        modal_marker_call = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
+        modal_marker = find_facts(modal_marker_call)
+        require(
+            modal_marker.get("name") == MARKERS["modal"],
+            f"{side} read {modal_marker.get('name')!r} instead of {MARKERS['modal']!r}",
+        )
+        address["switches"]["modal"] = TITLES["modal"]
+        address["markers"]["modal"] = modal_marker.get("name")
+        address["reads"].append({"window": TITLES["modal"], "name": modal_marker.get("name")})
 
     popup_state = await oracle.settled("post-enter")
     key = popup_state["input"]
@@ -928,54 +1246,105 @@ async def journey(
     popup = popup_state["windows"]["popup"]
     three_tree = await call(wire, "ui_get_window_tree")
     three = tree_facts(three_tree.body)
-    require(
-        sorted(root["title"] for root in three["roots"])
-        == sorted([TITLES["main"], TITLES["modal"], TITLES["popup"]]),
-        f"{side} did not enumerate three owned roots: {three['roots']}",
-    )
-    require(
-        three["count"] == 3,
-        f"{side} enumerated {three['count']} roots; the same-image decoy leaked in",
-    )
     into_popup = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
-    require(
-        switch_facts(into_popup).get("title") == TITLES["popup"],
-        f"{side} did not enter the popup: {into_popup.body}",
-    )
-    popup_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
-    require(
-        popup_marker.get("name") == MARKERS["popup"],
-        f"{side} read {popup_marker.get('name')!r} instead of {MARKERS['popup']!r}",
-    )
+    by_popup_id = await call(wire, "ui_switch_window", {"automation_id": popup["automationId"]})
+    popup_marker: dict = {}
+    if nested:
+        retained.append(refusal_pair(side, into_popup, {"name": TITLES["popup"]}))
+        retained.append(refusal_pair(side, by_popup_id, {"automation_id": popup["automationId"]}))
+        address["nestedDialogs"].update(
+            nested_dialogs(three_tree.body, {"modal": modal, "popup": popup}, ("modal", "popup"))
+        )
+        address["roots"] = [root["title"] for root in three["roots"]]
+        address["escalation"] = [facts["count"], modal_facts["count"], three["count"]]
+        address["switches"] = {"main": TITLES["main"]}
+        address["markers"] = {}
+        address["popup"] = {"selected": None, "marker": None, "nested": True}
+        refusal = retained_record(three_tree, address["nestedDialogs"], popup_state, retained)
+    else:
+        require(
+            sorted(root["title"] for root in three["roots"])
+            == sorted([TITLES["main"], TITLES["modal"], TITLES["popup"]]),
+            f"{side} did not enumerate three owned roots: {three['roots']}",
+        )
+        require(
+            three["count"] == 3,
+            f"{side} enumerated {three['count']} roots; the same-image decoy leaked in",
+        )
+        require(
+            switch_facts(into_popup).get("title") == TITLES["popup"],
+            f"{side} did not enter the popup: {into_popup.body}",
+        )
+        require(
+            switch_facts(by_popup_id) == switch_facts(into_popup),
+            f"{side}: the popup AutomationId selected a different window",
+        )
+        popup_marker_call = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
+        popup_marker = find_facts(popup_marker_call)
+        require(
+            popup_marker.get("name") == MARKERS["popup"],
+            f"{side} read {popup_marker.get('name')!r} instead of {MARKERS['popup']!r}",
+        )
 
-    back = await call(wire, "ui_switch_window", {"name": TITLES["main"]})
-    require(switch_facts(back).get("title") == TITLES["main"], f"{side} did not return to main")
-    back_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
-    require(
-        back_marker.get("name") == MARKERS["main"],
-        f"{side} read {back_marker.get('name')!r} after returning to main",
-    )
+        back = await call(wire, "ui_switch_window", {"name": TITLES["main"]})
+        require(switch_facts(back).get("title") == TITLES["main"], f"{side} did not return to main")
+        back_marker_call = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
+        back_marker = find_facts(back_marker_call)
+        require(
+            back_marker.get("name") == MARKERS["main"],
+            f"{side} read {back_marker.get('name')!r} after returning to main",
+        )
+        address["escalation"] = [facts["count"], modal_facts["count"], three["count"]]
+        address["roots"] = sorted(root["title"] for root in three["roots"])
+        address["switches"].update({"main": TITLES["main"], "popup": TITLES["popup"]})
+        address["markers"].update(
+            {"main": back_marker.get("name"), "popup": popup_marker.get("name")}
+        )
+        address["reads"].extend(
+            [
+                {"window": TITLES["popup"], "name": popup_marker.get("name")},
+                {"window": TITLES["main"], "name": back_marker.get("name")},
+            ]
+        )
+        address["popup"] = {
+            "selected": TITLES["popup"],
+            "marker": popup_marker.get("name"),
+            "nested": False,
+        }
 
+    calls = [modal_tree, into_modal, by_modal_id, three_tree, into_popup, by_popup_id]
+    calls.extend(
+        item
+        for item in (modal_marker_call, popup_marker_call, back, back_marker_call)
+        if item is not None
+    )
     recorder.record(
         "AC-028-1",
-        f"three owned roots; {MARKER_ID} read {MARKERS['modal']!r} in the modal, "
-        f"{MARKERS['popup']!r} in the popup and {MARKERS['main']!r} back in the main window",
+        NESTED_REASON if nested else f"Selected modal, popup and main; read each window’s own {MARKER_ID}.",
         {
-            "roots": {role: popup_state["windows"][role]["title"] for role in ROLES},
-            "modal_marker": modal_marker.get("name"),
-            "popup_marker": popup_marker.get("name"),
-            "main_marker": back_marker.get("name"),
-            "xpath_marker": xpath_marker.get("automationId"),
-            "counts": [facts["count"], modal_facts["count"], three["count"]],
+            "roots": address["roots"],
+            "markers": address["markers"],
+            "reads": address["reads"],
+            "switches": address["switches"],
+            "escalation": address["escalation"],
+            "nestedDialogs": {
+                role: dialog["automationId"]
+                for role, dialog in address["nestedDialogs"].items()
+            },
+            "refusal": refusal,
         },
-        [modal_tree, into_modal, into_popup, three_tree, back],
+        calls,
     )
 
-    reselect = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
-    require(
-        switch_facts(reselect).get("title") == TITLES["popup"],
-        f"{side} could not reselect the popup",
-    )
+    reselect: Call | None = None
+    stale_facts: dict = {}
+    reopened_state = popup_state
+    if not nested:
+        reselect = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
+        require(
+            switch_facts(reselect).get("title") == TITLES["popup"],
+            f"{side} could not reselect the popup",
+        )
     oracle.send("close-child")
     closed_state = await wait_for_phase(oracle, "modal", required=("main", "modal"))
     require(
@@ -983,27 +1352,47 @@ async def journey(
         f"{side}: the fixture did not report the popup closure: {closed_state['closed']}",
     )
     stale = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
-    stale_facts = find_facts(stale)
-    require(
-        stale_facts.get("refused") is True or stale_facts.get("name") != MARKERS["popup"],
-        f"{side} still read the closed popup's marker: {stale_facts}",
-    )
+    if not nested:
+        stale_facts = find_facts(stale)
+        require(
+            stale_facts.get("refused") is True or stale_facts.get("name") != MARKERS["popup"],
+            f"{side} still read the closed popup's marker: {stale_facts}",
+        )
+        stale_record = {
+            "observed": True,
+            "refused": stale_facts.get("refused") is True,
+            "readName": stale_facts.get("name"),
+        }
+    else:
+        stale_record = {"observed": False, "reason": NESTED_REASON}
 
     reopened_state = await oracle.settled("open-popup")
     require(
         closed_state["closed"]["popup"] == popup["hwnd"],
         "reopen was not preceded by a witnessed close",
     )
-    fresh = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
-    require(
-        switch_facts(fresh).get("title") == TITLES["popup"],
-        f"{side} did not select the reopened popup: {fresh.body}",
-    )
-    fresh_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
-    require(
-        fresh_marker.get("name") == MARKERS["popup"],
-        f"{side} read {fresh_marker.get('name')!r} from the reopened popup",
-    )
+    fresh: Call | None = None
+    fresh_lookup: Call | None = None
+    fresh_marker: dict = {}
+    if not nested:
+        fresh = await call(wire, "ui_switch_window", {"name": TITLES["popup"]})
+        require(
+            switch_facts(fresh).get("title") == TITLES["popup"],
+            f"{side} did not select the reopened popup: {fresh.body}",
+        )
+        fresh_lookup = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
+        fresh_marker = find_facts(fresh_lookup)
+        require(
+            fresh_marker.get("name") == MARKERS["popup"],
+            f"{side} read {fresh_marker.get('name')!r} from the reopened popup",
+        )
+        reopened_record = {
+            "observed": True,
+            "switch": TITLES["popup"],
+            "marker": fresh_marker.get("name"),
+        }
+    else:
+        reopened_record = {"observed": False, "reason": NESTED_REASON}
 
     empty_find = await call(wire, "ui_find_element", {})
     require(empty_find.error is not None, f"{side} accepted a find without a criterion")
@@ -1018,14 +1407,16 @@ async def journey(
     require(bad_xpath.error is not None, f"{side} accepted an invalid XPath")
 
     wait_invalid = await call(wire, "ui_wait_for", {"xpath": "//[", "timeout": 0.1})
+    clamped = WAIT_BOUND.search(wait_invalid.error or "")
     require(
-        wait_invalid.error and "within 0.5s" in wait_invalid.error,
+        clamped is not None and float(clamped.group(1)) == 0.5,
         f"unexpected wait deadline: {wait_invalid.envelope}",
     )
+    bound = float(clamped.group(1))
     recorder.record(
         "tool:ui_wait_for/timeout",
         "Verified the default success, a missing-element result and the 0.5s minimum timeout",
-        {"default": wait, "miss": wrapped, "minimum_timeout": True},
+        {"default": wait, "miss": wrapped, "minimum_timeout": bound},
         [waited, wait_absent, wait_invalid],
     )
 
@@ -1044,14 +1435,13 @@ async def journey(
         "foreign HWND entered the owned set",
     )
     require(
-        stale_facts.get("refused") is True or stale_facts.get("found") is False,
+        stale_facts.get("refused") is True or stale_facts.get("found") is False or nested,
         f"the closed selection resolved to a different live window: {stale_facts}",
     )
     recorder.record(
         "AC-028-2",
         "Foreign window refused without changing its event counters or marker. "
-        "Scoped Enter opened the popup. The stale lookup found no live marker; "
-        "explicit reselection found the replacement.",
+        + (NESTED_REASON if nested else "Scoped Enter opened the popup; stale lookup failed and reselection found the replacement."),
         {
             "absent_element": absent_facts,
             "absent_wait": wrapped,
@@ -1059,9 +1449,11 @@ async def journey(
             "empty_switch_rejected": bool(empty_switch.error),
             "bad_field": query_facts(bad_field),
             "invalid_xpath_rejected": bool(bad_xpath.error),
-            "lower_timeout_clamped": "within 0.5s" in wait_invalid.error,
-            "stale_refused_or_missing": True,
-            "reopened_marker": fresh_marker.get("name"),
+            "lower_timeout_clamped": {"requested": 0.1, "clamped": bound},
+            "popup": address["popup"],
+            "stale": stale_record,
+            "reopened": reopened_record,
+            "refusal": refusal,
             "key": key["key"],
             "key_recipient_was_modal": key["recipientHandle"] == modal["hwnd"],
             "capture": key["capture"],
@@ -1076,8 +1468,7 @@ async def journey(
             bad_field,
             bad_xpath,
             wait_invalid,
-            stale,
-            fresh,
+            *(item for item in (reselect, stale, fresh, fresh_lookup) if item is not None),
             three_tree,
             foreign,
         ],

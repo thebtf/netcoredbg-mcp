@@ -7,6 +7,24 @@ import re
 from pathlib import Path
 
 from .native_replacement_verify import check_equal, encoded, frozen, load, require, save
+from .native_window_discovery_consumer import (
+    CASE_DELTA,
+    DELTA_CELLS,
+    MARKERS,
+    TITLES,
+    ObservationError,
+    compare_facts,
+    MARKER_ID,
+    Call,
+    find_facts,
+    nested_dialogs,
+    normalize,
+    refusal_pair,
+    retained_record,
+    state,
+    switch_facts,
+    tree_facts,
+)
 
 CARD = "NCD-028"
 TOOLS = ("ui_find_element", "ui_get_window_tree", "ui_query", "ui_switch_window", "ui_wait_for")
@@ -177,12 +195,84 @@ def _wire(output):
     return indexes
 
 
-def _paired_calls(key, framework, requests, reference, actual, wire):
+def _captured_call(pair):
+    request = pair["request"]
+    params = request["params"]
+    return Call(params["name"], params["arguments"], request, pair["response"])
+
+
+def _popup_witness(output, framework):
+    path = output / "raw" / f"{framework}-reference-fixture-witnesses.jsonl"
+    with path.open(encoding="utf-8") as stream:
+        events = [event["observation"] for line in stream if (event := json.loads(line))["label"] == "post-enter"]
+    require(len(events) == 1, "missing or ambiguous reference popup witness")
+    return state(events[0], required=("main", "modal", "popup"))
+
+
+def _ground_reference(key, capture, index, fixture):
+    retained = capture["facts"]["refusal"]
+    calls = []
+    for item in retained["calls"]:
+        observed = _captured_call(item)
+        identity = observed.request["id"]
+        check_equal(index.get(("sent", identity)), observed.request, f"retained refusal request for {key}")
+        check_equal(index.get(("received", identity)), observed.response, f"retained refusal reply for {key}")
+        calls.append(refusal_pair("reference", observed, observed.arguments))
+    trees = [_captured_call(pair) for pair in capture["calls"] if pair["request"]["params"]["name"] == "ui_get_window_tree"]
+    require(trees, f"no reference window tree for {key}")
+    shown = nested_dialogs(trees[-1].body, fixture["windows"], ("modal", "popup"))
+    require(set(shown) == {"modal", "popup"}, "reference did not show both nested dialogs")
+    check_equal(retained, normalize(retained_record(trees[-1], shown, fixture, calls)), f"grounded reference observation for {key}")
+
+
+def _ground_candidate(key, capture):
+    calls = sorted((_captured_call(pair) for pair in capture["calls"]), key=lambda call: call.request["id"])
+    if key == "AC-028-1":
+        trees = [tree_facts(call.body)["roots"] for call in calls if call.name == "ui_get_window_tree"]
+        require(len(trees) == 2, "missing candidate modal or popup tree")
+        for roots, roles in zip(trees, (("main", "modal"), ("main", "modal", "popup")), strict=True):
+            wanted = {TITLES[role]: [MARKERS[role]] for role in roles}
+            require(len(roots) == len(roles) and {root["title"]: [m["name"] for m in root["markers"]] for root in roots} == wanted,
+                    "a candidate tree lost a root or included another window's marker")
+        selected = None
+        reads = []
+        for call in calls:
+            if call.name == "ui_switch_window":
+                selected = switch_facts(call).get("title")
+            elif call.name == "ui_find_element" and call.arguments == {"automation_id": MARKER_ID}:
+                reads.append({"window": selected, "name": find_facts(call).get("name")})
+        check_equal(reads, capture["facts"]["reads"], "actual selected windows and marker reads")
+    else:
+        popup = TITLES["popup"]
+        switches = [call for call in calls if call.name == "ui_switch_window" and call.arguments == {"name": popup}]
+        lookups = [call for call in calls if call.name == "ui_find_element" and call.arguments == {"automation_id": MARKER_ID}]
+        require(len(switches) == len(lookups) == 2 and all(switch_facts(c).get("title") == popup for c in switches),
+                "missing original or reopened popup selection")
+        require(switches[0].request["id"] < lookups[0].request["id"] < switches[1].request["id"] < lookups[1].request["id"],
+                "stale and fresh marker observations out of order")
+        stale, fresh = map(find_facts, lookups)
+        require(stale.get("refused") is True or stale.get("found") is False, "stale lookup resolved a live control")
+        require(fresh.get("name") == MARKERS["popup"], "reopened popup marker was not observed")
+
+
+def _paired_calls(key, framework, requests, reference, actual, wire, output):
     require(
         isinstance(reference.get("facts"), dict) and reference["facts"],
         f"no observed facts for {key}",
     )
-    check_equal(actual.get("facts"), reference["facts"], f"observed facts for {key}")
+    cell = (reference.get("cell"), actual.get("cell"))
+    try:
+        compare_facts(key, reference["facts"], actual["facts"])
+    except ObservationError as exc:
+        raise ValueError(str(exc)) from exc
+    if key in CASE_DELTA and reference["facts"].get("refusal"):
+        require(
+            cell in DELTA_CELLS,
+            f"observed facts for {key}: the retained reference refusal may only be paired with "
+            f"the primary or restored candidate, not {cell[0]}/{cell[1]}",
+        )
+        _ground_reference(key, reference, wire[framework, "reference", reference["cell"]], _popup_witness(output, framework))
+        _ground_candidate(key, actual)
     for side, capture in (("reference", reference), ("candidate", actual)):
         pairs = capture.get("calls")
         require(isinstance(pairs, list) and pairs, f"missing {side} calls for {key}")
@@ -257,7 +347,7 @@ def verify_evidence(output: Path, stamp: dict):
             }
             require(required <= pairs, f"missing backend observations for {framework}/{key}")
             for request, reference, actual in zip(*arrays, strict=True):
-                _paired_calls(key, framework, request, reference, actual, wire)
+                _paired_calls(key, framework, request, reference, actual, wire, output)
         rows[key] = _index_row(record)
     check_equal(
         load(output / "profiles.json"),
