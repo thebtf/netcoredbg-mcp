@@ -97,10 +97,13 @@ updates use UTF-8 without BOM. Failures report recovery paths, and replacement
 is not crash-atomic. Without `--enc`, `--legacy-compat setup` (or `--setup`)
 prints a JSON MCP client configuration for this exact source-built apphost or
 `dotnet` and managed host. It reuses an existing debugger or downloads the
-latest matching Samsung GitHub release into the managed directory, verifying
-the release's published SHA-256 digest. Download supports Windows x64, Linux
-x64/arm64 and macOS arm64; a missing digest or an existing destination without
-a usable debugger fails without overwriting it. Acquisition has a 120-second
+stock Samsung archive pinned for the server architecture into the managed
+directory. Windows x64, Linux x64/arm64 and macOS arm64 use
+[3.2.0-1092](https://github.com/Samsung/netcoredbg/releases/tag/3.2.0-1092).
+Intel macOS uses [3.1.3-1062](https://github.com/Samsung/netcoredbg/releases/tag/3.1.3-1062),
+which includes the x64 adapter. Setup checks the archive's name, size and SHA-256
+against the pin. A mismatch or an occupied destination without a usable debugger
+fails without replacing an existing installation. Acquisition has a 120-second
 cancellation deadline, including response-body reads; blocked local filesystem
 operations may take longer. Linux and macOS require an available exclusive
 directory-rename primitive. Interrupted setup can leave a `.netcoredbg-stage-*`
