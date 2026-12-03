@@ -738,6 +738,19 @@ def test_control_type_start_resolves_one_button_at_any_page_limit(max_events):
         check({**body, "baseline_count": 2})
 
 
+def test_idle_comparison_rejects_an_answer_for_a_different_public_name():
+    from .native_monitor_idle_consumer import idle_cases, check
+    def row(name, args, data):
+        return {"name": name, "arguments": args, "error": False, "structured": None,
+                "blocks": [{"type": "text", "text": json.dumps({"state": "idle", "data": data})}]}
+    answers = [row(*case) for case in idle_cases()]
+    decoded = check(answers)
+    assert len({r["name"] for r in answers}) == 7 and decoded[0]["data"]["buffer_id"] == ""
+    answers[0]["blocks"] = answers[5]["blocks"]
+    with pytest.raises(ValueError, match="differs"):
+        check(answers)
+
+
 def test_snapshot_cannot_exceed_the_requested_page():
     base = snapshot("s", BASE)
     call = Call("ui_snapshot", {"snapshot": "s", "fields": FIELDS, "max_results": 1}, {},

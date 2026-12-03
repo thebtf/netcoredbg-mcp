@@ -70,7 +70,18 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install uv==0.13.5
-      - name: Compare the installed historical wheel's actual data store at the former limit
+      - name: Stage the released CLI's real adapter prerequisite without launching it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'monitor-idle-stock.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'monitor-idle-stock'
+          Invoke-WebRequest 'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip' -OutFile $zip -TimeoutSec 90
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a') { throw 'Unrecognized stock adapter archive' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $adapter = (Resolve-Path (Join-Path $dir 'netcoredbg/netcoredbg.exe')).Path
+          "NETCOREDBG_PATH=$adapter" >> $env:GITHUB_ENV
+      - name: Check the installed wheel's store boundary and both public idle clients
         shell: bash
         run: |
           python - <<'PY'
@@ -81,7 +92,17 @@ jobs:
               root = Path(root)
               python, _ = install_reference(root / 'released', fetch_wheel(root), release_dependencies(root))
               subprocess.run([python, '-I', TESTS / 'native_snapshot_reference_retention.py'], cwd=root, check=True, timeout=30)
+              host = Path('host/NetCoreDbg.Mcp.Stateless/bin/Debug/net8.0/NetCoreDbg.Mcp.Stateless.exe').resolve(strict=True)
+              result = Path(os.environ['RUNNER_TEMP']) / 'monitor-idle-replies'
+              subprocess.run([python, '-I', TESTS / 'native_monitor_idle_consumer.py', host, result], cwd=root, check=True, timeout=130)
           PY
+      - name: Retain original public idle replies without claiming a desktop observation
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: idle-NCD-035-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/monitor-idle-replies
+          if-no-files-found: ignore
 
   # An ordinary push only builds and checks. The exact receipt title, the exact job
   # names and the evidence archive exist only in a deliberate qualification, so a

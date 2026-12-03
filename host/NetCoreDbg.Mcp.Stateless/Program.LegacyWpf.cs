@@ -108,39 +108,21 @@ internal static partial class Program
         /// </summary>
         private static bool ValidLegacyEventArguments(string name, Dictionary<string, JsonElement> args)
         {
-            if (name is "ui_monitor_poll" or "ui_monitor_events")
-                return args.TryGetValue("monitor_id", out var polled) && IsNonEmptyString(polled) &&
-                    args.All(pair => pair.Key switch
-                    {
-                        "monitor_id" => IsNonEmptyString(pair.Value),
-                        "after_cursor" => JsonIntegerInput.TryRead(pair.Value, out _),
-                        _ => false,
-                    });
-            if (name == "ui_monitor_wait")
-                return args.TryGetValue("monitor_id", out var waited) && IsNonEmptyString(waited) &&
-                    args.All(pair => pair.Key switch
-                    {
-                        "monitor_id" => IsNonEmptyString(pair.Value),
-                        "after_cursor" or "timeout_ms" or "poll_interval_ms" => JsonIntegerInput.TryRead(pair.Value, out _),
-                        _ => false,
-                    });
-            var identifier = name == "ui_monitor_start" ? "monitor_id" : "buffer_id";
-            if (!args.TryGetValue(identifier, out var id) || !IsNonEmptyString(id)) return false;
-            if (name == "ui_events" && (!args.TryGetValue("action", out var action) || !IsNonEmptyString(action))) return false;
-            return args.All(pair => pair.Key switch
+            var identifier = name == "ui_events" ? "buffer_id" : "monitor_id";
+            if (!args.TryGetValue(identifier, out var id) || id.ValueKind != JsonValueKind.String) return false;
+            if (name == "ui_events" && (!args.TryGetValue("action", out var action) || action.ValueKind != JsonValueKind.String)) return false;
+            return args.All(pair => pair.Key == identifier || pair.Key switch
             {
-                "monitor_id" or "buffer_id" => IsNonEmptyString(pair.Value),
                 "action" => name == "ui_events" && pair.Value.ValueKind == JsonValueKind.String,
-                "fields" => pair.Value.ValueKind == JsonValueKind.Null || IsLegacyUiFields(pair.Value),
-                "automation_id" or "control_type" or "name" or "root_id" or "xpath" =>
-                    pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
-                "max_events" => JsonIntegerInput.TryRead(pair.Value, out _),
+                "after_cursor" => name is ("ui_monitor_poll" or "ui_monitor_events" or "ui_monitor_wait") && JsonIntegerInput.TryRead(pair.Value, out _),
+                "timeout_ms" or "poll_interval_ms" => name == "ui_monitor_wait" && JsonIntegerInput.TryRead(pair.Value, out _),
+                "fields" => name is ("ui_events" or "ui_monitor_start") && (pair.Value.ValueKind == JsonValueKind.Null || IsLegacyUiFields(pair.Value)),
+                "automation_id" or "control_type" or "name" or "root_id" or "xpath" => name is ("ui_events" or "ui_monitor_start") &&
+                    pair.Value.ValueKind is (JsonValueKind.String or JsonValueKind.Null),
+                "max_events" => name is ("ui_events" or "ui_monitor_start") && JsonIntegerInput.TryRead(pair.Value, out _),
                 _ => false,
             });
         }
-
-        private static bool IsNonEmptyString(JsonElement value) =>
-            value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 };
 
         private static bool TryReadLegacyWpfWidth(Dictionary<string, JsonElement> args, out int width)
         {
@@ -182,6 +164,10 @@ internal static partial class Program
         private static JsonObject LegacySnapshotArguments(Dictionary<string, JsonElement> args)
         {
             var arguments = JsonSerializer.SerializeToNode(args)!.AsObject();
+            foreach (var (key, value) in args)
+                if (key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
+                    (value.ValueKind == JsonValueKind.Null || value.ValueKind == JsonValueKind.String && value.ValueEquals("")))
+                    arguments.Remove(key);
             if (args.TryGetValue("max_results", out var raw) && JsonIntegerInput.TryRead(raw, out var integer))
                 arguments["max_results"] = integer;
             return arguments;
@@ -211,8 +197,6 @@ internal static partial class Program
             var snapshot = NativeUi.LegacyUiSnapshotProjection.Snapshot(data, name,
                 NativeUi.LegacyUiSnapshotProjection.Selector(arguments));
             var bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot);
-            if (bytes.Length > MaximumSerializedInspectionBytes)
-                return LegacyError("Inspection result exceeds 256 KiB.", state);
             var saved = scope.Snapshots.Save(name, bytes);
             if (saved == NativeUi.LegacyUiSnapshotSave.Retired || !current())
                 return LegacyError("The selected window changed before the snapshot was published.", state);
@@ -234,7 +218,8 @@ internal static partial class Program
             var right = snapshots.Get(after);
             if (left is null || right is null)
                 return LegacyResponse(NativeUi.LegacyUiSnapshotProjection.Missing(before, after, snapshots), state);
-            return LegacyBoundedUtilityResponse(NativeUi.LegacyUiSnapshotProjection.Diff(left, right, before, after,
+            // Each input already passed the UI capture bound. A diff can legitimately contain both entire values.
+            return LegacyResponse(NativeUi.LegacyUiSnapshotProjection.Diff(left, right, before, after,
                 NativeUi.LegacyUiSnapshotProjection.Fields(arguments)), state);
         }
 

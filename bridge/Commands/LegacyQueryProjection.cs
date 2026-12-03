@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -5,12 +6,39 @@ namespace FlaUIBridge.Commands;
 
 internal static class LegacyQueryProjection
 {
+    internal static readonly IComparer<string> EvidenceOrder = new CodePointOrder();
+
+    private sealed class CodePointOrder : IComparer<string>
+    {
+        public int Compare(string? left, string? right)
+        {
+            if (ReferenceEquals(left, right))
+                return 0;
+            if (left is null)
+                return -1;
+            if (right is null)
+                return 1;
+            using var leftRunes = left.EnumerateRunes().GetEnumerator();
+            using var rightRunes = right.EnumerateRunes().GetEnumerator();
+            while (true)
+            {
+                var hasLeft = leftRunes.MoveNext();
+                var hasRight = rightRunes.MoveNext();
+                if (!hasLeft || !hasRight)
+                    return hasLeft ? 1 : hasRight ? -1 : 0;
+                var comparison = leftRunes.Current.Value.CompareTo(rightRunes.Current.Value);
+                if (comparison != 0)
+                    return comparison;
+            }
+        }
+    }
+
     private static readonly string[] Allowed = ["focus", "selection", "value", "text", "enabled", "visible", "window"];
 
     internal static JsonObject? InvalidFields(JsonObject arguments)
     {
         var invalid = Fields(arguments).Where(field => !Allowed.Contains(field, StringComparer.Ordinal))
-            .OrderBy(field => field, StringComparer.Ordinal).ToArray();
+            .OrderBy(field => field, EvidenceOrder).ToArray();
         return invalid.Length == 0 ? null : new JsonObject
         {
             ["status"] = "FAIL",

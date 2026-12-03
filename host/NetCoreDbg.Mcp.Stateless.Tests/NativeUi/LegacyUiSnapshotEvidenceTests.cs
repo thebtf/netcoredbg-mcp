@@ -280,6 +280,31 @@ public sealed class LegacyUiSnapshotEvidenceTests
         Assert.False(Valid("ui_diff", """{"before":"a","after":"b"}"""));
     }
 
+    [Theory]
+    [InlineData("ui_events", "{\"action\":\"\",\"buffer_id\":\"\"}")]
+    [InlineData("ui_monitor_start", "{\"monitor_id\":\"\"}")]
+    [InlineData("ui_monitor_poll", "{\"monitor_id\":\"\"}")]
+    [InlineData("ui_monitor_wait", "{\"monitor_id\":\"\"}")]
+    [InlineData("ui_monitor_events", "{\"monitor_id\":\"\"}")]
+    public void EmptyPublicNamesAreStringsNotMissingParameters(string tool, string json) => Assert.True(Valid(tool, json));
+
+    [Fact]
+    public void SnapshotOmitsEmptySelectorStringsBeforeTheProviderQuery()
+    {
+        var values = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+            """{"snapshot":"","fields":["enabled"],"automation_id":"","name":" ","control_type":null,"root_id":"Root","xpath":""}""")!;
+        var args = Call(Registry, "LegacySnapshotArguments", values);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"snapshot":"","fields":["enabled"],"name":" ","root_id":"Root"}"""), args));
+    }
+
+    [Fact]
+    public void UnknownFieldsKeepRepetitionsInReleasedCodePointOrder()
+    {
+        var fields = new JsonArray("\U00010000", "\uE000", "\U00010000", "enabled");
+        var result = Call(Registry, "LegacySnapshotRefusalData", "ui_snapshot", "s", new JsonObject { ["fields"] = fields }, NewStore());
+        Assert.True(JsonNode.DeepEquals(new JsonArray("\uE000", "\U00010000", "\U00010000"), result["invalid_fields"]));
+    }
+
     [Fact]
     public void SnapshotRefusesUnknownFieldsBeforeTheNameDuplicate()
     {
@@ -325,6 +350,31 @@ public sealed class LegacyUiSnapshotEvidenceTests
         Assert.Equal("snapshot not found", data["reason"]!.GetValue<string>());
         Assert.Equal(new[] { "alpha" },
             data["available_snapshots"]!.AsArray().Select(node => node!.GetValue<string>()));
+    }
+
+    [Fact]
+    public void SpillCanReadAnAdmittedCaptureLargerThanItsAllocationChunk()
+    {
+        using var store = (IDisposable)NewStore(32);
+        var text = new string('x', 1_048_577);
+        Assert.Equal("Saved", Save(store, Capture("large", ("r", new JsonObject { ["text"] = text }))));
+        Assert.Equal("Saved", Save(store, Capture("next", ("r", new JsonObject { ["text"] = "second" }))));
+        Assert.Equal(text, Get(store, "large")!["elements"]![0]!["text"]!.GetValue<string>());
+        Assert.Equal("second", Get(store, "next")!["elements"]![0]!["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void DiffReturnsBothLargeValuesFromIndividuallyAdmittedCaptures()
+    {
+        string oldText = new('a', 140_000), newText = new('b', 140_000);
+        using var store = (IDisposable)NewStore();
+        Assert.Equal("Saved", Save(store, Capture("a", ("field", new JsonObject { ["text"] = oldText }))));
+        Assert.Equal("Saved", Save(store, Capture("b", ("field", new JsonObject { ["text"] = newText }))));
+        var args = new JsonObject { ["before"] = "a", ["after"] = "b", ["fields"] = new JsonArray("text") };
+        var reply = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null, [args, "running", store])!;
+        var pair = Envelope(reply)["data"]!["changed"]![0]!["changes"]!["text"]!;
+        Assert.Equal(oldText, pair["before"]!.GetValue<string>());
+        Assert.Equal(newText, pair["after"]!.GetValue<string>());
     }
 
     [Fact]

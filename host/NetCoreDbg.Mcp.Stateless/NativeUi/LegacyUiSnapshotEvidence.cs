@@ -1,5 +1,5 @@
 using System.IO.MemoryMappedFiles;
-using System.Text;
+using FlaUIBridge.Commands;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -12,9 +12,6 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 /// </summary>
 internal static class LegacyUiSnapshotProjection
 {
-    /// <summary>Released <c>sorted()</c> order over strings: code points, not UTF-16 code units.</summary>
-    internal static readonly IComparer<string> EvidenceOrder = new CodePointOrder();
-
     /// <summary>Released refusal for a name this session already holds.</summary>
     internal static JsonObject Duplicate(string name, LegacyUiSnapshotStore store) => new()
     {
@@ -146,35 +143,12 @@ internal static class LegacyUiSnapshotProjection
         return projected;
     }
 
-    private static IEnumerable<string> Ordered(IEnumerable<string> keys) => keys.OrderBy(static key => key, EvidenceOrder);
+    private static IEnumerable<string> Ordered(IEnumerable<string> keys) => keys.OrderBy(static key => key, LegacyQueryProjection.EvidenceOrder);
 
     private static string? Text(JsonObject value, string name) =>
         value[name] is JsonValue field && field.TryGetValue<string>(out var text) ? text : null;
 
-    private sealed class CodePointOrder : IComparer<string>
-    {
-        public int Compare(string? left, string? right)
-        {
-            if (ReferenceEquals(left, right))
-                return 0;
-            if (left is null)
-                return -1;
-            if (right is null)
-                return 1;
-            using var leftRunes = left.EnumerateRunes().GetEnumerator();
-            using var rightRunes = right.EnumerateRunes().GetEnumerator();
-            while (true)
-            {
-                var hasLeft = leftRunes.MoveNext();
-                var hasRight = rightRunes.MoveNext();
-                if (!hasLeft || !hasRight)
-                    return hasLeft ? 1 : hasRight ? -1 : 0;
-                var comparison = leftRunes.Current.Value.CompareTo(rightRunes.Current.Value);
-                if (comparison != 0)
-                    return comparison;
-            }
-        }
-    }
+
 }
 
 /// <summary>Names live for the owner scope. Bytes past its managed payload budget use private,
@@ -187,6 +161,7 @@ internal sealed class LegacyUiSnapshotStore : IDisposable
     private readonly List<MemoryMappedFile> _chunks = [];
     private int _residentRemaining;
     private int _chunkOffset;
+    private int _chunkCapacity;
     private bool _retired;
 
     private readonly record struct Entry(byte[]? Bytes, MemoryMappedFile? Chunk, int Offset, int Length);
@@ -204,7 +179,7 @@ internal sealed class LegacyUiSnapshotStore : IDisposable
 
     internal string[] Names()
     {
-        lock (_snapshots) return [.. _snapshots.Keys.OrderBy(static name => name, LegacyUiSnapshotProjection.EvidenceOrder)];
+        lock (_snapshots) return [.. _snapshots.Keys.OrderBy(static name => name, LegacyQueryProjection.EvidenceOrder)];
     }
 
     internal JsonObject? Get(string name)
@@ -218,7 +193,7 @@ internal sealed class LegacyUiSnapshotStore : IDisposable
         }
     }
 
-    // The caller transfers the separately serialized, size-checked payload to this store.
+    // The caller transfers the serialized capture from an already admitted UI observation.
     internal LegacyUiSnapshotSave Save(string name, byte[] bytes)
     {
         lock (_snapshots)
@@ -233,9 +208,11 @@ internal sealed class LegacyUiSnapshotStore : IDisposable
             }
             else
             {
-                if (_chunks.Count == 0 || bytes.Length > ChunkBytes - _chunkOffset)
+                if (_chunks.Count == 0 || bytes.Length > _chunkCapacity - _chunkOffset)
                 {
-                    _chunks.Add(MemoryMappedFile.CreateNew(null, ChunkBytes, MemoryMappedFileAccess.ReadWrite));
+                    var capacity = Math.Max(ChunkBytes, bytes.Length);
+                    _chunks.Add(MemoryMappedFile.CreateNew(null, capacity, MemoryMappedFileAccess.ReadWrite));
+                    _chunkCapacity = capacity;
                     _chunkOffset = 0;
                 }
                 var chunk = _chunks[^1];

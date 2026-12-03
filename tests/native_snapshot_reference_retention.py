@@ -28,7 +28,14 @@ def observe():
     if (len(store.names()) != 65 or payload_bytes <= 16 * 1024 * 1024 or delta['status'] != 'PASS'
             or delta['changed'] != [{'element_id': 'x', 'changes': {'value': {'before': 0, 'after': 64}}}]):
         raise ValueError('installed release did not retain both ends of the boundary')
+    large = snapshots.UISnapshotStore()
+    for name, letter in [('a', 'a'), ('b', 'b')]:
+        large.save({'snapshot': name, 'elements': [{'element_id': 'field', 'text': letter * 140_000}]})
+    pair = snapshots.diff_ui_snapshots(large, 'a', 'b', fields=['text'])['changed'][0]['changes']['text']
+    if pair != {'before': 'a' * 140_000, 'after': 'b' * 140_000}:
+        raise ValueError('reference diff lost a large field value')
     return {'version': version('netcoredbg-mcp'), 'names': len(store.names()), 'logicalUtf8Bytes': payload_bytes,
+            'largeDiffTextBytes': {k: len(v.encode()) for k, v in pair.items()},
             'before': delta['before'], 'after': delta['after'], 'changed': delta['changed']}
 
 

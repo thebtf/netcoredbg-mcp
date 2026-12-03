@@ -395,6 +395,25 @@ public sealed class LegacyUiEventEvidenceTests
     }
 
     [Fact]
+    public void StoppedHistoryPreservesTheMaintainedNativeGuidanceWithoutPolling()
+    {
+        var events = NewStore();
+        Call(events, "Start", "m", Selector(), new[] { "text" }, 20, Observation("r", ("text", "A")));
+        Call(events, "MonitorPoll", "m", Observation("r", ("text", "B")), JsonValue.Create(0));
+        var result = (CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
+            ["ui_monitor_events", new JsonObject { ["monitor_id"] = "m" }, "stopped", events])!;
+        var envelope = Envelope(result);
+        Assert.Equal("stopped", envelope["state"]!.GetValue<string>());
+        Assert.Equal("A debuggee thread is stopped; UI may be unresponsive. Inspect the call stack before reading variables.",
+            envelope["message"]!.GetValue<string>());
+        var actions = envelope["next_actions"]!.AsArray().Select(v => v!.GetValue<string>()).ToArray();
+        Assert.Contains("get_call_stack", actions);
+        Assert.DoesNotContain("ui_click", actions);
+        Assert.Equal(1, envelope["data"]!["event_count"]!.GetValue<int>());
+        Assert.Equal("B", envelope["data"]!["events"]![0]!["changes"]!["text"]!["after"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void Host_AnswersAWaitAtOnceWhenHistoryAlreadyHasEventsOrTimeoutIsZero()
     {
         var scope = NewScope();

@@ -27,7 +27,7 @@ internal sealed class LegacyUiEventBufferStore
     internal string[] Names()
     {
         lock (_gate)
-            return [.. _buffers.Keys.OrderBy(static id => id, LegacyUiSnapshotProjection.EvidenceOrder)];
+            return [.. _buffers.Keys.OrderBy(static id => id, FlaUIBridge.Commands.LegacyQueryProjection.EvidenceOrder)];
     }
 
     /// <summary>Released duplicate refusal, built before any observation.</summary>
