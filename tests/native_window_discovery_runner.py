@@ -302,8 +302,8 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     require(set(TOOLS) <= catalog.keys(), "incomplete installed discovery surface")
                     async with asyncio.timeout(240):
                         observations = await journey(wire, fixture, oracle, decoy, framework, side)
-                    target = load(oracle / "observation.json")
-                    witness = load(decoy / "decoy.json")
+                    target = published_observation(oracle / "observation.json")
+                    witness = published_observation(decoy / "decoy.json")
                     require(witness["pid"] == decoy_proc.pid, "wrong decoy process")
                     seen.update(psutil.Process(proc.pid).children(recursive=True))
                     require(
@@ -353,6 +353,14 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             error = workspace / (peer + ".stderr")
             if error.is_file():
                 shutil.copyfile(error, output / f"{label}-{peer}.stderr")
+
+
+def published_observation(path):
+    marker = path.with_name(path.name + ".failed.json")
+    require(not marker.exists(), f"{path.name}: fixture has an unpublished observation")
+    value = load(path)
+    require(not marker.exists(), f"{path.name}: fixture could not publish its latest observation")
+    return value
 
 
 def _tool_error(result):

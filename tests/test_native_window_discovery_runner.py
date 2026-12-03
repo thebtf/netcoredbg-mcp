@@ -49,6 +49,20 @@ def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit
     asyncio.run(run())
 
 
+def test_exhausted_write_never_reads_the_old_observation(tmp_path):
+    from .native_window_discovery_runner import published_observation
+
+    path = tmp_path / "observation.json"
+    path.write_text('{"seq": 5}', encoding="utf-8")
+    marker = path.with_name(path.name + ".failed.json")
+    marker.write_text('{"pendingObservation": {"seq": 6}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="unpublished observation"):
+        published_observation(path)
+    path.write_text('{"seq": 6}', encoding="utf-8")
+    marker.unlink()
+    assert published_observation(path) == {"seq": 6}
+
+
 def test_candidate_environment_does_not_inherit_reference_path_or_profile(tmp_path, monkeypatch):
     monkeypatch.setenv("SystemRoot", str(tmp_path / "windows"))
     monkeypatch.setenv("PATH", str(tmp_path / "reference-python"))

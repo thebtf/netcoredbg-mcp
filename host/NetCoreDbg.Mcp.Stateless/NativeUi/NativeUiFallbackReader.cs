@@ -455,6 +455,14 @@ internal static class NativeUiFallbackReader
     {
         try
         {
+            // For string selectors the typed UIA getters distinguish a successful empty
+            // BSTR (including a null BSTR) from an HRESULT failure. A generic VARIANT
+            // marshalled as null does not carry that distinction for unnamed controls.
+            if (property is UiaName or UiaAutomationId)
+            {
+                value = (property == UiaName ? element.CurrentName : element.CurrentAutomationId) ?? string.Empty;
+                return true;
+            }
             return NativeUiFallbackSelection.TryAsText(element.GetCurrentPropertyValue(property), out value);
         }
         catch (COMException)

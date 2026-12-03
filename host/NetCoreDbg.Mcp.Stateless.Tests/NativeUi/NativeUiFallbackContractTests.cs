@@ -374,7 +374,7 @@ public sealed class NativeUiFallbackSelectionTests
         };
         values[index] = false;
         values[index + 1] = field == "visibility" ? false : string.Empty;
-        return Activator.CreateInstance(FactsType, true, values)!;
+        return Activator.CreateInstance(FactsType, values)!;
     }
 
     private static string Judge(string? automationId, string? name, string? controlType, object facts) =>
@@ -399,6 +399,13 @@ public sealed class NativeUiFallbackSelectionTests
             FactsUnread("automationId", name: "Main marker")));
         Assert.Equal("Rejected", Judge(null, null, "Button",
             FactsUnread("name", controlType: "Text")));
+    }
+
+    [Fact]
+    public void AnUnnamedSiblingIsDifferentFromAnUnreadableSibling()
+    {
+        Assert.Equal("Rejected", Judge(null, "Main marker", null, Facts(name: "")));
+        Assert.Equal("Unconfirmed", Judge(null, "Main marker", null, FactsUnread("name")));
     }
 
     [Fact]
