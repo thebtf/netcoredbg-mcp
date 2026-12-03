@@ -39,9 +39,10 @@ from typing import Any, Iterable
 import psutil
 
 from .installed_reference_consumer import PROTOCOL, require
+from .native_expression_family import consumer_family, family_empty
 from .native_replacement_probe import RecordingWire
 
-SCHEMA = "netcoredbg.native_expression_consumer.v2"
+SCHEMA = "netcoredbg.native_expression_consumer.v3"
 CLIENT = {"name": "native-expression-consumer", "version": "1"}
 CALL_TIMEOUT = 90.0
 BOOT_TIMEOUT = 45.0
@@ -987,9 +988,8 @@ async def spawn(
 
 
 async def close(process: asyncio.subprocess.Process, owned: Owned) -> dict:
-    # Account for the whole tree while the server is still alive. Once the parent
-    # exits, a target it started is reparented and a tree walk can no longer reach
-    # it, so this capture is what makes the later proof cover every descendant.
+    # Preserve the identifiable tree before EOF. The separate kernel-family witness
+    # also detects late children that sampling never admitted.
     before_exit = owned.observe()
     if process.stdin is not None and not process.stdin.is_closing():
         process.stdin.close()
@@ -1793,8 +1793,7 @@ def complete_cleanup(sides, reports):
                 and record.get("remaining") == 0 and record.get("remaining_identities") == []
                 and required <= set(record.get("roles", []))
                 and isinstance(record.get("observed"), list) and len(record["observed"]) == record.get("observed_total")
-                # The tree was accounted for while the server was alive, so a target it
-                # started could not have been reparented past the later proof.
+                # Per-peer sampling explains which images ran; it is not orphan accounting.
                 and type(record.get("captured_before_exit")) is int
                 and record["captured_before_exit"] >= record.get("observed_total", 0)
                 # The passive scan ran and found no unowned image-named process. A
@@ -1841,7 +1840,7 @@ def exchange_rows(
     return payload
 
 
-async def run(arguments: argparse.Namespace) -> int:
+async def run(arguments: argparse.Namespace, observe_family) -> int:
     reference_executable = arguments.reference.resolve(strict=True)
     candidate_executable = arguments.candidate.resolve(strict=True)
     debugger = arguments.debugger.resolve(strict=True)
@@ -1878,6 +1877,7 @@ async def run(arguments: argparse.Namespace) -> int:
         "schema": SCHEMA,
         "platform": arguments.platform_label or sys.platform,
         "osName": os.name,
+        "consumerPid": os.getpid(),
         "corpusSha256": sha256(corpus_path),
         "goldenSha256": sha256(golden_path),
         "goldenVersions": golden.get("versions"),
@@ -2184,7 +2184,9 @@ async def run(arguments: argparse.Namespace) -> int:
     # The exit code reports whether the evidence is complete (cleanup proven, scratch
     # removed), not whether the two sides agree. Parity is only in manifest["status"],
     # so a caller must reject anything but PASS instead of trusting a zero exit.
-    cleanup_complete = remaining == 0 and scratch_removed and complete_cleanup(sides, cleanup)
+    family = observe_family()
+    cleanup_complete = (remaining == 0 and scratch_removed and complete_cleanup(sides, cleanup)
+                        and family_empty(provenance["platform"], family))
     exit_code = 0 if cleanup_complete else 1
 
     write_json(
@@ -2195,6 +2197,7 @@ async def run(arguments: argparse.Namespace) -> int:
             "scratchRemoved": scratch_removed,
             "scratchError": scratch_error,
             "remainingObservedProcesses": remaining,
+            "kernelFamily": family,
             "sides": cleanup,
         },
     )
@@ -2249,7 +2252,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--platform-label", default=None)
     arguments = parser.parse_args(argv)
     try:
-        return asyncio.run(asyncio.wait_for(run(arguments), SCENARIO_TIMEOUT))
+        with consumer_family() as observe_family:
+            return asyncio.run(asyncio.wait_for(run(arguments, observe_family), SCENARIO_TIMEOUT))
     except asyncio.TimeoutError:
         # The scenario exceeded its own budget. The cancellation above already
         # unwound every session, and whatever ran before the budget expired is on

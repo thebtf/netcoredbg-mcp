@@ -747,7 +747,11 @@ def reconcile_late_replies(measured, route, sides, cases):
 
 def verify_cleanup(measured, interrupted):
     from .native_expression_consumer import complete_cleanup
+    from .native_expression_family import family_empty
     report = measured.cleanup
+    family = report.get("kernelFamily")
+    require(family_empty(measured.provenance.get("platform"), family)
+            and family["observerPid"] == measured.provenance.get("consumerPid"), "incomplete owned process cleanup: kernel family")
     sides = report["sides"]
     require(set(sides) == set(SIDE_KEYS) and report.get("scratchRemoved") is True and report.get("scratchError") is None
             and report.get("remainingObservedProcesses") == 0 and complete_cleanup(SIDES, sides), "incomplete owned process cleanup")

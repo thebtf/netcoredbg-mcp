@@ -174,6 +174,7 @@ def cleanup_evidence(candidate_executable=HOST):
         "scratch": "C:/scratch/journeys",
         "scratchRemoved": True,
         "scratchError": None,
+        "kernelFamily": {"kind": "private-self-job", "observerPid": 10, "activeProcesses": 1, "totalProcesses": 8},
         "remainingObservedProcesses": 0,
         "sides": sides,
     }
@@ -486,7 +487,7 @@ class CleanupTests(unittest.TestCase):
 
     def check(self, report, jsonpath=None, source=None):
         return verify_cleanup(
-            measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}),
+            measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}, "platform": "windows-x64", "consumerPid": 10}),
             {
                 "source": source if source is not None else {"reference": [], "candidate": []},
                 "jsonpath": jsonpath if jsonpath is not None else {"reference": [], "candidate": []},
@@ -507,6 +508,26 @@ class CleanupTests(unittest.TestCase):
         report = cleanup_evidence()
         report["remainingObservedProcesses"] = 1
         with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
+            self.check(report)
+
+    def test_a_clean_sample_cannot_hide_an_unseen_kernel_job_member(self):
+        report = cleanup_evidence()
+        report["kernelFamily"]["activeProcesses"] = 2
+        with self.assertRaisesRegex(ValueError, "kernel family"):
+            self.check(report)
+
+    def test_linux_requires_the_kernel_to_report_no_children(self):
+        from .native_expression_family import family_empty
+        row = {"kind": "child-subreaper", "observerPid": 10, "waitStatus": "child-live"}
+        self.assertFalse(family_empty("linux-x64", row))
+        row["waitStatus"] = "ECHILD"
+        self.assertTrue(family_empty("linux-x64", row))
+        self.assertFalse(family_empty("windows-x64", row))
+
+    def test_another_observers_empty_job_is_not_our_evidence(self):
+        report = cleanup_evidence()
+        report["kernelFamily"]["observerPid"] += 1
+        with self.assertRaisesRegex(ValueError, "kernel family"):
             self.check(report)
 
     def test_a_peer_that_had_to_be_killed_is_not_an_owned_shutdown(self):
