@@ -319,6 +319,19 @@
       }
     },
     {
+      "id": "unsupported-astral-token",
+      "expression": "$.\ud83d\udef0",
+      "document": {}
+    },
+    {
+      "id": "undefined-intersection",
+      "expression": "a & b",
+      "document": {
+        "a": 1,
+        "b": 2
+      }
+    },
+    {
       "id": "minimum-signed-index",
       "expression": "$[-9223372036854775808]",
       "document": [

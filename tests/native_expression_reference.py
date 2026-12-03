@@ -34,10 +34,13 @@ def regex_case(case):
 
 
 def path_case(case):
+    expression, document = case["expression"], case["document"]
+    if not isinstance(expression, str):
+        raise ValueError("corpus JSONPath expression must be a string")
     try:
-        expression = parse(case["expression"])
-        matches = [match.value for match in expression.find(case["document"])]
-    except (JsonPathLexerError, JsonPathParserError, IndexError, KeyError, TypeError, ValueError) as exc:
+        matches = [match.value for match in parse(expression).find(document)]
+    except (JsonPathLexerError, JsonPathParserError, IndexError, KeyError, TypeError, ValueError,
+            AttributeError, NotImplementedError) as exc:
         return {"status": "invalid", "errorType": type(exc).__name__, "message": str(exc)}
     return {
         "status": "selected",

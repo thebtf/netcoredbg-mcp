@@ -126,6 +126,16 @@
       "status": "selected",
       "value": "\udfff"
     },
+    "undefined-intersection": {
+      "errorType": "NotImplementedError",
+      "message": "",
+      "status": "invalid"
+    },
+    "unsupported-astral-token": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 2: Unexpected character: \ud83d\udef0 ",
+      "status": "invalid"
+    },
     "wildcard": {
       "matches": [
         "\ud83d\udef0",
@@ -499,7 +509,7 @@
       "text": "word"
     }
   },
-  "sourceSha256": "66d1768ab025e7beb2d3c25a2a18f2a671755b30100248e6f0bb086855a8a353",
+  "sourceSha256": "c0d744c6d3830ad3a2936412e6ea9f8d6292837f57ad781213c760a4854550d1",
   "versions": {
     "interpreter": "cpython",
     "jsonpath-ng": "1.8.0",

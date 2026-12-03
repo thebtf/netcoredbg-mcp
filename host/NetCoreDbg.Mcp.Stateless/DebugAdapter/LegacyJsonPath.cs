@@ -791,7 +791,7 @@ internal static class LegacyJsonPath
                     bool negative = current is '-';
                     if (negative) position++;
                     if (position >= expression.Length || !TryDigit(expression, position, out int digit, out int width))
-                        throw LexerError(line, column, current);
+                        throw LexerError(line, column, "-");
                     var canonical = new StringBuilder();
                     canonical.Append((char)('0' + digit));
                     position += width;
@@ -817,7 +817,7 @@ internal static class LegacyJsonPath
                     '|' => TokenKind.Pipe,
                     '&' => TokenKind.Amp,
                     '~' => TokenKind.Tilde,
-                    _ => throw LexerError(line, column, current)
+                    _ => throw LexerError(line, column, expression.Substring(position, char.IsSurrogatePair(expression, position) ? 2 : 1))
                 }, current.ToString(), default, line, startOffset, column));
                 position++;
             }
@@ -868,7 +868,7 @@ internal static class LegacyJsonPath
                 "Unexpected EOF in string literal or identifier");
         }
 
-        private static LegacyJsonPathException LexerError(int line, int column, char unexpected) =>
+        private static LegacyJsonPathException LexerError(int line, int column, string unexpected) =>
             new(LegacyJsonPathErrorKind.Lexer, "JsonPathLexerError",
                 $"Error on line {line}, col {column}: Unexpected character: {unexpected} ");
 

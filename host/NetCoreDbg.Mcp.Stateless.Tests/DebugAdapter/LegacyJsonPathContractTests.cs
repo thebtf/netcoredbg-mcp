@@ -81,6 +81,8 @@ public sealed class LegacyJsonPathContractTests
     [InlineData("big-integer", "$.n[0]", """{"n":9223372036854775808}""", "error:Evaluation:TypeError:object of type 'int' has no len()")]
     [InlineData("exponent", "$.n[0]", """{"n":1e19}""", "error:Evaluation:TypeError:object of type 'float' has no len()")]
     [InlineData("unicode-column", "$.😀 ]", "{}", "error:Parser:JsonPathParserError:Parse error at 1:4 near token ] (])")]
+    [InlineData("astral-lexer-token", "$.\U0001F6F0", "{}", "error:Lexer:JsonPathLexerError:Error on line 1, col 2: Unexpected character: \U0001F6F0 ")]
+    [InlineData("undefined-intersection", "a & b", "{}", "error:Evaluation:NotImplementedError:")]
     [InlineData("unicode-lexer-column", "$['😀'] ?", "{}", "error:Lexer:JsonPathLexerError:Error on line 1, col 7: Unexpected character: ? ")]
     [InlineData("int-index", "$[0]", "5", "error:Evaluation:TypeError:object of type 'int' has no len()")]
     [InlineData("list-index-negative-beyond", "$[-4]", "[1,2]", "error:Evaluation:IndexError:list index out of range")]
