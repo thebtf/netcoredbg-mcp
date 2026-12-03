@@ -32,9 +32,11 @@ window; nothing outside the owned project or window is addressed.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from . import native_pattern_actions_consumer as patterns
 from .native_window_discovery_consumer import (
     MARKER_ID,
     MARKER_TYPE,
@@ -55,7 +57,7 @@ from .native_window_discovery_consumer import (
     witness_log,
 )
 
-TOOLS = ("ui_property", "ui_read_text")
+TOOLS = ("ui_property", "ui_read_text", *patterns.TOOLS)
 FRAMEWORKS = ("wpf", "winforms", "avalonia")
 CASES = ("AC-030-1", "AC-030-2")
 SIDES = ("reference", "candidate")
@@ -461,7 +463,7 @@ def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -470,7 +472,7 @@ async def journey(
     each row, the facts derived from them.
     """
     oracle = Oracle(oracle_dir)
-    recorder = Recorder(framework, side)
+    recorder = Recorder(framework, side, "fallback" if fallback else "primary")
     require(oracle_dir != decoy_dir, "the oracle and the decoy must be different directories")
     witness = await decoy_observation(decoy_dir)
     require(witness["marker"]["text"] == DECOY_MARKER, "the decoy reads an unexpected marker")
@@ -481,7 +483,7 @@ async def journey(
         {
             "program": str(fixture_dll),
             "cwd": str(fixture_dll.parent),
-            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)},
+            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1"},
             "pre_build": False,
             "stop_at_entry": False,
         },
@@ -728,6 +730,7 @@ async def journey(
         {"windows": sorted(after["windows"]), "input": after["input"]},
         [by_name, text],
     )
+    await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback, check_envelope=require_envelope)
     return recorder
 
 
@@ -758,4 +761,4 @@ __all__ = [
 if __name__ == "__main__":
     from .native_window_read_pair import run
 
-    run("NCD-030", TOOLS, journey)
+    run("NCD-030", TOOLS, journey, fallback=partial(journey, fallback=True))

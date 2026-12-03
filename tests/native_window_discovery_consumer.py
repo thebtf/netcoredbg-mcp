@@ -257,6 +257,8 @@ def state(raw: Any, *, required: tuple[str, ...]) -> dict:
 class Oracle:
     """The fixture's command/observation channel for one peer."""
 
+    commands = COMMANDS
+
     def __init__(self, directory: Path, *, writable: bool = True):
         self.directory = directory
         self.writable = writable
@@ -264,7 +266,7 @@ class Oracle:
 
     def send(self, action: str) -> int:
         require(self.writable, f"{self.directory} is not this journey's oracle")
-        require(action in COMMANDS, f"refusing to send unknown action {action!r}")
+        require(action in self.commands, f"refusing to send unknown action {action!r}")
         self.sequence += 1
         payload = json.dumps({"seq": self.sequence, "action": action}, sort_keys=True).encode(
             "utf-8"
