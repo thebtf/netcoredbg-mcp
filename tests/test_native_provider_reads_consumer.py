@@ -1,0 +1,345 @@
+"""Data-only checks for the two read tools' journey over the owned fixture.
+
+Nothing here launches a peer, a fixture or a window. Each check builds the exact frame a
+peer would have answered, hands it to the projection the journey uses, and asserts both
+the accepted answer and the rejection — so a change that lets an arbitrary member or a
+fabricated value through fails here rather than on the hosted runner.
+"""
+
+import json
+
+import pytest
+
+from .native_provider_reads_consumer import (
+    ABSENT_AUTOMATION_ID,
+    ACCEPTED_ACTIONS,
+    ACCEPTED_PROPERTIES,
+    BRIDGE_SOURCES,
+    FALLBACK_SOURCES,
+    SELECTOR_KEYS,
+    SELECTOR_MISS_REASON,
+    TEXT_AUTOMATION_ID,
+    ObservationError,
+    accepted_property,
+    is_text_property,
+    marker_text,
+    property_facts,
+    text_facts,
+    text_profile,
+)
+from .native_window_discovery_consumer import Call
+
+
+def result(name, envelope, *, text_only=False):
+    content = (
+        {"content": [{"type": "text", "text": json.dumps(envelope)}]}
+        if text_only
+        else {"structuredContent": envelope}
+    )
+    request = {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {}},
+    }
+    return Call(name, {}, request, {"jsonrpc": "2.0", "id": 8, "result": content})
+
+
+def error(name, message):
+    request = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {}},
+    }
+    return Call(
+        name,
+        {},
+        request,
+        {"jsonrpc": "2.0", "id": 9, "result": {"structuredContent": {"error": message}}},
+    )
+
+
+def passed(**body):
+    return result("ui_property", {"state": "stopped", "data": body})
+
+
+def marker_observation(text="Main marker"):
+    return {"markers": {"main": text, "modal": "Modal marker", "popup": "Popup marker"}}
+
+
+# ── the released maps ────────────────────────────────────────────────────────────
+
+
+def test_the_accepted_property_names_are_the_released_seven():
+    assert ACCEPTED_PROPERTIES == [
+        "AutomationId",
+        "Name",
+        "ControlType",
+        "ClassName",
+        "Text",
+        "Value",
+        "ValueText",
+    ]
+    for name in ACCEPTED_PROPERTIES:
+        assert accepted_property(name)
+        assert accepted_property(name.lower())
+    for name in ("Left", "Rectangle", "IsEnabled", "patterns", ""):
+        assert not accepted_property(name)
+
+
+def test_only_the_three_text_aliases_route_through_the_text_reader():
+    for name in ("Text", "value", "VALUETEXT"):
+        assert is_text_property(name)
+    for name in ("Name", "AutomationId", "ClassName", "Texts"):
+        assert not is_text_property(name)
+
+
+def test_the_two_orders_differ_exactly_where_the_release_says():
+    assert "TextPattern" in BRIDGE_SOURCES
+    assert "TextPattern" not in FALLBACK_SOURCES
+    assert "WindowText" in FALLBACK_SOURCES
+    assert text_profile("TextPattern") == "bridge"
+    assert text_profile("WindowText") == "fallback"
+    # Evaluation is not part of a TextBlock's answer on either profile.
+    assert text_profile("Name") is None
+    assert text_profile("TextDescendants") is None
+    with pytest.raises(ObservationError):
+        text_profile("SelectionPattern")
+
+
+# ── the positive read ────────────────────────────────────────────────────────────
+
+
+def test_a_passed_property_read_keeps_the_value_and_selector():
+    facts = property_facts(
+        passed(
+            status="PASS",
+            property="Name",
+            value="Main marker",
+            selector={"automation_id": TEXT_AUTOMATION_ID},
+        )
+    )
+    assert facts == {
+        "status": "PASS",
+        "property": "Name",
+        "value": "Main marker",
+        "selector": {"automation_id": TEXT_AUTOMATION_ID},
+    }
+
+
+def test_a_passed_property_read_keeps_the_released_bounded_row_and_its_source():
+    facts = property_facts(
+        passed(
+            status="PASS",
+            found=True,
+            property="Text",
+            value="Main marker",
+            source="TextPattern",
+            selector={"automation_id": TEXT_AUTOMATION_ID},
+        )
+    )
+    assert facts["found"] is True
+    assert facts["source"] == "TextPattern"
+    assert facts["value"] == "Main marker"
+
+
+def test_an_arbitrary_element_member_is_rejected_not_silently_kept():
+    with pytest.raises(ObservationError) as caught:
+        property_facts(
+            passed(
+                status="PASS",
+                property="Name",
+                value="Main marker",
+                selector={"automation_id": TEXT_AUTOMATION_ID},
+                boundingRectangle={"x": 1},
+            )
+        )
+    assert "boundingRectangle" in str(caught.value)
+
+
+def test_an_unbounded_tree_is_rejected_in_a_pass():
+    with pytest.raises(ObservationError) as caught:
+        property_facts(
+            passed(
+                status="PASS",
+                property="Name",
+                value="Main marker",
+                selector={"automation_id": TEXT_AUTOMATION_ID},
+                full_tree=[{"automationId": "x"}],
+            )
+        )
+    assert "full_tree" in str(caught.value)
+
+
+def test_a_text_read_publishes_exactly_text_and_source():
+    assert text_facts(result("ui_read_text", {"text": "Main marker", "source": "Name"})) == {
+        "refused": False,
+        "text": "Main marker",
+        "source": "Name",
+    }
+
+
+def test_a_text_read_with_extra_members_is_rejected():
+    with pytest.raises(ObservationError) as caught:
+        text_facts(
+            result("ui_read_text", {"text": "Main marker", "source": "Name", "selector": {}})
+        )
+    assert "selector" in str(caught.value)
+
+
+def test_empty_text_is_a_success_with_the_none_source_and_is_not_the_expected_answer():
+    facts = text_facts(result("ui_read_text", {"text": "", "source": "None"}))
+    assert facts == {"refused": False, "text": "", "source": "None"}
+    # The journey asks for the fixture's non-empty marker text; an empty answer is not it.
+    assert facts["text"] != "Main marker"
+    # "None" reports no strategy at all, so it belongs to neither order.
+    with pytest.raises(ObservationError):
+        text_profile("None")
+
+
+# ── the refusals ─────────────────────────────────────────────────────────────────
+
+
+def test_the_unknown_action_payload_is_the_released_one():
+    facts = property_facts(
+        passed(
+            status="FAIL",
+            reason="unknown property action",
+            action="write",
+            accepted_actions=ACCEPTED_ACTIONS,
+            next_step='Use ui_property(action="read") for read-only property evidence.',
+        )
+    )
+    assert facts["status"] == "FAIL"
+    assert facts["accepted_actions"] == ["read"]
+    assert facts["action"] == "write"
+
+
+def test_the_invalid_property_payload_names_every_accepted_name():
+    facts = property_facts(
+        passed(
+            status="FAIL",
+            reason="invalid property",
+            accepted_properties=ACCEPTED_PROPERTIES,
+            next_step="Provide property or property_name to read.",
+        )
+    )
+    assert facts["accepted_properties"] == ACCEPTED_PROPERTIES
+
+
+def test_the_invalid_selector_payload_carries_no_accepted_names():
+    facts = property_facts(passed(status="FAIL", reason="invalid selector"))
+    assert facts["reason"] == "invalid selector"
+    assert facts["accepted_properties"] is None
+
+
+def test_a_blocked_read_carries_the_requested_selector_and_a_bounded_result():
+    facts = property_facts(
+        passed(
+            status="BLOCKED",
+            reason=SELECTOR_MISS_REASON,
+            requested={"selector": {"automation_id": ABSENT_AUTOMATION_ID}},
+            accepted={"selector_keys": SELECTOR_KEYS},
+            next_step="Inspect the fixture UI tree and update the selector.",
+            result={"status": "BLOCKED", "reason": "Element not found. Search: automationId='x'"},
+        )
+    )
+    assert facts["requested"] == {"automation_id": ABSENT_AUTOMATION_ID}
+    assert facts["result"]["status"] == "BLOCKED"
+    assert "value" not in facts
+
+
+def test_a_blocked_read_that_publishes_a_tree_is_rejected():
+    with pytest.raises(ObservationError) as caught:
+        property_facts(
+            passed(
+                status="BLOCKED",
+                reason=SELECTOR_MISS_REASON,
+                requested={"selector": {"automation_id": "x"}},
+                accepted={"selector_keys": SELECTOR_KEYS},
+                result={"status": "BLOCKED", "ui_tree": [1]},
+            )
+        )
+    assert "ui_tree" in str(caught.value)
+
+
+def test_a_blocked_read_without_the_released_selector_keys_is_rejected():
+    with pytest.raises(ObservationError) as caught:
+        property_facts(
+            passed(
+                status="BLOCKED",
+                reason=SELECTOR_MISS_REASON,
+                requested={"selector": {"automation_id": "x"}},
+                accepted={"selector_keys": ["automation_id"]},
+                result={"status": "BLOCKED"},
+            )
+        )
+    assert "automation_id" in str(caught.value)
+
+
+# ── the distinction between an empty answer and a refusal ───────────────────────
+
+
+def test_a_refused_text_read_is_not_reported_as_text():
+    facts = text_facts(
+        error("ui_read_text", "FlaUI bridge error: Element not found. Search: (no criteria)")
+    )
+    assert facts["refused"] is True
+    assert facts["reason"].startswith("FlaUI bridge error:")
+    assert "text" not in facts
+
+
+def test_a_missing_element_answer_has_no_value_in_either_shape():
+    blocked = property_facts(
+        passed(
+            status="BLOCKED",
+            reason=SELECTOR_MISS_REASON,
+            requested={"selector": {"automation_id": ABSENT_AUTOMATION_ID}},
+            accepted={"selector_keys": SELECTOR_KEYS},
+            result={
+                "status": "BLOCKED",
+                "reason": "Element not found with criteria {'auto_id': 'x'}: timed out",
+            },
+        )
+    )
+    assert blocked.get("value") is None
+    # The bridge reports a miss with found=false and no status, which the release keeps as
+    # a PASS whose value is null rather than dropping the row.
+    absent = property_facts(
+        passed(
+            status="PASS",
+            found=False,
+            property="Name",
+            value=None,
+            selector={"automation_id": ABSENT_AUTOMATION_ID},
+        )
+    )
+    assert absent["value"] is None
+    assert absent["found"] is False
+
+
+def test_a_text_transport_error_is_still_the_released_envelope():
+    refused = result(
+        "ui_read_text", {"error": "Element not found within 5.0s.", "state": "stopped"}
+    )
+    assert text_facts(refused)["refused"] is True
+
+
+# ── the fixture's own data is what a read is compared to ────────────────────────
+
+
+def test_the_marker_text_is_read_from_the_fixture_observation():
+    assert marker_text(marker_observation(), "main") == "Main marker"
+    assert marker_text({"markers": {"main": "Other text"}}, "main") == "Other text"
+
+
+def test_a_fixture_without_the_role_marker_text_is_rejected():
+    for observation in (
+        {},
+        {"markers": {}},
+        {"markers": {"main": ""}},
+        {"markers": {"main": None}},
+    ):
+        with pytest.raises(ObservationError):
+            marker_text(observation, "main")

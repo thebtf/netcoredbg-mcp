@@ -19,6 +19,14 @@ namespace FlaUIBridge.Commands;
 /// </summary>
 internal static partial class NativeUiLegacyDiscoveryCommand
 {
+    /// <summary>
+    /// The released bridge <c>find_element</c> refusal for a search that names no
+    /// criterion. The pywinauto profile words the same refusal differently, so it stays a
+    /// per-profile string rather than one shared message.
+    /// </summary>
+    internal const string EmptyCriteriaText =
+        "At least one search criterion required: automationId, name, controlType, or xpath";
+
     /// <summary>The Python client's prefix on a bridge-reported failure.</summary>
     private const string BridgeErrorPrefix = "FlaUI bridge error: ";
 
@@ -211,7 +219,9 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// <summary>
     /// The released bridge <c>find_element</c> lookup for a named property: every
     /// supplied criterion must hold, and XPath is used only when no ordinary criterion is
-    /// supplied.
+    /// supplied. A property read with a <c>root_id</c> and nothing else is the released
+    /// empty-criteria refusal — the bridge names the four criteria it accepts instead of
+    /// returning the root, which is the pywinauto behaviour.
     /// </summary>
     private static AutomationElement? FindElementByCriteria(
         AutomationElement root, in PropertyRequest request, int pid, NativeRootBoundary boundary, DiscoveryWalk walk)
@@ -224,7 +234,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
 
         if (string.IsNullOrEmpty(request.XPath))
-            throw new ArgumentException(MissingElementText(request));
+            throw new ArgumentException(EmptyCriteriaText);
         var matches = ScopedDiscoveryXPath.Select(root, pid, request.XPath, node => !boundary.IsContentOfRoot(node),
             firstOnly: true);
         return matches.Count == 0 ? null : matches[0];

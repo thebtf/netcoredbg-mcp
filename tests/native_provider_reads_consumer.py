@@ -1,0 +1,582 @@
+"""Record the two released read-only provider tools on both installed peers.
+
+:func:`journey` drives one installed peer — the released Python 0.23.17 CLI or the native
+standalone host — over the same owned WPF discovery fixture as
+``tests.native_window_discovery_consumer`` and returns a :class:`Recorder` holding what
+that peer actually answered for ``ui_property`` and ``ui_read_text``. The runner owns the
+processes, the fixture and the decoy; this module only speaks the wire and writes the
+fixture's ``command.json``.
+
+Every shape pinned here is taken from the pinned release ``0.23.17``:
+
+* ``src/netcoredbg_mcp/tools/ui_evidence.py`` — ``ui_property`` accepts the single action
+  ``read``; it refuses an unknown action, a missing property name and an empty selector as
+  ``status="FAIL"`` data *before* a backend runs; it reports a backend miss as ``BLOCKED``
+  with ``reason="selector not found"``; otherwise it answers ``PASS``. Its payload is the
+  backend row filtered through a fixed key list, then ``property``, ``value``, an optional
+  ``source`` and the ``selector`` — so no arbitrary member of the element row can appear.
+* ``src/netcoredbg_mcp/tools/ui.py`` — ``ui_read_text`` publishes the backend's own
+  ``{text, source}`` and turns a raised backend error into the released error envelope.
+* ``src/netcoredbg_mcp/ui/pywinauto_backend.py`` — that profile raises for a selector that
+  resolves nothing, and its text order is ValuePattern, Name, WindowText,
+  LegacyIAccessible name/value, then visible Text descendants. It never tries TextPattern.
+
+The fixture publishes its own marker names in ``observation.json``, so every successful
+read is compared against that independent record rather than against another peer's
+answer. An element with no text is kept as its own result: the released reader answers an
+empty ``text`` with source ``None``, which is a success, not a missing element.
+
+Every selector here names a control the fixture itself publishes inside the selected
+window; nothing outside the owned project or window is addressed.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from .native_window_discovery_consumer import (
+    MARKER_ID,
+    MARKER_TYPE,
+    MARKERS,
+    ROOT_ID,
+    Call,
+    ObservationError,
+    Oracle,
+    Recorder,
+    call,
+    decoy_observation,
+    require,
+    wait_for_phase,
+    witness_log,
+)
+
+TOOLS = ("ui_property", "ui_read_text")
+FRAMEWORKS = ("wpf", "winforms", "avalonia")
+CASES = ("AC-030-1", "AC-030-2")
+SIDES = ("reference", "candidate")
+
+#: The fixture's own marker control, published in ``DiscoveryProtocol``.
+TEXT_AUTOMATION_ID = MARKER_ID
+TEXT_CONTROL_TYPE = MARKER_TYPE
+DECOY_MARKER = "Decoy marker"
+
+#: The released refusals, all of them data rather than transport errors.
+ACCEPTED_ACTIONS = ["read"]
+ACCEPTED_PROPERTIES = [
+    "AutomationId",
+    "Name",
+    "ControlType",
+    "ClassName",
+    "Text",
+    "Value",
+    "ValueText",
+]
+SELECTOR_KEYS = ["automation_id", "name", "control_type", "root_id", "xpath"]
+UNKNOWN_ACTION_REASON = "unknown property action"
+INVALID_PROPERTY_REASON = "invalid property"
+INVALID_SELECTOR_REASON = "invalid selector"
+SELECTOR_MISS_REASON = "selector not found"
+UNKNOWN_ACTION_NEXT_STEP = 'Use ui_property(action="read") for read-only property evidence.'
+INVALID_PROPERTY_NEXT_STEP = "Provide property or property_name to read."
+SELECTOR_NEXT_STEP = "Inspect the fixture UI tree and update the selector."
+
+#: The released ``_bounded_property_backend_result`` key list. A PASS may carry these,
+#: and the three the tool adds. Anything else in a body is an unbounded or arbitrary
+#: member the release would have dropped.
+BACKEND_KEYS = (
+    "status",
+    "found",
+    "reason",
+    "error",
+    "matched",
+    "unsupported",
+    "backend",
+    "requested",
+    "accepted",
+    "next_step",
+    "source",
+)
+ENVELOPE_KEYS = ("property", "value", "selector")
+UNBOUNDED_KEYS = frozenset({"full_tree", "raw_tree", "ui_tree", "window_tree"})
+
+#: Text-family property names the release routes through its text reader.
+TEXT_PROPERTY_NAMES = ("text", "value", "valuetext")
+
+#: A selector no control in the owned window carries.
+ABSENT_AUTOMATION_ID = "providerReadMarkerThatIsNotThere"
+
+#: The text sources each backend can legally report, in its released order. A source
+#: outside its own order would mean the peer claimed a strategy it does not run.
+BRIDGE_SOURCES = (
+    "ValuePattern",
+    "TextPattern",
+    "Name",
+    "LegacyIAccessible.Name",
+    "LegacyIAccessible.Value",
+    "TextDescendants",
+)
+FALLBACK_SOURCES = (
+    "ValuePattern",
+    "Name",
+    "WindowText",
+    "LegacyIAccessible.Name",
+    "LegacyIAccessible.Value",
+    "TextDescendants",
+)
+
+
+def is_text_property(name: str) -> bool:
+    return name.lower() in TEXT_PROPERTY_NAMES
+
+
+def accepted_property(name: str) -> bool:
+    return name.lower() in {item.lower() for item in ACCEPTED_PROPERTIES}
+
+
+# ── payload facts ────────────────────────────────────────────────────────────────
+
+
+def property_facts(call_: Call) -> dict:
+    """Project one ``ui_property`` answer the way the release shapes it.
+
+    A refusal is data, not a transport error, so both outcomes are read from the body.
+    Only members the release would publish are accepted, which is what keeps an
+    arbitrary element member from reaching a client unnoticed.
+    """
+    require(call_.error is None, f"ui_property raised instead of answering data: {call_.error}")
+    body = call_.body
+    status = body.get("status")
+    if status == "FAIL":
+        require(
+            set(body) <= set(BACKEND_KEYS) | {"action", "accepted_actions", "accepted_properties"},
+            f"a FAIL published an unexpected member: {sorted(body)}",
+        )
+        return {
+            "status": status,
+            "reason": body.get("reason"),
+            "action": body.get("action"),
+            "accepted_actions": body.get("accepted_actions"),
+            "accepted_properties": body.get("accepted_properties"),
+            "next_step": body.get("next_step"),
+        }
+    if status == "BLOCKED":
+        requested = body.get("requested") or {}
+        accepted = body.get("accepted") or {}
+        result = body.get("result")
+        require(
+            isinstance(requested, dict) and isinstance(requested.get("selector"), dict),
+            f"a blocked property read carries no requested selector: {sorted(body)}",
+        )
+        require(
+            isinstance(accepted, dict) and accepted.get("selector_keys") == SELECTOR_KEYS,
+            f"the blocked property read publishes {accepted.get('selector_keys')!r}"
+            if isinstance(accepted, dict)
+            else f"the blocked property read publishes no accepted keys: {sorted(body)}",
+        )
+        require(
+            isinstance(result, dict), f"a blocked read carries no bounded result: {sorted(body)}"
+        )
+        require(
+            set(body) <= set(BACKEND_KEYS) | {"requested", "accepted", "result"},
+            f"a BLOCKED published an unexpected member: {sorted(body)}",
+        )
+        bounded = result
+        require(
+            set(bounded) <= set(BACKEND_KEYS),
+            f"the blocked result carries a member the release drops: {sorted(bounded)}",
+        )
+        require(
+            not UNBOUNDED_KEYS & set(bounded),
+            f"the blocked result carries a tree: {sorted(bounded)}",
+        )
+        return {
+            "status": status,
+            "reason": body.get("reason"),
+            "requested": requested["selector"],
+            "next_step": body.get("next_step"),
+            "result": {key: bounded.get(key) for key in sorted(bounded)},
+        }
+
+    require(status == "PASS", f"ui_property answered neither PASS nor a refusal: {sorted(body)}")
+    require(
+        isinstance(body.get("property"), str) and body["property"],
+        f"a PASS carries no property name: {sorted(body)}",
+    )
+    require("value" in body, f"a PASS carries no value key: {sorted(body)}")
+    require(isinstance(body.get("selector"), dict), f"a PASS carries no selector: {sorted(body)}")
+    published = set(body) - set(BACKEND_KEYS) - set(ENVELOPE_KEYS)
+    require(
+        not published,
+        f"a PASS published a member the release drops: {sorted(published)}",
+    )
+    require(not UNBOUNDED_KEYS & set(body), f"a PASS carries a tree: {sorted(body)}")
+    facts = {
+        "status": status,
+        "property": body["property"],
+        "value": body.get("value"),
+        "selector": body["selector"],
+    }
+    if "source" in body:
+        facts["source"] = body["source"]
+    if "found" in body:
+        facts["found"] = body["found"]
+    return facts
+
+
+def text_facts(call_: Call) -> dict:
+    """Project one ``ui_read_text`` answer: the released text and its source."""
+    if call_.error is not None:
+        return {"refused": True, "reason": call_.error}
+    body = call_.body
+    require(
+        set(body) == {"text", "source"}, f"ui_read_text published extra members: {sorted(body)}"
+    )
+    require(isinstance(body.get("text"), str), f"ui_read_text published no text: {sorted(body)}")
+    require(
+        isinstance(body.get("source"), str) and body["source"],
+        f"ui_read_text published no source: {sorted(body)}",
+    )
+    return {"refused": False, "text": body["text"], "source": body["source"]}
+
+
+def marker_text(observation: dict, role: str) -> str:
+    """The marker text the fixture itself published for one window role."""
+    markers = observation.get("markers")
+    if not isinstance(markers, dict):
+        raise ObservationError(f"the fixture published no marker map: {markers!r}")
+    value = markers.get(role)
+    if not (isinstance(value, str) and value.strip()):
+        raise ObservationError(f"the fixture published no {role} marker text")
+    return value
+
+
+def text_profile(source: str) -> str | None:
+    """Which backend's released order can produce ``source``, if exactly one can."""
+    allowed = [
+        name
+        for name, order in (("bridge", BRIDGE_SOURCES), ("fallback", FALLBACK_SOURCES))
+        if source in order
+    ]
+    if not allowed:
+        raise ObservationError(f"text source {source!r} is in neither backend's released order")
+    return allowed[0] if len(allowed) == 1 else None
+
+
+def require_text_from_fixture(facts: dict, expected: str) -> str:
+    """A text read must equal the fixture's own marker text, and be a success at all.
+
+    The distinction this keeps is the one that matters: an element whose text the fixture
+    publishes is a success with that text, while an empty answer is a different outcome
+    and is never accepted here as the expected one.
+    """
+    require(not facts["refused"], f"the text read was refused: {facts.get('reason')}")
+    require(
+        facts["text"] != "",
+        f"the text read reported source {facts['source']!r} with empty text",
+    )
+    require(
+        facts["text"] == expected,
+        f"the text read answered {facts['text']!r}; the fixture publishes {expected!r}",
+    )
+    text_profile(facts["source"])
+    return facts["source"]
+
+
+def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict:
+    """A successful ``ui_property`` read must equal the fixture's own text too."""
+    require(
+        facts["status"] == "PASS", f"the {name} property read answered {facts['status']}: {facts}"
+    )
+    require(
+        facts["property"] == name,
+        f"the property read answered for {facts['property']!r} instead of {name!r}",
+    )
+    require(
+        facts["value"] == expected,
+        f"the {name} read answered {facts['value']!r}; the fixture publishes {expected!r}",
+    )
+    return facts
+
+
+# ── one peer ─────────────────────────────────────────────────────────────────────
+
+
+async def journey(
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str
+) -> Recorder:
+    """Drive the owned fixture on one installed peer and record every read answer.
+
+    The fixture is started through ``start_debug`` and left alive; the caller stops the
+    peer. The returned :class:`Recorder` carries the real :class:`Call` objects and, for
+    each row, the facts derived from them.
+    """
+    oracle = Oracle(oracle_dir)
+    recorder = Recorder(framework, side)
+    require(oracle_dir != decoy_dir, "the oracle and the decoy must be different directories")
+    witness = await decoy_observation(decoy_dir)
+    require(witness["marker"]["text"] == DECOY_MARKER, "the decoy reads an unexpected marker")
+
+    launch = await call(
+        wire,
+        "start_debug",
+        {
+            "program": str(fixture_dll),
+            "cwd": str(fixture_dll.parent),
+            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)},
+            "pre_build": False,
+            "stop_at_entry": False,
+        },
+    )
+    require(launch.error is None, f"{side} refused the fixture: {launch.error}")
+    require(launch.body.get("success") is True, f"{side} did not start the fixture: {launch.body}")
+
+    main_state = await wait_for_phase(oracle, "main", required=("main",))
+    require(main_state["pid"] != witness["pid"], f"{side} bound a process that is also the decoy")
+    require(
+        main_state["windows"]["main"]["hwnd"] != witness["handle"],
+        f"{side} bound the decoy's window",
+    )
+    expected_text = marker_text(main_state, "main")
+    require(
+        expected_text == MARKERS["main"],
+        f"the fixture published {expected_text!r} as its main marker",
+    )
+
+    bound = await call(wire, "get_debug_state")
+    require(bound.error is None, f"{side} could not report its debuggee: {bound.error}")
+    require(
+        bound.body.get("debuggeePid") == main_state["pid"],
+        f"{side} is not bound to the fixture it started: {bound.body.get('debuggeePid')!r}",
+    )
+
+    # ── positive: both tools over the fixture's own marker ───────────────────────
+    by_name = await call(
+        wire,
+        "ui_property",
+        {"action": "read", "property": "Name", "automation_id": TEXT_AUTOMATION_ID},
+    )
+    name_facts = require_property_from_fixture(property_facts(by_name), "Name", expected_text)
+    require(
+        name_facts["selector"] == {"automation_id": TEXT_AUTOMATION_ID},
+        f"{side} answered for another selector: {name_facts['selector']}",
+    )
+    recorder.record(
+        "tool:ui_property",
+        f"read Name={name_facts['value']!r} from {TEXT_AUTOMATION_ID}",
+        name_facts,
+        [by_name],
+    )
+
+    text = await call(wire, "ui_read_text", {"automation_id": TEXT_AUTOMATION_ID})
+    text_row = text_facts(text)
+    source = require_text_from_fixture(text_row, expected_text)
+    recorder.record(
+        "tool:ui_read_text",
+        f"read {text_row['text']!r} from {TEXT_AUTOMATION_ID} via {source}",
+        text_row,
+        [text],
+    )
+
+    # The text-family property names are one reader with the text tool in the release.
+    for alias in ("Text", "Value"):
+        alias_call = await call(
+            wire,
+            "ui_property",
+            {"action": "read", "property_name": alias, "automation_id": TEXT_AUTOMATION_ID},
+        )
+        alias_facts = property_facts(alias_call)
+        require_property_from_fixture(alias_facts, alias, expected_text)
+        require(
+            alias_facts.get("source") == source,
+            f"{side} reported source {alias_facts.get('source')!r} for {alias} "
+            f"but {source!r} for ui_read_text",
+        )
+        recorder.record(
+            f"tool:ui_property/{alias.lower()}",
+            f"property_name={alias} answered the same text and source as ui_read_text",
+            alias_facts,
+            [alias_call],
+        )
+
+    # ── positive: the released optional arguments ────────────────────────────────
+    scoped = await call(
+        wire,
+        "ui_property",
+        {
+            "action": "read",
+            "property": "AutomationId",
+            "automation_id": TEXT_AUTOMATION_ID,
+            "root_id": ROOT_ID,
+        },
+    )
+    scoped_facts = property_facts(scoped)
+    require_property_from_fixture(scoped_facts, "AutomationId", TEXT_AUTOMATION_ID)
+    require(
+        scoped_facts["selector"] == {"automation_id": TEXT_AUTOMATION_ID, "root_id": ROOT_ID},
+        f"{side} did not echo root_id in the selector: {scoped_facts['selector']}",
+    )
+    recorder.record(
+        "AC-030-1",
+        f"root_id={ROOT_ID} scoped the same read and echoed both criteria",
+        scoped_facts,
+        [scoped],
+    )
+
+    typed = await call(
+        wire,
+        "ui_read_text",
+        {"automation_id": TEXT_AUTOMATION_ID, "name": expected_text, "root_id": ROOT_ID},
+    )
+    typed_row = text_facts(typed)
+    require_text_from_fixture(typed_row, expected_text)
+    recorder.record(
+        "tool:ui_read_text/root_id",
+        "root_id plus name narrowed to the same marker text",
+        typed_row,
+        [typed],
+    )
+
+    # ── refusals: the released data payloads, before any backend runs ────────────
+    unknown = await call(
+        wire,
+        "ui_property",
+        {"action": "write", "property": "Name", "automation_id": TEXT_AUTOMATION_ID},
+    )
+    unknown_facts = property_facts(unknown)
+    require(
+        unknown_facts["status"] == "FAIL"
+        and unknown_facts["reason"] == UNKNOWN_ACTION_REASON
+        and unknown_facts["action"] == "write"
+        and unknown_facts["accepted_actions"] == ACCEPTED_ACTIONS
+        and unknown_facts["next_step"] == UNKNOWN_ACTION_NEXT_STEP,
+        f"{side} answered an unknown action with {unknown_facts}",
+    )
+    recorder.record(
+        "tool:ui_property/action",
+        "an unknown action is the released FAIL payload and reads nothing",
+        unknown_facts,
+        [unknown],
+    )
+
+    unnamed = await call(
+        wire, "ui_property", {"action": "read", "automation_id": TEXT_AUTOMATION_ID}
+    )
+    unnamed_facts = property_facts(unnamed)
+    require(
+        unnamed_facts["status"] == "FAIL"
+        and unnamed_facts["reason"] == INVALID_PROPERTY_REASON
+        and unnamed_facts["accepted_properties"] == ACCEPTED_PROPERTIES
+        and unnamed_facts["next_step"] == INVALID_PROPERTY_NEXT_STEP,
+        f"{side} answered a missing property with {unnamed_facts}",
+    )
+    recorder.record(
+        "tool:ui_property/property",
+        "a missing property name is the released FAIL payload with the accepted names",
+        unnamed_facts,
+        [unnamed],
+    )
+
+    selectorless = await call(wire, "ui_property", {"action": "read", "property": "Name"})
+    selectorless_facts = property_facts(selectorless)
+    require(
+        selectorless_facts["status"] == "FAIL"
+        and selectorless_facts["reason"] == INVALID_SELECTOR_REASON,
+        f"{side} answered an empty selector with {selectorless_facts}",
+    )
+    recorder.record(
+        "tool:ui_property/selector",
+        "an empty selector is the released FAIL payload",
+        selectorless_facts,
+        [selectorless],
+    )
+
+    # ── misses: the same absence, reported the way each tool's release reports it ─
+    absent = await call(
+        wire,
+        "ui_property",
+        {"action": "read", "property": "Name", "automation_id": ABSENT_AUTOMATION_ID},
+    )
+    absent_facts = property_facts(absent)
+    require(
+        absent_facts["status"] in ("BLOCKED", "PASS"),
+        f"{side} answered a missing element with {absent_facts}",
+    )
+    if absent_facts["status"] == "BLOCKED":
+        require(
+            absent_facts["reason"] == SELECTOR_MISS_REASON
+            and absent_facts["requested"] == {"automation_id": ABSENT_AUTOMATION_ID}
+            and absent_facts["next_step"] == SELECTOR_NEXT_STEP,
+            f"{side} answered a miss with {absent_facts}",
+        )
+    require(
+        absent_facts.get("value") is None,
+        f"{side} invented {absent_facts.get('value')!r} for a missing element",
+    )
+    recorder.record(
+        "AC-030-2",
+        f"a selector that names nothing answered {absent_facts['status']} with no value",
+        absent_facts,
+        [absent],
+    )
+
+    absent_text = await call(wire, "ui_read_text", {"automation_id": ABSENT_AUTOMATION_ID})
+    absent_text_facts = text_facts(absent_text)
+    require(
+        absent_text_facts["refused"] is True,
+        f"{side} answered a missing element with text {absent_text_facts}",
+    )
+    require(
+        bool(absent_text_facts.get("reason", "").strip()),
+        f"{side} refused a missing element without a reason",
+    )
+    recorder.record(
+        "tool:ui_read_text/miss",
+        f"a missing element is the released error envelope: {absent_text_facts['reason']!r}",
+        absent_text_facts,
+        [absent_text],
+    )
+
+    # ── the owned window is untouched and still the one we bound ────────────────
+    after = oracle.peek(required=("main",))
+    require(
+        after["pid"] == main_state["pid"]
+        and after["windows"]["main"]["hwnd"] == main_state["windows"]["main"]["hwnd"],
+        f"{side} changed the bound window while reading",
+    )
+    require(
+        after["input"] in (None, main_state["input"]),
+        f"{side} produced an input fact while reading: {after['input']!r}",
+    )
+    witness_log(oracle_dir, "after-reads", main_state, next_request=wire.next_id)
+    recorder.record(
+        "AC-030-2/fixture",
+        "the fixture window and its published state are unchanged after both reads",
+        {"windows": sorted(after["windows"]), "input": after["input"]},
+        [by_name, text],
+    )
+    return recorder
+
+
+__all__ = [
+    "ABSENT_AUTOMATION_ID",
+    "ACCEPTED_ACTIONS",
+    "ACCEPTED_PROPERTIES",
+    "BACKEND_KEYS",
+    "BRIDGE_SOURCES",
+    "CASES",
+    "FALLBACK_SOURCES",
+    "FRAMEWORKS",
+    "SELECTOR_KEYS",
+    "SELECTOR_MISS_REASON",
+    "SIDES",
+    "TEXT_AUTOMATION_ID",
+    "TOOLS",
+    "ObservationError",
+    "accepted_property",
+    "is_text_property",
+    "journey",
+    "property_facts",
+    "text_facts",
+    "text_profile",
+]
