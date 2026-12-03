@@ -128,6 +128,10 @@ try
         command?.ToString() ?? "null");
     Check("already applied command is ignored",
         DiscoveryCommands.TryRead(directory, 3) is null, "reapplied");
+    Check("snapshot restore is a known action",
+        Run(() => File.WriteAllText(commandPath, """{"seq": 4, "action": "snapshot-restore"}""")) &&
+        DiscoveryCommands.TryRead(directory, 3) is { Action: DiscoveryContract.SnapshotRestore },
+        "snapshot-restore was not accepted");
     Check("unknown action is refused",
         Run(() => File.WriteAllText(commandPath, """{"seq": 4, "action": "click"}""")) &&
         DiscoveryCommands.TryRead(directory, 3) is null, "accepted unknown action");

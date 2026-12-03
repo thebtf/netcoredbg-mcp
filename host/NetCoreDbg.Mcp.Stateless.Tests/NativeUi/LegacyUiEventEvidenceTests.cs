@@ -413,6 +413,25 @@ public sealed class LegacyUiEventEvidenceTests
         }
     }
 
+    [Fact]
+    public void Host_BuildsTheStartQueryFromItsOwnRequest()
+    {
+        var query = (JsonObject)RegistryMethod("LegacyEventQuery").Invoke(null,
+            [new JsonObject { ["monitor_id"] = "m", ["root_id"] = "SnapshotGroup", ["max_events"] = 7 }, 7])!;
+
+        Assert.Equal("SnapshotGroup", query["root_id"]!.GetValue<string>());
+        Assert.Equal(new[] { "focus", "selection", "text" },
+            query["fields"]!.AsArray().Select(node => node!.GetValue<string>()));
+        Assert.Equal(7, query["max_results"]!.GetValue<int>());
+        Assert.False(query.ContainsKey("monitor_id"));
+
+        // A page above the released maximum is clamped, as the store clamps it.
+        var clamped = (JsonObject)RegistryMethod("LegacyEventQuery").Invoke(null,
+            [new JsonObject { ["monitor_id"] = "m", ["fields"] = new JsonArray("text") }, 500])!;
+        Assert.Equal(20, clamped["max_results"]!.GetValue<int>());
+        Assert.Equal(new[] { "text" }, clamped["fields"]!.AsArray().Select(node => node!.GetValue<string>()));
+    }
+
     private static string Text(object instance, string property) =>
         instance.GetType().GetProperty(property)!.GetValue(instance) as string ?? string.Empty;
 }

@@ -340,6 +340,8 @@ internal sealed class DiscoveryScene
                 return _snapshotScene is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:
                 return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
+            case DiscoveryContract.SnapshotRestore:
+                return _snapshotScene?.Restore() == true || Refuse("the snapshot scene is already at its start");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.Exit:

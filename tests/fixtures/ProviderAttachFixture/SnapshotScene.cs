@@ -35,6 +35,21 @@ internal sealed class SnapshotScene
         return true;
     }
 
+    /// <summary>
+    /// The reverse of <see cref="Change"/>: re-enable the kept control and remove the added
+    /// node, so a monitor in the same process can see the opposite transition.
+    /// </summary>
+    internal bool Restore()
+    {
+        var added = _panel.Children.OfType<Button>()
+            .FirstOrDefault(item => AutomationProperties.GetAutomationId(item) == "SnapshotAdded");
+        if (added is null || _changed.IsEnabled) return false;
+        _panel.Children.Remove(added);
+        _changed.IsEnabled = true;
+        Root.UpdateLayout();
+        return true;
+    }
+
     internal JsonObject Observe()
     {
         var rows = new JsonObject { [AutomationProperties.GetAutomationId(Root)] = Root.IsEnabled };

@@ -297,6 +297,15 @@ internal static partial class Program
                 ? [.. fields.Select(static field => field?.GetValue<string>() ?? string.Empty)]
                 : [.. NativeUi.LegacyUiEventBufferStore.DefaultFields];
 
+        /// <summary>The released start request: the selector, the requested fields and the page.</summary>
+        private static JsonObject LegacyEventQuery(JsonObject arguments, int maximumEvents)
+        {
+            var query = NativeUi.LegacyUiSnapshotProjection.Selector(arguments);
+            query["fields"] = JsonSerializer.SerializeToNode(LegacyEventRequestedFields(arguments));
+            query["max_results"] = Math.Clamp(maximumEvents, 1, NativeUi.LegacyUiEventBufferStore.MaximumEvents);
+            return query;
+        }
+
         /// <summary>
         /// The released answers that need no window observation: history, stop, an unknown
         /// action, and a wait with nothing retained yet. A retired or foreign scope yields an
@@ -345,15 +354,19 @@ internal static partial class Program
                     return LegacyResponse(history, state);
 
                 // Released bounds: a zero timeout answers at once, and the interval never drops
-                // below one millisecond.
+                // below one millisecond. Only this wait's own deadline produces the released
+                // BLOCKED timeout; a caller cancel or the window-authority deadline propagates so
+                // the transport can acknowledge it, and no fabricated timeout is returned.
                 var deadline = Math.Max(0, arguments["timeout_ms"]?.GetValue<int>() ?? 1000);
                 var interval = Math.Max(1, arguments["poll_interval_ms"]?.GetValue<int>() ?? 100);
                 var elapsed = Stopwatch.GetTimestamp();
                 while (true)
                 {
-                    if (Stopwatch.GetElapsedTime(elapsed).TotalMilliseconds >= deadline || token.IsCancellationRequested)
+                    if (Stopwatch.GetElapsedTime(elapsed).TotalMilliseconds >= deadline)
                         return LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(
                             scope.Events.MonitorEvents(id, afterCursor) ?? scope.Events.Missing(id)), state);
+                    if (!current())
+                        return LegacyError("The selected window changed before the wait could confirm an event.", state);
                     if (scope.Events.QueryArguments(id) is not { } waitedQuery)
                         return LegacyResponse(scope.Events.Missing(id), state);
                     var observed = await binding.ObserveLegacyDiscoveryAsync("ui_query", waitedQuery, scope.Window, current, token)
@@ -369,15 +382,17 @@ internal static partial class Program
                     if (polled["events"]!.AsArray().Count != 0) return LegacyResponse(polled, state);
                     var remaining = deadline - (int)Stopwatch.GetElapsedTime(elapsed).TotalMilliseconds;
                     if (remaining <= 0) return LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(polled), state);
-                    try { await Task.Delay(Math.Min(interval, remaining), token).ConfigureAwait(false); }
-                    catch (OperationCanceledException)
-                    {
-                        return LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(polled), state);
-                    }
+                    await Task.Delay(Math.Min(interval, remaining), token).ConfigureAwait(false);
                 }
             }
 
-            var query = name is "ui_events" or "ui_monitor_poll" ? scope.Events.QueryArguments(id) : null;
+            // A start has no stored buffer yet, so its own request is the query; a read or poll
+            // repeats the selector the buffer was started with.
+            var starting = name == "ui_monitor_start" ||
+                (name == "ui_events" && arguments["action"]!.GetValue<string>() == "start");
+            var query = starting
+                ? LegacyEventQuery(arguments, arguments["max_events"]?.GetValue<int>() ?? 20)
+                : scope.Events.QueryArguments(id);
             if (query is null) return LegacyResponse(scope.Events.Missing(id, includeMonitorId: name != "ui_events"), state);
             var observation = await binding.ObserveLegacyDiscoveryAsync("ui_query", query, scope.Window, current, token)
                 .ConfigureAwait(false);

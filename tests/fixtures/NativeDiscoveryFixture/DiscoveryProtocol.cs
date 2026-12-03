@@ -57,6 +57,7 @@ public static class DiscoveryContract
     public const string CloseChild = "close-child";
     public const string SnapshotSample = "snapshot-sample";
     public const string SnapshotChange = "snapshot-change";
+    public const string SnapshotRestore = "snapshot-restore";
     public const string Exit = "exit";
 
     /// <summary>
@@ -529,6 +530,7 @@ public static class DiscoveryCommands
         DiscoveryContract.CloseChild,
         DiscoveryContract.SnapshotSample,
         DiscoveryContract.SnapshotChange,
+        DiscoveryContract.SnapshotRestore,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
     };

@@ -18,7 +18,10 @@ from .native_window_discovery_consumer import (
     witness_log,
 )
 
-TOOLS = ("ui_snapshot", "ui_diff")
+from .native_monitor_consumer import journey as monitor_journey, missing
+
+TOOLS = ("ui_snapshot", "ui_diff", "ui_events", "ui_monitor_events", "ui_monitor_poll",
+         "ui_monitor_start", "ui_monitor_wait")
 ROOT = "SnapshotGroup"
 MUTABLE = "SnapshotChanged"
 KEPT = "SnapshotKept"
@@ -122,11 +125,19 @@ async def empty_store(wire, recorder, at):
         data.get("reason") == "snapshot not found" and data.get("available_snapshots") == [],
         f"{at}: missing-name refusal exposed retained snapshots: {data}",
     )
+    # Both event names the journey started and stopped are gone, and no reader can reach
+    # them: a retired session keeps neither snapshots nor buffers.
+    retired = await missing(wire, at, sender=call)
+    for call_ in retired:
+        require(
+            call_.body.get("available_buffers") == [],
+            f"{at}: {call_.name} listed a retired buffer: {call_.body}",
+        )
     recorder.record(
         "tool:ui_diff/" + at,
         "the idle session reported no saved snapshot names",
-        {"answer": result.envelope},
-        [result],
+        {"answer": result.envelope, "retiredBuffers": [item.envelope for item in retired]},
+        [result, *retired],
     )
 
 
@@ -160,6 +171,21 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     witness_log(decoy_dir, "before-snapshots", foreign_before[1], next_request=wire.next_id)
     base, values = await oracle.observe("snapshot-sample", wire.next_id)
     require(values == {ROOT: True, MUTABLE: True, KEPT: True}, "unexpected starting controls")
+
+    # The event slice runs on this same launch and wire. It restores the scene before it
+    # returns, so the named-snapshot captures below start from the same controls.
+    events = await monitor_journey(
+        wire, fixture_dll, oracle_dir, decoy_dir, framework, side,
+        fallback=fallback, base=base,
+    )
+    for key, row in events.rows.items():
+        recorder.record(key, row["observed"], row["facts"], row["calls"])
+    restored_final, restored_values = await oracle.observe("snapshot-sample", wire.next_id)
+    require(
+        restored_final["pid"] == base["pid"]
+        and restored_values == {ROOT: True, MUTABLE: True, KEPT: True},
+        "the event slice left the fixture scene changed",
+    )
 
     async def capture(name):
         return await call(
