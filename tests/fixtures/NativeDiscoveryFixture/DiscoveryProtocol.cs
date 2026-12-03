@@ -55,6 +55,7 @@ public static class DiscoveryContract
     public const string OpenPopup = "open-popup";
     public const string PostEnter = "post-enter";
     public const string CloseChild = "close-child";
+    public const string PatternSample = "pattern-sample";
     public const string Exit = "exit";
 
     /// <summary>
@@ -525,6 +526,7 @@ public static class DiscoveryCommands
         DiscoveryContract.OpenPopup,
         DiscoveryContract.PostEnter,
         DiscoveryContract.CloseChild,
+        DiscoveryContract.PatternSample,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
     };
