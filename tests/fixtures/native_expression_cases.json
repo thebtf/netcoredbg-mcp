@@ -369,6 +369,162 @@
       "document": [
         1
       ]
+    },
+    {
+      "id": "quoted-raw-lf-single",
+      "expression": "$['a\nb']",
+      "document": {
+        "a\nb": 1
+    }
+    },
+    {
+      "id": "quoted-raw-lf-double",
+      "expression": "$[\"a\nb\"]",
+      "document": {
+        "a\nb": 2
+    }
+    },
+    {
+      "id": "quoted-raw-cr-single",
+      "expression": "$['a\rb']",
+      "document": {
+        "a\rb": 3
+    }
+    },
+    {
+      "id": "quoted-raw-crlf-single",
+      "expression": "$['a\r\nb']",
+      "document": {
+        "a\r\nb": 4
+    }
+    },
+    {
+      "id": "quoted-escape-quote",
+      "expression": "$['a\\'b']",
+      "document": {
+        "a'b": 5
+    }
+    },
+    {
+      "id": "quoted-escape-quote-double",
+      "expression": "$[\"a\\\"b\"]",
+      "document": {
+        "a\"b": 6
+    }
+    },
+    {
+      "id": "quoted-escape-backslash",
+      "expression": "$['a\\\\b']",
+      "document": {
+        "a\\b": 7
+    }
+    },
+    {
+      "id": "quoted-escape-tab",
+      "expression": "$['a\\\tb']",
+      "document": {
+        "a\tb": 8
+    }
+    },
+    {
+      "id": "quoted-escape-astral",
+      "expression": "$['a\\\ud83d\ude00b']",
+      "document": {
+        "a\ud83d\ude00b": 9
+    }
+    },
+    {
+      "id": "quoted-escape-cr",
+      "expression": "$['a\\\rb']",
+      "document": {
+        "a\rb": 10
+    }
+    },
+    {
+      "id": "quoted-escape-crlf",
+      "expression": "$['a\\\r\nb']",
+      "document": {
+        "a\r\nb": 11
+    }
+    },
+    {
+      "id": "quoted-escape-lf-single",
+      "expression": "$['a\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-double",
+      "expression": "$[\"a\\\nb\"]",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-backtick",
+      "expression": "$.`a\\\nb`",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-after-astral",
+      "expression": "$['\ud83d\ude00\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-after-raw-lf",
+      "expression": "$['a\n\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-second-line",
+      "expression": "$\n['a\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-eof",
+      "expression": "$['a\\",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-eof-backtick",
+      "expression": "$.`a\\",
+      "document": {}
+    },
+    {
+      "id": "quoted-eof-single",
+      "expression": "$['ab",
+      "document": {}
+    },
+    {
+      "id": "quoted-eof-backtick",
+      "expression": "$.`ab",
+      "document": {}
+    },
+    {
+      "id": "quoted-raw-lf-token-column",
+      "expression": "$['a\nb']?",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-after-astral-prefix",
+      "expression": "$['\ud83d\ude00']['a\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-astral-token-column",
+      "expression": "$['\ud83d\ude00']?",
+      "document": {}
+    },
+    {
+      "id": "quoted-escaped-backslash-then-raw-lf",
+      "expression": "$['a\\\\\nb']",
+      "document": {
+        "a\\\nb": 1
+      }
+    },
+    {
+      "id": "quoted-single-in-double",
+      "expression": "$[\"a'b\"]",
+      "document": {
+        "a'b": 2
+      }
     }
   ]
 }

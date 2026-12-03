@@ -70,6 +70,42 @@ public sealed class LegacyJsonPathContractTests
     [InlineData("digit-fullwidth", "$[\uff11]", "[10,20]", "select:20")]
     [InlineData("digit-astral", "$[\ud835\udfcf]", "[10,20]", "select:20")]
     [InlineData("digit-mixed-slice", "$[\u0661:\u0662]", "[0,1,2]", "select:1")]
+    [InlineData("quoted-raw-lf", "$['a\nb']", """{"a\nb":1}""", "select:1")]
+    [InlineData("quoted-raw-lf-double", "$[\"a\nb\"]", """{"a\nb":1}""", "select:1")]
+    [InlineData("quoted-raw-cr", "$['a\rb']", """{"a\rb":1}""", "select:1")]
+    [InlineData("quoted-raw-crlf", "$['a\r\nb']", """{"a\r\nb":1}""", "select:1")]
+    [InlineData("quoted-escape-lf-single", "$['a\\\nb']", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-lf-double", "$[\"a\\\nb\"]", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 4 while lexing doublequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-lf-backtick", "$.`a\\\nb`", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 4 while lexing backquoted operator: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-eof-single", "$['a\\", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-eof-backtick", "$.`a\\", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 4 while lexing backquoted operator: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-lf-after-astral", "$['\U0001f600\\\nb']", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-lf-after-astral-prefix", "$['\U0001f600']['a\\\nb']", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 9 while lexing singlequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-lf-after-raw-lf", "$['a\n\\\nb']", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 5 while lexing singlequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-lf-second-line", "$\n['a\\\nb']", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 2, col 4 while lexing singlequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-escape-lf-after-two-raw-lf", "$['a\n\n\\\nb']", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 1, col 6 while lexing singlequoted field: Unexpected character: \\ ")]
+    [InlineData("quoted-raw-lf-does-not-advance-row", "$['a\nb']\n?", "{}",
+        "error:Lexer:JsonPathLexerError:Error on line 2, col 1: Unexpected character: ? ")]
+    [InlineData("quoted-eof-single", "$['ab", "{}", "error:Lexer:JsonPathLexerError:Unexpected EOF in string literal or identifier")]
+    [InlineData("quoted-eof-backtick", "$.`ab", "{}", "error:Lexer:JsonPathLexerError:Unexpected EOF in string literal or identifier")]
+    [InlineData("quoted-escape-quote", "$['a\\'b']", """{"a'b":1}""", "select:1")]
+    [InlineData("quoted-single-in-double", """$["a'b"]""", """{"a'b":2}""", "select:2")]
+    [InlineData("quoted-escaped-backslash-then-raw-lf", "$['a\\\\\nb']", """{"a\\\nb":3}""", "select:3")]
+    [InlineData("quoted-escape-backslash", "$['a\\\\b']", """{"a\\b":1}""", "select:1")]
+    [InlineData("quoted-escape-astral", "$['a\\\U0001f600b']", "{\"a\U0001f600b\":1}", "select:1")]
+    [InlineData("quoted-escape-tab", "$['a\\\tb']", """{"a\tb":1}""", "select:1")]
+    [InlineData("quoted-escape-cr", "$['a\\\rb']", """{"a\rb":1}""", "select:1")]
+    [InlineData("quoted-escape-crlf", "$['a\\\r\nb']", """{"a\r\nb":1}""", "select:1")]
     [InlineData("digit-leading-zeros", "$[00012]", "[0,1,2,3,4,5,6,7,8,9,10,11,12]", "select:12")]
     [InlineData("digit-negative-zero", "$[-0]", "[10,20]", "select:10")]
     [InlineData("index-string-order", "$[1,0]", "\"a\U0001f600\"", "select:[\"\U0001f600\",\"a\"]")]

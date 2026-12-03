@@ -95,12 +95,168 @@
       "status": "selected",
       "value": 3
     },
+    "quoted-astral-token-column": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 6: Unexpected character: ? ",
+      "status": "invalid"
+    },
     "quoted-dot-key": {
       "matches": [
         "\u2603"
       ],
       "status": "selected",
       "value": "\u2603"
+    },
+    "quoted-eof-backtick": {
+      "errorType": "JsonPathLexerError",
+      "message": "Unexpected EOF in string literal or identifier",
+      "status": "invalid"
+    },
+    "quoted-eof-single": {
+      "errorType": "JsonPathLexerError",
+      "message": "Unexpected EOF in string literal or identifier",
+      "status": "invalid"
+    },
+    "quoted-escape-astral": {
+      "matches": [
+        9
+      ],
+      "status": "selected",
+      "value": 9
+    },
+    "quoted-escape-backslash": {
+      "matches": [
+        7
+      ],
+      "status": "selected",
+      "value": 7
+    },
+    "quoted-escape-cr": {
+      "matches": [
+        10
+      ],
+      "status": "selected",
+      "value": 10
+    },
+    "quoted-escape-crlf": {
+      "matches": [
+        11
+      ],
+      "status": "selected",
+      "value": 11
+    },
+    "quoted-escape-eof": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-eof-backtick": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing backquoted operator: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-after-astral": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-after-astral-prefix": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 9 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-after-raw-lf": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 5 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-backtick": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing backquoted operator: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-double": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing doublequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-second-line": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 2, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-single": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-quote": {
+      "matches": [
+        5
+      ],
+      "status": "selected",
+      "value": 5
+    },
+    "quoted-escape-quote-double": {
+      "matches": [
+        6
+      ],
+      "status": "selected",
+      "value": 6
+    },
+    "quoted-escape-tab": {
+      "matches": [
+        8
+      ],
+      "status": "selected",
+      "value": 8
+    },
+    "quoted-escaped-backslash-then-raw-lf": {
+      "matches": [
+        1
+      ],
+      "status": "selected",
+      "value": 1
+    },
+    "quoted-raw-cr-single": {
+      "matches": [
+        3
+      ],
+      "status": "selected",
+      "value": 3
+    },
+    "quoted-raw-crlf-single": {
+      "matches": [
+        4
+      ],
+      "status": "selected",
+      "value": 4
+    },
+    "quoted-raw-lf-double": {
+      "matches": [
+        2
+      ],
+      "status": "selected",
+      "value": 2
+    },
+    "quoted-raw-lf-single": {
+      "matches": [
+        1
+      ],
+      "status": "selected",
+      "value": 1
+    },
+    "quoted-raw-lf-token-column": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 8: Unexpected character: ? ",
+      "status": "invalid"
+    },
+    "quoted-single-in-double": {
+      "matches": [
+        2
+      ],
+      "status": "selected",
+      "value": 2
     },
     "recursive-descent": {
       "matches": [
@@ -534,7 +690,7 @@
       "text": "word"
     }
   },
-  "sourceSha256": "dfc207bb9f60b17757f6aae01289ef907d5a43efe2c6b20d2548b5973dedf6b6",
+  "sourceSha256": "9698e045fe152106e6a54561986b7973711450f1e72011c3605a3272dacd2a0b",
   "versions": {
     "interpreter": "cpython",
     "jsonpath-ng": "1.8.0",

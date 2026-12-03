@@ -858,7 +858,12 @@ internal static class LegacyJsonPath
 
         private static (string Value, int Next, int Closing) ReadQuoted(string expression, int position, char quote, int line, int column)
         {
-            string state = quote switch { '\'' => "singlequoted", '"' => "doublequoted", _ => "backquoted" };
+            string state = quote switch
+            {
+                '\'' => "singlequoted field",
+                '"' => "doublequoted field",
+                _ => "backquoted operator"
+            };
             var value = new StringBuilder();
             int index = position + 1;
             while (index < expression.Length)
@@ -866,9 +871,12 @@ internal static class LegacyJsonPath
                 char current = expression[index];
                 if (current == '\\')
                 {
-                    if (index + 1 >= expression.Length)
+                    // The released escape rule is `\\.`, and `.` never matches a line feed, so a
+                    // backslash before LF or at the end of the expression leaves the escape
+                    // unmatched and the quoted-state error rule reports the backslash itself.
+                    if (index + 1 >= expression.Length || expression[index + 1] is '\n')
                         throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Lexer, "JsonPathLexerError",
-                            $"Error on line {line}, col {column + CodePointCount(expression.AsSpan(position, index - position))} while lexing {state} field: Unexpected character: \\ ");
+                            $"Error on line {line}, col {column + CodePointCount(expression.AsSpan(position, index - position))} while lexing {state}: Unexpected character: \\ ");
                     value.Append(expression[index + 1]);
                     index += 2;
                     continue;
