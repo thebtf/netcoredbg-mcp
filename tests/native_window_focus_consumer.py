@@ -431,7 +431,7 @@ async def journey(
         require_focus_pixels(read_a, first, "A", CONTROL_A)
     require(
         (reported_a["automationId"], reported_a["name"], reported_a["controlType"], reported_a["value"])
-        == (CONTROL_A, NAME_A, CONTROL_TYPE, VALUE_A),
+        == (CONTROL_A, NAME_A, CONTROL_TYPE, VALUE_A if profile == "primary" else ""),
         f"{side} reported {reported_a} instead of the control the fixture focused",
     )
     recorder.record(

@@ -68,6 +68,7 @@ public static class DiscoveryContract
     public const string FocusControlA = "focus-control-a";
     public const string FocusControlA2 = "focus-control-a2";
     public const string FocusControlB = "focus-control-b";
+    public const string FocusSample = "focus-sample";
 
     public const string FocusControlType = "Edit";
     public const string FocusWindowTitleB = "Discovery Focus Second";
@@ -566,6 +567,7 @@ public static class DiscoveryCommands
         DiscoveryContract.FocusControlA,
         DiscoveryContract.FocusControlA2,
         DiscoveryContract.FocusControlB,
+        DiscoveryContract.FocusSample,
     };
 
     /// <summary>

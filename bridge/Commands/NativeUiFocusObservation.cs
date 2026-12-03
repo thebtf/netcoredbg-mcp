@@ -176,15 +176,15 @@ internal static class NativeUiFocusObservation
         return result;
     }
 
-    /// <summary>Released bridge-less focused-element shape: exactly these four fields.</summary>
-    internal static JsonObject FocusedElementFields(string? name, string? automationId, string? controlType,
-        string? value) => new()
-        {
-            ["name"] = name ?? string.Empty,
-            ["automationId"] = automationId ?? string.Empty,
-            ["controlType"] = controlType ?? string.Empty,
-            ["value"] = value ?? string.Empty,
-        };
+    // The pinned pywinauto path reads iface_value.Value, which the typed COM interface
+    // does not expose (it has CurrentValue). The released field stays empty.
+    internal static JsonObject FocusedElementFields(string? name, string? automationId, string? controlType) => new()
+    {
+        ["name"] = name ?? string.Empty,
+        ["automationId"] = automationId ?? string.Empty,
+        ["controlType"] = controlType ?? string.Empty,
+        ["value"] = string.Empty,
+    };
 
     /// <summary>
     /// Released <c>_bounded_focus_result</c>: the allowlisted answer keys, a defaulted

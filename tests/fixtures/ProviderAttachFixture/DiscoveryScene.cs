@@ -347,6 +347,8 @@ internal sealed class DiscoveryScene
             case DiscoveryContract.FocusControlA2:
             case DiscoveryContract.FocusControlB:
                 return ApplyFocus(command.Action);
+            case DiscoveryContract.FocusSample:
+                return _focus is not null || Refuse("the focus scene is not enabled");
             case DiscoveryContract.Exit:
                 Exit();
                 return true;

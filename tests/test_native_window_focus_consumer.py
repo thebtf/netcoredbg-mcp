@@ -407,7 +407,7 @@ class FakeWire:
                 "name": name,
                 "automationId": automation_id,
                 "controlType": CONTROL_TYPE,
-                "value": value,
+                "value": "",
             }
         return _empty_focused() if key is None else _admitted(key)
 
@@ -608,7 +608,7 @@ def test_journey_records_the_bridge_less_refusal_only(peer, tmp_path):
         "automationId": CONTROL_A,
         "name": NAME_A,
         "controlType": CONTROL_TYPE,
-        "value": VALUE_A,
+        "value": "",
     }
     assert recorder.rows["AC-029-2"]["facts"]["foreign"]["status"] == "UNSUPPORTED"
 

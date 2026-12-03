@@ -117,11 +117,11 @@ public sealed class LegacyDiscoveryFocusTests
     public void FocusedElement_CarriesTheReleasedFourFieldsForTheScopedBackend()
     {
         Assert.True(JsonNode.DeepEquals(
-            JsonNode.Parse("""{"name":"Cue","automationId":"cue","controlType":"Edit","value":"text"}"""),
-            Call("FocusedElementFields", "Cue", "cue", "Edit", "text")));
+            JsonNode.Parse("""{"name":"Cue","automationId":"cue","controlType":"Edit","value":""}"""),
+            Call("FocusedElementFields", "Cue", "cue", "Edit")));
         Assert.True(JsonNode.DeepEquals(
             JsonNode.Parse("""{"name":"","automationId":"","controlType":"","value":""}"""),
-            Call("FocusedElementFields", null, null, null, null)));
+            Call("FocusedElementFields", null, null, null)));
         var bridged = Call("FocusedElement",
             new JsonObject { ["found"] = true, ["automationId"] = "cue", ["name"] = "Cue" }, "text")!;
         Assert.True(bridged["focused"]!.GetValue<bool>());

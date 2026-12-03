@@ -70,7 +70,6 @@ internal static class NativeUiFallbackReader
     private const int UiaHasKeyboardFocus = 30008;
     private const int UiaNativeWindowHandle = 30020;
     private const int UiaIsOffscreen = 30022;
-    private const int UiaValuePattern = 10002;
 
     private const int MaximumOwnerHops = 16;
     private const uint GetAncestorRoot = 2;
@@ -321,32 +320,12 @@ internal static class NativeUiFallbackReader
             return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
         if (decision == NativeUiFocusObservation.FocusScope.Absent)
             return NativeUiFallbackDiscovery.Respond(window,
-                NativeUiFocusObservation.FocusedElementFields(null, null, null, null), null);
+                NativeUiFocusObservation.FocusedElementFields(null, null, null), null);
 
         return NativeUiFallbackDiscovery.Respond(window, NativeUiFocusObservation.FocusedElementFields(
             ReadString(focused!, UiaName),
             ReadString(focused!, UiaAutomationId),
-            ControlTypeName(ReadInt(focused!, UiaControlType)),
-            ReadFocusedValue(focused!)), null);
-    }
-
-    /// <summary>
-    /// The released focused value: the provider's ValuePattern text, and an empty string
-    /// when the pattern is unsupported or stale. An unreadable value never fails the
-    /// identity read.
-    /// </summary>
-    private static string ReadFocusedValue(IUIAutomationElement element)
-    {
-        try
-        {
-            return element.GetCurrentPattern(UiaValuePattern) is IUIAutomationValuePattern value
-                ? value.CurrentValue ?? string.Empty
-                : string.Empty;
-        }
-        catch (COMException)
-        {
-            return string.Empty;
-        }
+            ControlTypeName(ReadInt(focused!, UiaControlType))), null);
     }
 
     /// <summary>
