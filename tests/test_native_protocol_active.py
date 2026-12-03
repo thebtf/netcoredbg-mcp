@@ -158,6 +158,44 @@ def test_progress_silence_is_not_absence_of_a_launch_request():
     assert active.launch_feedback(frames, None) is None
 
 
+def test_only_the_requested_builds_real_assembly_line_counts():
+    start = ("tools/call", {"name": "start_debug", "arguments": {
+        "pre_build": True, "program": "/owned/a/bin/NativePauseApp.dll"}}, {"result": {}})
+    frames, _, calls = wire({"start": start}, {})
+    def message(path, level="info"):
+        return frame("received", {"method": "notifications/message", "params": {
+            "level": level, "data": f"  NativePauseApp -> {path}"}})
+    expected = start[1]["arguments"]["program"]
+    frames.insert(1, message("/owned/b/bin/NativePauseApp.dll"))
+    assert not active.build_feedback(frames, calls["start"])["observed"]
+    frames.insert(2, message(expected))
+    assert active.build_feedback(frames, calls["start"])["observed"]
+    frames.insert(3, message(expected, "warning"))
+    frames.append(message(expected))
+    assert active.build_feedback(frames, calls["start"]) == {
+        "assemblyLines": [2], "wrongLevel": [3], "outsideRequest": [5], "observed": False}
+
+
+def test_owned_build_starts_from_sources_not_a_workstation_assembly(tmp_path):
+    sources = Path(__file__).resolve().parents[1]
+    left, right = (active.prepare(sources, tmp_path / side) for side in ("wheel", "candidate"))
+    assert left["sources"] == right["sources"]
+    assert Path(left["buildProject"]).is_file() and Path(right["buildProject"]).is_file()
+    assert left["program"] != right["program"]
+    assert not Path(left["program"]).exists() and not Path(right["program"]).exists()
+
+
+def test_prebuild_phase_is_required_for_a_building_launch():
+    def sample(values):
+        return {"calls": {"start": {"request": {"params": {"arguments": {"pre_build": True}}}}},
+                "launchProgress": {"received": [
+                    {"progress": n, "total": 100, "message": str(n)} for n in values
+                ], "violations": []}}
+    build = sample([0, 50, 60, 70, 80, 100])
+    assert active.compare_launch_feedback(build, build)["matchesReference"]
+    assert not active.compare_launch_feedback(build, sample([0, 60, 70, 80, 100]))["matchesReference"]
+
+
 def test_launch_feedback_requires_a_complete_delivered_sequence_on_both_peers():
     def record(values):
         return {"launchProgress": {"received": [

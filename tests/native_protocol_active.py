@@ -10,7 +10,7 @@ acknowledged unsubscribe and a normal stop of the owned console target.
 What the stage is built to keep honest:
 
 * The only target is the repository ``NativePauseApp`` console fixture, copied
-  into this run's scratch directory and compiled once there. No GUI, no foreign
+  into each peer's private scratch and built by that peer's own launch. No GUI, no foreign
   process, no guessed PID: the debuggee identity comes from the peer's own
   ``debug://state`` payload, but is only bound to a process that is a descendant
   of this peer, was created after the launch request was written, and carries the
@@ -33,8 +33,8 @@ import asyncio
 import hashlib
 import json
 import math
+import ntpath
 import re
-import subprocess
 import time
 from pathlib import Path
 
@@ -58,11 +58,9 @@ MARKER = 'Console.WriteLine($"NATIVE_PAUSE_HEARTBEAT iteration={iteration}");'
 GUARD_WINDOW = 4
 BIRTH_TOLERANCE = 1.0
 WINDOWS = ("start", "breakpoint", "continue", "stop")
-BUILD_TIMEOUT = 1800
 SETTLE_ATTEMPTS = 60
 SETTLE_INTERVAL = 0.2
 CLEANUP_TIMEOUT = 15.0
-TAIL_BYTES = 2048
 
 # What this component does not establish. The idle content module keeps its own
 # list; this stage adds no claim that belongs to another component.
@@ -71,10 +69,10 @@ LIMITATIONS = (
     "stop, a continue into the fixture's own heartbeat loop, live debug://state, "
     "debug://threads and debug://output reads, subscribe/unsubscribe with the deliveries "
     "those changes caused, and a normal stop. Two-session mux authority, cancellation, "
-    "build logging and roots callbacks are not observed here. Launch progress is recorded separately "
+    "and roots callbacks are not observed here. Launch progress and build logs are recorded separately "
     "from debugger state; silence is not evidence that a client received an update.",
     "The target is the repository NativePauseApp console fixture, copied into this run's "
-    "scratch and compiled once there. It proves these reads against one owned ordinary "
+    "scratch and built by that peer. It proves these reads against one owned ordinary "
     "console program, not against a GUI, a foreign process or an attached target.",
     "Volatile identifiers are compared by relationship: whether an observed thread is one "
     "the peer listed, not which number it chose. Two peers can agree here while using "
@@ -95,10 +93,6 @@ LIMITATIONS = (
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def tail(data: bytes) -> str:
-    return data[-TAIL_BYTES:].decode("utf-8", errors="replace")
 
 
 # ── the owned fixture ────────────────────────────────────────────────────
@@ -129,7 +123,7 @@ def source_line(text: str) -> int:
 
 
 def prepare(checkout: Path, work: Path) -> dict:
-    """Copy the repository console fixture into this run's scratch and build it once."""
+    """Stage only inputs: this peer's own start_debug must produce its assembly."""
     fixture = checkout / "tests" / "fixtures" / "NativePauseApp"
     work.mkdir()
     sources = {}
@@ -137,31 +131,11 @@ def prepare(checkout: Path, work: Path) -> dict:
         data = (fixture / name).read_bytes()
         (work / name).write_bytes(data)
         sources[name] = hashlib.sha256(data).hexdigest()
-    project = work / "NativePauseApp.csproj"
-    argv = ["dotnet", "build", str(project), "-c", "Debug", "--disable-build-servers", "-nologo"]
-    result = subprocess.run(argv, cwd=work, capture_output=True, timeout=BUILD_TIMEOUT)
-    require(
-        result.returncode == 0,
-        "the owned active fixture did not build: " + tail(result.stdout + result.stderr),
-    )
-    program = work / "bin" / "Debug" / "net8.0" / ASSEMBLY
-    require(program.is_file(), f"the owned active fixture produced no {ASSEMBLY}")
     source = work / "Program.cs"
     return {
-        "card": CARD,
-        "slice": SLICE,
-        "delivery": "owned scratch copy of the repository NativePauseApp console fixture",
-        "sources": sources,
-        "program": str(program),
-        "programSha256": sha256(program),
-        "source": str(source),
+        "sources": sources, "source": str(source), "buildProject": str(work / "NativePauseApp.csproj"),
+        "program": str(work / "bin" / "Debug" / "net8.0" / ASSEMBLY),
         "breakpointLine": source_line(source.read_text(encoding="utf-8-sig")),
-        "build": {
-            "argv": argv,
-            "cwd": str(work),
-            "stdout": tail(result.stdout),
-            "stderr": tail(result.stderr),
-        },
     }
 
 
@@ -314,20 +288,59 @@ def launch_feedback(frames: list[dict], exchange: dict | None) -> dict | None:
     return {'received': received, 'violations': violations}
 
 
+def build_feedback(frames: list[dict], exchange: dict | None) -> dict | None:
+    """Look for the SDK's own project -> assembly line on this call's receiving wire."""
+    if exchange is None:
+        return None
+    args = exchange["request"]["params"]["arguments"]
+    if not args.get("pre_build"):
+        return None
+    start, end = window(frames, exchange)
+    expected = args["program"]
+    windows = bool(ntpath.splitdrive(expected)[0])
+    normalize = ntpath.normcase if windows else (lambda path: path)
+    received, outside, wrong_level = [], [], []
+    for index, row in enumerate(frames):
+        if row["direction"] != "received":
+            continue
+        msg = json.loads(row["text"])
+        if msg.get("method") != "notifications/message":
+            continue
+        params = msg.get("params") or {}
+        text = params.get("data") if isinstance(params, dict) else None
+        if not isinstance(text, str):
+            continue
+        project, arrow, path = text.strip().partition(" -> ")
+        if not arrow or project != "NativePauseApp" or normalize(path) != normalize(expected):
+            continue
+        if not start < index < end or "id" in msg:
+            outside.append(index)
+        elif params.get("level") != "info":
+            wrong_level.append(index)
+        else:
+            received.append(index)
+    return {"assemblyLines": received, "outsideRequest": outside, "wrongLevel": wrong_level,
+            "observed": bool(received) and not outside and not wrong_level}
+
+
 def compare_launch_feedback(reference: dict, candidate: dict) -> dict:
-    """Compare only progress for the owned, non-building start, not active resources."""
-    def complete(feedback: dict | None) -> bool:
+    """Compare progress for the selected owned start, not active resources."""
+    def complete(record: dict) -> bool:
+        feedback = record.get("launchProgress")
+        args = (record.get("calls", {}).get("start", {}).get("request", {})
+                .get("params", {}).get("arguments", {}))
+        expected = [0, 50, 60, 70, 80, 100] if args.get("pre_build") else [0, 60, 70, 80, 100]
         if not feedback or feedback.get("violations") != []:
             return False
         rows = feedback.get("received", [])
         return (
-            [row.get("progress") for row in rows] == [0, 60, 70, 80, 100]
+            [row.get("progress") for row in rows] == expected
             and all(row.get("total") == 100 and isinstance(row.get("message"), str)
                     and row["message"] for row in rows)
         )
 
     left, right = reference.get("launchProgress"), candidate.get("launchProgress")
-    left_ok, right_ok = complete(left), complete(right)
+    left_ok, right_ok = complete(reference), complete(candidate)
     return {"referenceComplete": left_ok, "candidateComplete": right_ok,
             "matchesReference": left_ok and right_ok and left["received"] == right["received"]}
 
@@ -797,16 +810,15 @@ async def observe(wire, prepared: dict) -> dict:
             await method(f"subscribe-{slug}", "resources/subscribe", {"uri": uri})
             await method(f"subscribe-{slug}-again", "resources/subscribe", {"uri": uri})
         launched_at = time.time()
-        await call(
-            "start",
-            "start_debug",
-            {
-                "program": prepared["program"],
-                "cwd": str(Path(prepared["program"]).parent),
-                "pre_build": False,
-            },
-        )
+        project_file = prepared.get("buildProject")
+        args = {"program": prepared["program"], "cwd": str(Path(project_file or prepared["program"]).parent),
+                "pre_build": project_file is not None}
+        if project_file is not None:
+            args.update(build_project=project_file, build_configuration="Debug")
+        await call("start", "start_debug", args)
         started = True
+        if project_file is not None:
+            record["builtProgramSha256"] = sha256(Path(prepared["program"]))
         await until("state-running", STATE, state_is("running"), "the target running")
         await until("output-ready", OUTPUT, lambda facts: facts["ready"], "the fixture's own ready line")
         await call(
@@ -851,6 +863,7 @@ async def observe(wire, prepared: dict) -> dict:
         if frames:
             try:
                 record["launchProgress"] = launch_feedback(frames, calls.get("start"))
+                record["buildFeedback"] = build_feedback(frames, calls.get("start"))
                 record["deliveries"] = delivered(frames, calls)
                 record["unbound"] = unbound(frames, calls)
                 record["afterUnsubscribe"] = {
@@ -1028,6 +1041,8 @@ def compare(reference: dict, candidate: dict) -> dict:
             "settled": sorted(record.get("settled") or {}),
             "liveThreads": counts(record),
             "launchProgress": record.get("launchProgress"),
+            "buildFeedback": record.get("buildFeedback"),
+            "builtProgramSha256": record.get("builtProgramSha256"),
             "output": {
                 label: item.get("facts")
                 for label, item in rows.items()
@@ -1102,6 +1117,12 @@ def compare(reference: dict, candidate: dict) -> dict:
         "deliveryOrderDifferences": order_differences,
         "deliveryCountDifferences": count_differences,
         "launchFeedback": compare_launch_feedback(reference, candidate),
+        "buildLogObserved": {
+            name: (bool((record.get("buildFeedback") or {}).get("observed"))
+                   and bool(re.fullmatch(r"[0-9a-f]{64}", record.get("builtProgramSha256") or "")))
+            if record.get("buildFeedback") is not None else None
+            for name, record in (("reference", reference), ("candidate", candidate))
+        },
         "requirements": observed,
         "unmet": {name: sorted(key for key, held in held.items() if not held)
                   for name, held in observed.items()},

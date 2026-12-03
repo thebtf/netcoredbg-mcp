@@ -479,11 +479,7 @@ def run_owned(args, checkout, scratch, output):
     fixture.mkdir()
     (fixture / "Marker.cs").write_bytes(FIXTURE)
     (work / "logs").mkdir()
-    active = active_stage.prepare(checkout, work / "active")
-    require(
-        Path(active["program"]).is_relative_to(work),
-        "the owned active target must be built inside this run's scratch",
-    )
+    active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES}
 
     hashes = {
         "sourceSha": args.source_sha,
@@ -496,9 +492,8 @@ def run_owned(args, checkout, scratch, output):
         "rid": pair.RIDS[args.platform],
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
         "stockAdapterSha256": pair.sha256(adapter),
-        "activeFixture": active["sources"],
-        "activeProgramSha256": active["programSha256"],
-        "activeBreakpointLine": active["breakpointLine"],
+        "activeFixtures": {side: row["sources"] for side, row in active.items()},
+        "activeBreakpointLine": active["reference"]["breakpointLine"],
     }
     require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
 
@@ -526,6 +521,12 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
             f"the {label} peer must run outside the checkout",
         )
         env = pair.environment(workspace, peer, adapter)
+        env.update(DOTNET_CLI_HOME=str(workspace), DOTNET_CLI_TELEMETRY_OPTOUT="1",
+                   DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER="1", MSBUILDDISABLENODEREUSE="1",
+                   UseSharedCompilation="false")
+        if os.name == "nt":
+            env.update({k: os.environ[k] for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+                        "ProgramData", "SystemDrive", "COMSPEC", "PATHEXT") if k in os.environ})
         if label == "candidate":
             path = pair.require_no_python(env)
         else:
@@ -546,7 +547,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
         recorded[label] = asyncio.run(
             capture(
                 peer, arguments, fixture, workspace, env, stderr,
-                output / "raw" / f"{label}-failure.json", active,
+                output / "raw" / f"{label}-failure.json", active[label] if active else None,
             )
         )
         recorded[label]["peerProcesses"] = CAPTURE_PROCESSES + len(neg)
@@ -639,6 +640,7 @@ def main() -> None:
                 "wheelSha256": summary["hashes"]["wheelSha256"],
                 "contentComplete": summary["contentComplete"],
                 "launchFeedback": summary["active"]["launchFeedback"],
+                "buildLogObserved": summary["active"]["buildLogObserved"],
                 "productStatus": summary["productStatus"],
                 "receipt": summary["receipt"],
                 "counts": summary["counts"],
