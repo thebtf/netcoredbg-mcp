@@ -1,0 +1,204 @@
+"""Prepare immutable installed inputs for a single disposable NCD-046 platform job."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+
+from .installed_python_reference import DIGEST, RELEASE, TESTS, fetch_wheel, install_reference, release_dependencies
+from .native_replacement_bootstrap import release_settings
+
+# The platform label in the card is not the SDK's runtime identifier.
+PLATFORMS = {
+    "windows-x64": ("Windows", "X64", "win-x64", "coreclr.dll"),
+    "linux-x64": ("Linux", "X64", "linux-x64", "libcoreclr.so"),
+    "linux-arm64": ("Linux", "ARM64", "linux-arm64", "libcoreclr.so"),
+    "macos-x64": ("macOS", "X64", "osx-x64", "libcoreclr.dylib"),
+    "macos-arm64": ("macOS", "ARM64", "osx-arm64", "libcoreclr.dylib"),
+}
+REPO = TESTS.parent
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while chunk := stream.read(256 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run(*args, cwd=REPO, timeout=600):
+    subprocess.run(args, cwd=cwd, check=True, timeout=timeout)
+
+
+def admit(label):
+    expected_os, expected_arch, _, _ = PLATFORMS[label]
+    env = os.environ
+    # Never create a directory, start a product or change a profile on a developer's machine.
+    require(env.get('GITHUB_ACTIONS') == 'true' and env.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+            and env.get('GITHUB_REPOSITORY') == 'thebtf/netcoredbg-mcp', 'requires a disposable project runner')
+    require((env.get('RUNNER_OS'), env.get('RUNNER_ARCH')) == (expected_os, expected_arch), 'runner labels do not match')
+    observed_arch = {'amd64': 'X64', 'x86_64': 'X64', 'arm64': 'ARM64', 'aarch64': 'ARM64'}
+    require(observed_arch.get(platform.machine().lower()) == expected_arch, 'process architecture does not match')
+    require(platform.system() == {'macOS': 'Darwin'}.get(expected_os, expected_os), 'process OS does not match')
+    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
+    require(sha == env['GITHUB_SHA'], 'checkout does not match source')
+    require(env['GITHUB_RUN_ID'].isdecimal() and env['GITHUB_RUN_ATTEMPT'].isdecimal(), 'bad run identity')
+    return Path(env['RUNNER_TEMP']).resolve(strict=True) / f"install-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
+
+
+def prepare(label):
+    root = admit(label)
+    root.mkdir()
+    evidence = root / 'evidence'
+    evidence.mkdir()
+    windows = label == 'windows-x64'
+    _, _, rid, clr = PLATFORMS[label]
+    published = root / 'publish'
+    sdk = shutil.which('dotnet')
+    require(sdk is not None, 'a .NET SDK is required on the build worker')
+    if windows:
+        run(sdk, 'msbuild', 'tools/native-bundle/NativeBundle.proj', '-restore', '-target:Publish', '-p:Configuration=Release',
+            f'-p:NativeBundleOutput={published}', '-nr:false')
+    else:
+        run(sdk, 'publish', 'host/NetCoreDbg.Mcp.Stateless/NetCoreDbg.Mcp.Stateless.csproj', '-c', 'Release',
+            '-r', rid, '--self-contained', 'true', '-p:NativeBundleRuntime=true', '-o', published)
+    archive = Path(shutil.make_archive(str(root / 'candidate'), 'zip' if windows else 'gztar', published))
+    installed = root / 'installed'
+    installed.mkdir()
+    if windows:
+        with zipfile.ZipFile(archive) as source:
+            source.extractall(installed)
+        require((installed / 'bridge/FlaUIBridge.exe').is_file(), 'Windows installation has no bundled bridge')
+    else:
+        with tarfile.open(archive, 'r:gz') as source:
+            source.extractall(installed, filter='data')
+    executable = 'NetCoreDbg.Mcp.Stateless' + ('.exe' if windows else '')
+    host = installed / executable
+    require(os.access(host, os.X_OK) and (installed / clr).is_file(), 'self-contained apphost/runtime is incomplete')
+    require(sha256(host) == sha256(published / executable), 'received apphost differs from the published one')
+    wheel = fetch_wheel(root)
+    _, reference = install_reference(root / 'oracle', wheel, release_dependencies(root))
+    require(reference.is_file(), 'released console script missing')
+    sample = TESTS / 'fixtures/NativePauseApp'
+    project_dir = root / 'project'
+    shutil.copytree(sample, project_dir, ignore=shutil.ignore_patterns('bin', 'obj'))
+    project = project_dir / 'NativePauseApp.csproj'
+    run(sdk, 'build', project, '-c', 'Debug', cwd=project_dir)
+    readme = subprocess.check_output(['git', 'show', f'{RELEASE}:README.md'], cwd=REPO)
+    (evidence / 'released-readme.md').write_bytes(readme)
+    settings = release_settings(wheel)
+    (evidence / 'released-settings.json').write_text(json.dumps(settings, indent=2), encoding='utf-8')
+    receipt = {'sourceSha': os.environ['GITHUB_SHA'], 'platform': label, 'rid': rid, 'buildSdk': sdk,
+               'runnerImage': f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}",
+               'package': str(archive), 'packageSha256': sha256(archive), 'host': str(host), 'hostSha256': sha256(host),
+               'wheel': str(wheel), 'wheelSha256': DIGEST, 'reference': str(reference), 'project': str(project),
+               'runtimeLibrary': clr, 'runtimeSha256': sha256(installed / clr), 'releasedReadmeSha256': hashlib.sha256(readme).hexdigest()}
+    (evidence / 'inputs.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
+    return root, receipt
+
+
+CASES = ('AC-046-1', 'AC-046-2')
+
+
+def case_record(case, result):
+    require(result.get('ownedCleanup') is True, f'{case}: owned cleanup is unconfirmed')
+    observed = result.get('observed')
+    require(isinstance(observed, str) and bool(observed.strip()), f'{case}: no observation')
+    record = {'id': case, 'observed': observed, 'ownedCleanup': True}
+    for key in ('request', 'reference', 'actual'):
+        require(isinstance(result.get(key), dict) and bool(result[key]), f'{case}: missing {key}')
+        record[key] = result[key]
+    return record
+
+
+def save(path, obj):
+    with path.open('x', encoding='utf-8') as stream:
+        json.dump(obj, stream, ensure_ascii=True, allow_nan=False, indent=2)
+        stream.write('\n')
+
+
+def trace_identity(inputs):
+    return {'card': 'NCD-046', **{key: inputs[key] for key in ('sourceSha', 'platform', 'packageSha256')}}
+
+
+async def capture(label):
+    from .native_install_journey import capture as client_journey
+    from .native_install_preservation import capture as preservation
+
+    root, inputs = prepare(label)
+    evidence = root / 'evidence'
+    (evidence / 'traces').mkdir()
+    (evidence / 'raw').mkdir()
+    paths = tuple(Path(inputs[key]) for key in ('host', 'reference', 'wheel', 'project', 'buildSdk'))
+    for case, observe in zip(CASES, (client_journey, preservation), strict=True):
+        work = root / case
+        output = evidence / 'raw' / case
+        work.mkdir()
+        output.mkdir()
+        try:
+            if case == 'AC-046-2':
+                observer = TESTS / 'fixtures/NativeInstallProbe/NativeInstallProbe.csproj'
+                server = paths[0].with_name('NetCoreDbg.Mcp.Stateless.dll')
+                run(paths[-1], 'run', '--project', observer, '-c', 'Release', '--', server, label,
+                    root / 'installer-api-work', output / 'installer-api.json', timeout=120)
+            result = await observe(work, output, label, *paths)
+            record = case_record(case, result)
+            require(any(p.is_file() and p.stat().st_size for p in output.rglob('*')), f'{case}: missing raw evidence')
+            save(evidence / 'traces' / f'{case}.json', {**trace_identity(inputs), 'records': [record]})
+        except (ValueError, RuntimeError, OSError, AssertionError, subprocess.SubprocessError) as exc:
+            save(output / 'case-failure.json', {'case': case, 'error': f'{type(exc).__name__}: {exc}'})
+            raise
+
+
+def receipt(label, job, archive_digest):
+    root = admit(label)
+    evidence = root / 'evidence'
+    inputs = json.loads((evidence / 'inputs.json').read_bytes())
+    require(inputs['platform'] == label and inputs['sourceSha'] == os.environ['GITHUB_SHA'], 'wrong candidate receipt')
+    require(len(archive_digest) == 64 and all(c in '0123456789abcdef' for c in archive_digest), 'invalid uploaded archive digest')
+    require(job > 0 and sha256(Path(inputs['package'])) == inputs['packageSha256'] and sha256(Path(inputs['host'])) == inputs['hostSha256'],
+            'candidate package or apphost no longer matches the capture')
+    identity = trace_identity(inputs)
+    cases = []
+    for case in CASES:
+        source = f'traces/{case}.json'
+        trace = json.loads((evidence / source).read_bytes())
+        require(all(trace.get(k) == v for k, v in identity.items()), 'case provenance differs')
+        record, = trace['records']
+        require(record['id'] == case, 'wrong case')
+        case_record(case, record)
+        cases.append({'id': case, 'observed': record['observed'], 'source': source, 'status': 'PRODUCT_WORKS'})
+    run_id, attempt = int(os.environ['GITHUB_RUN_ID']), int(os.environ['GITHUB_RUN_ATTEMPT'])
+    return {**identity, 'hostSha256': inputs['hostSha256'], 'runId': run_id, 'attempt': attempt, 'jobId': job,
+            'artifact': f'NCD-046-{label}-{run_id}-{attempt}', 'archiveSha256': archive_digest, 'ownedCleanup': True,
+            'coverage': {'tools': [], 'resources': [], 'prompts': []}, 'cases': cases}
+
+
+if __name__ == '__main__':
+    import asyncio
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('capture').add_argument('platform', choices=PLATFORMS)
+    report = commands.add_parser('receipt')
+    report.add_argument('platform', choices=PLATFORMS)
+    report.add_argument('--job', type=int, required=True)
+    report.add_argument('--archive-digest', required=True)
+    args = parser.parse_args()
+    if args.command == 'capture':
+        asyncio.run(capture(args.platform))
+    else:
+        print('NATIVE_REPLACEMENT_EVIDENCE', json.dumps(receipt(args.platform, args.job, args.archive_digest.removeprefix('sha256:')), separators=(',', ':')))

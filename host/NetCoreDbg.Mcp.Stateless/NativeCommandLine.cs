@@ -63,7 +63,7 @@ internal static class NativeCommandLine
         }
 
         if (projectSpecified && projectFromCwd)
-            return await ErrorAsync("--project-from-cwd cannot be used with --project").ConfigureAwait(false);
+            return await ErrorAsync("--project-from-cwd cannot be used with --project", setupRequested ? 2 : 1).ConfigureAwait(false);
         if (encRequested && !setupRequested)
             return await ErrorAsync("--enc must be used with setup or --setup").ConfigureAwait(false);
         if (setupRequested && encRequested)

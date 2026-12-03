@@ -47,7 +47,7 @@ public sealed class NativeCommandLineTests
     {
         var result = await RunAsync("--legacy-compat", "--project", ".", "--project-from-cwd");
 
-        Assert.NotEqual(0, result.ExitCode);
+        Assert.Equal(1, result.ExitCode);
         Assert.NotEmpty(result.StandardError);
         Assert.DoesNotContain("transport reading messages", result.StandardError, StringComparison.OrdinalIgnoreCase);
     }

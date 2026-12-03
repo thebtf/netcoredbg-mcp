@@ -7,6 +7,9 @@ internal static class Program
     private static void Main()
     {
         Console.WriteLine("NATIVE_PAUSE_READY"); // NATIVE_PAUSE_BREAKPOINT
+        var marker = Environment.GetEnvironmentVariable("NCD_INSTALL_PROFILE");
+        if (marker is "from-profile" or "from-tool")
+            Console.WriteLine($"NATIVE_INSTALL_PROFILE={marker}");
         RunLoop();
     }
 
