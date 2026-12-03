@@ -11,7 +11,7 @@ from .native_replacement_probe import RecordingWire
 from .native_replacement_verify import require
 from .native_snapshot_consumer import MUTABLE, SnapshotOracle, wait_for_phase
 from .native_window_discovery_consumer import Call, call, read_observation
-from .native_window_discovery_runner import installed_entry, managed, private_environment
+from .native_window_discovery_runner import exited_cleanly, installed_entry, managed, private_environment
 
 FIELDS = ['enabled']
 MONITOR_A, SNAP_A = 'monitor', 'initial'
@@ -159,9 +159,7 @@ def verify(trace):
     indexed, clocks = {}, {}
     for owner, stream in frames.items():
         record = peers[owner]
-        require(type(record['exit_code']) is int and record['exit_code'] == 0 and record['forced'] is False
-                and type(record['remaining_observed_processes']) is int and record['remaining_observed_processes'] == 0,
-                f'{owner}: unconfirmed normal EOF/cleanup')
+        require(exited_cleanly(record), f'{owner}: unconfirmed normal EOF/cleanup')
         require('unexpectedEofOutput' not in record and 'journeyFailure' not in record, 'connection did not close normally')
         if trace['side'] == 'candidate':
             require(not any(p['image'].lower().startswith(('python', 'pypy')) for p in record['inventory']), 'native peer invoked Python')

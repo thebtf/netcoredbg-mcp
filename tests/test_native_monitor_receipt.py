@@ -720,8 +720,22 @@ def test_history_uses_the_requested_cursor_even_when_empty(cursor):
         return Call("ui_monitor_events", {"monitor_id": "m", "after_cursor": cursor}, {},
                     {"result": {"structuredContent": {"data": body}}})
     assert _page(page(body))["body"]["cursor"] == cursor
-    with pytest.raises(ValueError, match="cursor differs from request"):
-        _page(page({**body, "cursor": int(cursor) + 1}))
+    assert _page(page({**body, "cursor": cursor}))["body"]["cursor"] == cursor
+    for wrong in (False, "2", 2.5, int(cursor) + 1):
+        with pytest.raises(ValueError, match="cursor differs from request"):
+            _page(page({**body, "cursor": wrong}))
+
+
+@pytest.mark.parametrize("max_events", [1.0, 20.0, 4294967296])
+def test_control_type_start_resolves_one_button_at_any_page_limit(max_events):
+    from .native_monitor_receipt import _default_start
+    args = {"monitor_id": "s", "root_id": ROOT, "control_type": "Button", "max_events": max_events, "fields": None}
+    body = {**start("s"), "buffer_id": "s", "fields": ["focus", "selection", "text"], "baseline_count": 1}
+    def check(body):
+        _default_start(Call("ui_monitor_start", args, {}, {"result": {"structuredContent": {"data": body}}}), "primary")
+    check(body)
+    with pytest.raises(ValueError, match="first matching button"):
+        check({**body, "baseline_count": 2})
 
 
 def test_snapshot_cannot_exceed_the_requested_page():

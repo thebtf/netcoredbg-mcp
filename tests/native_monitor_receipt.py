@@ -492,7 +492,9 @@ def _events(body):
 
 
 def _cursors(body, identity, requested):
-    require(type(body.get("cursor")) is int and body["cursor"] == requested, f"{identity}: cursor differs from request")
+    cursor = body.get("cursor")
+    integral = type(cursor) is int or (type(cursor) is float and cursor.is_integer())
+    require(integral and cursor == requested, f"{identity}: cursor differs from request")
     for name in ("next_cursor", "oldest_cursor", "retained_event_count", "dropped_count"):
         require(type(body.get(name)) is int and body[name] >= 0, f"{identity}: missing or negative {name}")
     require(
@@ -576,6 +578,7 @@ def _timeout(call):
     body = call.body
     require(body.get("status") == "BLOCKED", f"{call.name} did not report its bounded block: {body}")
     require(body.get("reason") == WAIT_TIMEOUT, f"{call.name} blocked for another reason: {body.get('reason')!r}")
+    require(body.get("monitor_id") == call.arguments.get("monitor_id"), "bounded wait named another monitor")
     require(body.get("next_step"), "the blocked wait offered no next step")
     require(body.get("event_count") == 0, "a timed-out wait borrowed retained events")
     _cursors(body, call.arguments.get("monitor_id"), call.arguments.get("after_cursor", 0))
@@ -1471,6 +1474,56 @@ def verify_evidence(output: Path, stamp: dict):
     return _summary(stamp, rebuilt)
 
 
+def _default_start(call, cell):
+    if cell == "fallback":
+        require(shape(call, cell)["kind"] == "backend-refusal", "unexpected bridge-less start")
+        return
+    data = _start(call)
+    if call.name == "ui_monitor_start":
+        require(data.get("buffer_id") == call.arguments["monitor_id"] and type(data.get("baseline_count")) is int
+                and data["baseline_count"] == 1, "type selector must resolve only the first matching button")
+    else:
+        require("monitor_id" not in data and "baseline_count" not in data, "plain buffer reported a monitor baseline")
+
+
+def verify_selector_options(calls, cell):
+    """Judge these reads after cleanup, so one incorrect expectation cannot truncate both original wires."""
+    indexed = {}
+    for call in calls:
+        indexed.setdefault((call.name, encoded(call.arguments)), []).append(call)
+
+    def one(name, args):
+        found = indexed.get((name, encoded(args)), [])
+        require(len(found) == 1, f"{cell}: missing or repeated {name} {args}")
+        return found[0]
+
+    selector = {"root_id": ROOT, "control_type": "Button"}
+    for name in ("ui_events", "ui_monitor_start"):
+        for mode, option, cap in (("omit", {}, 1.0), ("null", {"fields": None}, 20.0), ("empty", {"fields": []}, 4294967296)):
+            key = f"default-{name}-{mode}"
+            ident = {"action": "start", "buffer_id": key} if name == "ui_events" else {"monitor_id": key}
+            _default_start(one(name, {**ident, **selector, "max_events": cap, **option}), cell)
+            if cell == "primary":
+                _stop(one("ui_events", {"action": "stop", "buffer_id": key}))
+    typed = one("ui_events", {"action": "start", "buffer_id": "type-only", **selector, "fields": ["enabled"]})
+    snapshot = one("ui_snapshot", {"snapshot": "type-alone", **selector, "fields": ["enabled"]})
+    if cell == "fallback":
+        require(all(shape(c, cell)["kind"] == "backend-refusal" for c in (typed, snapshot)), "unsupported selector succeeded")
+        return
+    _start(typed)
+    require(_snapshot(snapshot) == {CHANGED: {"enabled": True}}, "Button selector did not return the first restored button")
+    observed = _page(one("ui_events", {"action": "read", "buffer_id": "type-only"}))
+    require(observed["body"]["events"] == [{"kind": "changed", "element_id": CHANGED,
+            "changes": {"enabled": {"before": True, "after": False}}}], "type-only buffer did not isolate the first button")
+    _stop(one("ui_events", {"action": "stop", "buffer_id": "type-only"}))
+    key = "default-ui_monitor_start-empty"
+    for cursor in (-1, 2.0, 2147483648, 9223372036854775808123):
+        body = _page(one("ui_monitor_events", {"monitor_id": key, "after_cursor": cursor}))["body"]
+        require(body["next_cursor"] == body["retained_event_count"] == body["dropped_count"] == body["event_count"] == 0
+                and body["oldest_cursor"] == 1 and body["stale_cursor"] is False, "new cursor page was not empty")
+    _timeout(one("ui_monitor_wait", {"monitor_id": key, "timeout_ms": 0.0, "poll_interval_ms": 20.0, "after_cursor": 2.0}))
+
+
 def legacy_wire_result(call):
     result = call.response.get("result")
     require(isinstance(result, dict) and set(result) == {"content", "isError"} and type(result["isError"]) is bool,
@@ -1497,7 +1550,9 @@ def receipt(output: Path, stamp: dict, archive_sha256: str):
     results = {}
     for side in SIDES:
         for cell in CELLS:
-            for call in capture.peer_calls(cell, side):
+            calls = capture.peer_calls(cell, side)
+            verify_selector_options(calls, cell)
+            for call in calls:
                 legacy_wire_result(call)
         lifetime = capture.lifetime(side)
         require(lifetime["side"] == side and lifetime["wires"]["A"] == capture.wire("primary", side)[1]

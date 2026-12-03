@@ -155,6 +155,13 @@ def _confirm_windows_wait(processes, inventory):
     return remaining, evidence
 
 
+def exited_cleanly(row):
+    return (isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
+            and type(row.get("exit_code")) is int and row["exit_code"] == 0
+            and row.get("forced") is False and type(row.get("remaining_observed_processes")) is int
+            and row["remaining_observed_processes"] == 0)
+
+
 @asynccontextmanager
 async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=None):
     is_peer = decoy_dir is None

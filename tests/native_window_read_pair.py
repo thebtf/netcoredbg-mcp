@@ -18,23 +18,14 @@ from .installed_python_reference import (
 from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_runner import capture_side, fixture_runtime
+from .native_window_discovery_runner import capture_side, exited_cleanly, fixture_runtime
 
 
 def drained(record):
     return (
         isinstance(record, dict)
         and set(record) == {"peer", "decoy"}
-        and all(
-            isinstance(row, dict)
-            and type(row.get("pid")) is int
-            and row["pid"] > 0
-            and type(row.get("exit_code")) is int and row["exit_code"] == 0
-            and row.get("forced") is False
-            and type(row.get("remaining_observed_processes")) is int
-            and row["remaining_observed_processes"] == 0
-            for row in record.values()
-        )
+        and all(exited_cleanly(row) for row in record.values())
     )
 
 
@@ -153,8 +144,7 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
                 finally:
                     save(output / f"lifetime-{side}.json", lifetime.trace)
                 owners = lifetime.trace["peers"]
-                require(owners and all(row.get("exit_code") == 0 and row.get("forced") is False
-                                      and row.get("remaining_observed_processes") == 0 for row in owners.values()),
+                require(set(owners) == {"A", "B"} and all(exited_cleanly(row) for row in owners.values()),
                         f"{label}: registration cleanup unconfirmed; no further fixture may start")
                 continue
             try:
@@ -210,8 +200,12 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
     )
     require(not errors, f"installed read discrepancies: {errors}")
     if qualifying:
-        from .native_monitor_receipt import write_evidence
+        from .native_monitor_receipt import CELLS, SIDES, Capture, verify_selector_options, write_evidence
 
+        capture = Capture(output, stamp)
+        for cell in CELLS:
+            for side in SIDES:
+                verify_selector_options(capture.peer_calls(cell, side), cell)
         write_evidence(output, stamp)
 
 
