@@ -120,7 +120,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             lock (_gate)
             {
                 if ((result is null && effect?.EvaluationDispatched == true) ||
-                    (result is not null && Text((result["cleanup"] as JsonObject)?["status"]) != "PASS") ||
+                    (result is not null && NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) ||
                     (cancellationToken.IsCancellationRequested && effect?.EvaluationDispatched == true))
                     _directCleanupUnconfirmed = true;
                 _directCompletion = null;
@@ -194,6 +194,15 @@ internal sealed class LegacyRuntimeSmokeRuns
                 ["next_actions"] = new JsonArray("runtime_smoke_get_event_delta", "runtime_smoke_mark_event_cursor", "runtime_smoke_evidence_bundle", "runtime_smoke_tail_events")
             };
         }
+    }
+
+    internal static bool NeedsPermanentCleanupHold(JsonObject? cleanup)
+    {
+        if (Text(cleanup?["status"]) == "PASS") return false;
+        // An observed later exit clears the shared worker owner. Do not turn that
+        // temporary hold into a permanent one, or clear unrelated evaluation failures.
+        return Text(cleanup?["pending_file_worker"]) is not { Length: > 0 } worker ||
+               cleanup?["failures"] is not JsonArray { Count: 1 } failures || Text(failures[0]) != worker;
     }
 
     public JsonObject CleanupContract(string? owner)
@@ -381,7 +390,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         lock (_gate)
         {
             string? cleanupStatus = Text((result["cleanup"] as JsonObject)?["status"]);
-            if (cleanupStatus != "PASS") _cleanupUnconfirmed = run;
+            if (NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) _cleanupUnconfirmed = run;
             run.Status = eventKind == "stopped" ? "STOPPED" : Text(result["status"]) ?? "FAIL";
             result["run_id"] = run.Id;
             result["lifecycle_status"] = run.Status;

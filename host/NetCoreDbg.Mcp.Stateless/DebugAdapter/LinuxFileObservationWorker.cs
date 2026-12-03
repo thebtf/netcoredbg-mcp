@@ -186,12 +186,11 @@ internal sealed class LinuxFileObservationOwnership
     internal static LinuxFileObservationOwnership Shared { get; } = new();
 
     private readonly object _gate = new();
-    private Retained? _primary;
-    private string? _reason;
+    private readonly HashSet<Retained> _pending = [];
 
     internal string? UnresolvedReason
     {
-        get { lock (_gate) return _reason; }
+        get { lock (_gate) return _pending.FirstOrDefault()?.Reason; }
     }
 
     /// <summary>
@@ -200,36 +199,34 @@ internal sealed class LinuxFileObservationOwnership
     /// </summary>
     internal bool Retain(string reason, Task? exit, Action release)
     {
-        var retained = new Retained(release);
-        bool primary;
+        var retained = new Retained(reason, release);
+        bool first;
         lock (_gate)
         {
-            primary = _primary is null;
-            if (primary)
-            {
-                _primary = retained;
-                _reason = reason;
-            }
+            first = _pending.Count == 0;
+            _pending.Add(retained);
         }
-        if (exit is null || exit.IsCompleted) Complete(retained);
-        else _ = exit.ContinueWith(_ => Complete(retained), CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        return primary;
+        if (exit is not null)
+            _ = exit.ContinueWith(done =>
+            {
+                if (done.IsCompletedSuccessfully) Complete(retained);
+                else _ = done.Exception; // Failure to observe an exit is not an observed exit.
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return first;
     }
 
     private void Complete(Retained retained)
     {
-        retained.Release();
         lock (_gate)
         {
-            if (!ReferenceEquals(_primary, retained)) return;
-            _primary = null;
-            _reason = null;
+            retained.Release();
+            _pending.Remove(retained);
         }
     }
 
-    private sealed class Retained(Action release)
+    private sealed class Retained(string reason, Action release)
     {
+        internal string Reason { get; } = reason;
         private int _released;
 
         internal void Release()
@@ -245,9 +242,8 @@ internal sealed class LinuxFileObservationOwnership
 
 internal sealed class LinuxFileObservationSession : IAsyncDisposable
 {
-    // One second inside the 5 s plan budget: the observation deadline, not the plan budget, is
-    // what bounds a blocked Linux path lookup, and the parent keeps time to report its cleanup.
-    private static readonly TimeSpan DefaultObservationDeadline = TimeSpan.FromSeconds(4);
+    // An explicit plan deadline wins if it arrives first; an unbudgeted plan still bounds each file read.
+    private static readonly TimeSpan DefaultObservationDeadline = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DefaultCleanupDeadline = TimeSpan.FromMilliseconds(500);
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -265,7 +261,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     private string? _cleanupFailure;
     private bool _unavailable;
     private bool _disposed;
-    private bool _released;
+    private int _released;
 
     internal LinuxFileObservationSession() : this(DefaultObservationDeadline) { }
 
@@ -364,7 +360,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            if (_replies is null) return;
+            if (_replies is null || Volatile.Read(ref _released) != 0 || _cleanupFailure is not null) return;
             CloseRequests();
             // Closing the request pipe is the parent shutdown signal; the child exits on EOF.
             if (await WaitForExitAsync().ConfigureAwait(false) || await TerminateAsync().ConfigureAwait(false))
@@ -492,8 +488,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     // Deterministic release of the exact owned process and both pipes, once, after confirmed exit.
     private void ReleaseOwned()
     {
-        if (_released) return;
-        _released = true;
+        if (Interlocked.Exchange(ref _released, 1) != 0) return;
         CloseRequests();
         try { _replies?.Dispose(); }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }

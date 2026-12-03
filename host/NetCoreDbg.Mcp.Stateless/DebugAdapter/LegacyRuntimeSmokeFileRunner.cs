@@ -605,6 +605,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // is what closes its cleanup. Until that exit is observed the ownership stays reported.
     private static void MarkWorkerCleanupUnconfirmed(JsonObject cleanup, string reason)
     {
+        cleanup["pending_file_worker"] = reason;
         cleanup["status"] = "FAIL";
         if (cleanup["failures"] is JsonArray failures)
         {

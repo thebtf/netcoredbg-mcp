@@ -82,7 +82,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -c Release -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxRegularJsonFileTests|FullyQualifiedName~LegacyJsonPathContractTests|FullyQualifiedName~LinuxFileJsonRefusesNamedPipeWithoutAWriter|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient'
+          --filter 'FullyQualifiedName~LinuxFileJsonReadsARegularFileAndItsLocalSymlinkInOneBudgetedPlan|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxRegularJsonFileTests|FullyQualifiedName~LegacyJsonPathContractTests|FullyQualifiedName~LinuxFileJsonRefusesNamedPipeWithoutAWriter|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient'
 
       - name: Check the evidence controls and the receipt refusals
         run: >-

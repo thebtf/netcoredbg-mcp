@@ -1375,6 +1375,37 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(7, selected?["value"]?.GetValue<int>());
     }
 
+    [Fact]
+    public async Task LinuxFileJsonReadsARegularFileAndItsLocalSymlinkInOneBudgetedPlan()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var original = Path.Combine(root, "owned-document.json");
+        var link = Path.Combine(root, "owned-alias.json");
+        await File.WriteAllTextAsync(original, """{"run_id":"ready"}""");
+        File.CreateSymbolicLink(link, Path.GetFileName(original));
+        var plan = FileJsonSmokePlan(original, "ready");
+        plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 5 };
+        var probes = plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray();
+        var second = probes[0]!.DeepClone();
+        second["path"] = link;
+        second["name"] = "alias";
+        probes.Add(second);
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "two-local-json-observations"));
+        var result = reply["data"]!;
+        Assert.Equal("PASS", (string?)result["status"]);
+        var observations = result["cases"]![0]!["transitions"]![0]!["probes"]!["after"]!.AsArray();
+        Assert.Equal(2, observations.Count);
+        Assert.All(observations, observation =>
+        {
+            Assert.Equal("ready", (string?)observation!["value"]);
+            Assert.Equal(original, (string?)observation["resolved_path"]);
+        });
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]
     private static extern int CreateFixtureFifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 

@@ -280,6 +280,46 @@ public sealed class LinuxFileObservationWorkerTests
     }
 
     [Fact]
+    public void CompletionOfOneWaitDoesNotReleaseAnotherUnconfirmedWorker()
+    {
+        var ownership = NewOwnership();
+        var first = new TaskCompletionSource();
+        var second = new TaskCompletionSource();
+        int releases = 0;
+        Retain(ownership, "one", first.Task, () => releases++);
+        Retain(ownership, "two", second.Task, () => releases++);
+        first.SetResult();
+        Assert.Equal("two", UnresolvedReason(ownership));
+        Assert.Equal(1, releases);
+        second.SetResult();
+        Assert.Null(UnresolvedReason(ownership));
+        Assert.Equal(2, releases);
+    }
+
+    [Theory]
+    [InlineData("{\"status\":\"PASS\"}", false)]
+    [InlineData("{\"status\":\"FAIL\",\"pending_file_worker\":\"exit pending\",\"failures\":[\"exit pending\"]}", false)]
+    [InlineData("{\"status\":\"FAIL\",\"pending_file_worker\":\"exit pending\",\"failures\":[\"evaluation outcome is unconfirmed\",\"exit pending\"]}", true)]
+    [InlineData("{\"status\":\"FAIL\"}", true)]
+    public void OnlyAnIndependentlyTrackedWorkerFailureCanClearOnLateExit(string json, bool permanent)
+    {
+        var type = Production.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeRuns", true)!;
+        var result = type.GetMethod("NeedsPermanentCleanupHold", Static)!.Invoke(null,
+            [System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject()]);
+        Assert.Equal(permanent, result);
+    }
+
+    [Fact]
+    public void AFailedExitObserverIsNotEvidenceOfExit()
+    {
+        var ownership = NewOwnership();
+        bool released = false;
+        Retain(ownership, "unconfirmed", Task.FromException(new IOException("observation unavailable")), () => released = true);
+        Assert.False(released);
+        Assert.Equal("unconfirmed", UnresolvedReason(ownership));
+    }
+
+    [Fact]
     public async Task TheWorkerBodyRefusesAPathItWasNotGivenAsAbsolute()
     {
         await using var input = new MemoryStream(Request("relative.json", 4096));
