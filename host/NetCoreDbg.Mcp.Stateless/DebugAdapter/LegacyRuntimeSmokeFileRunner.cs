@@ -373,90 +373,47 @@ internal static class LegacyRuntimeSmokeFileRunner
     /// </summary>
     private static long? BoundedBytes(JsonNode? node, long limit)
     {
-        long total = 0;
-        return Walk(node) is long bytes && total <= limit ? bytes : null;
+        long remaining = limit;
+        return Fits(node) ? limit - remaining : null;
 
-        // Charges bytes already counted; false means the limit was passed at this point.
-        bool Charge(long bytes)
+        bool Charge(long bytes) => (remaining -= bytes) >= 0;
+        bool FitsString(string text)
         {
-            total += bytes;
-            return total <= limit;
+            if (!Charge(2) || text.Length > remaining) return false;
+            var encoder = JavaScriptEncoder.Default;
+            int plain = 0;
+            while (plain < text.Length && text[plain] < 128 && !encoder.WillEncode(text[plain])) plain++;
+            if (!Charge(plain)) return false;
+            if (plain == text.Length) return true;
+            var input = text.AsSpan(plain);
+            Span<char> chunk = stackalloc char[256];
+            while (!input.IsEmpty)
+            {
+                encoder.Encode(input, chunk, out int consumed, out int written);
+                if (!Charge(Encoding.UTF8.GetByteCount(chunk[..written]))) return false;
+                input = input[consumed..];
+            }
+            return true;
         }
-
-        // Each node charges exactly its own bytes, children included through their own calls, and
-        // returns its exact size so a parent can add only the punctuation between children.
-        long? Walk(JsonNode? value)
+        bool Fits(JsonNode? value)
         {
             switch (value)
             {
-                case null:
-                    return Charge(4) ? 4 : null;
+                case null: return Charge(4);
                 case JsonObject obj:
-                    {
-                        if (obj.Count == 0) return Charge(2) ? 2 : null;
-                        if (!Charge(1)) return null; // '{'
-                        long size = 1;
-                        bool first = true;
-                        foreach (var pair in obj)
-                        {
-                            if (!first) { if (!Charge(1)) return null; size++; } // ','
-                            first = false;
-                            // A key can only be shorter than its UTF-8 form, so this refuses an
-                            // impossible key before the encoder allocates for it.
-                            if (total + pair.Key.Length > limit) return null;
-                            long key = StringBytes(pair.Key) + 3; // "key":
-                            if (!Charge(key)) return null;
-                            size += key;
-                            if (Walk(pair.Value) is not long child) return null;
-                            size += child;
-                        }
-                        if (!Charge(1)) return null; // '}'
-                        return size + 1;
-                    }
+                    if (!Charge(2L + Math.Max(0, obj.Count - 1) + obj.Count)) return false; // braces, commas, colons
+                    foreach (var (key, child) in obj)
+                        if (!FitsString(key) || !Fits(child)) return false;
+                    return true;
                 case JsonArray array:
-                    {
-                        if (array.Count == 0) return Charge(2) ? 2 : null;
-                        if (!Charge(1)) return null; // '['
-                        long size = 1;
-                        for (int i = 0; i < array.Count; i++)
-                        {
-                            if (i != 0) { if (!Charge(1)) return null; size++; } // ','
-                            if (Walk(array[i]) is not long child) return null;
-                            size += child;
-                        }
-                        if (!Charge(1)) return null; // ']'
-                        return size + 1;
-                    }
+                    if (!Charge(2L + Math.Max(0, array.Count - 1))) return false;
+                    foreach (var child in array) if (!Fits(child)) return false;
+                    return true;
                 case JsonValue scalar:
-                    {
-                        long length;
-                        if (scalar.TryGetValue<string>(out var text))
-                        {
-                            if (total + text.Length > limit) return null;
-                            length = StringBytes(text) + 2;
-                        }
-                        // A number or literal keeps the spelling it was parsed with.
-                        else if (scalar.TryGetValue<JsonElement>(out var element)) length = element.GetRawText().Length;
-                        else length = Encoding.UTF8.GetByteCount(scalar.ToJsonString());
-                        return Charge(length) ? length : null;
-                    }
-                default:
-                    return null;
+                    return scalar.TryGetValue<string>(out var text) ? FitsString(text) : Charge(LegacySmokeJson.NonStringBytes(scalar));
+                default: return false;
             }
         }
-    }
-
-    private static readonly JavaScriptEncoder WireEncoder = JavaScriptEncoder.Default;
-
-    // The bytes one JSON string takes on the wire, without its quotes. Plain printable ASCII that
-    // the default encoder never escapes is one byte per character, so it costs no encode buffer;
-    // anything else is measured with the same encoder Utf8JsonWriter uses.
-    private static long StringBytes(string text)
-    {
-        foreach (char c in text)
-            if (c is < ' ' or > '~' || c is '"' or '\\' or '<' or '>' or '&' or '\'' or '+' or '`')
-                return Encoding.UTF8.GetByteCount(WireEncoder.Encode(text));
-        return text.Length;
     }
 
     private static string ProbeKey(JsonObject probe) => Text(probe["name"]) is { Length: > 0 } name
@@ -486,10 +443,10 @@ internal static class LegacyRuntimeSmokeFileRunner
                 // first, and the closure stops measuring before that row can be materialised.
                 long? rowBytes = BoundedBytes(row, MaxEvidenceBytes);
                 long cost = rowBytes ?? MaxEvidenceBytes + 1;
-                if (row["value"] is { } value && !duplicates.Contains(ProbeKey(probes[i]!.AsObject())))
+                if (rowBytes is not null && row["value"] is { } value && !duplicates.Contains(ProbeKey(probes[i]!.AsObject())))
                 {
                     long? valueBytes = BoundedBytes(value, MaxEvidenceBytes);
-                    cost = rowBytes is null || valueBytes is null ? MaxEvidenceBytes + 1 : cost + 4 * valueBytes.Value;
+                    cost = valueBytes is null ? MaxEvidenceBytes + 1 : cost + 4 * valueBytes.Value;
                 }
                 bytes += cost;
                 _files.Add((cost, i));

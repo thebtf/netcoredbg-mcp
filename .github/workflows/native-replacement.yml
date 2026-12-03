@@ -85,14 +85,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_OutputEvidence_DeclaredMatchCountAndBoundedPatternEcho|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected|FullyQualifiedName~LegacyRuntimeSmoke_UnsupportedPlanIsBlockedBeforeExecution|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~FileJsonReadsAnEscapedSurrogateKeyButDoesNotPublishAReplacementCharacter|FullyQualifiedName~SearchOutput_EnforcesExactSerializedSizeWithoutPartialResults|FullyQualifiedName~SearchOutput_PatternThatCannotFitInAResultIsRejectedBeforeRegexParsing|FullyQualifiedName~SearchOutput_SplitsAllLogicalLineSeparatorsAndDoesNotAddATrailingLine'
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~LegacyCompat_OutputEvidence_DeclaredMatchCountAndBoundedPatternEcho|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected|FullyQualifiedName~LegacyRuntimeSmoke_UnsupportedPlanIsBlockedBeforeExecution|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~FileJsonReadsAnEscapedSurrogateKeyButDoesNotPublishAReplacementCharacter|FullyQualifiedName~SearchOutput_EnforcesExactSerializedSizeWithoutPartialResults|FullyQualifiedName~SearchOutput_PatternThatCannotFitInAResultIsRejectedBeforeRegexParsing|FullyQualifiedName~SearchOutput_SplitsAllLogicalLineSeparatorsAndDoesNotAddATrailingLine'
 
       - name: Check the Linux file reader, selector and public file probe
         if: matrix.platform == 'linux-x64' && inputs.mode == 'qualification'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -c Release -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LinuxFileJsonReadsARegularFileAndItsLocalSymlinkInOneBudgetedPlan|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxRegularJsonFileTests|FullyQualifiedName~LegacyJsonPathContractTests|FullyQualifiedName~LinuxFileJsonRefusesNamedPipeWithoutAWriter|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient'
+          --filter 'FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~LinuxFileJsonReadsARegularFileAndItsLocalSymlinkInOneBudgetedPlan|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxRegularJsonFileTests|FullyQualifiedName~LegacyJsonPathContractTests|FullyQualifiedName~LinuxFileJsonRefusesNamedPipeWithoutAWriter|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient'
 
       - name: Check the evidence controls and the receipt refusals
         run: >-

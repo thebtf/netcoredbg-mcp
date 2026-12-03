@@ -50,6 +50,17 @@ internal static class LegacySmokeJson
         }
     }
 
+    internal static int NonStringBytes(JsonValue value)
+    {
+        if (value.TryGetValue<JsonElement>(out var raw))
+            return System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(raw).Length;
+        if (value.TryGetValue<bool>(out var flag)) return flag ? 4 : 5;
+        Span<byte> digits = stackalloc byte[20];
+        if (value.TryGetValue<long>(out var wide) && System.Buffers.Text.Utf8Formatter.TryFormat(wide, digits, out var length)) return length;
+        if (value.TryGetValue<int>(out var small) && System.Buffers.Text.Utf8Formatter.TryFormat(small, digits, out length)) return length;
+        return Encoding.UTF8.GetByteCount(value.ToJsonString());
+    }
+
     private static string Text(ref Utf8JsonReader reader)
     {
         var raw = reader.ValueSpan;

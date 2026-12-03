@@ -113,6 +113,11 @@ internal sealed class LegacyRuntimeSmokeRuns
         try
         {
             result = await LegacyRuntimeSmokeFileRunner.RunAsync(plan, cancellationToken, observer, effect).ConfigureAwait(false);
+            // Direct clients receive the released application error. Keep the final cleanup
+            // result for admission of the next run rather than treating this as lost execution.
+            if (result["exception"] is JsonObject error)
+                throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation,
+                    error["type"]!.GetValue<string>(), error["message"]!.GetValue<string>());
             return result;
         }
         finally
@@ -127,6 +132,44 @@ internal sealed class LegacyRuntimeSmokeRuns
                 completion.TrySetResult();
             }
         }
+    }
+
+    internal static JsonObject SelectionFailure(LegacyJsonPathException error, JsonObject admission, long elapsed, JsonObject cleanup)
+    {
+        const string reason = "runtime smoke runner raised exception";
+        cleanup["failed_case_cleanups"] = new JsonArray();
+        var detail = new JsonObject { ["type"] = error.ErrorType, ["message"] = error.Message };
+        var result = new JsonObject
+        {
+            ["status"] = "FAIL",
+            ["reason"] = reason,
+            ["elapsed_ms"] = elapsed,
+            ["action_count"] = 0,
+            ["completed_steps"] = new JsonArray(),
+            ["failed_assertions"] = new JsonArray(),
+            ["evidence_refs"] = new JsonArray(),
+            ["cases"] = new JsonArray(),
+            ["generated_case_count"] = 0,
+            ["metrics_thresholds"] = null,
+            ["baseline"] = null,
+            ["cleanup"] = cleanup,
+            ["exception"] = detail,
+            ["compact"] = new JsonObject
+            {
+                ["status"] = "FAIL",
+                ["reason"] = reason,
+                ["elapsed_ms"] = elapsed,
+                ["action_count"] = 0,
+                ["generated_case_count"] = 0,
+                ["case_count"] = 0,
+                ["cleanup"] = cleanup.DeepClone(),
+                ["evidence_refs"] = new JsonArray(),
+                ["exception"] = LegacyRuntimeSmokeFileRunner.Compact(detail),
+            },
+        };
+        foreach (var field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds" })
+            result[field] = admission[field]?.DeepClone();
+        return result;
     }
 
     public JsonObject GetResult(string runId, string? owner)
@@ -338,7 +381,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         try
         {
             result = await runner(plan, run.Cancellation.Token).ConfigureAwait(false);
-            eventKind = "completed";
+            eventKind = result["exception"] is JsonObject ? "failed" : "completed";
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {

@@ -87,46 +87,26 @@ public sealed class FileJsonResponseBudgetTests
     }
 
     [Fact]
-    public void RepeatedLongNumbersAreChargedEachTheirOwnLength()
+    public void RepeatedSelectedNumbersConsumeTheirOriginalSpellingBeforeClone()
     {
-        // One selected number repeated four times must cost four spellings, not four units.
-        var number = JsonNode.Parse(new string('7', 40))!;
-        var array = new JsonArray();
-        for (int i = 0; i < 4; i++) array.Add(number.DeepClone());
-        Assert.Equal(4 * 40 + 5, Wire(array));
-    }
-
-    [Theory]
-    [InlineData("1", 1)]
-    [InlineData("1e0", 1)]
-    [InlineData("1.00", 1)]
-    public void TheSelectorChargesALongNumberItsOwnSpellingForEachRepeat(string json, int repeats)
-    {
-        // The selector bound shrinks in proportion to spelling length: the same few repeats that
-        // pass for a one-character number must refuse when each number is a long token.
-        var document = JsonNode.Parse("""{"items":[{"n":""" + json + "}]}")!;
-        var values = Select("$.items[*].n", document);
-        Assert.Equal(repeats, values.Count);
+        var budgetType = Selector.GetNestedType("Budget", BindingFlags.NonPublic)!;
+        var budget = Activator.CreateInstance(budgetType, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            null, [CancellationToken.None, 14], null)!;
+        var reserve = budgetType.GetMethod("ReserveOutput", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var number = JsonNode.Parse("10.000")!;
+        reserve.Invoke(budget, [number]);
+        reserve.Invoke(budget, [number]); // Two node units and twelve token bytes exactly fit.
+        var failure = Assert.Throws<TargetInvocationException>(() => reserve.Invoke(budget, [number]));
+        Assert.Contains("output size", failure.InnerException!.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void ANumberTokenLongerThanTheOutputBudgetRefusesTheSelectionBeforeItIsCloned()
+    public void EscapingAcrossAChunkBoundaryKeepsTheExactWireLength()
     {
-        // The number spelling is the whole document here, so charging one unit per match would
-        // let the selection through. Charging the token length refuses it within the bound.
-        var longNumber = JsonNode.Parse(new string('7', 1024 * 1024 + 1))!;
-        var document = new JsonObject { ["n"] = longNumber };
-        var failure = Assert.Throws<TargetInvocationException>(() => Select("$.n", document));
-        var inner = failure.InnerException!;
-        Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyJsonPathBoundException", inner.GetType().FullName);
-        Assert.Contains("output size", inner.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void AShortNumberSelectionStillPasses()
-    {
-        var document = new JsonObject { ["n"] = JsonNode.Parse(new string('7', 32))! };
-        Assert.Single(Select("$.n", document));
+        var value = JsonValue.Create(string.Concat(Enumerable.Repeat("q\n\"\U0001F600", 72)));
+        int bytes = Wire(value);
+        Assert.Equal(bytes, Bounded(value, bytes));
+        Assert.Null(Bounded(value, bytes - 1));
     }
 
     [Theory]
@@ -219,12 +199,5 @@ public sealed class FileJsonResponseBudgetTests
     private static long? Bounded(JsonNode? node, long limit) =>
         (long?)Runner.GetMethod("BoundedBytes", Static)!.Invoke(null, [node, limit]);
 
-    private static JsonArray Select(string expression, JsonNode document)
-    {
-        var values = (System.Collections.IEnumerable)Selector.GetMethod("Select", Static)!
-            .Invoke(null, [expression, document, CancellationToken.None])!;
-        var array = new JsonArray();
-        foreach (JsonNode? value in values) array.Add(value);
-        return array;
-    }
+
 }
