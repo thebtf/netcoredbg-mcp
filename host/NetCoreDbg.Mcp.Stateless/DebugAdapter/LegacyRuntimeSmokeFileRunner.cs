@@ -78,7 +78,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (probe["checkpoint"] is not null && Text(probe["checkpoint"]) is null) return "checkpoint must be a string or null";
             if (probe.ContainsKey("regex") && (probe["regex"] is not JsonValue regex || !regex.TryGetValue<bool>(out _))) return "regex must be a boolean";
             if (!Patterns(probe["required"]) || !Patterns(probe["forbidden"])) return "output.since patterns must be bounded lists of strings";
-            if (probe.ContainsKey("max_matches") && !Integer(probe["max_matches"], out _)) return "max_matches must be an integer or a JSON integer form";
+            if (probe.ContainsKey("max_matches") && !JsonIntegerInput.TryRead(probe["max_matches"], out _)) return "max_matches must be an integer or a JSON integer form";
             return null;
         }
         if (Text(probe["kind"]) == "output.field")
@@ -196,6 +196,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                         : await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     observed.Add(observation);
+                    if (fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null)
+                    {
+                        unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
+                        break;
+                    }
                     if (observation["outcome_unknown"]?.GetValue<bool>() == true)
                     {
                         unknownEffect = true;
@@ -261,10 +266,11 @@ internal static class LegacyRuntimeSmokeFileRunner
             // An unowned-until-exit worker is a cleanup failure, not a passing run: it is reported
             // in the status, every cleanup block and the compact payload.
             string? workerReason = fileCleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
-            string status = workerReason is not null ? "FAIL"
-                : timedOut || unknownEffect ? "IMPASSE"
+            string status = unknownEffect ? "IMPASSE" : workerReason is not null ? "FAIL"
+                : timedOut ? "IMPASSE"
                 : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
-            string reason = workerReason is not null ? workerReason
+            string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Evaluation outcome is unknown. Do not retry automatically."
+                : workerReason is not null ? workerReason
                 : timedOut ? TimeoutReason(effect)
                 : status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed";
             string caseReason = status == "PASS" ? "case passed" : reason;
@@ -649,10 +655,5 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static bool Only(JsonObject obj, params string[] accepted) => obj.All(pair => accepted.Contains(pair.Key, StringComparer.Ordinal));
     private static bool IntegerEquals(JsonNode? node, int expected) => node is JsonValue value && value.TryGetValue<int>(out int actual) && actual == expected;
-    private static bool Integer(JsonNode? node, out long value)
-    {
-        value = 0;
-        return node is JsonValue candidate && candidate.TryGetValue<long>(out value);
-    }
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 }

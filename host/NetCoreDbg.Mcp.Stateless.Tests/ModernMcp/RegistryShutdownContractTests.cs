@@ -531,6 +531,21 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(1, observed?["value"]?["matched_line_count"]?.GetValue<int>());
             Assert.Equal("output:before", observed?["evidence_ref"]?.GetValue<string>());
 
+            foreach (var spelling in new[] { "1", "1e0" })
+            {
+                var capped = Probe();
+                capped["required"] = new JsonArray("[");
+                capped["max_matches"] = JsonNode.Parse(spelling);
+                var limited = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
+                    new JsonObject { ["plan"] = Plan(capped) }, "limit-" + spelling, owner));
+                Assert.Equal(1, (int?)limited["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["matched_line_count"]);
+            }
+            var fractional = Probe();
+            fractional["max_matches"] = JsonNode.Parse("1.5");
+            var refusedFraction = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan",
+                new JsonObject { ["plan"] = Plan(fractional) }, "fractional-output-limit", owner));
+            Assert.False((bool?)refusedFraction["data"]?["can_run"]);
+
             var forbidden = Probe();
             forbidden["forbidden"] = new JsonArray("fatal [x]");
             forbidden["max_matches"] = 0;
@@ -1334,7 +1349,8 @@ public sealed class RegistryShutdownContractTests
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
-        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "expression-data.json");
+        using var sample = new LocalJsonFixture();
+        var path = sample.Name;
         await File.WriteAllTextAsync(path, """{"items":[{"id":2},{"id":1}],"large":9007199254740993,"dup":1,"dup":2}""");
         var plan = FileJsonSmokePlan(path, "");
         var args = plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!;
@@ -1356,7 +1372,8 @@ public sealed class RegistryShutdownContractTests
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
-        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "list.json");
+        using var sample = new LocalJsonFixture();
+        var path = sample.Name;
         await File.WriteAllTextAsync(path, "[1]");
         var plan = FileJsonSmokePlan(path, "");
         plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["jsonpath"] = selector;
@@ -1378,7 +1395,8 @@ public sealed class RegistryShutdownContractTests
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
-        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "surrogate.json");
+        using var sample = new LocalJsonFixture();
+        var path = sample.Name;
         await File.WriteAllTextAsync(path, """{"\ud800":7,"text":"\udfff"}""");
         async Task<JsonNode?> Probe(string selector)
         {
@@ -1405,29 +1423,41 @@ public sealed class RegistryShutdownContractTests
         if (!OperatingSystem.IsLinux()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
-        var root = Path.GetDirectoryName(harness.ProgramPath)!;
-        var original = Path.Combine(root, "owned-document.json");
-        var link = Path.Combine(root, "owned-alias.json");
+        using var sample = new LocalJsonFixture();
+        var original = sample.Name;
+        var link = original + ".link";
         await File.WriteAllTextAsync(original, """{"run_id":"ready"}""");
         File.CreateSymbolicLink(link, Path.GetFileName(original));
-        var plan = FileJsonSmokePlan(original, "ready");
-        plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 5 };
-        var probes = plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray();
-        var second = probes[0]!.DeepClone();
-        second["path"] = link;
-        second["name"] = "alias";
-        probes.Add(second);
-        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "two-local-json-observations"));
-        var result = reply["data"]!;
-        Assert.Equal("PASS", (string?)result["status"]);
-        var observations = result["cases"]![0]!["transitions"]![0]!["probes"]!["after"]!.AsArray();
-        Assert.Equal(2, observations.Count);
-        Assert.All(observations, observation =>
+        try
         {
-            Assert.Equal("ready", (string?)observation!["value"]);
-            Assert.Equal(original, (string?)observation["resolved_path"]);
-        });
-        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+            var plan = FileJsonSmokePlan(original, "ready");
+            plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 5 };
+            var probes = plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray();
+            var second = probes[0]!.DeepClone();
+            second["path"] = link;
+            second["name"] = "alias";
+            probes.Add(second);
+            var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "two-local-json-observations"));
+            var result = reply["data"]!;
+            Assert.Equal("PASS", (string?)result["status"]);
+            var observations = result["cases"]![0]!["transitions"]![0]!["probes"]!["after"]!.AsArray();
+            Assert.Equal(2, observations.Count);
+            Assert.All(observations, observation =>
+            {
+                Assert.Equal("ready", (string?)observation!["value"]);
+                Assert.Equal(original, (string?)observation["resolved_path"]);
+            });
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+        finally { File.Delete(link); }
+    }
+
+    private sealed class LocalJsonFixture : IDisposable
+    {
+        internal string Name { get; } = Path.Combine(OperatingSystem.IsLinux() ? "/dev/shm" : Path.GetTempPath(),
+            $"native-json-{Guid.NewGuid():N}.json");
+        internal LocalJsonFixture() => File.Open(Name, FileMode.CreateNew, FileAccess.Write, FileShare.None).Dispose();
+        public void Dispose() => File.Delete(Name);
     }
 
     [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]

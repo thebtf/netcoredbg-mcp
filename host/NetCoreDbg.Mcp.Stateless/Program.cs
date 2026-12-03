@@ -146,7 +146,7 @@ internal static partial class Program
                         && invocation["name"] is JsonValue smokeTool && smokeTool.TryGetValue<string>(out var smokeName)
                         && smokeName is "run_runtime_smoke" or "runtime_smoke_validate_plan" or "runtime_smoke_run_plan" or "runtime_smoke_start" or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe"
                         && invocation["arguments"] is JsonObject smokeArguments
-                        && (smokeArguments["plan"] ?? smokeArguments["probe"]) is { } input && !LegacySmokeJson.InputFitsWire(input))
+                        && !LegacySmokeJson.InputFitsWire(smokeArguments))
                         throw new McpProtocolException("Runtime smoke input contains an unpaired Unicode surrogate.", McpErrorCode.InvalidParams);
 
                     if (context.JsonRpcMessage is JsonRpcRequest { Method: "tools/call", Params: JsonObject call }
@@ -992,7 +992,7 @@ internal static partial class Program
                         || (categoryOption.ValueKind == JsonValueKind.String && categoryOption.GetString() == string.Empty));
                 var compositeMayEvaluate = name == GetExceptionContext
                     && (!arguments.TryGetValue("max_inner_exceptions", out var innerDepth)
-                        || !TryReadOutputLineCount(innerDepth, out var depth) || depth != 0);
+                        || !JsonIntegerInput.TryRead(innerDepth, out var depth) || depth != 0);
                 var mutation = name is StartDebug or AttachDebug or StopDebug or RestartDebug or TerminateDebug or StepOver or StepInto or StepOut or PauseExecution
                     or ContinueExecution or AddBreakpoint or RemoveBreakpoint or AddFunctionBreakpoint or RemoveFunctionBreakpoint or ClearBreakpoints or HygienePreflight or AddTracepoint or RemoveTracepoint or GroupCreate or GroupInspect or GroupClear or ClearTraceLog or EvaluateExpression or QuickEvaluate or SetVariable or ApplyCodeChange or WriteMemory or ConfigureExceptions or GetStepInTargets
                     or "create_snapshot" or "analyze_collection" or "summarize_object" or "output_checkpoint" or "output_assert_since" or RunRuntimeSmoke || IsLegacyWpfTool(name) || LegacyRuntimeSmokeFacade.RequiresOwner(name) || consumesOutput || compositeMayEvaluate;
@@ -1370,7 +1370,7 @@ internal static partial class Program
                         if (breakpointSourceValid && IsLegacyGroupSourceQuarantined(breakpointFile!))
                             return LegacyError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
                         if (!breakpointSourceValid || !arguments.TryGetValue("line", out var traceLine)
-                            || !TryReadOutputLineCount(traceLine, out var lineNumber) || lineNumber is < 1 or > int.MaxValue
+                            || !JsonIntegerInput.TryRead(traceLine, out var lineNumber) || lineNumber is < 1 or > int.MaxValue
                             || !arguments.TryGetValue("expression", out var expression) || expression.ValueKind != JsonValueKind.String
                             || expression.GetString() is not { } expressionText || Encoding.UTF8.GetByteCount(expressionText) > 4096)
                             return LegacyError("Invalid tracepoint source, line or expression.");
@@ -1608,7 +1608,7 @@ internal static partial class Program
                     if (!TryReadOptionalLegacyBreakpointOption(arguments, "condition", out breakpointCondition)
                         || !TryReadOptionalLegacyBreakpointOption(arguments, "hit_condition", out breakpointHitCondition))
                         return LegacyError("Invalid breakpoint condition.");
-                    if (!arguments.TryGetValue("line", out var line) || !TryReadOutputLineCount(line, out var lineNumber)
+                    if (!arguments.TryGetValue("line", out var line) || !JsonIntegerInput.TryRead(line, out var lineNumber)
                         || lineNumber is < 1 or > int.MaxValue)
                         return LegacyError("Invalid breakpoint line.");
                     if (!breakpointSourceValid) return LegacyError("Breakpoint source unavailable.");
@@ -2587,7 +2587,7 @@ internal static partial class Program
                     int? frameId = null;
                     if (arguments.TryGetValue("frame_id", out var frame) && frame.ValueKind != JsonValueKind.Null)
                     {
-                        if (!TryReadOutputLineCount(frame, out var number) || number is < int.MinValue or > int.MaxValue)
+                        if (!JsonIntegerInput.TryRead(frame, out var number) || number is < int.MinValue or > int.MaxValue)
                             return LegacyError("Invalid frame_id.");
                         frameId = (int)number;
                     }
@@ -2745,11 +2745,11 @@ internal static partial class Program
                 var targetedStep = false;
                 if (name == StepInto && arguments.Remove("target_id", out var target) && target.ValueKind != JsonValueKind.Null)
                 {
-                    if (!TryReadOutputLineCount(target, out var targetNumber) || targetNumber is < int.MinValue or > int.MaxValue)
+                    if (!JsonIntegerInput.TryRead(target, out var targetNumber) || targetNumber is < int.MinValue or > int.MaxValue)
                         return LegacyError("Invalid target_id.");
                     if (arguments.TryGetValue("thread_id", out var targetThread) && targetThread.ValueKind != JsonValueKind.Null)
                     {
-                        if (!TryReadOutputLineCount(targetThread, out var targetThreadNumber) || targetThreadNumber is < int.MinValue or > int.MaxValue)
+                        if (!JsonIntegerInput.TryRead(targetThread, out var targetThreadNumber) || targetThreadNumber is < int.MinValue or > int.MaxValue)
                             return LegacyError("Invalid thread_id.");
                         if (targetThreadNumber == 0) arguments["thread_id"] = JsonSerializer.SerializeToElement<int?>(null);
                     }
@@ -2764,7 +2764,7 @@ internal static partial class Program
                 {
                     if (pauseThread.ValueKind == JsonValueKind.Null)
                         arguments["threadId"] = pauseThread;
-                    else if (TryReadOutputLineCount(pauseThread, out var threadNumber) && threadNumber is >= int.MinValue and <= int.MaxValue)
+                    else if (JsonIntegerInput.TryRead(pauseThread, out var threadNumber) && threadNumber is >= int.MinValue and <= int.MaxValue)
                         arguments["threadId"] = JsonSerializer.SerializeToElement((int)threadNumber);
                     else return LegacyError("Invalid thread_id.");
                 }
@@ -2776,7 +2776,7 @@ internal static partial class Program
                     _legacyTracePauseRevision++;
                 }
                 if (name == GetExceptionInfo && arguments.TryGetValue("thread_id", out var exceptionThread)
-                    && TryReadOutputLineCount(exceptionThread, out var exceptionThreadNumber) && exceptionThreadNumber == 0)
+                    && JsonIntegerInput.TryRead(exceptionThread, out var exceptionThreadNumber) && exceptionThreadNumber == 0)
                     arguments["thread_id"] = JsonSerializer.SerializeToElement<int?>(null);
                 if (name == GetExceptionContext && !arguments.ContainsKey("max_inner_exceptions"))
                     arguments["max_inner_exceptions"] = JsonSerializer.SerializeToElement(5);
@@ -2802,7 +2802,7 @@ internal static partial class Program
                             return LegacyError("Variable filtering is not supported.");
                         arguments.Remove("filter");
                         if (!arguments.Remove("variables_reference", out var reference)
-                            || !TryReadOutputLineCount(reference, out var referenceNumber)
+                            || !JsonIntegerInput.TryRead(reference, out var referenceNumber)
                             || referenceNumber is < 1 or > int.MaxValue)
                             return LegacyError("A valid variables_reference is required.");
                         arguments["variablesReference"] = JsonSerializer.SerializeToElement((int)referenceNumber);
@@ -2812,7 +2812,7 @@ internal static partial class Program
                         var selectedFrame = _legacyCurrentFrameId.Value;
                         if (arguments.Remove("frame_id", out var frame) && frame.ValueKind != JsonValueKind.Null)
                         {
-                            if (!TryReadOutputLineCount(frame, out var frameNumber) || frameNumber is < int.MinValue or > int.MaxValue)
+                            if (!JsonIntegerInput.TryRead(frame, out var frameNumber) || frameNumber is < int.MinValue or > int.MaxValue)
                                 return LegacyError("Invalid frame_id.");
                             if (frameNumber != 0) selectedFrame = (int)frameNumber;
                         }
@@ -3742,7 +3742,7 @@ internal static partial class Program
                         || !fields.TryGetValue("file", out var fileValue) || fileValue.ValueKind != JsonValueKind.String
                         || string.IsNullOrWhiteSpace(fileValue.GetString())
                         || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(fileValue.GetString()!, out var file, requireExistingFile: true)
-                        || !fields.TryGetValue("line", out var lineValue) || !TryReadOutputLineCount(lineValue, out var line)
+                        || !fields.TryGetValue("line", out var lineValue) || !JsonIntegerInput.TryRead(lineValue, out var line)
                         || line is < 1 or > int.MaxValue
                         || !TryReadOptionalLegacyBreakpointOption(fields, "condition", out var condition)
                         || !TryReadOptionalLegacyBreakpointOption(fields, "hit_condition", out var hitCondition)) return false;
@@ -3929,7 +3929,7 @@ internal static partial class Program
             long? limit = null;
             if (arguments.TryGetValue("limit", out var limitValue) && limitValue.ValueKind != JsonValueKind.Null)
             {
-                if (!TryReadOutputLineCount(limitValue, out var count)) return LegacyError("Invalid trace limit.");
+                if (!JsonIntegerInput.TryRead(limitValue, out var count)) return LegacyError("Invalid trace limit.");
                 limit = count;
             }
             if (!_legacyTraceManagerCreated)
@@ -4083,7 +4083,7 @@ internal static partial class Program
         private static bool TryReadTraceInteger(JsonElement cursor, string key, out long result)
         {
             result = 0;
-            return !cursor.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null || TryReadOutputLineCount(value, out result);
+            return !cursor.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null || JsonIntegerInput.TryRead(value, out result);
         }
 
         private Dictionary<string, object?> BuildLegacyTraceCursor(LegacyTraceEntry[] entries, string? filter, LegacyTraceEntry[]? global = null)
@@ -4138,7 +4138,7 @@ internal static partial class Program
                 if (!arguments.TryGetValue("pattern", out var pattern) || pattern.ValueKind != JsonValueKind.String)
                     return LegacyError("Unsupported or invalid argument.");
                 long contextLines = 2;
-                if (arguments.TryGetValue("context_lines", out var context) && !TryReadOutputLineCount(context, out contextLines))
+                if (arguments.TryGetValue("context_lines", out var context) && !JsonIntegerInput.TryRead(context, out contextLines))
                     return LegacyError("Unsupported or invalid argument.");
                 string? category = null;
                 if (arguments.TryGetValue("category", out var categoryValue))
@@ -4173,7 +4173,7 @@ internal static partial class Program
                 regex = regexValue.GetBoolean();
             }
             long maxMatches = 20;
-            if (arguments.TryGetValue("max_matches", out var maxValue) && !TryReadOutputLineCount(maxValue, out maxMatches))
+            if (arguments.TryGetValue("max_matches", out var maxValue) && !JsonIntegerInput.TryRead(maxValue, out maxMatches))
                 return LegacyError("Unsupported or invalid argument.");
             try
             {
@@ -4271,10 +4271,8 @@ internal static partial class Program
                 var required = probe["required"] is JsonArray requiredItems ? requiredItems.Select(item => item!.GetValue<string>()).ToArray() : [];
                 var forbidden = probe["forbidden"] is JsonArray forbiddenItems ? forbiddenItems.Select(item => item!.GetValue<string>()).ToArray() : [];
                 var maxMatches = 20L;
-                if (probe["max_matches"] is JsonValue maxValue)
-                {
-                    maxMatches = maxValue.TryGetValue<long>(out var declared) ? declared : 20;
-                }
+                if (probe.TryGetPropertyValue("max_matches", out var maxValue) && !JsonIntegerInput.TryRead(maxValue, out maxMatches))
+                    throw new InvalidOperationException("The validated output.since probe has no integral max_matches.");
                 JsonObject result;
                 try
                 {
@@ -4888,7 +4886,7 @@ internal static partial class Program
         {
             value = fallback;
             if (!arguments.TryGetValue(key, out var input)) return true;
-            if (!TryReadOutputLineCount(input, out var number) || number < minimum || number > maximum) return false;
+            if (!JsonIntegerInput.TryRead(input, out var number) || number < minimum || number > maximum) return false;
             value = (int)number;
             return true;
         }
@@ -9097,7 +9095,7 @@ internal static partial class Program
                 return false;
             }
 
-            if (arguments.TryGetValue("lines", out var linesElement) && !TryReadOutputLineCount(linesElement, out lines))
+            if (arguments.TryGetValue("lines", out var linesElement) && !JsonIntegerInput.TryRead(linesElement, out lines))
             {
                 return false;
             }
@@ -9139,7 +9137,7 @@ internal static partial class Program
                 return false;
             }
 
-            if (arguments.TryGetValue("contextLines", out var contextElement) && !TryReadOutputLineCount(contextElement, out contextLines))
+            if (arguments.TryGetValue("contextLines", out var contextElement) && !JsonIntegerInput.TryRead(contextElement, out contextLines))
             {
                 return false;
             }
@@ -9156,105 +9154,6 @@ internal static partial class Program
 
             sessionId = sessionIdElement.GetString()!;
             pattern = patternElement.GetString()!;
-            return true;
-        }
-
-        private static bool TryReadOutputLineCount(JsonElement element, out long lines)
-        {
-            lines = 0;
-            if (element.ValueKind != JsonValueKind.Number)
-            {
-                return false;
-            }
-
-            if (element.TryGetInt64(out lines))
-            {
-                return true;
-            }
-
-            // JSON Schema integers include exact decimal/exponent forms; do not round through double or decimal.
-            var number = element.GetRawText().AsSpan();
-            var negative = number[0] == '-';
-            if (negative)
-            {
-                number = number[1..];
-            }
-
-            var exponentOffset = number.IndexOfAny('e', 'E');
-            var significand = exponentOffset < 0 ? number : number[..exponentOffset];
-            var decimalOffset = significand.IndexOf('.');
-            var fractionalDigits = decimalOffset < 0 ? 0 : significand.Length - decimalOffset - 1;
-            var digits = 0;
-            var trailingZeros = 0;
-            foreach (var character in significand)
-            {
-                if (character != '.')
-                {
-                    digits++;
-                    trailingZeros = character == '0' ? trailingZeros + 1 : 0;
-                }
-            }
-
-            if (digits == trailingZeros)
-            {
-                lines = 0;
-                return true;
-            }
-
-            long exponent = 0;
-            if (exponentOffset >= 0)
-            {
-                var exponentText = number[(exponentOffset + 1)..];
-                var negativeExponent = exponentText[0] == '-';
-                if (exponentText[0] is '+' or '-')
-                {
-                    exponentText = exponentText[1..];
-                }
-
-                // Beyond this magnitude, the exponent already determines integral overflow or a nonzero fraction.
-                var exponentLimit = number.Length + 20L;
-                foreach (var character in exponentText)
-                {
-                    exponent = Math.Min(exponentLimit, exponent * 10 + character - '0');
-                }
-
-                if (negativeExponent)
-                {
-                    exponent = -exponent;
-                }
-            }
-
-            var shift = exponent - fractionalDigits;
-            if (shift < -trailingZeros)
-            {
-                return false;
-            }
-
-            var digitsToKeep = digits + Math.Min(shift, 0);
-            long magnitude = 0;
-            foreach (var character in significand)
-            {
-                if (character == '.')
-                {
-                    continue;
-                }
-
-                if (digitsToKeep-- == 0)
-                {
-                    break;
-                }
-
-                var digit = character - '0';
-                magnitude = magnitude > (long.MaxValue - digit) / 10 ? long.MaxValue : magnitude * 10 + digit;
-            }
-
-            while (shift-- > 0 && magnitude < long.MaxValue)
-            {
-                magnitude = magnitude > long.MaxValue / 10 ? long.MaxValue : magnitude * 10;
-            }
-
-            // Saturation preserves slicing against every representable retained-line count without bounding JSON integers.
-            lines = negative ? -magnitude : magnitude;
             return true;
         }
 
@@ -9323,7 +9222,7 @@ internal static partial class Program
             threadId = null;
             if (!TryGetAliased(arguments, "threadId", "thread_id", out var value)) return false;
             if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return true;
-            if (!TryReadOutputLineCount(value, out var parsed) || parsed is < int.MinValue or > int.MaxValue) return false;
+            if (!JsonIntegerInput.TryRead(value, out var parsed) || parsed is < int.MinValue or > int.MaxValue) return false;
             threadId = (int)parsed;
             return true;
         }
@@ -9349,7 +9248,7 @@ internal static partial class Program
             int? targetId = null;
             if (target.ValueKind != JsonValueKind.Undefined)
             {
-                if (!allowTarget || !TryReadOutputLineCount(target, out var number) || number is < int.MinValue or > int.MaxValue) return false;
+                if (!allowTarget || !JsonIntegerInput.TryRead(target, out var number) || number is < int.MinValue or > int.MaxValue) return false;
                 targetId = (int)number;
             }
             string? context = null;
@@ -9418,7 +9317,7 @@ internal static partial class Program
                 || string.IsNullOrWhiteSpace(session.GetString())
                 || !arguments.TryGetValue("inspectionContextId", out var context) || context.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(context.GetString()) || context.GetString()!.Length > 128
-                || !arguments.TryGetValue("frameId", out var frame) || !TryReadOutputLineCount(frame, out var id)
+                || !arguments.TryGetValue("frameId", out var frame) || !JsonIntegerInput.TryRead(frame, out var id)
                 || id is < int.MinValue or > int.MaxValue) return false;
             result = new InspectionArguments(session.GetString()!, context.GetString()!, (int)id, null, null);
             return true;
@@ -9452,7 +9351,7 @@ internal static partial class Program
             int? start = null;
             if (arguments.TryGetValue("start", out var startElement) && startElement.ValueKind != JsonValueKind.Null)
             {
-                if (!TryReadOutputLineCount(startElement, out var value) || value is < 0 or > int.MaxValue)
+                if (!JsonIntegerInput.TryRead(startElement, out var value) || value is < 0 or > int.MaxValue)
                 {
                     return false;
                 }
@@ -9462,7 +9361,7 @@ internal static partial class Program
             int? count = null;
             if (arguments.TryGetValue("count", out var countElement) && countElement.ValueKind != JsonValueKind.Null)
             {
-                if (!TryReadOutputLineCount(countElement, out var value) || value is < 0 or > int.MaxValue)
+                if (!JsonIntegerInput.TryRead(countElement, out var value) || value is < 0 or > int.MaxValue)
                 {
                     return false;
                 }
@@ -9495,7 +9394,7 @@ internal static partial class Program
                 value = defaultValue;
                 if (!ReadOption(camel, snake, out var element)) return false;
                 if (element.ValueKind == JsonValueKind.Undefined) return true;
-                if (!TryReadOutputLineCount(element, out var parsed) || parsed < minimum || parsed > maximum) return false;
+                if (!JsonIntegerInput.TryRead(element, out var parsed) || parsed < minimum || parsed > maximum) return false;
                 value = (int)parsed;
                 return true;
             }

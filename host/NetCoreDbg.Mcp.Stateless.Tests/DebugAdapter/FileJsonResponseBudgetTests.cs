@@ -9,6 +9,27 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 public sealed class FileJsonResponseBudgetTests
 {
     [Theory]
+    [InlineData("1", true, 1L)]
+    [InlineData("1e0", true, 1L)]
+    [InlineData("1.00", true, 1L)]
+    [InlineData("1.5", false, 0L)]
+    public void OutputProbeAndOutputAssertionUseTheSameIntegralCount(string number, bool accepted, long limit)
+    {
+        var assembly = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var reader = assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.JsonIntegerInput", true)!;
+        using var document = JsonDocument.Parse(number);
+        foreach (var (type, input) in new (Type, object)[] { (typeof(JsonElement), document.RootElement), (typeof(JsonNode), JsonNode.Parse(number)!) })
+        {
+            var method = reader.GetMethod("TryRead", BindingFlags.NonPublic | BindingFlags.Static, null,
+                [type, typeof(long).MakeByRefType()], null)!;
+            object?[] parameters = [input, 0L];
+            Assert.Equal(accepted, (bool)method.Invoke(null, parameters)!);
+            if (accepted) Assert.Equal(limit, (long)parameters[1]!);
+        }
+    }
+
+    [Theory]
     [InlineData(30_000, 1, 0)] // The selected strings fit individually, but five projections do not.
     [InlineData(20_000, 2, 1)] // One full result still fits and must be preserved.
     [InlineData(10_000, 2, 2)]
