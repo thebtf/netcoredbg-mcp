@@ -554,6 +554,38 @@ def test_the_fixture_binding_requires_the_staged_program_in_the_command_line():
     assert active.fixture_command([], staged) is False
 
 
+def test_a_process_that_does_not_run_the_fixture_is_not_bound_even_if_it_is_owned():
+    """A descendant PID that runs something else is reported, not handed to termination."""
+    import psutil
+
+    self_process = psutil.Process()
+
+    class Peer:
+        def children(self, recursive=True):
+            return [self_process]
+
+    bound = active.bind_identity(
+        {"debuggeePid": self_process.pid},
+        Peer(),
+        prepared("/nonexistent/NativePauseApp.dll"),
+        launched_at=self_process.create_time() - 60,
+    )
+    assert "does not run the staged fixture" in bound["error"]
+    assert bound["createTime"] is None, "an unbound pid is never opened again by termination"
+    assert bound["observedBirth"] == self_process.create_time()
+
+
+def test_a_peer_whose_descendants_cannot_be_listed_binds_no_identity():
+    import psutil
+
+    class Peer:
+        def children(self, recursive=True):
+            raise psutil.AccessDenied(pid=1)
+
+    bound = active.bind_identity({"debuggeePid": 4}, Peer(), prepared(), time.time())
+    assert "AccessDenied" in bound["error"] and bound["createTime"] is None
+
+
 def test_a_process_born_before_the_launch_request_is_not_the_launched_target():
     launched = time.time()
     assert active.born_after(launched + 5, launched) is True

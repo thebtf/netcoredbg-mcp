@@ -475,13 +475,15 @@ def bind_identity(payload: dict, peer, prepared: dict, launched_at: float) -> di
     if not born_after(created, launched_at):
         return {
             "pid": pid,
-            "createTime": created,
+            "createTime": None,
+            "observedBirth": created,
             "error": "the reported process predates the launch request",
         }
     if not fixture_command(argv, prepared):
         return {
             "pid": pid,
-            "createTime": created,
+            "createTime": None,
+            "observedBirth": created,
             "error": "the reported process does not run the staged fixture",
         }
     return {"pid": pid, "createTime": created, "error": None}
