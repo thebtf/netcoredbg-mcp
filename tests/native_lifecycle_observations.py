@@ -1,0 +1,510 @@
+"""Pure shaping and judging for three ordinary read-only lifecycle tools.
+
+The slice is exactly these calls: a launch-compatibility inspection before anything
+starts, a freshness and an activity observation while the first owned console runs, and
+the same two tools again after that console's existing stop. Nothing here starts,
+signals, attaches to or reads another process: every expectation is compared against the
+one fixture this run owns, and the only deliberate mismatch is a harmless label aimed at
+that same target.
+
+The native stateless host and the released Python CLI differ in transport (structured
+content versus a text mirror) but agree on these field names, so one normalizer reads
+either reply. A field a peer does not send stays absent in the record instead of being
+filled in from the other peer.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+INSPECT = "inspect_debug_launch_compatibility"
+FRESHNESS = "verify_debug_freshness"
+ACTIVITY = "debuggee_activity"
+
+# A label that is not a process name anywhere: comparing it against the owned target
+# produces a mismatch inside that target, never a lookup of somebody else's process.
+MISMATCH_LABEL = "ncd037-not-this-target"
+# The fixture writes one heartbeat per second; the window must be wide enough to contain
+# at least one even when the reading starts just after one.
+ACTIVITY_WINDOW_MS = 2500
+HEARTBEAT_PREFIX = "NATIVE_PAUSE_HEARTBEAT iteration="
+
+VERDICTS = frozenset(
+    {
+        "compatible",
+        "compatible_after_swap",
+        "blocked_no_matching_shim",
+        "unknown",
+    }
+)
+
+
+def _normalized(path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(path))))
+
+
+def same_path(left: str | Path, right: str | Path) -> bool:
+    return _normalized(left) == _normalized(right)
+
+
+# ----------------------------------------------------------------- requests
+
+
+def request_inspection(program: Path) -> dict[str, Any]:
+    """The inspection takes one required argument and nothing else."""
+    return {"program": str(program)}
+
+
+def request_freshness(
+    *,
+    process_id: int | None = None,
+    process_name: str | None = None,
+    workspace: str | Path | None = None,
+    modules: list[Path] | None = None,
+    artifacts: list[Path] | None = None,
+    require_active: bool = False,
+) -> dict[str, Any]:
+    """Only the expectations this call actually judges; the rest keep their defaults."""
+    request: dict[str, Any] = {}
+    if process_id is not None:
+        request["expected_process_id"] = process_id
+    if process_name is not None:
+        request["expected_process_name"] = process_name
+    if workspace is not None:
+        request["expected_workspace"] = str(workspace)
+    if modules is not None:
+        request["expected_modules"] = [str(path) for path in modules]
+    if artifacts is not None:
+        request["expected_artifacts"] = [str(path) for path in artifacts]
+    if require_active:
+        request["require_active_process"] = True
+    return request
+
+
+def request_activity(window_ms: int = ACTIVITY_WINDOW_MS) -> dict[str, Any]:
+    return {"window_ms": window_ms}
+
+
+# --------------------------------------------------------------- normalizers
+
+
+def _object(value: Any, field: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"The reply carries no {field} object: {value!r}")
+    return value
+
+
+def _kinds(entries: Any, field: str) -> list[str]:
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise ValueError(f"{field} is not a list: {entries!r}")
+    kinds = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("kind"), str):
+            raise ValueError(f"{field} entry has no kind: {entry!r}")
+        kinds.append(entry["kind"])
+    return kinds
+
+
+def _data(payload: dict[str, Any]) -> dict[str, Any]:
+    """One unwrap of the ``data`` envelope both peers nest these payloads in."""
+    nested = payload.get("data")
+    return nested if isinstance(nested, dict) else payload
+
+
+def inspection(payload: dict[str, Any]) -> dict[str, Any]:
+    """Both peers return the verdict and its evidence under the same camelCase names."""
+    data = _data(payload)
+    verdict = data.get("verdict")
+    if not isinstance(verdict, str):
+        raise ValueError(f"The inspection reply carries no verdict: {payload!r}")
+    return {
+        "verdict": verdict,
+        "program": data.get("program"),
+        "targetRuntime": _object(data.get("targetRuntime"), "targetRuntime"),
+        "activeDbgshim": _object(data.get("activeDbgshim"), "activeDbgshim"),
+        "cachedCandidate": _object(data.get("cachedCandidate"), "cachedCandidate"),
+        "compatible": data.get("compatible"),
+        "willMutateSharedDebugger": data.get("willMutateSharedDebugger"),
+        "mutationPerformed": data.get("mutationPerformed"),
+        "warning": data.get("warning"),
+    }
+
+
+def freshness(payload: dict[str, Any]) -> dict[str, Any]:
+    """The shared freshness payload; nested records keep the keys both peers send."""
+    data = _data(payload)
+    status = data.get("status")
+    if status not in {"PASS", "WARN", "FAIL"}:
+        raise ValueError(f"The freshness reply carries no status: {payload!r}")
+    process = _object(data.get("process"), "process")
+    workspace = _object(data.get("workspace"), "workspace")
+    modules = _object(data.get("modules"), "modules")
+    artifacts = _object(data.get("artifacts"), "artifacts")
+    loaded = _object(data.get("loaded_sources"), "loaded_sources")
+    return {
+        "status": status,
+        "reason": data.get("reason"),
+        "process": {
+            "process_id": process.get("process_id"),
+            "process_name": process.get("process_name"),
+            "expected_process_id": process.get("expected_process_id"),
+            "expected_process_name": process.get("expected_process_name"),
+        },
+        "workspace": {
+            "expected": workspace.get("expected"),
+            "session_project_path": workspace.get("session_project_path"),
+            "matched": workspace.get("matched"),
+        },
+        "loaded_sources": {
+            "count": loaded.get("count"),
+            "paths": list(loaded.get("paths") or []),
+            "expected": list(loaded.get("expected") or []),
+        },
+        "modules": {
+            "count": modules.get("count"),
+            "paths": [path for path in modules.get("paths") or [] if isinstance(path, str)],
+            "names": [name for name in modules.get("names") or [] if isinstance(name, str)],
+            "expected": list(modules.get("expected") or []),
+        },
+        "artifacts": {
+            "existing": [path for path in artifacts.get("existing") or [] if isinstance(path, str)],
+            "missing": [path for path in artifacts.get("missing") or [] if isinstance(path, str)],
+        },
+        "warnings": _kinds(data.get("warnings"), "warnings"),
+        "mismatches": _kinds(data.get("mismatches"), "mismatches"),
+        "warningRecords": list(data.get("warnings") or []),
+        "mismatchRecords": list(data.get("mismatches") or []),
+    }
+
+
+def activity(payload: dict[str, Any]) -> dict[str, Any]:
+    """The bounded activity payload, with the interval the peer says it observed."""
+    data = _data(payload)
+    window = data.get("windowMs")
+    if not isinstance(window, int) or isinstance(window, bool):
+        raise ValueError(f"The activity reply carries no windowMs: {payload!r}")
+    deltas = _object(data.get("deltas"), "deltas")
+    module_events = _object(deltas.get("moduleEvents"), "moduleEvents")
+    start = _object(data.get("start"), "start")
+    end = _object(data.get("end"), "end")
+    return {
+        "windowMs": window,
+        "startedAt": data.get("startedAt"),
+        "endedAt": data.get("endedAt"),
+        "elapsedMs": data.get("elapsedMs"),
+        "start": {
+            "state": start.get("state"),
+            "execState": start.get("execState"),
+            "stopReason": start.get("stopReason"),
+            "debuggeePid": start.get("debuggeePid"),
+        },
+        "end": {
+            "state": end.get("state"),
+            "execState": end.get("execState"),
+            "stopReason": end.get("stopReason"),
+            "debuggeePid": end.get("debuggeePid"),
+        },
+        "deltas": {
+            "continuedEvents": deltas.get("continuedEvents"),
+            "stoppedEvents": deltas.get("stoppedEvents"),
+            "stepStops": deltas.get("stepStops"),
+            "outputEvents": deltas.get("outputEvents"),
+            "moduleEvents": dict(module_events),
+            "traceEntries": deltas.get("traceEntries"),
+        },
+        "observedActivity": data.get("observedActivity"),
+        "activitySignals": [
+            name for name in data.get("activitySignals") or [] if isinstance(name, str)
+        ],
+        "instructionsExecuted": data.get("instructionsExecuted"),
+    }
+
+
+# ------------------------------------------------------------------- judges
+
+
+def require_inspection(record: dict[str, Any], program: Path) -> dict[str, Any]:
+    """A read-only verdict that names this program and changed nothing."""
+    require(record["verdict"] in VERDICTS, f"Unknown inspection verdict {record['verdict']!r}")
+    require(
+        isinstance(record["program"], str) and same_path(record["program"], program),
+        f"The inspection resolved {record['program']!r}, not the owned {program}",
+    )
+    require(
+        record["mutationPerformed"] is False,
+        f"The inspection reports mutationPerformed={record['mutationPerformed']!r}",
+    )
+    require(
+        record["targetRuntime"].get("status") in {"known", "unknown"},
+        f"The inspection target status is {record['targetRuntime'].get('status')!r}",
+    )
+    if record["verdict"] != "compatible":
+        require(
+            isinstance(record["warning"], str) and record["warning"].strip(),
+            f"Verdict {record['verdict']!r} carries no warning explaining it",
+        )
+    return {
+        "verdict": record["verdict"],
+        "compatible": record["compatible"],
+        "program": record["program"],
+        "targetRuntime": {
+            "version": record["targetRuntime"].get("version"),
+            "major": record["targetRuntime"].get("major"),
+            "status": record["targetRuntime"].get("status"),
+            "source": record["targetRuntime"].get("source"),
+        },
+        "activeDbgshim": {
+            "version": record["activeDbgshim"].get("version"),
+            "major": record["activeDbgshim"].get("major"),
+            "status": record["activeDbgshim"].get("status"),
+            "source": record["activeDbgshim"].get("source"),
+        },
+        "cachedCandidate": {
+            "status": record["cachedCandidate"].get("status"),
+            "selection": record["cachedCandidate"].get("selection"),
+            "version": record["cachedCandidate"].get("version"),
+        },
+        "willMutateSharedDebugger": record["willMutateSharedDebugger"],
+        "mutationPerformed": record["mutationPerformed"],
+        "warning": record["warning"],
+    }
+
+
+def require_matching_freshness(
+    record: dict[str, Any], pid: int, program: Path
+) -> dict[str, Any]:
+    """The session's own recorded identity, project and module are this target's."""
+    require(
+        not record["mismatches"],
+        f"Freshness mismatched on its own target: {record['mismatchRecords']!r}",
+    )
+    require(
+        record["status"] in {"PASS", "WARN"},
+        f"Freshness reported {record['status']!r} with no mismatch",
+    )
+    if record["status"] == "WARN":
+        require(
+            bool(record["warnings"]),
+            "Freshness warned without naming what evidence was incomplete",
+        )
+    require(
+        record["process"]["process_id"] == pid,
+        f"Freshness saw PID {record['process']['process_id']!r}, not the owned {pid}",
+    )
+    require(
+        record["workspace"]["matched"] is True,
+        f"Freshness workspace matched={record['workspace']['matched']!r}",
+    )
+    require(
+        any(same_path(path, program) for path in record["modules"]["paths"]),
+        f"The owned module {program} is not in the reported module paths "
+        f"{record['modules']['paths']!r}",
+    )
+    require(
+        any(same_path(path, program) for path in record["artifacts"]["existing"]),
+        f"The owned artifact {program} is not among the existing artifacts "
+        f"{record['artifacts']['existing']!r}",
+    )
+    return {
+        "status": record["status"],
+        "processId": record["process"]["process_id"],
+        "processName": record["process"]["process_name"],
+        "workspaceMatched": record["workspace"]["matched"],
+        "moduleCount": record["modules"]["count"],
+        "moduleNamed": True,
+        "artifactPresent": True,
+        "loadedSourceCount": record["loaded_sources"]["count"],
+        "warnings": record["warnings"],
+        "mismatches": record["mismatches"],
+    }
+
+
+def require_mismatched_freshness(
+    record: dict[str, Any], pid: int, label: str
+) -> dict[str, Any]:
+    """A label that is not this target's name fails, and only that label fails."""
+    require(record["status"] == "FAIL", f"A wrong label reported {record['status']!r}, not FAIL")
+    require(
+        record["mismatches"] == ["process_name_mismatch"],
+        f"A wrong label produced {record['mismatches']!r}, not one name mismatch",
+    )
+    mismatch = next(
+        entry
+        for entry in record["mismatchRecords"]
+        if entry.get("kind") == "process_name_mismatch"
+    )
+    require(
+        mismatch.get("expected") == label,
+        f"The mismatch recorded expected={mismatch.get('expected')!r}, not {label!r}",
+    )
+    actual = record["process"]["process_name"]
+    require(
+        bool(isinstance(actual, str) and actual and actual.casefold() != label.casefold()),
+        f"The mismatch actual {mismatch.get('actual')!r} is not the target's own name",
+    )
+    require(
+        mismatch.get("actual") == actual,
+        f"The mismatch actual {mismatch.get('actual')!r} disagrees with the reported "
+        f"process name {actual!r}",
+    )
+    require(
+        record["process"]["process_id"] == pid,
+        f"The mismatch case compared PID {record['process']['process_id']!r}, not {pid}",
+    )
+    require(
+        record["workspace"]["matched"] is True,
+        "The mismatch case was not addressed to this session's workspace",
+    )
+    return {
+        "status": record["status"],
+        "processId": record["process"]["process_id"],
+        "processName": actual,
+        "label": label,
+        "mismatches": record["mismatches"],
+        "workspaceMatched": record["workspace"]["matched"],
+    }
+
+
+def require_activity(record: dict[str, Any], pid: int, window_ms: int) -> dict[str, Any]:
+    """A running window of the requested length on the owned PID that emitted output."""
+    require(
+        record["windowMs"] == window_ms,
+        f"The activity reply observed {record['windowMs']} ms, not {window_ms}",
+    )
+    require(
+        isinstance(record["elapsedMs"], (int, float))
+        and record["elapsedMs"] >= window_ms,
+        f"The measured interval {record['elapsedMs']!r} ms is below the window",
+    )
+    require(
+        record["start"]["state"] == "running",
+        f"The window started in state {record['start']['state']!r}, not running",
+    )
+    require(
+        record["start"]["debuggeePid"] == pid and record["end"]["debuggeePid"] == pid,
+        f"The window covers {record['start']['debuggeePid']!r} to "
+        f"{record['end']['debuggeePid']!r}, not {pid}",
+    )
+    require(
+        record["end"]["state"] in {"running", "stopped", "terminated"},
+        f"The window ended in an unusable state {record['end']['state']!r}",
+    )
+    require(
+        record["observedActivity"] is True,
+        "The window reports no activity while the fixture is sleeping in its loop",
+    )
+    require(
+        isinstance(record["deltas"]["outputEvents"], int)
+        and record["deltas"]["outputEvents"] >= 1,
+        f"The window counted {record['deltas']['outputEvents']!r} output events",
+    )
+    require(
+        "outputEvents" in record["activitySignals"],
+        f"The window's signals {record['activitySignals']!r} do not name output",
+    )
+    require(
+        record["instructionsExecuted"] == {
+            "available": False,
+            "reason": (
+                "The current NetCoreDbg/DAP capability surface exposes no "
+                "executed-instruction counter."
+            ),
+        },
+        f"instructionsExecuted changed shape: {record['instructionsExecuted']!r}",
+    )
+    return {
+        "windowMs": record["windowMs"],
+        "elapsedMs": record["elapsedMs"],
+        "start": record["start"],
+        "end": record["end"],
+        "deltas": record["deltas"],
+        "observedActivity": record["observedActivity"],
+        "activitySignals": record["activitySignals"],
+    }
+
+
+def require_heartbeat(before: str, after: str) -> dict[str, Any]:
+    """The interval really produced new fixture output, not merely a nonzero counter."""
+    observed_before = before.count(HEARTBEAT_PREFIX)
+    observed_after = after.count(HEARTBEAT_PREFIX)
+    require(
+        observed_after > observed_before,
+        f"No new heartbeat arrived during the window "
+        f"({observed_before} -> {observed_after})",
+    )
+    fresh = [
+        line.strip()
+        for line in after.splitlines()
+        if line.strip().startswith(HEARTBEAT_PREFIX)
+    ]
+    return {
+        "before": observed_before,
+        "after": observed_after,
+        "new": observed_after - observed_before,
+        "sample": fresh[-1] if fresh else None,
+    }
+
+
+def require_stopped_activity(refusal: str, state: str | None) -> dict[str, Any]:
+    """The tool refuses outside a running session and names the requirement."""
+    require(
+        "RUNNING" in refusal.upper(),
+        f"The stopped activity refusal {refusal!r} does not name the running requirement",
+    )
+    require(state == "idle", f"The stopped session reports state {state!r}, not idle")
+    return {"refusal": refusal, "state": state}
+
+
+def require_stopped_freshness(record: dict[str, Any]) -> dict[str, Any]:
+    """After the stop the tool reports no live process instead of a stale one."""
+    require(
+        record["status"] == "WARN",
+        f"A stopped session reported freshness {record['status']!r}",
+    )
+    require(
+        record["warnings"] == ["process_id_unavailable"],
+        f"A stopped session warned {record['warnings']!r}",
+    )
+    require(
+        record["process"]["process_id"] is None,
+        f"A stopped session still reports PID {record['process']['process_id']!r}",
+    )
+    require(
+        not record["mismatches"],
+        f"A stopped session mismatched on {record['mismatchRecords']!r}",
+    )
+    return {
+        "status": record["status"],
+        "reason": record["reason"],
+        "processId": None,
+        "warnings": record["warnings"],
+        "mismatches": record["mismatches"],
+    }
+
+
+def require_not_live(state: dict[str, Any]) -> dict[str, Any]:
+    """The stopped state names no live debuggee and does not claim liveness."""
+    data = _data(state)
+    require(data.get("state") == "idle", f"Stopped state is {data.get('state')!r}, not idle")
+    require(
+        data.get("debuggeePid") is None,
+        f"Stopped state still reports debuggeePid={data.get('debuggeePid')!r}",
+    )
+    require(
+        data.get("debuggeeAlive") is False,
+        f"Stopped state reports debuggeeAlive={data.get('debuggeeAlive')!r}",
+    )
+    return {
+        "state": data.get("state"),
+        "debuggeePid": data.get("debuggeePid"),
+        "debuggeeAlive": data.get("debuggeeAlive"),
+    }
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)

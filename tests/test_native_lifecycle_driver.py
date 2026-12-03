@@ -450,7 +450,14 @@ def test_partial_stages_survive_a_failed_observer(monkeypatch, tmp_path):
             json.dumps(
                 {
                     "complete": False,
-                    "stages": {"launches": [{"pid": 1}], "restarts": [], "stops": []},
+                    "stages": {
+                        "launches": [{"pid": 1}],
+                        "restarts": [],
+                        "stops": [],
+                        "inspection": None,
+                        "observations": None,
+                        "stopped": None,
+                    },
                     "failure": "ValueError: the restart was refused",
                 }
             ),
@@ -510,3 +517,151 @@ def test_the_summary_carries_restart_evidence_and_still_no_receipt():
     assert summary["sides"]["candidate"]["restartCovered"]["rebuild=true"] is True
     assert len(summary["sides"]["candidate"]["restarts"]) == 2
     assert "PRODUCT_WORKS" not in json.dumps(summary)
+
+
+# ── the three ordinary observations ─────────────────────────────────────
+
+
+def observed(**overrides) -> dict:
+    """One side's observation evidence, shaped as the observer writes it."""
+    evidence = {
+        "inspection": {
+            "verdict": "compatible",
+            "program": "/run/project/bin/Debug/net8.0/NativePauseApp.dll",
+            "compatible": True,
+            "mutationPerformed": False,
+            "targetRuntime": {"version": "8.0.34", "major": 8, "status": "known"},
+            "activeDbgshim": {"version": "8.0.1", "major": 8, "status": "known"},
+            "cachedCandidate": {"status": "no_match", "selection": "no_match"},
+            "warning": None,
+        },
+        "running": {
+            "pid": 4242,
+            "freshness": {
+                "status": "PASS",
+                "processId": 4242,
+                "workspaceMatched": True,
+                "moduleNamed": True,
+                "artifactPresent": True,
+                "mismatches": [],
+                "warnings": [],
+            },
+            "mismatchedFreshness": {
+                "status": "FAIL",
+                "processId": 4242,
+                "mismatches": ["process_name_mismatch"],
+            },
+            "activity": {
+                "windowMs": 2500,
+                "elapsedMs": 2503.0,
+                "observedActivity": True,
+                "activitySignals": ["outputEvents"],
+                "deltas": {"outputEvents": 2},
+            },
+            "heartbeat": {"before": 1, "after": 3, "new": 2},
+        },
+        "stopped": {
+            "state": {"state": "idle", "debuggeePid": None, "debuggeeAlive": False},
+            "freshness": {
+                "status": "WARN",
+                "processId": None,
+                "warnings": ["process_id_unavailable"],
+            },
+            "activity": {
+                "refusal": "debuggee_activity requires state RUNNING",
+                "state": "idle",
+            },
+        },
+    }
+    evidence.update(overrides)
+    return evidence
+
+
+def test_all_three_observations_count_from_one_sides_own_evidence():
+    assert driver.observation_coverage(observed()) == {
+        "inspection": True,
+        "freshness": True,
+        "mismatch": True,
+        "activity": True,
+        "stopped": True,
+    }
+
+
+def test_an_inspection_that_mutated_is_not_coverage():
+    evidence = observed()
+    evidence["inspection"] = {**evidence["inspection"], "mutationPerformed": True}
+    assert driver.observation_coverage(evidence)["inspection"] is False
+
+
+def test_a_side_with_no_observation_claims_nothing():
+    assert driver.observation_coverage(None) == {
+        "inspection": False,
+        "freshness": False,
+        "mismatch": False,
+        "activity": False,
+        "stopped": False,
+    }
+
+
+def test_a_counter_without_a_new_output_line_is_not_activity():
+    evidence = observed()
+    evidence["running"] = {
+        **evidence["running"],
+        "heartbeat": {"before": 2, "after": 2, "new": 0},
+    }
+    assert driver.observation_coverage(evidence)["activity"] is False
+
+
+def test_a_stopped_state_that_still_names_a_pid_is_not_coverage():
+    evidence = observed()
+    evidence["stopped"] = {
+        **evidence["stopped"],
+        "state": {"state": "idle", "debuggeePid": 4242, "debuggeeAlive": False},
+    }
+    assert driver.observation_coverage(evidence)["stopped"] is False
+
+
+def test_stopped_freshness_without_the_missing_process_is_not_coverage():
+    evidence = observed()
+    evidence["stopped"] = {
+        **evidence["stopped"],
+        "freshness": {"status": "WARN", "processId": None, "warnings": []},
+    }
+    assert driver.observation_coverage(evidence)["stopped"] is False
+
+
+def test_the_summary_carries_the_observations_and_still_no_receipt():
+    candidate = {**passed("candidate"), "observations": observed()}
+    reference = {**passed("reference"), "observations": driver.observation_evidence({})}
+    summary = driver.summarize(
+        STAMP, HASHES, {"candidate": candidate, "reference": reference}
+    )
+    assert summary["observations"]["covered"]["candidate"] == {
+        "inspection": True,
+        "freshness": True,
+        "mismatch": True,
+        "activity": True,
+        "stopped": True,
+    }
+    assert summary["sides"]["candidate"]["observations"]["activity"] is True
+    # A side that reached nothing keeps its own gap instead of borrowing the other's.
+    assert summary["observations"]["covered"]["reference"] == {
+        "inspection": False,
+        "freshness": False,
+        "mismatch": False,
+        "activity": False,
+        "stopped": False,
+    }
+    assert summary["productStatus"] == "NOT_QUALIFIED"
+    assert summary["receipt"] is None
+    assert "PRODUCT_WORKS" not in json.dumps(summary)
+
+
+def test_the_observation_evidence_reads_named_or_partial_stages():
+    from_stages = driver.observation_evidence(
+        {"stages": {"inspection": {"verdict": "unknown"}, "observations": None}}
+    )
+    assert from_stages["inspection"]["verdict"] == "unknown"
+    assert from_stages["running"] is None
+    named = driver.observation_evidence({"inspection": {"verdict": "compatible"}})
+    assert named["inspection"]["verdict"] == "compatible"

@@ -29,8 +29,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import native_installed_pair as pair
+from . import native_lifecycle_observations as observations_module
 from .installed_python_reference import (
     DIGEST,
     RELEASE,
@@ -45,7 +47,9 @@ CARD = "NCD-037"
 LABEL = "037-lifecycle"
 SLICE = (
     "owned fixture launch, refusal, stop and second generation, plus restart with and "
-    "without rebuild on the same owned console, through each installed peer"
+    "without rebuild on the same owned console, and the three ordinary read-only "
+    "observations (launch compatibility, freshness, bounded debuggee activity) on that "
+    "same first launch and after its existing stop, through each installed peer"
 )
 OBSERVER = "tests.native_lifecycle_launch"
 PLATFORMS = ("windows-x64", "linux-x64")
@@ -61,7 +65,7 @@ SIDES = (
 )
 # The observer's own journey budget is below this, so a hung side is the observer's
 # timeout and not this runner's.
-OBSERVER_TIMEOUT = 2400
+OBSERVER_TIMEOUT = 2700
 BUILD_TIMEOUT = 1800
 
 LIMITS = (
@@ -88,6 +92,15 @@ LIMITS = (
     "The restart provenance is the side's own observation.json: its starts travel with it "
     "even when a later stage fails, so a partial run keeps the launches it proved instead "
     "of only the error text.",
+    "The launch-compatibility verdict is read on an idle session before that side starts "
+    "anything, so it describes the assembly the launch will run and reports no mutation. "
+    "Freshness and the bounded activity window run on the first launch the run already "
+    "made, not on an extra start, and the same two tools run again after that session's "
+    "existing stop. The only deliberate mismatch compares a harmless label with that same "
+    "owned target; no other process is addressed.",
+    "Activity is judged by new fixture output in the window, not by a nonzero counter: the "
+    "output buffer is read before and after, and at least one new heartbeat line must have "
+    "arrived. The window's start state and debuggee PID must both be this run's own.",
     "The staged rebuild runs the peer's own build inside the pinned project with a private "
     "environment: an owned home, APPDATA/LOCALAPPDATA inside it, and a private NuGet "
     "package store and cache. ProgramW6432 is the one machine location an ordinary Windows "
@@ -177,6 +190,11 @@ def failure_record(label: str, plan: dict, error: BaseException, identity: dict)
         },
         "restarts": {"launches": 0, "restarts": [], "complete": False},
         "evidence": {},
+        "observations": {
+            "inspection": None,
+            "running": None,
+            "stopped": None,
+        },
         "streams": {},
     }
 
@@ -264,6 +282,110 @@ def restart_coverage(evidence: dict | None) -> dict:
     return routes
 
 
+def observation_evidence(observation: dict) -> dict:
+    """The three read-only observations a side made on its own already-launched fixture."""
+    stages = observation.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+
+    def stage(name: str) -> Any:
+        value = observation.get(name)
+        if value is None:
+            value = stages.get(name)
+        return value
+
+    inspection = stage("inspection")
+    running = stage("observations")
+    stopped = stage("stopped")
+    return {
+        "inspection": (
+            {
+                "verdict": inspection.get("verdict"),
+                "program": inspection.get("program"),
+                "compatible": inspection.get("compatible"),
+                "mutationPerformed": inspection.get("mutationPerformed"),
+                "targetRuntime": inspection.get("targetRuntime"),
+                "activeDbgshim": inspection.get("activeDbgshim"),
+                "cachedCandidate": inspection.get("cachedCandidate"),
+                "warning": inspection.get("warning"),
+            }
+            if isinstance(inspection, dict)
+            else None
+        ),
+        "running": (
+            {
+                "pid": running.get("pid"),
+                "freshness": running.get("freshness"),
+                "mismatchedFreshness": running.get("mismatchedFreshness"),
+                "heartbeat": running.get("heartbeat"),
+                "activity": (
+                    {
+                        key: (running.get("activity") or {}).get(key)
+                        for key in (
+                            "windowMs",
+                            "elapsedMs",
+                            "observedActivity",
+                            "activitySignals",
+                            "deltas",
+                        )
+                    }
+                    if isinstance(running.get("activity"), dict)
+                    else None
+                ),
+            }
+            if isinstance(running, dict)
+            else None
+        ),
+        "stopped": stopped if isinstance(stopped, dict) else None,
+    }
+
+
+def observation_coverage(evidence: dict | None) -> dict:
+    """Which of the three observations one side actually proved, from its own record."""
+    evidence = evidence or {}
+    inspection = evidence.get("inspection") or {}
+    running = evidence.get("running") or {}
+    stopped = evidence.get("stopped") or {}
+    activity = running.get("activity") or {}
+    freshness = running.get("freshness") or {}
+    mismatch = running.get("mismatchedFreshness") or {}
+    heartbeat = running.get("heartbeat") or {}
+    stopped_freshness = stopped.get("freshness") or {}
+    stopped_activity = stopped.get("activity") or {}
+    stopped_state = stopped.get("state") or {}
+    return {
+        "inspection": bool(
+            inspection.get("verdict")
+            and inspection.get("mutationPerformed") is False
+            and inspection.get("program")
+        ),
+        "freshness": bool(
+            freshness.get("status") in {"PASS", "WARN"}
+            and freshness.get("processId")
+            and freshness.get("moduleNamed") is True
+            and freshness.get("artifactPresent") is True
+        ),
+        "mismatch": bool(
+            mismatch.get("status") == "FAIL"
+            and mismatch.get("mismatches") == ["process_name_mismatch"]
+        ),
+        "activity": bool(
+            activity.get("observedActivity") is True
+            and activity.get("windowMs")
+            and "outputEvents" in (activity.get("activitySignals") or [])
+            and (heartbeat.get("new") or 0) > 0
+        ),
+        "stopped": bool(
+            stopped_state.get("debuggeePid") is None
+            and stopped_state.get("debuggeeAlive") is False
+            and stopped_freshness.get("processId") is None
+            and stopped_freshness.get("warnings") == ["process_id_unavailable"]
+            and "RUNNING" in str(stopped_activity.get("refusal") or "").upper()
+            and stopped_activity.get("state") == "idle"
+        ),
+    }
+
+
 def observe_side(
     label: str,
     plan: dict,
@@ -313,12 +435,20 @@ def observe_side(
     elif not observation.is_file():
         failure = "the observer exited without an observation"
     proven = {"launches": 0, "restarts": [], "complete": False}
+    observations = {
+        "inspection": None,
+        "running": None,
+        "stopped": None,
+    }
     if observation.is_file():
         try:
-            proven = restart_evidence(json.loads(observation.read_text(encoding="utf-8")))
+            parsed = json.loads(observation.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             # A side whose observation is unreadable keeps its gap, never a borrowed pass.
-            proven = {"launches": 0, "restarts": [], "complete": False}
+            parsed = None
+        if parsed is not None:
+            proven = restart_evidence(parsed)
+            observations = observation_evidence(parsed)
     return {
         "label": label,
         "peer": plan["peer"],
@@ -335,6 +465,7 @@ def observe_side(
             "error": failure,
         },
         "restarts": proven,
+        "observations": observations,
         "evidence": evidence,
         "streams": {
             "stdout": pair.tail_text(stdout),
@@ -424,8 +555,30 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "restartCovered": restart_coverage(record.get("restarts")),
                 "restarts": (record.get("restarts") or {}).get("restarts", []),
                 "refusedRestarts": (record.get("restarts") or {}).get("refusedRestarts", []),
+                "observations": observation_coverage(record.get("observations")),
             }
             for label, record in records.items()
+        },
+        "observations": {
+            "tools": [
+                observations_module.INSPECT,
+                observations_module.FRESHNESS,
+                observations_module.ACTIVITY,
+            ],
+            "covered": {
+                label: observation_coverage(record.get("observations"))
+                for label, record in records.items()
+            },
+            "evidence": {
+                label: record.get("observations") for label, record in records.items()
+            },
+            "note": (
+                "The inspection verdict is read before that side starts anything; freshness "
+                "and the bounded activity window run on the first launch this run already "
+                "made, and the same two tools run again after its existing stop. The only "
+                "deliberate mismatch compares a harmless label with that same owned target. "
+                "A side that did not reach a stage reports it as a gap for that side."
+            ),
         },
         "restart": {
             "routes": ["rebuild=false", "rebuild=true"],

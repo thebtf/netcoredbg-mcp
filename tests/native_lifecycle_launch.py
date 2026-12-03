@@ -49,18 +49,23 @@ from typing import Any, TypeVar
 
 import psutil
 
+from . import native_lifecycle_observations as observations
+
 T = TypeVar("T")
 
 # The implicit session route this observer is written against. Both peers speak it.
 PROTOCOL = "2025-11-25"
 CLIENT = {"name": "native-lifecycle-launch", "version": "1"}
 REQUIRED_TOOLS = (
+    "debuggee_activity",
     "get_build_diagnostics",
     "get_debug_state",
     "get_output",
+    "inspect_debug_launch_compatibility",
     "restart_debug",
     "start_debug",
     "stop_debug",
+    "verify_debug_freshness",
 )
 
 FACTS_PREFIX = "NCD037_FACTS "
@@ -115,7 +120,9 @@ EXIT_TIMEOUT = 60.0
 # A restart that rebuilds runs restore and build inside the reply, so it is allowed the
 # build budget the peers use instead of the ordinary call budget.
 RESTART_TIMEOUT = 420.0
-JOURNEY_TIMEOUT = BOOT_TIMEOUT + 6 * CALL_TIMEOUT + 2 * RESTART_TIMEOUT
+# Two activity windows of at most 30 s each are the only calls with their own delay;
+# everything else is a single round trip under CALL_TIMEOUT.
+JOURNEY_TIMEOUT = BOOT_TIMEOUT + 8 * CALL_TIMEOUT + 2 * RESTART_TIMEOUT + 62.0
 
 
 def require(condition: bool, message: str) -> None:
@@ -1384,6 +1391,112 @@ async def stop_and_confirm(peer: Peer, owned: Owned, generation: str) -> dict[st
     }
 
 
+async def inspect_before_start(peer: Peer, program: Path) -> dict[str, Any]:
+    """The compatibility verdict for the owned assembly, read before anything starts."""
+    is_error, body = await peer.call(
+        observations.INSPECT, observations.request_inspection(program)
+    )
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"inspect_debug_launch_compatibility was refused: {refusal}")
+    require(
+        state_event(body) == "idle",
+        f"The inspection ran outside an idle session: {state_event(body)!r}",
+    )
+    return observations.require_inspection(observations.inspection(body), program)
+
+
+async def observe_launched(
+    peer: Peer, generation: dict[str, Any], project: Path
+) -> dict[str, Any]:
+    """Freshness and activity on the running fixture this run already launched."""
+    pid = int(generation["pid"])
+    project_file = generation["program"]
+    require(
+        same_path(project_file, build_output(project)),
+        f"The staged project {project} does not own {project_file}",
+    )
+
+    matched_request = observations.request_freshness(
+        process_id=pid,
+        process_name=None,
+        workspace=project,
+        modules=[Path(project_file)],
+        artifacts=[Path(project_file)],
+        require_active=True,
+    )
+    is_error, body = await peer.call(observations.FRESHNESS, matched_request)
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"verify_debug_freshness was refused: {refusal}")
+    matched = observations.require_matching_freshness(
+        observations.freshness(body), pid, Path(project_file)
+    )
+
+    # Only the name label differs, and it is compared against this same owned target.
+    wrong_request = dict(matched_request)
+    wrong_request["expected_process_name"] = observations.MISMATCH_LABEL
+    is_error, body = await peer.call(observations.FRESHNESS, wrong_request)
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"The mismatched freshness check was refused: {refusal}")
+    mismatched = observations.require_mismatched_freshness(
+        observations.freshness(body), pid, observations.MISMATCH_LABEL
+    )
+
+    # The output read brackets the activity window, so new lines are the window's own.
+    is_error, body = await peer.call("get_output", {"clear": False})
+    require(not is_error, f"get_output before the activity window was refused: {body}")
+    before = output_text(body)
+    is_error, body = await peer.call(
+        observations.ACTIVITY, observations.request_activity()
+    )
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"debuggee_activity was refused: {refusal}")
+    window = observations.activity(body)
+    observed = observations.require_activity(
+        window, pid, observations.ACTIVITY_WINDOW_MS
+    )
+    is_error, body = await peer.call("get_output", {"clear": False})
+    require(not is_error, f"get_output after the activity window was refused: {body}")
+    heartbeat = observations.require_heartbeat(before, output_text(body))
+
+    return {
+        "pid": pid,
+        "freshness": matched,
+        "mismatchedFreshness": mismatched,
+        "activity": observed,
+        "heartbeat": heartbeat,
+        "metadataReason": (
+            "The PID is the one this run retained from the fixture's own facts; a recorded "
+            "PID is compared as recorded identity, not as proof of liveness."
+        ),
+    }
+
+
+async def observe_stopped(peer: Peer) -> dict[str, Any]:
+    """The same tools against the idle session an existing stop already produced."""
+    stopped = observations.require_not_live(await await_idle(peer))
+
+    is_error, body = await peer.call(
+        observations.FRESHNESS,
+        observations.request_freshness(require_active=True),
+    )
+    refusal = refusal_of(is_error, body)
+    if refusal is not None:
+        return {
+            "state": stopped,
+            "freshness": {"refused": refusal},
+            "activity": {"refused": None},
+        }
+    freshness = observations.require_stopped_freshness(observations.freshness(body))
+
+    is_error, body = await peer.call(
+        observations.ACTIVITY, observations.request_activity()
+    )
+    refusal = refusal_of(is_error, body)
+    require(refusal is not None, "debuggee_activity ran with no live session")
+    activity = observations.require_stopped_activity(str(refusal), state_event(body))
+    return {"state": stopped, "freshness": freshness, "activity": activity}
+
+
 async def refusal_case(
     peer: Peer, owned: Owned, program: Path, cwd: Path, profile: str, label: str
 ) -> dict[str, Any]:
@@ -1551,11 +1664,20 @@ async def journey(
     refusals.append(await corrupt_profile_case(peer, owned, profile, program, cwd))
     stages["refusals"] = refusals
 
+    # Read before this side starts anything: the verdict is about the assembly the launch
+    # will run, taken from an idle session, and it may not report a mutation.
+    stages["inspection"] = await inspect_before_start(peer, program)
+
     nonce = secrets.token_hex(6)
     first = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g1")
     stages["launches"].append(first)
+    # Freshness and a bounded activity window on this already-launched console, not a
+    # third start: the identity compared is the one this run retained from its own facts.
+    stages["observations"] = await observe_launched(peer, first, cwd)
     stopped = await stop_and_confirm(peer, owned, first["label"])
     stages["stops"].append(stopped)
+    # The same two tools against the idle session that stop already produced.
+    stages["stopped"] = await observe_stopped(peer)
     # The second launch is also the restartable one: it saves the staged build project
     # without building it, so the two restarts below reuse this exact console.
     second = await launch_and_observe(
@@ -1605,6 +1727,9 @@ async def journey(
         "server": initialized.get("serverInfo"),
         "tools": tools,
         "refusals": refusals,
+        "inspection": stages["inspection"],
+        "observations": stages["observations"],
+        "stopped": stages["stopped"],
         "launches": [first, second],
         "restarts": [kept, rebuilt],
         "stops": [stopped, stopped_again],
@@ -1643,7 +1768,15 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     remaining: list[dict[str, Any]] = []
     # Every stage is recorded the moment it is proven, so an observation that fails later
     # still carries the starts that already passed instead of only the failure text.
-    stages: dict[str, Any] = {"launches": [], "restarts": [], "refusals": [], "stops": []}
+    stages: dict[str, Any] = {
+        "launches": [],
+        "restarts": [],
+        "refusals": [],
+        "stops": [],
+        "inspection": None,
+        "observations": None,
+        "stopped": None,
+    }
     try:
         outcome = await asyncio.wait_for(
             journey(inputs, peer, owned, profile, program, project, stages), JOURNEY_TIMEOUT
