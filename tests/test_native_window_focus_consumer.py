@@ -223,6 +223,20 @@ class FakeCall:
         return Call(name, {}, request, response)
 
 
+def test_physical_read_at_144_dpi_rejects_an_unscaled_width():
+    from .native_window_focus_consumer import require_focus_pixels
+
+    witness = focus_facts(observation("A"))
+    window = witness["windows"]["A"]
+    window["dpi"] = 144
+    physical = {**window["controls"][CONTROL_A]["rect"], "width": 360, "height": 39}
+    window["controls"][CONTROL_A]["rect"] = physical
+    require_focus_pixels(FakeCall("ui_get_focused_element", {"rect": physical}), witness, "A", CONTROL_A)
+    with pytest.raises(ObservationError, match="144 DPI"):
+        require_focus_pixels(FakeCall("ui_get_focused_element", {"rect": {**physical, "width": 240}}),
+                             witness, "A", CONTROL_A)
+
+
 def test_focused_element_facts_require_the_bridge_identity():
     body = {
         "found": True,
@@ -298,7 +312,8 @@ class FixtureModel:
 
     def settle(self, action: str) -> None:
         self.actions.append(action)
-        self.focused = {FOCUS_A: "A", FOCUS_A2: "A2", FOCUS_B: "B"}[action]
+        if action != "focus-sample":
+            self.focused = {FOCUS_A: "A", FOCUS_A2: "A2", FOCUS_B: "B"}[action]
 
     def publish(self) -> dict:
         raw = observation(self.focused)
@@ -324,7 +339,7 @@ def _info(key: str) -> dict:
         "controlType": CONTROL_TYPE,
         "className": "TextBox",
         "value": value,
-        "rect": {"x": 0, "y": 0, "width": 240, "height": 26},
+        "rect": _rect(*{"A": (48, 140), "A2": (48, 180), "B": (772, 140)}[key]),
     }
 
 
@@ -569,7 +584,10 @@ def test_journey_records_every_primary_row(peer, tmp_path):
     assert recorder.rows["tool:ui_focus/miss"]["facts"]["reason"] == SELECTOR_MISS
     assert recorder.rows["tool:ui_focus/other-window"]["facts"]["reason"] == SELECTOR_MISS
     assert recorder.rows["tool:ui_get_focused_element/freshness"]["facts"]["after"]["automationId"] == CONTROL_A2
-    assert recorder.rows["AC-029-1"]["facts"]["steps"][2]["focusedControl"] == CONTROL_B
+    change = recorder.rows["AC-029-1"]["facts"]
+    assert change["steps"][2]["focusedControl"] == CONTROL_B
+    assert change["clientAfterFocusMoved"]["reportedId"] == CONTROL_B
+    assert change["clientAfterFocusMoved"]["assertStatus"] == "BLOCKED"
     assert recorder.rows["AC-029-2"]["facts"]["foreign"]["status"] == "BLOCKED"
 
 

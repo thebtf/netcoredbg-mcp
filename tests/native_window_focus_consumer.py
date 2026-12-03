@@ -90,7 +90,8 @@ CONTROLS = {
     "B": ((CONTROL_B, "Focus control B", "focus control B value"),),
 }
 KEYBOARD = {"A": CONTROL_A, "A2": CONTROL_A2, "B": CONTROL_B}
-COMMANDS = (FOCUS_A, FOCUS_A2, FOCUS_B)
+SAMPLE = "focus-sample"
+COMMANDS = (FOCUS_A, FOCUS_A2, FOCUS_B, SAMPLE)
 #: Which focus key each command must leave keyboard focus on.
 ACTION_ROLE = {FOCUS_A: "A", FOCUS_A2: "A2", FOCUS_B: "B"}
 
@@ -259,12 +260,12 @@ class FocusOracle(Oracle):
         async with asyncio.timeout(seconds):
             while True:
                 raw = read_observation(self.directory)
-                if isinstance(raw, dict) and raw.get("seq", -1) >= sent:
+                if isinstance(raw, dict) and raw.get("seq") == sent:
                     rejected = [item for item in raw.get("rejections", []) if item.get("seq") == sent]
                     require(not rejected, f"the fixture rejected {action}: {rejected}")
                     facts = focus_facts(raw)
                     require(
-                        facts["focused"] == ACTION_ROLE[action],
+                        action == SAMPLE or facts["focused"] == ACTION_ROLE[action],
                         f"the fixture acknowledged {action} without moving its own keyboard focus: "
                         f"{facts['focused']!r}",
                     )
@@ -272,6 +273,14 @@ class FocusOracle(Oracle):
                     witness_log(self.directory, action, raw, next_request=next_request)
                     return facts
                 await asyncio.sleep(0.08)
+
+
+def require_focus_pixels(call_: Call, observed: dict, role: str, control: str) -> None:
+    actual = rectangle(call_.body.get("rect"), "focused element")
+    expected = observed["windows"][role]["controls"][control]["rect"]
+    require(all(abs(actual[k] - expected[k]) <= 1 for k in ("x", "y", "width", "height")),
+            f"{control} physical bounds differ at {observed['windows'][role]['dpi']} DPI: "
+            f"{actual} vs {expected}")
 
 
 def focused_element_facts(call_: Call, *, profile: str) -> dict:
@@ -418,6 +427,8 @@ async def journey(
     first = await oracle.moved(FOCUS_A, next_request=wire.next_id)
     read_a = await call(wire, "ui_get_focused_element")
     reported_a = focused_element_facts(read_a, profile=profile)
+    if profile == "primary":
+        require_focus_pixels(read_a, first, "A", CONTROL_A)
     require(
         (reported_a["automationId"], reported_a["name"], reported_a["controlType"], reported_a["value"])
         == (CONTROL_A, NAME_A, CONTROL_TYPE, VALUE_A),
@@ -438,6 +449,8 @@ async def journey(
         reported_a2["automationId"] == CONTROL_A2,
         f"{side} still reported {reported_a2['automationId']!r} after the fixture moved focus",
     )
+    if profile == "primary":
+        require_focus_pixels(read_a2, second, "A", CONTROL_A2)
     recorder.record(
         "tool:ui_get_focused_element/freshness",
         f"the second read followed the fixture from {CONTROL_A!r} to {CONTROL_A2!r}",
@@ -599,7 +612,7 @@ async def journey(
         )
 
     # ── a foreign target neither resolves nor disturbs the decoy ────────────────
-    before_foreign = focus_facts(read_observation(oracle_dir))
+    before_foreign = await oracle.moved(SAMPLE, next_request=wire.next_id)
     decoy = DecoyOracle(decoy_dir)
     before_sample = await decoy.bracket()
     witness_log(decoy_dir, "before-foreign-focus", before_sample[1], next_request=wire.next_id)
@@ -619,7 +632,7 @@ async def journey(
     )
     witness_log(decoy_dir, "after-foreign-focus", after_sample[1], next_request=wire.next_id)
 
-    kept = focus_facts(read_observation(oracle_dir))
+    kept = await oracle.moved(SAMPLE, next_request=wire.next_id)
     require(
         kept == before_foreign,
         f"{side}: a foreign refusal changed the fixture's own focus or windows: "
@@ -627,10 +640,8 @@ async def journey(
     )
 
     # ── last: the fixture focuses its own second window ─────────────────────────
-    # This step is witnessed by the fixture alone and takes no tool call afterwards: a
-    # peer binds ``Process.MainWindowHandle``, which is the window this fixture last
-    # activated, so a read taken after this move would be a read of a different bound
-    # window rather than a read of the same one.
+    # The fixture has two owned roots. Keep each peer's actual answer after the
+    # active root changes: a refusal and a successful read are not interchangeable.
     moved = await oracle.moved(FOCUS_B, next_request=wire.next_id)
     witness_after = focus_witness(moved)
     require(
@@ -643,7 +654,19 @@ async def journey(
         "the first owned window changed while the fixture focused the second",
     )
 
-    final = focus_facts(read_observation(oracle_dir))
+    read_b = await call(wire, "ui_get_focused_element")
+    assert_b = await call(wire, "ui_focus", {"action": "assert", "automation_id": CONTROL_B})
+    if read_b.body.get("automationId"):
+        require(read_b.body["automationId"] == CONTROL_B, "focus read returned a stale control")
+        if profile == "primary":
+            require_focus_pixels(read_b, moved, "B", CONTROL_B)
+    observed_b = {
+        "readError": read_b.error, "reportedId": read_b.body.get("automationId"),
+        "readFound": read_b.body.get("found"), "readFocused": read_b.body.get("focused"),
+        "assertError": assert_b.error, "assertStatus": assert_b.body.get("status"),
+        "assertReason": assert_b.body.get("reason"), "assertFocused": assert_b.body.get("focused"),
+    }
+    final = await oracle.moved(SAMPLE, next_request=wire.next_id)
     require(
         final["focused"] == "B" and focus_witness(final) == witness_after,
         f"{side}: the fixture lost its own focus: {final['focused']!r}",
@@ -656,9 +679,10 @@ async def journey(
         {
             "steps": [focus_witness(first), focus_witness(second), witness_after],
             "secondWindowOwnFocus": witness_after["focusedControl"] == CONTROL_B,
+            "clientAfterFocusMoved": observed_b,
             "firstWindowEmptyAfterMove": moved["windows"]["A"]["controls"][CONTROL_A2]["hasKeyboardFocus"] is False,
         },
-        [read_a, read_a2],
+        [read_a, read_a2, read_b, assert_b],
     )
     recorder.record(
         "AC-029-2",

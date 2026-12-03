@@ -236,26 +236,27 @@ internal sealed class FocusSceneState
         return handle == IntPtr.Zero ? null : DiscoveryContract.HandleText(handle);
     }
 
-    private static JsonObject RectOf(FrameworkElement element)
+    private static JsonObject? RectOf(FrameworkElement element)
     {
         try
         {
             var origin = element.PointToScreen(new Point(0, 0));
+            var end = element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight));
             return new JsonObject
             {
                 ["x"] = Math.Round(origin.X, 2, MidpointRounding.AwayFromZero),
                 ["y"] = Math.Round(origin.Y, 2, MidpointRounding.AwayFromZero),
-                ["width"] = Math.Round(element.ActualWidth, 2, MidpointRounding.AwayFromZero),
-                ["height"] = Math.Round(element.ActualHeight, 2, MidpointRounding.AwayFromZero),
+                ["width"] = Math.Round(end.X - origin.X, 2, MidpointRounding.AwayFromZero),
+                ["height"] = Math.Round(end.Y - origin.Y, 2, MidpointRounding.AwayFromZero),
             };
         }
         catch (InvalidOperationException)
         {
-            return new JsonObject { ["x"] = 0, ["y"] = 0, ["width"] = 0, ["height"] = 0 };
+            return null;
         }
     }
 
-    private static JsonObject WindowRectOf(Window window)
+    private static JsonObject? WindowRectOf(Window window)
     {
         var handle = new WindowInteropHelper(window).Handle;
         if (handle != IntPtr.Zero && GetWindowRect(handle, out var rect))
@@ -269,13 +270,7 @@ internal sealed class FocusSceneState
             };
         }
 
-        return new JsonObject
-        {
-            ["x"] = (int)Math.Round(window.Left),
-            ["y"] = (int)Math.Round(window.Top),
-            ["width"] = (int)Math.Round(window.ActualWidth),
-            ["height"] = (int)Math.Round(window.ActualHeight),
-        };
+        return null;
     }
 
     private static int DpiOf(Window window)
