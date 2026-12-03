@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey):
+def run(card, tools, journey, *, fallback=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -104,7 +104,7 @@ def run(card, tools, journey):
         raise ValueError("no .NET runtime for the fixture")
     runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
     errors = {}
-    for profile in ("primary", "fallback"):
+    for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
         host, selected = candidate, bridge
         if profile == "fallback":
             host = unpack(package, root / "optional-bridge-install")
@@ -134,7 +134,7 @@ def run(card, tools, journey):
                         output,
                         {},
                         profile,
-                        journey=journey,
+                        journey=callback,
                         tools=tools,
                     )
                 )

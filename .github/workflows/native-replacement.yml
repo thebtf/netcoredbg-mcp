@@ -1,6 +1,6 @@
 name: Native replacement
 
-run-name: ${{ (inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification')) == 'winforms-modal' && 'Window diagnostic / NCD-028' || ((inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification')) == 'preflight' && 'Window preflight / NCD-028' || format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027'))) }}
+run-name: ${{ inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) || (inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification')) == 'winforms-modal' && 'Window diagnostic / NCD-028' || ((inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification')) == 'preflight' && 'Window preflight / NCD-028' || format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027'))) }}
 
 on:
   push:
@@ -10,13 +10,13 @@ on:
       card:
         description: Installed Windows contract to exercise
         type: choice
-        options: [NCD-027, NCD-028]
+        options: [NCD-027, NCD-028, NCD-029]
         default: NCD-027
         required: true
       scope:
         description: Full acceptance, build checks only, or one WinForms modal diagnostic
         type: choice
-        options: [qualification, preflight, winforms-modal]
+        options: [qualification, preflight, winforms-modal, owned-reads]
         default: qualification
         required: true
 
@@ -45,6 +45,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if (($env:PARITY_CARD -eq 'NCD-029') -ne ($env:PARITY_MODE -eq 'owned-reads')) {
+            throw 'The focus-read diagnostic requires NCD-029 and scope=owned-reads.'
+          }
           if ($env:PARITY_MODE -eq 'winforms-modal' -and $env:PARITY_CARD -ne 'NCD-028') {
             throw 'The WinForms modal diagnostic applies only to NCD-028.'
           }
@@ -188,7 +191,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Prepare the released reference bridge and owned desktop fixtures
-        if: env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'qualification'
+        if: (env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'qualification') || env.PARITY_MODE == 'owned-reads'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -200,10 +203,27 @@ jobs:
           $source = Join-Path $scratch 'reference-source'
           Expand-Archive -LiteralPath $archive -DestinationPath $source
           dotnet publish (Join-Path $source 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'reference-bridge')
-          dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
-          foreach ($fixture in 'ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') {
+          $fixtures = @('ProviderAttachFixture')
+          if ($env:PARITY_MODE -eq 'qualification') {
+            dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
+            $fixtures += 'SmokeTestApp', 'AvaloniaSmokeApp'
+          }
+          foreach ($fixture in $fixtures) {
             dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
           }
+
+      - name: Compare installed focus reads against the WPF fixture's own keyboard focus
+        if: env.PARITY_MODE == 'owned-reads'
+        run: python -m tests.native_window_focus_consumer
+
+      - name: Retain the read diagnostic and original client frames
+        if: always() && env.PARITY_MODE == 'owned-reads'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/read-diagnostic
+          if-no-files-found: warn
+          overwrite: false
 
       - name: Capture the two-sided installed evidence
         id: capture
@@ -263,7 +283,7 @@ jobs:
           overwrite: false
 
       - name: Remove only this run's scratch
-        if: always()
+        if: always() && (env.PARITY_MODE != 'owned-reads' || success())
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
