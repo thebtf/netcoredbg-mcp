@@ -724,9 +724,10 @@ def _nested_closure(key: str, reference: dict, actual: dict) -> None:
             f"{key}: the reference claimed a {state} observation it could not make",
         )
     require(
-        actual["stale"].get("observed") is True
-        and actual["stale"].get("readName") is None
-        and actual["stale"].get("refused") is True,
+        actual["stale"] in (
+            {"observed": True, "readName": None, "refused": True, "found": None},
+            {"observed": True, "readName": None, "refused": False, "found": False},
+        ),
         f"{key}: the stale lookup still read the closed popup: {actual['stale']}",
     )
     require(
@@ -1312,12 +1313,16 @@ async def journey(
             "nested": False,
         }
 
-    calls = [modal_tree, into_modal, by_modal_id, three_tree, into_popup, by_popup_id]
-    calls.extend(
-        item
-        for item in (modal_marker_call, popup_marker_call, back, back_marker_call)
-        if item is not None
-    )
+    calls = [
+        modal_tree,
+        into_modal,
+        by_modal_id,
+        *(item for item in (modal_marker_call,) if item is not None),
+        three_tree,
+        into_popup,
+        by_popup_id,
+        *(item for item in (popup_marker_call, back, back_marker_call) if item is not None),
+    ]
     recorder.record(
         "AC-028-1",
         NESTED_REASON if nested else f"Selected modal, popup and main; read each window’s own {MARKER_ID}.",
@@ -1361,6 +1366,7 @@ async def journey(
         stale_record = {
             "observed": True,
             "refused": stale_facts.get("refused") is True,
+            "found": stale_facts.get("found"),
             "readName": stale_facts.get("name"),
         }
     else:

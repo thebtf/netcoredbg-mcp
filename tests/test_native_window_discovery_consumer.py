@@ -147,7 +147,7 @@ def closure():
     actual = {
         **shared,
         "popup": {"selected": TITLES["popup"], "marker": MARKERS["popup"], "nested": False},
-        "stale": {"observed": True, "readName": None},
+        "stale": {"observed": True, "refused": True, "found": None, "readName": None},
         "reopened": {"observed": True, "switch": TITLES["popup"], "marker": MARKERS["popup"]},
         "refusal": None,
     }
@@ -216,6 +216,20 @@ def test_retained_nesting_is_accepted_once_against_a_working_candidate():
     compare_facts("AC-028-2", reference, actual)
 
 
+@pytest.mark.parametrize("refused,found,name,valid", [
+    (True, None, None, True), (False, False, None, True), (False, None, None, False),
+    (True, True, None, False), (False, True, "Main marker", False),
+])
+def test_stale_lookup_needs_a_real_miss_or_refusal(refused, found, name, valid):
+    reference, actual = closure()
+    actual["stale"] = {"observed": True, "refused": refused, "found": found, "readName": name}
+    if valid:
+        compare_facts("AC-028-2", reference, actual)
+    else:
+        with pytest.raises(ObservationError, match="stale lookup"):
+            compare_facts("AC-028-2", reference, actual)
+
+
 def test_candidate_reproducing_the_nesting_is_rejected():
     reference, _ = addressing()
     with pytest.raises(ObservationError, match="refusal"):
@@ -242,7 +256,7 @@ def test_candidate_claiming_a_dialog_selection_it_did_not_read_is_rejected():
 def test_altered_reference_refusal_text_is_rejected():
     reference, actual = addressing()
     reference["refusal"]["calls"][0]["error"] = "Element not found"
-    with pytest.raises(ObservationError, match="retained refusal"):
+    with pytest.raises(ObservationError, match="unexpected retained refusal"):
         compare_facts("AC-028-1", reference, actual)
 
 
