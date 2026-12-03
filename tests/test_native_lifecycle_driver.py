@@ -1,0 +1,328 @@
+"""Data-only checks for the NCD-037 hosted launch diagnostic driver.
+
+No build, no client and no peer process: the observer and the shared pair are replaced
+by fakes that write the files the driver would see, so its packaging, its per-side
+freshness rule and its no-receipt reporting are exercised on a developer workstation.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tests import native_lifecycle_driver as driver
+
+SHA = "a" * 40
+STAMP = {
+    "card": "NCD-037",
+    "platform": "linux-x64",
+    "sourceSha": SHA,
+    "runnerImage": "ubuntu24:20261203.1",
+    "runId": 77,
+    "attempt": 2,
+    "ownedChildren": 2,
+}
+HASHES = {
+    "sourceSha": SHA,
+    "package": "netcoredbg-mcp-native-linux-x64.zip",
+    "packageSha256": "b" * 64,
+    "hostSha256": "c" * 64,
+    "wheelSha256": "d" * 64,
+    "stockAdapterSha256": "e" * 64,
+    "fixtureAssemblySha256": "f" * 64,
+}
+
+
+def passed(label: str) -> dict:
+    return {
+        "label": label,
+        "peer": "native" if label == "candidate" else "python",
+        "entry": f"/install/{label}",
+        "entrySha256": "1" * 64,
+        "install": "/install",
+        "arguments": [],
+        "command": ["python", "-m", driver.OBSERVER],
+        "identity": HASHES,
+        "outcome": {"passed": True, "exitCode": 0, "timedOut": False, "error": None},
+        "evidence": {"observation.json": "2" * 64},
+        "streams": {},
+    }
+
+
+def test_the_diagnostic_has_no_receipt_and_no_product_claim():
+    summary = driver.summarize(
+        STAMP, HASHES, {"candidate": passed("candidate"), "reference": passed("reference")}
+    )
+    assert summary["diagnostic"] is True
+    assert summary["receipt"] is None
+    assert summary["productStatus"] == "NOT_QUALIFIED"
+    assert "PRODUCT_WORKS" not in json.dumps(summary)
+    assert summary["complete"] is True
+    assert set(summary["sides"]) == {"candidate", "reference"}
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        {"candidate": passed("candidate")},
+        {
+            "candidate": passed("candidate"),
+            "reference": {
+                **passed("reference"),
+                "outcome": {"passed": False, "exitCode": 1, "timedOut": False, "error": "x"},
+            },
+        },
+    ],
+)
+def test_one_missing_or_failed_consumer_is_never_a_passing_outcome(records):
+    summary = driver.summarize(STAMP, HASHES, records)
+    assert summary["complete"] is False
+    assert summary["receipt"] is None
+    assert summary["productStatus"] == "NOT_QUALIFIED"
+
+
+def test_a_run_that_stops_early_archives_the_gap_and_no_receipt():
+    summary = driver.gap_summary(STAMP, HASHES, ValueError("the candidate build produced no host"))
+    assert summary["complete"] is False
+    assert summary["receipt"] is None
+    assert summary["productStatus"] == "NOT_QUALIFIED"
+    assert summary["gap"]["error"].startswith("ValueError: the candidate build produced no host")
+    assert "PRODUCT_WORKS" not in json.dumps(summary)
+
+
+def test_each_peer_gets_its_own_fresh_root_and_output(tmp_path):
+    entries = {"candidate": tmp_path / "candidate", "reference": tmp_path / "reference"}
+    planned = driver.plans(entries, tmp_path / "work")
+    assert set(planned) == {"candidate", "reference"}
+    roots = [plan["root"] for plan in planned.values()]
+    outputs = [plan["output"] for plan in planned.values()]
+    assert len(set(roots + outputs)) == 4
+    for plan in planned.values():
+        assert not plan["root"].exists() and not plan["output"].exists()
+        assert plan["root"].parent == plan["output"].parent
+    assert planned["candidate"]["peer"] == "native"
+    assert planned["candidate"]["arguments"] == ["--legacy-compat"]
+    assert planned["reference"]["peer"] == "python"
+    assert planned["reference"]["arguments"] == []
+
+
+def one_peer(tmp_path, entry: Path, label: str) -> dict:
+    entries = {"candidate": tmp_path / "candidate", "reference": tmp_path / "reference"}
+    entries[label] = entry
+    return driver.plans(entries, tmp_path / "work")[label]
+
+
+def test_the_native_peer_is_invoked_after_the_double_dash(tmp_path):
+    plan = one_peer(tmp_path, tmp_path / "host", "candidate")
+    argv = driver.observer_command(
+        plan, "linux-x64", tmp_path / "netcoredbg", tmp_path / "a.dll", SHA
+    )
+    assert argv[1:3] == ["-m", driver.OBSERVER]
+    assert argv[-2:] == ["--", "--legacy-compat"]
+    assert argv[argv.index("--peer") + 1] == "native"
+    assert argv[argv.index("--sha") + 1] == SHA
+
+
+def test_the_python_peer_takes_no_native_host_flags(tmp_path):
+    plan = one_peer(tmp_path, tmp_path / "netcoredbg-mcp", "reference")
+    argv = driver.observer_command(
+        plan, "windows-x64", tmp_path / "netcoredbg.exe", tmp_path / "a.dll", SHA
+    )
+    assert "--" not in argv
+    assert "--legacy-compat" not in argv
+    assert argv[argv.index("--peer") + 1] == "python"
+
+
+def test_preserve_copies_every_file_and_hashes_it_where_it_lands(tmp_path):
+    source = tmp_path / "output"
+    (source / "nested").mkdir(parents=True)
+    (source / "observation.json").write_text('{"a":1}\n', encoding="utf-8")
+    (source / "nested" / "cleanup.json").write_text("{}\n", encoding="utf-8")
+    kept = driver.preserve(source, tmp_path / "archive" / "raw" / "candidate")
+    assert set(kept) == {"observation.json", "nested/cleanup.json"}
+    for name, digest in kept.items():
+        assert driver.pair.sha256(tmp_path / "archive" / "raw" / "candidate" / name) == digest
+
+
+def test_a_side_that_fails_does_not_skip_the_other_side(monkeypatch, tmp_path):
+    """Both peers are attempted; the failing one keeps its own record and gaps."""
+    attempted = []
+
+    def fake_side(label, plan, **kwargs):
+        attempted.append(label)
+        if label == "candidate":
+            raise ValueError("the peer never started")
+        return passed(label)
+
+    monkeypatch.setattr(driver, "observe_side", fake_side)
+    planned = driver.plans(
+        {"candidate": tmp_path / "host", "reference": tmp_path / "server"}, tmp_path / "work"
+    )
+    records = driver.run_sides(
+        planned,
+        platform_key="linux-x64",
+        adapter=tmp_path / "netcoredbg",
+        program=tmp_path / "a.dll",
+        source_sha=SHA,
+        identity=HASHES,
+        checkout=tmp_path,
+        logs=tmp_path / "logs",
+        archive=tmp_path / "archive",
+    )
+    assert attempted == ["candidate", "reference"]
+    assert records["reference"]["outcome"]["passed"] is True
+    failed = records["candidate"]
+    assert failed["outcome"]["passed"] is False
+    assert failed["outcome"]["error"].startswith("ValueError: the peer never started")
+    assert failed["identity"] == HASHES
+    assert failed["evidence"] == {}
+
+
+def test_observe_side_refuses_a_directory_it_does_not_own(monkeypatch, tmp_path):
+    plan = {
+        "peer": "native",
+        "arguments": ["--legacy-compat"],
+        "entry": tmp_path / "host",
+        "root": tmp_path / "root",
+        "output": tmp_path / "output",
+    }
+    plan["root"].mkdir()
+    (plan["root"] / "prior").write_bytes(b"another run")
+    called = []
+    monkeypatch.setattr(driver.subprocess, "run", lambda *a, **k: called.append(a))
+    with pytest.raises(ValueError, match="already exists"):
+        driver.observe_side(
+            "candidate",
+            plan,
+            platform_key="linux-x64",
+            adapter=tmp_path / "netcoredbg",
+            program=tmp_path / "a.dll",
+            source_sha=SHA,
+            identity=HASHES,
+            checkout=tmp_path,
+            logs=tmp_path / "logs",
+            archive=tmp_path / "archive",
+        )
+    assert called == []
+    assert (plan["root"] / "prior").read_bytes() == b"another run"
+
+
+def test_observe_side_keeps_the_evidence_of_a_failed_observer(monkeypatch, tmp_path):
+    """A non-zero observer still leaves its recorded frames in the archive."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    plan = {
+        "peer": "native",
+        "arguments": ["--legacy-compat"],
+        "entry": tmp_path / "host",
+        "root": tmp_path / "root",
+        "output": tmp_path / "output",
+    }
+
+    def fake_run(argv, cwd, stdout, stderr, timeout, check):
+        (plan["output"] / "frames.json").write_text("[]\n", encoding="utf-8")
+        stderr.write(b"peer failed\n")
+        return type("Done", (), {"returncode": 3})()
+
+    monkeypatch.setattr(driver.subprocess, "run", fake_run)
+    record = driver.observe_side(
+        "candidate",
+        plan,
+        platform_key="linux-x64",
+        adapter=tmp_path / "netcoredbg",
+        program=tmp_path / "a.dll",
+        source_sha=SHA,
+        identity=HASHES,
+        checkout=tmp_path,
+        logs=logs,
+        archive=tmp_path / "archive",
+    )
+    assert record["outcome"] == {
+        "passed": False,
+        "exitCode": 3,
+        "timedOut": False,
+        "error": "the observer exited with 3",
+    }
+    assert set(record["evidence"]) == {"frames.json"}
+    assert record["streams"]["stderr"]["tail"] == "peer failed\n"
+    preserved = tmp_path / "archive" / "raw" / "candidate" / "frames.json"
+    assert preserved.read_text(encoding="utf-8") == "[]\n"
+
+
+def test_a_timed_out_observer_is_recorded_as_a_failure(monkeypatch, tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    plan = {
+        "peer": "python",
+        "arguments": [],
+        "entry": tmp_path / "server",
+        "root": tmp_path / "root",
+        "output": tmp_path / "output",
+    }
+
+    def fake_run(*argv, **kwargs):
+        raise driver.subprocess.TimeoutExpired(cmd="observer", timeout=driver.OBSERVER_TIMEOUT)
+
+    monkeypatch.setattr(driver.subprocess, "run", fake_run)
+    record = driver.observe_side(
+        "reference",
+        plan,
+        platform_key="linux-x64",
+        adapter=tmp_path / "netcoredbg",
+        program=tmp_path / "a.dll",
+        source_sha=SHA,
+        identity=HASHES,
+        checkout=tmp_path,
+        logs=logs,
+        archive=tmp_path / "archive",
+    )
+    assert record["outcome"]["timedOut"] is True
+    assert record["outcome"]["exitCode"] is None
+    assert record["outcome"]["passed"] is False
+
+
+def test_the_owned_fixture_is_built_once_inside_the_run(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    fixture = checkout / "tests" / "fixtures" / "NativePauseApp"
+    fixture.mkdir(parents=True)
+    for name in driver.FIXTURE_SOURCES:
+        (fixture / name).write_bytes(f"// {name}\n".encode())
+    work = tmp_path / "scratch" / "fixture"
+    calls = []
+
+    def fake_command(argv, cwd, timeout):
+        calls.append(argv)
+        output = work / "bin" / "Debug" / "net8.0"
+        output.mkdir(parents=True)
+        (output / driver.ASSEMBLY).write_bytes(b"assembly")
+        (output / driver.ASSEMBLY).with_suffix(".runtimeconfig.json").write_text(
+            "{}", encoding="utf-8"
+        )
+
+    monkeypatch.setattr(driver.pair, "command", fake_command)
+    program, sources = driver.build_fixture(checkout, work)
+    assert len(calls) == 1
+    assert program.is_file()
+    assert set(sources) == set(driver.FIXTURE_SOURCES)
+    assert (work / "Program.cs").is_file()
+
+
+def test_the_owned_fixture_build_must_produce_the_assembly(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    fixture = checkout / "tests" / "fixtures" / "NativePauseApp"
+    fixture.mkdir(parents=True)
+    for name in driver.FIXTURE_SOURCES:
+        (fixture / name).write_bytes(b"// fixture\n")
+    monkeypatch.setattr(driver.pair, "command", lambda argv, cwd, timeout: None)
+    with pytest.raises(ValueError, match="produced no"):
+        driver.build_fixture(checkout, tmp_path / "work")
+
+
+def test_the_archive_path_is_outside_the_checkout(tmp_path, monkeypatch):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    checkout = Path(driver.__file__).resolve().parent.parent
+    archive = driver.pair.owned_evidence(driver.LABEL, "windows-x64", 5, 1)
+    assert not archive.is_relative_to(checkout)
+    assert archive.name == "ncd-037-lifecycle-evidence-windows-x64-5-1"

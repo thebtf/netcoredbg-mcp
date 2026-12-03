@@ -1,0 +1,490 @@
+"""Drive the NCD-037 launch/stop observer as a two-platform hosted diagnostic.
+
+This is the only entry point that runs :mod:`tests.native_lifecycle_launch` against
+both installed peers on one hosted runner. It admits the run, builds the candidate
+self-contained and packages it, extracts that package into a private install, fetches
+the hash-pinned stock adapter, installs the frozen reference wheel through
+:mod:`tests.installed_python_reference`, and builds the repository ``NativePauseApp``
+fixture exactly once. Then it gives each peer its own fresh project root and evidence
+directory and calls the observer module CLI: the native stateless host after
+``-- --legacy-compat``, the released Python CLI without native host flags. No modern
+protocol slice is observed here.
+
+What this module is for: a deliberate diagnostic that records what each installed peer
+does with one owned launch, a refusal, a stop and a second generation, on Windows x64
+and Linux x64. It is not card acceptance. A side that never produces an observation
+leaves its own gap archive, and the run as a whole stays ``NOT_QUALIFIED`` with no
+receipt: this module never prints or writes a ``PRODUCT_WORKS`` label.
+
+    python -m tests.native_lifecycle_driver --platform linux-x64 \\
+        --source-sha <checkout sha> --run-id <id> --attempt <n>
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from . import native_installed_pair as pair
+from .installed_python_reference import (
+    DIGEST,
+    RELEASE,
+    WHEEL,
+    fetch_wheel,
+    install_reference,
+    release_dependencies,
+)
+from .installed_reference_consumer import require
+
+CARD = "NCD-037"
+LABEL = "037-lifecycle"
+SLICE = "owned fixture launch, refusal, stop and second generation through each installed peer"
+OBSERVER = "tests.native_lifecycle_launch"
+PLATFORMS = ("windows-x64", "linux-x64")
+FIXTURE = "tests/fixtures/NativePauseApp"
+FIXTURE_SOURCES = ("Program.cs", "NativePauseApp.csproj")
+ASSEMBLY = "NativePauseApp.dll"
+DOTNET_TARGET = "Debug/net8.0"
+
+# label -> (observer peer name, peer arguments after the double dash)
+SIDES = (
+    ("candidate", "native", ["--legacy-compat"]),
+    ("reference", "python", []),
+)
+OBSERVER_TIMEOUT = 1800
+BUILD_TIMEOUT = 1800
+
+LIMITS = (
+    "This is a diagnostic over one owned console fixture, not card acceptance. It records "
+    "what each installed peer did with one launch, an invalid launch profile, a corrupt "
+    "profile, a stop and a second generation; it does not qualify the product and issues "
+    "no receipt.",
+    "A side that fails keeps its own raw frames, streams and identity and does not borrow "
+    "the other side's outcome. A run with one missing consumer reports the gap and ends "
+    "NOT_QUALIFIED instead of a passing outcome.",
+    "Both peers are driven over the implicit snake_case route the observer is written "
+    "against. The native host is additionally started with --legacy-compat; no modern "
+    "protocol slice is exercised here.",
+    "The debuggee is the repository NativePauseApp fixture, built once in this run's "
+    "scratch. It proves launch observation against one owned ordinary console program, not "
+    "against a GUI, an attached target or a foreign process.",
+    "The stock adapter is the pinned 3.2.0-1092 release, verified by archive digest before "
+    "extraction. Each peer receives it through NETCOREDBG_PATH in a private environment it "
+    "does not share with the other side.",
+)
+
+
+# ── the two installed peers ──────────────────────────────────────────────
+
+
+def plans(entries: dict[str, Path], work: Path) -> dict[str, dict]:
+    """One plan per installed peer, each with its own fresh root and output directory."""
+    require(
+        set(entries) == {label for label, _, _ in SIDES},
+        f"both installed peers are required, not {sorted(entries)}",
+    )
+    return {
+        label: {
+            "peer": peer,
+            "arguments": list(arguments),
+            "entry": entries[label],
+            "root": work / "run" / label / "root",
+            "output": work / "run" / label / "output",
+        }
+        for label, peer, arguments in SIDES
+    }
+
+
+def observer_command(
+    plan: dict, platform_key: str, adapter: Path, program: Path, source_sha: str
+) -> list[str]:
+    argv = [
+        sys.executable,
+        "-m",
+        OBSERVER,
+        "--peer",
+        plan["peer"],
+        "--platform",
+        platform_key,
+        "--entry",
+        str(plan["entry"]),
+        "--debugger",
+        str(adapter),
+        "--program",
+        str(program),
+        "--sha",
+        source_sha,
+        "--root",
+        str(plan["root"]),
+        "--output",
+        str(plan["output"]),
+    ]
+    if plan["arguments"]:
+        argv += ["--", *plan["arguments"]]
+    return argv
+
+
+def preserve(source: Path, target: Path) -> dict[str, str]:
+    """Copy whatever a side left behind into the archive and hash it there."""
+    target.mkdir(parents=True, exist_ok=True)
+    kept = {}
+    for path in sorted(source.rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.relative_to(source).as_posix()
+        copied = target / name
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, copied)
+        kept[name] = pair.sha256(copied)
+    return kept
+
+
+def failure_record(label: str, plan: dict, error: BaseException, identity: dict) -> dict:
+    """A side that never started keeps the identity that would have been judged."""
+    return {
+        "label": label,
+        "peer": plan["peer"],
+        "entry": str(plan["entry"]),
+        "arguments": list(plan["arguments"]),
+        "identity": identity,
+        "outcome": {
+            "passed": False,
+            "exitCode": None,
+            "timedOut": False,
+            "error": f"{type(error).__name__}: {error}",
+        },
+        "evidence": {},
+        "streams": {},
+    }
+
+
+def observe_side(
+    label: str,
+    plan: dict,
+    *,
+    platform_key: str,
+    adapter: Path,
+    program: Path,
+    source_sha: str,
+    identity: dict,
+    checkout: Path,
+    logs: Path,
+    archive: Path,
+) -> dict:
+    """Run the observer CLI once for one installed peer and keep what it left."""
+    root, output = plan["root"], plan["output"]
+    for directory in (root, output):
+        require(not directory.exists(), f"the {label} directory already exists: {directory}")
+        directory.mkdir(parents=True)
+        require(not any(directory.iterdir()), f"the {label} directory is not fresh: {directory}")
+
+    argv = observer_command(plan, platform_key, adapter, program, source_sha)
+    stdout = logs / f"{label}.stdout"
+    stderr = logs / f"{label}.stderr"
+    timed_out = False
+    code: int | None = None
+    with stdout.open("wb") as out, stderr.open("wb") as diagnostics:
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=checkout,
+                stdout=out,
+                stderr=diagnostics,
+                timeout=OBSERVER_TIMEOUT,
+                check=False,
+            )
+            code = completed.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+
+    evidence = preserve(output, archive / "raw" / label)
+    observation = output / "observation.json"
+    failure = None
+    if timed_out:
+        failure = f"the observer did not finish within {OBSERVER_TIMEOUT}s"
+    elif code != 0:
+        failure = f"the observer exited with {code}"
+    elif not observation.is_file():
+        failure = "the observer exited without an observation"
+    return {
+        "label": label,
+        "peer": plan["peer"],
+        "entry": str(plan["entry"]),
+        "entrySha256": pair.sha256(plan["entry"]) if plan["entry"].is_file() else None,
+        "install": str(plan["entry"].parent),
+        "arguments": list(plan["arguments"]),
+        "command": argv,
+        "identity": identity,
+        "outcome": {
+            "passed": failure is None,
+            "exitCode": code,
+            "timedOut": timed_out,
+            "error": failure,
+        },
+        "evidence": evidence,
+        "streams": {
+            "stdout": pair.tail_text(stdout),
+            "stderr": pair.tail_text(stderr),
+        },
+    }
+
+
+def run_sides(plans_by_label: dict[str, dict], **kwargs) -> dict[str, dict]:
+    """Observe every installed peer; one side failing never skips the other."""
+    records = {}
+    for label, plan in plans_by_label.items():
+        try:
+            records[label] = observe_side(label, plan, **kwargs)
+        except BaseException as error:  # noqa: BLE001 - kept in this side's own record
+            records[label] = failure_record(label, plan, error, kwargs["identity"])
+    return records
+
+
+# ── owned fixture, built once ────────────────────────────────────────────
+
+
+def build_fixture(checkout: Path, work: Path) -> tuple[Path, dict[str, str]]:
+    """Copy the repository fixture into this run's scratch and build it once."""
+    fixture = checkout / FIXTURE
+    work.mkdir(parents=True)
+    sources = {}
+    for name in FIXTURE_SOURCES:
+        data = (fixture / name).read_bytes()
+        (work / name).write_bytes(data)
+        sources[name] = hashlib.sha256(data).hexdigest()
+    pair.command(
+        [
+            "dotnet",
+            "build",
+            str(work / "NativePauseApp.csproj"),
+            "-c",
+            "Debug",
+            "--disable-build-servers",
+            "-nologo",
+        ],
+        work,
+        BUILD_TIMEOUT,
+    )
+    program = work / "bin" / "Debug" / "net8.0" / ASSEMBLY
+    require(program.is_file(), f"the owned fixture produced no {ASSEMBLY}")
+    require(
+        program.with_suffix(".runtimeconfig.json").is_file(),
+        f"the owned fixture produced no {ASSEMBLY} runtime configuration",
+    )
+    return program, sources
+
+
+# ── summaries: a diagnostic with no receipt ──────────────────────────────
+
+
+def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
+    complete = len(records) == len(SIDES) and all(
+        record["outcome"]["passed"] for record in records.values()
+    )
+    return {
+        "card": CARD,
+        "slice": SLICE,
+        "diagnostic": True,
+        "platform": stamp["platform"],
+        "sourceSha": stamp["sourceSha"],
+        "runnerImage": stamp["runnerImage"],
+        "runId": stamp["runId"],
+        "attempt": stamp["attempt"],
+        "ownedChildren": stamp["ownedChildren"],
+        "complete": complete,
+        "productStatus": "NOT_QUALIFIED",
+        "receipt": None,
+        "receiptNote": (
+            "This two-sided launch diagnostic archives what each installed peer did and "
+            "issues no product-works receipt or label for NCD-037. A missing consumer or a "
+            "failed side is a gap, never a pass."
+        ),
+        "sides": {
+            label: {
+                "peer": record["peer"],
+                "passed": record["outcome"]["passed"],
+                "exitCode": record["outcome"]["exitCode"],
+                "timedOut": record["outcome"]["timedOut"],
+                "error": record["outcome"]["error"],
+            }
+            for label, record in records.items()
+        },
+        "hashes": hashes,
+        "protocol": "implicit route (2025-11-25); native host started with --legacy-compat",
+        "limits": list(LIMITS),
+    }
+
+
+def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
+    """A run that stopped before observing still records what it reached and why."""
+    return {
+        "card": CARD,
+        "slice": SLICE,
+        "diagnostic": True,
+        "platform": stamp["platform"],
+        "sourceSha": stamp["sourceSha"],
+        "runnerImage": stamp["runnerImage"],
+        "runId": stamp["runId"],
+        "attempt": stamp["attempt"],
+        "complete": False,
+        "productStatus": "NOT_QUALIFIED",
+        "receipt": None,
+        "receiptNote": (
+            "The diagnostic stopped before either peer was observed; this archive records "
+            "the gap and issues no receipt or label for NCD-037."
+        ),
+        "gap": {"error": f"{type(error).__name__}: {error}"},
+        "hashes": hashes,
+        "limits": list(LIMITS),
+    }
+
+
+# ── run ──────────────────────────────────────────────────────────────────
+
+
+def run(args: argparse.Namespace, checkout: Path) -> dict:
+    stamp = pair.admission(
+        CARD,
+        args.platform,
+        checkout,
+        args.source_sha,
+        run_id=args.run_id,
+        attempt=args.attempt,
+        owned_children=len(SIDES),
+    )
+    scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
+    archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
+    require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
+    require(not archive.exists(), f"this run's archive already exists: {archive}")
+    scratch.mkdir()
+    try:
+        return run_owned(args, checkout, stamp, scratch, archive)
+    finally:
+        shutil.rmtree(scratch)
+
+
+def run_owned(
+    args: argparse.Namespace, checkout: Path, stamp: dict, scratch: Path, archive: Path
+) -> dict:
+    work = scratch / "work"
+    work.mkdir()
+    archive.mkdir()
+    logs = archive / "logs"
+    logs.mkdir()
+    hashes: dict = {"sourceSha": args.source_sha}
+    try:
+        package = pair.build(args.platform, checkout, work)
+        hashes["package"] = package.name
+        hashes["packageSha256"] = pair.sha256(package)
+        copied = archive / "packages" / package.name
+        copied.parent.mkdir()
+        shutil.copy(package, copied)
+        host = pair.HOSTS[args.platform]
+        executable = pair.unpack(package, work / "install", host)
+        require(
+            pair.sha256(executable) == pair.packaged_host_sha(package, host),
+            "the extracted host differs from the packaged bytes",
+        )
+        hashes.update(
+            hostName=host,
+            hostSha256=pair.sha256(executable),
+            rid=pair.RIDS[args.platform],
+        )
+        wheel = fetch_wheel(work)
+        requirements = release_dependencies(work)
+        python, reference = install_reference(work / "reference", wheel, requirements)
+        require(python.is_file(), "the reference environment has no interpreter")
+        require(reference.is_file(), "the reference install produced no released server")
+        hashes.update(
+            wheelName=WHEEL,
+            wheelSha256=pair.sha256(wheel),
+            releaseCommit=RELEASE,
+            referenceInterpreter=subprocess.check_output(
+                [str(python), "-I", "-c", "import platform; print(platform.python_version())"],
+                text=True,
+                timeout=20,
+            ).strip(),
+        )
+        require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
+        adapter = pair.stock_adapter(args.platform, work)
+        hashes.update(
+            stockRelease=pair.STOCK_RELEASE,
+            stockAdapter=adapter.name,
+            stockAdapterSha256=pair.sha256(adapter),
+        )
+        program, sources = build_fixture(checkout, work / "fixture")
+        hashes.update(
+            fixtureSources=sources,
+            fixtureAssembly=ASSEMBLY,
+            fixtureAssemblySha256=pair.sha256(program),
+            fixtureTarget=DOTNET_TARGET,
+        )
+        pair.save(archive / "identity.json", {**stamp, **hashes})
+        records = run_sides(
+            plans({"candidate": executable, "reference": reference}, work),
+            platform_key=args.platform,
+            adapter=adapter,
+            program=program,
+            source_sha=args.source_sha,
+            identity=hashes,
+            checkout=checkout,
+            logs=logs,
+            archive=archive,
+        )
+        for label, record in records.items():
+            pair.save(archive / "sides" / f"{label}.json", record)
+        summary = summarize(stamp, hashes, records)
+        pair.save(archive / "summary.json", summary)
+        return summary
+    except Exception as error:
+        try:
+            pair.save(archive / "summary.json", gap_summary(stamp, hashes, error))
+        except (FileExistsError, ValueError):
+            pass
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--run-id", type=int, required=True)
+    parser.add_argument("--attempt", type=int, required=True)
+    args = parser.parse_args()
+    checkout = Path(__file__).resolve().parent.parent
+    summary = run(args, checkout)
+    print(
+        "NCD-037 LAUNCH DIAGNOSTIC "
+        + json.dumps(
+            {
+                "platform": summary["platform"],
+                "sourceSha": summary["sourceSha"],
+                "runnerImage": summary["runnerImage"],
+                "packageSha256": summary["hashes"]["packageSha256"],
+                "hostSha256": summary["hashes"]["hostSha256"],
+                "wheelSha256": summary["hashes"]["wheelSha256"],
+                "stockAdapterSha256": summary["hashes"]["stockAdapterSha256"],
+                "complete": summary["complete"],
+                "productStatus": summary["productStatus"],
+                "receipt": summary["receipt"],
+                "sides": summary["sides"],
+            },
+            separators=(",", ":"),
+        )
+    )
+    print(f"Archive: {pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)}")
+    missing = sorted(label for label, side in summary["sides"].items() if not side["passed"])
+    require(
+        summary["complete"] and not missing,
+        f"this diagnostic has no complete two-sided outcome; failed sides: {missing}",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

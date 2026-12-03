@@ -1,11 +1,20 @@
 name: Native replacement
 
-run-name: Native replacement / NCD-027
+run-name: ${{ github.event.inputs.card == 'NCD-037' && 'Native launch diagnostic / NCD-037' || 'Native replacement / NCD-027' }}
 
 on:
   push:
     branches: [task/NCD-027]
   workflow_dispatch:
+    inputs:
+      card:
+        description: "Which hosted run to start"
+        required: false
+        default: "NCD-027"
+        type: choice
+        options:
+          - NCD-027
+          - NCD-037
 
 permissions:
   actions: read
@@ -14,7 +23,7 @@ permissions:
 jobs:
   parity:
     name: NCD-027 / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (github.event_name == 'push' || github.event.inputs.card == 'NCD-027' || github.event.inputs.card == '')
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -206,3 +215,101 @@ jobs:
           }
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
+
+  lifecycle:
+    name: NCD-037 diagnostic / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+          - platform: linux-x64
+            runner: ubuntu-latest
+    steps:
+      - name: Check out the exact run source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up the .NET SDKs
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Set up Python for the external diagnostic driver
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the pinned runner dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install uv==0.13.5 psutil==7.2.2
+
+      - name: Run the two-sided launch diagnostic
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m tests.native_lifecycle_driver --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+
+      - name: Retain the diagnostic archive, including whatever one side reached
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+      - name: Retain the exact candidate package this run built
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Read back the diagnostic summary
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $summary = Join-Path $env:RUNNER_TEMP "ncd-037-lifecycle-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $file = Join-Path $summary 'summary.json'
+          if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            Write-Host "This run wrote no summary at $file"
+            return
+          }
+          Get-Content -LiteralPath $file -Raw
+
+      - name: Remove only this run's scratch
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suffix = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          foreach ($base in @("ncd-037-lifecycle-${{ matrix.platform }}", "ncd-037-lifecycle-evidence-${{ matrix.platform }}")) {
+            $name = "$base-$suffix"
+            $owned = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP $name)))
+            if (-not $owned.EndsWith($name, [StringComparison]::OrdinalIgnoreCase)) {
+              throw "This run computed a path it does not own: $owned"
+            }
+            if (-not (Test-Path -LiteralPath $owned -PathType Container)) {
+              Write-Host "Already gone: $owned"
+              continue
+            }
+            Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
+            Write-Host "Removed $owned"
+          }
