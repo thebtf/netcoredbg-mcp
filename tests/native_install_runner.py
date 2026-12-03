@@ -43,7 +43,10 @@ def archive_member(archive, name):
     """Read exactly one member of the received package without extracting it.
 
     Both published layouts prefix the stored name with ``./``; normalise that prefix
-    so the check names one member instead of silently missing it.
+    so the check names one member instead of silently missing it. Uniqueness is decided
+    over every entry, before any kind filter: a regular file beside a symlink or a
+    directory of the same normalised name is ambiguous and is rejected as such, so the
+    hash can never be attributed to the wrong entry.
     """
     if archive.suffix == '.zip':
         with zipfile.ZipFile(archive) as source:
@@ -55,11 +58,14 @@ def archive_member(archive, name):
                 return hashlib.sha256(entry.read()).hexdigest()
     with tarfile.open(archive, 'r:gz') as source:
         matches = [entry for entry in source.getmembers()
-                   if entry.isfile() and _member_name(entry.name) == name]
+                   if _member_name(entry.name) == name]
         require(len(matches) == 1,
                 f'{archive.name} carries {len(matches)} entries named {name}')
+        require(matches[0].isreg(),
+                f'{archive.name} entry {name} is not a regular file')
         extracted = source.extractfile(matches[0])
-        require(extracted is not None, f'{archive.name} entry {name} is unreadable')
+        if extracted is None:
+            raise ValueError(f'{archive.name} entry {name} is unreadable')
         with extracted as entry:
             return hashlib.sha256(entry.read()).hexdigest()
 

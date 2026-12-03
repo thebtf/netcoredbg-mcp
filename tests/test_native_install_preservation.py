@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from tests.native_install_preservation import (
     RUNTIME_ASSEMBLY,
     Endpoint,
     Recorder,
+    attribute_stop,
     config_delta,
     compare,
     environment,
@@ -383,6 +385,28 @@ def test_stage_artifact_accepts_every_producer_cancellation_type(tmp_path: Path)
         assert read_probe(output, "linux-x64", host)["outcomes"]["cancel-after-write"] == name
 
 
+def test_stage_artifact_requires_one_archive_request_for_cancel_after_write(tmp_path: Path) -> None:
+    host, output = stage_artifact(tmp_path)
+    evidence = json.loads((output / "installer-api.json").read_text(encoding="utf-8"))
+    cancel, = [row for row in evidence["observations"] if row["scenario"] == "cancel-after-write"]
+    cancel["archiveRequests"] = 0
+    (output / "installer-api.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+    # Zero downloads is not partial-download evidence even with a cancellation and bytes.
+    with pytest.raises(ValueError, match="0 archive requests"):
+        read_probe(output, "linux-x64", host)
+
+
+def test_stage_artifact_accepts_the_cancel_scenario_with_one_request(tmp_path: Path) -> None:
+    host, output = stage_artifact(tmp_path)
+    evidence = json.loads((output / "installer-api.json").read_text(encoding="utf-8"))
+    cancel, = [row for row in evidence["observations"] if row["scenario"] == "cancel-after-write"]
+    assert cancel["archiveRequests"] == 1
+
+    assert read_probe(output, "linux-x64", host)["outcomes"]["cancel-after-write"] == \
+        "TaskCanceledException"
+
+
 def test_stage_artifact_binds_each_scenario_to_its_failure_class(tmp_path: Path) -> None:
     host, output = stage_artifact(tmp_path)
     evidence = json.loads((output / "installer-api.json").read_text(encoding="utf-8"))
@@ -457,6 +481,153 @@ def test_archive_member_hashes_the_package_bytes(tmp_path: Path, kind: str) -> N
 
     assert archive_member(archive, "NetCoreDbg.Mcp.Stateless.dll") == \
         hashlib.sha256(payload).hexdigest()
+
+
+def _tar_with_duplicate(tmp_path: Path, second_kind: str) -> Path:
+    import io
+    import tarfile
+
+    archive = tmp_path / "candidate.tar.gz"
+    with tarfile.open(archive, "w:gz") as target:
+        info = tarfile.TarInfo("./NetCoreDbg.Mcp.Stateless.dll")
+        payload = b"server-assembly-bytes"
+        info.size = len(payload)
+        target.addfile(info, io.BytesIO(payload))
+        duplicate = tarfile.TarInfo("NetCoreDbg.Mcp.Stateless.dll")
+        if second_kind == "symlink":
+            duplicate.type = tarfile.SYMTYPE
+            duplicate.linkname = "./NetCoreDbg.Mcp.Stateless.dll"
+            target.addfile(duplicate)
+        elif second_kind == "directory":
+            duplicate.type = tarfile.DIRTYPE
+            target.addfile(duplicate)
+        else:
+            duplicate.size = 1
+            target.addfile(duplicate, io.BytesIO(b"x"))
+    return archive
+
+
+@pytest.mark.parametrize("second_kind", ["symlink", "directory", "regular"])
+def test_archive_member_counts_every_matching_tar_entry_before_its_kind(
+        tmp_path: Path, second_kind: str) -> None:
+    from tests.native_install_runner import archive_member
+
+    archive = _tar_with_duplicate(tmp_path, second_kind)
+
+    # Two normalised names collide whatever the second entry is; the check must say so
+    # rather than hash the regular file and hide the ambiguity behind a kind filter.
+    with pytest.raises(ValueError, match="2 entries named NetCoreDbg.Mcp.Stateless.dll"):
+        archive_member(archive, "NetCoreDbg.Mcp.Stateless.dll")
+
+
+def test_archive_member_requires_the_single_tar_member_to_be_a_regular_file(tmp_path: Path) -> None:
+    import tarfile
+
+    from tests.native_install_runner import archive_member
+
+    archive = tmp_path / "candidate.tar.gz"
+    with tarfile.open(archive, "w:gz") as target:
+        link = tarfile.TarInfo("NetCoreDbg.Mcp.Stateless.dll")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "elsewhere"
+        target.addfile(link)
+
+    with pytest.raises(ValueError, match="is not a regular file"):
+        archive_member(archive, "NetCoreDbg.Mcp.Stateless.dll")
+
+
+def test_archive_member_accepts_a_single_prefixed_tar_member(tmp_path: Path) -> None:
+    import io
+    import tarfile
+
+    from tests.native_install_runner import archive_member
+
+    archive = tmp_path / "candidate.tar.gz"
+    payload = b"server-assembly-bytes"
+    with tarfile.open(archive, "w:gz") as target:
+        info = tarfile.TarInfo("./NetCoreDbg.Mcp.Stateless.dll")
+        info.size = len(payload)
+        target.addfile(info, io.BytesIO(payload))
+
+    assert archive_member(archive, "NetCoreDbg.Mcp.Stateless.dll") == \
+        hashlib.sha256(payload).hexdigest()
+
+
+def test_attribute_stop_credits_the_signal_that_explains_the_exit_not_the_last_call() -> None:
+    import signal as signal_module
+
+    # The child died from SIGTERM after the grace window but before kill() ran, so the kill
+    # call recorded a dead child. The exit is explained by the terminate request, and the
+    # reported delay must be that request's, not the no-op kill's.
+    attempts = [
+        {"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.4},
+        {"signal": "kill", "wasRunning": False, "secondsFromConnect": 10.4},
+    ]
+    attributed = attribute_stop(attempts, -signal_module.SIGTERM)
+
+    assert attributed["credit"] == "terminate" and attributed["attributed"] is True
+    assert attributed["secondsFromConnect"] == 0.4
+
+
+def test_attribute_stop_leaves_an_unexplained_exit_unattributed() -> None:
+    import signal as signal_module
+
+    # No recorded request matches the observed exit, so nothing may be credited.
+    attributed = attribute_stop(
+        [{"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.4}], 0)
+
+    assert attributed["credit"] is None and attributed["attributed"] is False
+
+
+def test_attribute_stop_credits_the_matching_live_request() -> None:
+    import signal as signal_module
+
+    terminated = attribute_stop(
+        [{"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.25}],
+        -signal_module.SIGTERM)
+    killed = attribute_stop(
+        [{"signal": "terminate", "wasRunning": True, "secondsFromConnect": 0.1},
+         {"signal": "kill", "wasRunning": True, "secondsFromConnect": 10.1}],
+        -getattr(signal_module, "SIGKILL", 9))
+
+    assert terminated == {"credit": "terminate", "expectedExit": -signal_module.SIGTERM,
+                          "secondsFromConnect": 0.25, "attributed": True}
+    assert killed["credit"] == "kill" and killed["secondsFromConnect"] == 10.1
+    assert killed["attributed"] is True
+
+
+def test_attribute_stop_reports_an_already_exited_child_as_unattributed() -> None:
+    killed = attribute_stop(
+        [{"signal": "kill", "wasRunning": False, "secondsFromConnect": 10.2}], -9)
+
+    assert killed["credit"] is None and killed["attributed"] is False
+
+
+def test_endpoint_records_its_first_connection_instant() -> None:
+    async def scenario() -> dict:
+        async with Endpoint("hold") as endpoint:
+            assert endpoint.connected_at is None
+            first, writer = await asyncio.open_connection("127.0.0.1", port_of(endpoint))
+            await asyncio.wait_for(endpoint.connected.wait(), 5)
+            recorded = endpoint.connected_at
+            assert recorded is not None
+            await asyncio.sleep(0.2)
+            second, second_writer = await asyncio.open_connection("127.0.0.1", port_of(endpoint))
+            await asyncio.sleep(0.2)
+            # A later connection must not move the instant: the delay that is reported is
+            # measured from the first observed exchange.
+            assert endpoint.connected_at == recorded
+            assert endpoint.connections == 2
+            for stream in (first, second):
+                stream.feed_eof()
+            for handle in (writer, second_writer):
+                handle.close()
+                await handle.wait_closed()
+            return {"age": time.monotonic() - recorded}
+
+    observed = asyncio.run(scenario())
+
+    assert observed["age"] >= 0.4
 
 
 @pytest.mark.parametrize("kind", ["zip", "tar"])

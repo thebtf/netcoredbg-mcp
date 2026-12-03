@@ -2269,9 +2269,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 result = await ReplaceFunctionBreakpointsAsync(functionBreakpoints, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception cause) when (!cancellationToken.IsCancellationRequested)
             {
-                throw new DapBreakpointsException(isRefused: false);
+                throw new DapBreakpointsException(isRefused: false, cause);
             }
             if (result.Outcome is not (DapBreakpointUpdateOutcome.Added or DapBreakpointUpdateOutcome.Unsupported or DapBreakpointUpdateOutcome.Refused))
                 throw new DapBreakpointsException(isRefused: false);
@@ -2419,9 +2419,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             throw;
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception cause) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new DapBreakpointsException(isRefused: false);
+            // The mechanism (timeout, dead channel, malformed result) decides the reported
+            // category, so the original failure travels with the wrapper instead of being
+            // replaced by a bare protocol-shape verdict.
+            throw new DapBreakpointsException(isRefused: false, cause);
         }
     }
 
@@ -7079,8 +7082,8 @@ internal readonly record struct DapInitialBreakpoint(
 
 internal sealed record LegacyBreakpointObservation(string File, int Line, long Incarnation, bool Verified, int? DapLine, int? Id, long HitCount, bool Removed);
 
-internal sealed class DapBreakpointsException(bool isRefused) : Exception(
-    isRefused ? "DAP refused source breakpoint configuration." : "DAP source breakpoint configuration failed.")
+internal sealed class DapBreakpointsException(bool isRefused, Exception? cause = null) : Exception(
+    isRefused ? "DAP refused source breakpoint configuration." : "DAP source breakpoint configuration failed.", cause)
 {
     internal bool IsRefused { get; } = isRefused;
 }

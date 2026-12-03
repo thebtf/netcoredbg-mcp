@@ -320,6 +320,38 @@ public sealed class NativeLegacyLoggingTests
             Assert.DoesNotContain(forbidden, text!, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void BreakpointFailureWrapper_KeepsItsUnderlyingCauseForCategory()
+    {
+        // ConfigureBreakpointsAsync and the function-breakpoint startup branch now carry
+        // the original exception into this wrapper. The category must then follow the
+        // mechanism: a missing setBreakpoints response is a timeout, a dead stream is a
+        // channel fault, and only a decoded-but-wrong result is a protocol-shape verdict.
+        var timeout = new TimeoutException("no response");
+        var channel = new IOException("stream closed");
+        var shape = new InvalidDataException("result count is invalid");
+        var timedOut = WithPhase(BreakpointsException(isRefused: false, timeout), "set-breakpoints");
+        var deadChannel = WithPhase(BreakpointsException(isRefused: false, channel), "set-function-breakpoints");
+        var malformed = WithPhase(BreakpointsException(isRefused: false, shape), "set-breakpoints");
+
+        Assert.Same(timeout, timedOut.InnerException);
+        Assert.Same(channel, deadChannel.InnerException);
+        Assert.Equal("timeout-or-cancellation", Category(timedOut));
+        Assert.Equal("channel-processing", Category(deadChannel));
+        Assert.Equal("dap-protocol-shape", Category(malformed));
+        // The refused branch is constructed without a cause and keeps its own category.
+        Assert.Equal("dap-refused", Category(WithPhase(BreakpointsException(isRefused: true), "set-breakpoints")));
+    }
+
+    private static Exception BreakpointsException(bool isRefused, Exception? cause = null)
+    {
+        var type = DiagnosticType().Assembly.GetType(
+            "NetCoreDbg.Mcp.Stateless.DebugAdapter.DapBreakpointsException", throwOnError: true)!;
+        return Assert.IsAssignableFrom<Exception>(Activator.CreateInstance(type,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, binder: null,
+            args: [isRefused, cause], culture: null));
+    }
+
     private static string? LegacyRefusal(Exception failure, bool cleanupConfirmed)
     {
         var method = DiagnosticType().GetMethod("LegacyRefusal", BindingFlags.Static | BindingFlags.NonPublic);

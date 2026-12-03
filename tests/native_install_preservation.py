@@ -149,6 +149,7 @@ class Endpoint:
         self.mode = mode
         self.connections = 0
         self.connected = asyncio.Event()
+        self.connected_at: float | None = None
         self.url = ""
         self._release = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
@@ -170,6 +171,8 @@ class Endpoint:
 
     async def _accept(self, _reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connections += 1
+        if self.connected_at is None:
+            self.connected_at = time.monotonic()
         self.connected.set()
         if self.mode == "hold":
             await self._release.wait()
@@ -660,9 +663,36 @@ def _windows_force(process, executable: Path) -> dict:
     return {"image": image, "wasRunning": running}
 
 
+def attribute_stop(attempts: list, observed_exit: int | None) -> dict:
+    """Credit the stop request the observed exit actually explains.
+
+    ``send_signal`` on an already-exited child is a no-op that still returns normally,
+    so a request recorded at that moment cannot explain the exit. The credited request
+    is the last one that ran against a live child and whose signal matches the observed
+    exit code. Anything else is reported as unattributed rather than guessed.
+    """
+    for attempt in reversed(attempts):
+        if attempt.get("wasRunning") is not True:
+            continue
+        expected = -signal.SIGTERM if attempt["signal"] == "terminate" \
+            else -getattr(signal, "SIGKILL", 9)
+        if observed_exit == expected:
+            return {"credit": attempt["signal"], "expectedExit": expected,
+                    "secondsFromConnect": attempt["secondsFromConnect"], "attributed": True}
+    return {"credit": None, "expectedExit": None,
+            "secondsFromConnect": attempts[-1]["secondsFromConnect"] if attempts else None,
+            "attributed": False}
+
+
 async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
                              grace: float = 10.0) -> dict:
-    """Stop the exact child once the endpoint sees its connection."""
+    """Stop the exact child once the endpoint sees its connection.
+
+    Every request is timestamped against the endpoint's first observed connection and
+    recorded whether or not it ran against a live child. The credited mechanism is
+    decided by :func:`attribute_stop` from the recorded attempts and the observed exit,
+    so a request that raced an exit is never reported as having ended the child.
+    """
     started = time.monotonic()
     try:
         await asyncio.wait_for(endpoint.connected.wait(), 180)
@@ -670,23 +700,58 @@ async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
         process.kill()
         await process.wait()
         return {"connected": False, "reason": "no connection within 180s"}
-    observed = time.monotonic()
+    observed = endpoint.connected_at if endpoint.connected_at is not None else time.monotonic()
     detail = {"connected": True, "connections": endpoint.connections, "pid": process.pid,
               "secondsFromConnect": round(time.monotonic() - observed, 3),
-              "secondsFromStart": round(time.monotonic() - started, 3)}
+              "secondsFromStart": round(time.monotonic() - started, 3),
+              "attempts": []}
     if os.name == "nt":
-        # An ordinary exit is also 1 on Windows, so the observer forces a private code.
+        # An ordinary exit is also 1 on Windows, so the observer forces a private code
+        # through the retained handle of this exact child; the returned evidence proves
+        # the handle was running (259) and named the expected image.
+        attempt_at = time.monotonic()
+        detail["attempts"].append({"signal": "terminate", "wasRunning": process.returncode is None,
+                                   "secondsFromConnect": round(attempt_at - observed, 3)})
         detail.update(_windows_force(process, executable), signal="terminate", forced=True)
-        await asyncio.wait_for(process.wait(), grace)
-    else:
-        process.terminate()
+        detail["secondsFromConnect"] = round(attempt_at - observed, 3)
         try:
             await asyncio.wait_for(process.wait(), grace)
-            detail.update(signal="terminate", forced=True)
         except (TimeoutError, asyncio.TimeoutError):
+            killed_at = time.monotonic()
+            detail["attempts"].append({"signal": "kill", "wasRunning": process.returncode is None,
+                                       "secondsFromConnect": round(killed_at - observed, 3)})
             process.kill()
-            await process.wait()
-            detail.update(signal="kill", forced=True)
+            await asyncio.wait_for(process.wait(), grace)
+        detail["observedExit"] = process.returncode
+        # The retained-handle force is only credited when the private code is what was
+        # observed; otherwise the result is ambiguous and no mechanism is claimed.
+        credited = detail["observedExit"] == PRIVATE_EXIT_CODE
+        detail["attributed"] = credited
+        if not credited:
+            detail["signal"] = None
+        return detail
+
+    terminated_at = time.monotonic()
+    was_running = process.returncode is None
+    process.terminate()
+    detail["attempts"].append({"signal": "terminate", "wasRunning": was_running,
+                               "secondsFromConnect": round(terminated_at - observed, 3)})
+    try:
+        await asyncio.wait_for(process.wait(), grace)
+    except (TimeoutError, asyncio.TimeoutError):
+        # The child survived SIGTERM. A kill request can still race an exit that landed
+        # between the grace timeout and this call, so the attempt is recorded either way
+        # and attribution is left to the observed exit.
+        killed_at = time.monotonic()
+        was_running = process.returncode is None
+        process.kill()
+        detail["attempts"].append({"signal": "kill", "wasRunning": was_running,
+                                   "secondsFromConnect": round(killed_at - observed, 3)})
+        await asyncio.wait_for(process.wait(), grace)
+    credited = attribute_stop(detail["attempts"], process.returncode)
+    detail.update(signal=credited["credit"], forced=True,
+                  secondsFromConnect=credited["secondsFromConnect"],
+                  attributed=credited["attributed"], observedExit=process.returncode)
     return detail
 
 
@@ -729,13 +794,31 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
         # The observer terminated the retained handle of this exact child with a private code.
         require(stopped.get("forced") is True and stopped.get("wasRunning") == 259,
                 f"interrupt: the held child was not running when the stop was issued: {stopped}")
+        require(stopped.get("attributed") is True and stopped.get("signal") == "terminate",
+                f"interrupt: the private exit code was not attributed to the forced request: {stopped}")
         require(result["code"] == PRIVATE_EXIT_CODE,
                 f"interrupt: the setup did not exit with the private code: {result['code']}")
     else:
         require(stopped.get("forced") is True and stopped.get("signal") in ("terminate", "kill"),
                 f"interrupt: no signal was delivered to the held child: {stopped}")
-        require(result["code"] in (-signal.SIGTERM, -signal.SIGKILL),
-                f"interrupt: the setup was not terminated by a signal: {result['code']}")
+        # The credited request must explain the exit: the same signal, recorded while the
+        # child lived. A SIGTERM exit under a recorded kill (or the reverse) is an
+        # ambiguous race, not evidence that the recorded request ended the child.
+        delivered = stopped["signal"]
+        expected_signal = -signal.SIGTERM if delivered == "terminate" else -getattr(signal, "SIGKILL", 9)
+        require(result["code"] == expected_signal,
+                f"interrupt: the recorded {delivered} request does not explain exit {result['code']}")
+        require(stopped.get("attributed") is True,
+                f"interrupt: the exit was not attributed to a live-child request: {stopped}")
+        require(stopped.get("observedExit") == result["code"],
+                f"interrupt: the recorded exit {stopped.get('observedExit')} != {result['code']}")
+        # The credited request must itself be recorded as running against a live child at
+        # that same instant. A later no-op kill that raced the exit is allowed and stays
+        # in the log without being credited.
+        require(any(item["signal"] == delivered and item["wasRunning"] is True
+                    and item["secondsFromConnect"] == stopped["secondsFromConnect"]
+                    for item in stopped["attempts"]),
+                f"interrupt: the credited request was not run against a live child: {stopped['attempts']}")
     attempt = rec.stream("interrupt", result)
     require(not (files["managed"] / "netcoredbg").exists(),
             "interrupt: a stopped setup published a debugger")
@@ -767,6 +850,8 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
                     "wasRunning": stopped.get("wasRunning"),
                     "signal": stopped.get("signal"),
                     "observedExit": result["code"],
+                    "attempts": stopped.get("attempts"),
+                    "secondsFromConnect": stopped.get("secondsFromConnect"),
                 },
                 "runtimeTempBeforeCleanup": entries, "runtimeTempRemoved": True,
                 "stagingDirectories": staging},
@@ -940,9 +1025,12 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
             and wrong["remaining"] == [], f"stage wrong-content: {wrong}")
     cancel = rows["cancel-after-write"]
     # Only a cancellation may report this scenario: a validation error would prove the
-    # staged acquisition ended for a different reason.
+    # staged acquisition ended for a different reason. Exactly one archive request must
+    # have been made: zero would accept a row that never downloaded as partial proof.
     require(cancel["failure"] in CANCELLATION_FAILURES,
             f"stage cancel-after-write: {cancel['failure']} is not a cancellation")
+    require(cancel.get("archiveRequests") == 1,
+            f"stage cancel-after-write: {cancel.get('archiveRequests')} archive requests")
     require(cancel["stageObserved"] is True
             and 0 < cancel["bytesRead"] < evidence["pinnedSize"]
             and cancel["remaining"] == [], f"stage cancel-after-write: {cancel}")
