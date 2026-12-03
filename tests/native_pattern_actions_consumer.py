@@ -100,9 +100,14 @@ def require_receiver(before, after, key, counter, value):
 FALLBACK_SELECTION_ERROR = "'PywinautoBackend' object has no attribute '_element_cache'"
 
 
-def selection_refusal(fallback, error, before, after):
-    if error is not None:
-        require(fallback and error == FALLBACK_SELECTION_ERROR, f"unexpected selection refusal: {error}")
+NATIVE_SELECTION_ERROR = "List selection requires the FlaUI bridge. No items were changed."
+
+
+def selection_refusal(fallback, side, error, before, after):
+    expected = ({"reference": FALLBACK_SELECTION_ERROR, "candidate": NATIVE_SELECTION_ERROR}[side]
+                if fallback else None)
+    require(error == expected, f"{side}: unexpected selection result: {error!r}")
+    if fallback:
         require(after == before, "the refused selection changed its receiver")
     return error
 
@@ -132,7 +137,7 @@ async def observe_range(wire, oracle, bound, previous, calls, facts, fallback, c
     return previous
 
 
-async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
+async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope):
     async def read_selection(sample):
         response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
         check_envelope(response, "running")
@@ -159,13 +164,24 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
                                                "receiver": indices})
 
     await read_selection(previous)
+    if fallback:
+        for mode in ("replace", "add"):
+            args = {"automation_id": LIST, "indices": [], "mode": mode}
+            answer = await call(wire, "ui_select_items", args)
+            current = await oracle.sample(bound, wire.next_id)
+            check_envelope(answer, "running")
+            expected = {"selected": 0, "indices": [], "mode": mode, "method": "pattern"}
+            require(answer.error is None and answer.body == expected and current == previous,
+                    f"{side}: empty {mode} changed an existing selection or returned the wrong reply")
+            calls["ui_select_items"].append(answer)
+            facts["ui_select_items"].append({"reply": answer.body, "receiver": current["selected"]})
     for index, mode in ((0, None), (2, "add"), (1, "replace")):
         args = {"automation_id": LIST, "indices": [index]}
         if mode is not None:
             args["mode"] = mode
         answer = await call(wire, "ui_select_items", args)
         current = await oracle.sample(bound, wire.next_id)
-        refusal = selection_refusal(fallback, answer.error, previous, current)
+        refusal = selection_refusal(fallback, side, answer.error, previous, current)
         check_envelope(answer, "running", error=refusal)
         if refusal is not None:
             reply = {"error": refusal}
@@ -188,7 +204,9 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     oracle = PatternOracle(directory)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
-    require(not any(previous.values()), f"pattern controls did not start untouched: {previous}")
+    require(previous["selected"] == ([2] if fallback else [])
+            and not any(v for k, v in previous.items() if k != "selected"),
+            f"pattern controls did not start in their fixture-owned state: {previous}")
     decoy_before = await decoy.bracket()
     witness_log(decoy.directory, "before-patterns", decoy_before[1], next_request=wire.next_id)
     tools = ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
@@ -197,7 +215,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     if not selection_only:
         previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
         previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
-    await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
+    await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope)
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
     for tool in tools:

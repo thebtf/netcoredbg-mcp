@@ -485,46 +485,21 @@ internal static class NativeUiActionContract
     /// </summary>
     internal const string SelectionMethod = "SelectionItemPattern";
 
-    /// <summary>
-    /// The released <c>method</c> of the pywinauto profile: that path reports the generic
-    /// <c>"pattern"</c>, not the pattern's class name, and never reports a click fallback
-    /// here because this route does not click.
-    /// </summary>
-    internal const string FallbackSelectionMethod = "pattern";
-
-    /// <summary>
-    /// The released pywinauto answer of <c>ui_select_items</c>: four keys and no container
-    /// identity, because that path reports only what it selected. <c>selected</c> is the
-    /// count actually selected and <c>indices</c> is the request as it arrived, so a
-    /// requested index the control does not own still appears in the list while the count
-    /// says it was not selected.
-    /// </summary>
-    internal static JsonObject FallbackSelectItemsPayload(
-        IReadOnlyList<int> requestedIndices, int selectedCount, string mode, string method)
-    {
-        var indices = new JsonArray();
-        foreach (var index in requestedIndices)
-            indices.Add(index);
-        return new JsonObject
+    // 0.23.17 cannot dispatch a nonempty request on this route. Never turn an
+    // upgrade into a selection write or emulate its internal Python exception.
+    internal static JsonObject UnbridgedSelection(UiActionRequest request) => request.Indices is { Length: 0 }
+        ? new JsonObject
         {
-            ["selected"] = selectedCount,
-            ["indices"] = indices,
-            ["mode"] = mode,
-            ["method"] = method,
-        };
-    }
-
-    /// <summary>
-    /// The released pywinauto text for a container whose items expose no
-    /// <c>SelectionItemPattern</c>. That profile would fall back to Ctrl+Click; this route
-    /// never uses physical input, so it reports the held refusal instead of clicking.
-    /// </summary>
-    internal static string SelectItemsUnsupportedText(string automationId) =>
-        $"Container '{automationId}' exposes no selectable items through SelectionItemPattern";
-
-    /// <summary>The released out-of-range text for the first index past the item count.</summary>
-    internal static string IndexOutOfRangeText(int index, int count) =>
-        $"Index {index} out of range (0..{count - 1})";
+            ["status"] = "succeeded",
+            ["result"] = new JsonObject
+            {
+                ["selected"] = 0,
+                ["indices"] = new JsonArray(),
+                ["mode"] = request.Mode ?? ReplaceMode,
+                ["method"] = "pattern"
+            },
+        }
+        : new JsonObject { ["status"] = "failed", ["message"] = "List selection requires the FlaUI bridge. No items were changed." };
 
     /// <summary>
     /// The indices one call selects, exactly as the request carried them. The released

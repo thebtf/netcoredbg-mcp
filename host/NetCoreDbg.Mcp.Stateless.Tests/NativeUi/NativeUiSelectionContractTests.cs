@@ -148,19 +148,30 @@ public sealed class NativeUiSelectionContractTests
         Assert.Equal("add", single["mode"]!.GetValue<string>());
     }
 
-    [Fact]
-    public void TheBridgeLessSelectItemsAnswerIsTheReleasedFourKeyRow()
+    [Theory]
+    [InlineData("replace")]
+    [InlineData("add")]
+    public void EmptyUnbridgedSelectionAppliesNothingAndNonemptySelectionIsNotDispatched(string mode)
     {
-        // The pywinauto path reports only what it selected: no container id, no
-        // selected_count, `indices` as it arrived and the generic method name.
-        var payload = (JsonObject)Method(ActionContract, "FallbackSelectItemsPayload",
-                typeof(IReadOnlyList<int>), typeof(int), typeof(string), typeof(string))
-            .Invoke(null, [new List<int> { 0, 2 }, 1, "replace", "pattern"])!;
-        Assert.Equal("""{"selected":1,"indices":[0,2],"mode":"replace","method":"pattern"}""",
-            payload.ToJsonString());
-        Assert.Equal("pattern", Constant(ActionContract, "FallbackSelectionMethod"));
-        Assert.NotEqual(Constant(ActionContract, "SelectionMethod"),
-            Constant(ActionContract, "FallbackSelectionMethod"));
+        var decide = Method(ActionContract, "UnbridgedSelection", RequestType);
+        JsonObject Resolve(JsonArray indices)
+        {
+            var request = Selector("SelectItems", Arguments(("automation_id", "ItemsList"), ("indices", indices), ("mode", mode))).Request;
+            return (JsonObject)decide.Invoke(null, [request])!;
+        }
+        var empty = Resolve(new JsonArray());
+        Assert.Equal("succeeded", empty["status"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(new JsonObject
+        {
+            ["selected"] = 0,
+            ["indices"] = new JsonArray(),
+            ["mode"] = mode,
+            ["method"] = "pattern"
+        }, empty["result"]));
+        var refused = Resolve(new JsonArray(0, 2));
+        Assert.Equal("failed", refused["status"]!.GetValue<string>());
+        Assert.Equal("List selection requires the FlaUI bridge. No items were changed.", refused["message"]!.GetValue<string>());
+        Assert.False(refused.ContainsKey("result"));
     }
 
     [Fact]
@@ -236,19 +247,6 @@ public sealed class NativeUiSelectionContractTests
         var selector = (JsonObject)Method(ActionContract, "BridgeSelector", RequestType)
             .Invoke(null, [request])!;
         Assert.Equal("""{"automation_id":"ItemsList","indices":[0,2],"mode":"add"}""", selector.ToJsonString());
-    }
-
-    [Fact]
-    public void TheBridgeLessSelectionRefusalsAreTheReleasedTexts()
-    {
-        // The released pywinauto profile would Ctrl+Click; this route never uses physical
-        // input, so a container without the pattern is refused with the held text instead.
-        Assert.Equal("Container 'ItemsList' exposes no selectable items through SelectionItemPattern",
-            (string)Method(ActionContract, "SelectItemsUnsupportedText", typeof(string))
-                .Invoke(null, ["ItemsList"])!);
-        Assert.Equal("Index 7 out of range (0..4)",
-            (string)Method(ActionContract, "IndexOutOfRangeText", typeof(int), typeof(int))
-                .Invoke(null, [7, 5])!);
     }
 
     [Fact]

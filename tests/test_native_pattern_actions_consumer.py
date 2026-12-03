@@ -1,6 +1,6 @@
 import pytest
 
-from .native_pattern_actions_consumer import FALLBACK_SELECTION_ERROR, require_effect, require_receiver, selection_refusal
+from .native_pattern_actions_consumer import FALLBACK_SELECTION_ERROR, NATIVE_SELECTION_ERROR, require_effect, require_receiver, selection_refusal
 from .native_window_discovery_consumer import ObservationError
 
 BASE = {
@@ -22,13 +22,15 @@ def test_range_requires_real_effect_and_unchanged_siblings():
         require_receiver(BASE, {**BASE, "value": 3.5}, "value", "valueChangedCount", 3.5)
 
 
-def test_only_the_recorded_bridge_less_refusal_can_be_observed_without_a_selection():
-    assert selection_refusal(True, FALLBACK_SELECTION_ERROR, BASE, BASE) == FALLBACK_SELECTION_ERROR
-    assert selection_refusal(False, None, BASE, BASE) is None
-    for fallback, error, state in ((False, FALLBACK_SELECTION_ERROR, BASE), (True, "unrelated", BASE),
-                                   (True, FALLBACK_SELECTION_ERROR, {**BASE, "selectionChangedCount": 1})):
+@pytest.mark.parametrize("side,error", [("reference", FALLBACK_SELECTION_ERROR), ("candidate", NATIVE_SELECTION_ERROR)])
+def test_unbridged_selection_preserves_preexisting_selection_and_reports_the_actual_error(side, error):
+    seeded = {**BASE, "selected": [2]}
+    assert selection_refusal(True, side, error, seeded, seeded) == error
+    assert selection_refusal(False, side, None, BASE, BASE) is None
+    for fallback, message, state in ((False, error, seeded), (True, None, seeded), (True, "unrelated", seeded),
+                                     (True, error, BASE), (True, error, {**seeded, "selectionChangedCount": 1})):
         with pytest.raises(ObservationError):
-            selection_refusal(fallback, error, BASE, state)
+            selection_refusal(fallback, side, message, seeded, state)
 
 
 def test_select_add_requires_full_membership_not_just_the_requested_index():

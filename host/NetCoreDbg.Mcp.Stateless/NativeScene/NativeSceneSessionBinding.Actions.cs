@@ -54,6 +54,10 @@ internal sealed partial class NativeSceneSessionBinding
             return Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_UNAVAILABLE"));
         }
 
+        if (kind == UiActionKind.SelectItems)
+            return Task.FromResult(Current() ? NativeUiActionContract.UnbridgedSelection(selector)
+                : NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE"));
+
         return _uiInvoke.ActNativeAsync(launch, target, hwnd, kind, selector, Current, cancellationToken);
     }
 }

@@ -29,7 +29,7 @@ on:
         description: Installed provider diagnostic (selection omits unrelated UI calls)
         type: choice
         default: all
-        options: [all, selection]
+        options: [all, selection, selection-fallback]
       mode:
         type: choice
         description: Expression check mode (auto checks without starting installed peers)

@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None):
+def run(card, tools, journey, *, fallback=None, fallback_only=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -77,6 +77,7 @@ def run(card, tools, journey, *, fallback=None):
     stamp.update(
         card=card,
         scope="owned-reads",
+        requestedProfiles=["fallback"] if fallback_only else ["primary", "fallback"],
         productStatus="NOT_QUALIFIED",
         fixtureSha256=sha256(fixture),
         referenceBridgeSha256=sha256(reference_bridge),
@@ -105,6 +106,8 @@ def run(card, tools, journey, *, fallback=None):
     runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
     errors = {}
     for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
+        if fallback_only and profile != "fallback":
+            continue
         host, selected = candidate, bridge
         if profile == "fallback":
             host = unpack(package, root / "optional-bridge-install")

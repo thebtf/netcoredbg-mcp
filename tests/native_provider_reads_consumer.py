@@ -483,7 +483,8 @@ async def journey(
         {
             "program": str(fixture_dll),
             "cwd": str(fixture_dll.parent),
-            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1"},
+            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1",
+                    "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback else "0"},
             "pre_build": False,
             "stop_at_entry": False,
         },
@@ -768,7 +769,7 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "all"), f"unknown provider diagnostic slice: {scope}")
-    chosen = partial(journey, selection_only=scope == "selection")
-    tools = ("ui_select_items", "ui_get_selected_item") if scope == "selection" else TOOLS
-    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True))
+    require(scope in ("selection", "selection-fallback", "all"), f"unknown provider diagnostic slice: {scope}")
+    chosen = partial(journey, selection_only=scope != "all")
+    tools = ("ui_select_items", "ui_get_selected_item") if scope != "all" else TOOLS
+    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), fallback_only=scope == "selection-fallback")

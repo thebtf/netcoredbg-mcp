@@ -58,6 +58,9 @@ internal sealed class PatternScene
             _list.Items.Add(item);
         }
 
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_PRESELECT") == "1")
+            _list.SelectedIndex = 2;
+
         var panel = new StackPanel();
         panel.Children.Add(_toggle);
         panel.Children.Add(tree);
