@@ -14,7 +14,7 @@ public sealed class NativeUiSelectionContractTests
 {
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
 
-    private static Assembly Bridge => ActionContract.Assembly;
+    private static Assembly Bridge => NativeUiActionContractTests.Bridge;
 
     private static Type SelectionContract =>
         Bridge.GetType("FlaUIBridge.Commands.NativeUiSelectionContract", throwOnError: true)!;

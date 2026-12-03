@@ -18,20 +18,12 @@ public sealed class NativeUiActionContractTests
 {
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
 
-    private static Type Contract
-    {
-        get
-        {
-            var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
-            var bridge = Environment.GetEnvironmentVariable("NETCOREDBG_MCP_BRIDGE_ASSEMBLY") ??
-                Path.Combine(RepositoryLayout.Root, "bridge", "bin", configuration, "net8.0-windows", "win-x64",
-                    "FlaUIBridge.dll");
-            return Assembly.LoadFrom(bridge)
-                .GetType("FlaUIBridge.Commands.NativeUiActionContract", throwOnError: true)!;
-        }
-    }
+    internal static readonly Assembly Bridge = Assembly.LoadFrom(
+        Environment.GetEnvironmentVariable("NETCOREDBG_MCP_BRIDGE_ASSEMBLY") ??
+        Path.Combine(RepositoryLayout.Root, "bridge", "bin", new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name,
+            "net8.0-windows", "win-x64", "FlaUIBridge.dll"));
 
-    private static Assembly Bridge => Contract.Assembly;
+    private static Type Contract => Bridge.GetType("FlaUIBridge.Commands.NativeUiActionContract", throwOnError: true)!;
 
     private static string Constant(string name) => (string)Contract.GetField(name, Flags)!.GetRawConstantValue()!;
 
