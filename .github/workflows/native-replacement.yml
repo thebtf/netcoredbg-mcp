@@ -527,7 +527,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyWindowStateContractTests'
+          $filter = 'FullyQualifiedName~LegacyWindowStateContractTests'
+          if ($env:PARITY_STATE_CASE -eq 'control-focus') {
+            $filter += '|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput'
+          }
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter
           python -m tests.native_window_state_consumer
 
       - name: Retain the window diagnostic and original client frames

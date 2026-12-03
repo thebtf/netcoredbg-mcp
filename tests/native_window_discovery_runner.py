@@ -338,9 +338,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             )
         if side == "candidate" and os.environ.get("PARITY_STATE_CASE") == "control-focus":
             from .native_control_focus_consumer import verify_executions
-            primary_window = next(w for w in target["focus"]["windows"] if w["role"] == "A")
+            witnesses = [json.loads(line) for line in (oracle / "witnesses.jsonl").read_text(encoding="utf-8").splitlines()]
             receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
-                                         primary_window["handle"], target["pid"], cell)
+                                         witnesses, target["pid"], cell)
             save(output / f"{label}-focus-execution.json", receipts)
         proof[side] = shares["peer"]
         proof[side + "Decoy"] = shares["decoy"]

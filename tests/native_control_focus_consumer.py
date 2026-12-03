@@ -3,21 +3,25 @@ import json
 
 from .native_window_discovery_consumer import call, require, require_fresh_pair, witness_log
 from .native_window_focus_consumer import (CONTROL_A, CONTROL_A2, CONTROL_B, FOCUS_A, NAME_A,
-                                          MAIN_ROOT_ID, focus_facts)
+                                          MAIN_ROOT_ID, SECOND_ROOT_ID, focus_facts)
 from .native_window_state_consumer import sample_raw, snapshot
 
 
-def focus_transition(before, raw, expected, before_window):
-    now = snapshot(raw)
-    require(now == before_window, 'focus changed an owned window identity, bounds, or show state')
+def observed_control(raw, expected, before_window):
+    require(snapshot(raw) == before_window, 'focus changed an owned window identity, bounds, or show state')
     focus = focus_facts(raw)
-    require(raw['focus']['keyboard'] == expected and expected != before, 'the requested control did not receive keyboard focus')
+    require(raw['focus']['keyboard'] == expected, 'the requested control did not receive keyboard focus')
     held = [key for w in focus['windows'].values() for key, data in w['controls'].items() if data['hasKeyboardFocus']]
     require(held == [expected], 'the focused control and per-control keyboard evidence disagree')
     return raw['focus']['keyboard']
 
 
-def verify_executions(frames, diagnostics, root_handle, fixture_pid, profile):
+def focus_transition(before, raw, expected, before_window):
+    require(expected != before, 'an already-focused control is not a transition')
+    return observed_control(raw, expected, before_window)
+
+
+def verify_executions(frames, diagnostics, witnesses, fixture_pid, profile):
     requests, responses = {}, {}
     for frame in frames:
         message = json.loads(frame['text'])
@@ -38,16 +42,98 @@ def verify_executions(frames, diagnostics, root_handle, fixture_pid, profile):
     receipts = [json.loads(line.removeprefix('NATIVE_CONTROL_FOCUS ')) for line in diagnostics.splitlines() if line.startswith('NATIVE_CONTROL_FOCUS ')]
     require(successes and len(receipts) == len(successes) and {str(r['requestId']) for r in receipts} == successes,
             'native executor evidence does not match the successful focus calls')
+    roots = {}
+    for sample in witnesses:
+        if not sample['label'].startswith('confirmed-focus:'): continue
+        ident = sample['label'].split(':', 1)[1]
+        raw = sample['observation']
+        role = raw['focus']['keyboardWindowRole']
+        window = next(w for w in raw['focus']['windows'] if w['role'] == role)
+        require(ident not in roots and raw['pid'] == fixture_pid and window['visible'] is True, 'conflicting focus receiver')
+        roots[ident] = window['handle']
+    require(roots.keys() == successes, 'missing or unexpected independent focus receiver')
     require(len({r['correlationId'] for r in receipts}) == len(receipts), 'reused focus exchange')
     for r in receipts:
-        require(r['executor'] == 'IUIAutomationElement.SetFocus' and r['window']['hwnd'] == root_handle and
+        require(r['executor'] == 'IUIAutomationElement.SetFocus' and r['window']['hwnd'] == roots[str(r['requestId'])] and
                 0 < r['helperPid'] != fixture_pid and r['elementRuntimeId'] and r['window']['runtimeId'], 'wrong native executor or fixture window')
     return receipts
+
+async def observe_optional(wire, recorder, oracle, decoy, before):
+    # Send identical inputs in identical order to both installations. Foreground keyboard focus does not select the fallback's search root.
+    cases = [
+        ('tool:ui_set_focus', 'id', {'automation_id':CONTROL_A2}, CONTROL_A2),
+        ('optional-id-b', 'id', {'automation_id':CONTROL_B}, CONTROL_B),
+        ('optional-name-a', 'name', {'name':NAME_A}, CONTROL_A),
+        ('optional-name-b', 'name', {'name':'Focus control B'}, CONTROL_B),
+        ('optional-scoped-a', 'scoped', {'root_id':MAIN_ROOT_ID, 'automation_id':CONTROL_A2, 'control_type':'Edit'}, CONTROL_A2),
+        ('optional-scoped-b', 'scoped', {'root_id':SECOND_ROOT_ID, 'automation_id':CONTROL_B, 'control_type':'Edit'}, CONTROL_B),
+        ('optional-root-only-a', 'root-only', {'root_id':CONTROL_A}, CONTROL_A),
+        ('optional-root-only-b', 'root-only', {'root_id':CONTROL_B}, CONTROL_B),
+    ]
+    current = CONTROL_A
+    successful = set()
+    transitions = 0
+    guard = await decoy.bracket()
+    for key, mode, args, expected in cases:
+        reply = await call(wire, 'ui_set_focus', args)
+        raw = await sample_raw(oracle, wire.next_id)
+        require(snapshot(raw) == before, 'control focus changed a fixture window')
+        held = raw['focus']['keyboard']
+        calls = [reply]
+        if reply.error is None:
+            require(reply.body == {'focused': True, 'method':'pywinauto'} and held == expected,
+                    f'{key}: a success did not identify the requested receiver: {reply.envelope}, {held}')
+            observed_control(raw, expected, before)
+            witness_log(oracle.directory, f'confirmed-focus:{reply.request["id"]}', raw)
+            readback = await call(wire, 'ui_get_focused_element', {})
+            require(readback.error is None and readback.body.get('automationId') == held, 'public fallback readback missed the receiver')
+            calls.append(readback)
+            transitions += int(current != held)
+            successful.add(mode)
+        else:
+            require(held == current, f'{key}: a refused selector still moved keyboard focus')
+        recorder.record(key, 'fixed two-window selector: full public result and independently sampled receiver',
+                        {'reply':reply.envelope, 'beforeControl':current, 'afterControl':held}, calls)
+        current = held
+        if key == 'tool:ui_set_focus':
+            # After the exact original request, record what a separate read actually exposes, not what its setter must have searched.
+            tree = await call(wire, 'ui_get_window_tree', {'max_depth':6, 'max_children':24})
+            def ids(node):
+                if not isinstance(node, dict): return set()
+                seen = {node.get('automationId')}
+                for child in node.get('children') or []: seen.update(ids(child))
+                return seen
+            visible = ids(tree.body)
+            recorder.record('subsequent-root-read', 'separate discovery result; not a setter-side HWND observation',
+                            {'error':tree.error, 'root':tree.body.get('automationId'),
+                             'A2':CONTROL_A2 in visible, 'B':CONTROL_B in visible}, [tree])
+    empty = await call(wire, 'ui_set_focus', {})
+    raw = await sample_raw(oracle, wire.next_id)
+    require(empty.error == 'At least one search criterion must be provided' and snapshot(raw) == before and
+            raw['focus']['keyboard'] == current, 'empty fallback selector changed focus or reported success')
+    recorder.record('no-selector', 'empty selector left the previous receiver unchanged', empty.envelope, [empty])
+    if recorder.side == 'candidate':
+        target = CONTROL_B if current == CONTROL_B else CONTROL_A2
+        wrong_root = MAIN_ROOT_ID if target == CONTROL_B else SECOND_ROOT_ID
+        for field,val in [('root_id',wrong_root), ('control_type','Button'), ('name','absent edit name'), ('xpath','//Button')]:
+            denial = await call(wire, 'ui_set_focus', {'automation_id':target, field:val})
+            raw = await sample_raw(oracle, wire.next_id)
+            require(denial.error and snapshot(raw) == before and raw['focus']['keyboard'] == current, f'discarded constraint {field}')
+            witness_log(oracle.directory, 'native-focus-refused-' + field, raw, next_request=wire.next_id)
+    end = await decoy.bracket()
+    require_fresh_pair(guard, end, before)
+    witness_log(decoy.directory, 'before-control-focus', guard[1]); witness_log(decoy.directory, 'after-control-focus', end[1])
+    require(successful == {'id','name','scoped','root-only'} and transitions > 0,
+            f'no complete positive fallback evidence: supported selector modes {sorted(successful)}, real transitions {transitions}')
+    return recorder
+
 
 async def observe(wire, recorder, oracle, decoy, before, profile):
     await oracle.moved(FOCUS_A, next_request=wire.next_id)
     seed = await sample_raw(oracle, wire.next_id)
     require(snapshot(seed) == before and seed['focus']['keyboard'] == CONTROL_A, 'initial fixture focus is not on control A')
+    if profile == 'fallback':
+        return await observe_optional(wire, recorder, oracle, decoy, before)
     current = CONTROL_A
     cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2}, CONTROL_A2),
                                 ('focus-by-name', {'name':NAME_A}, CONTROL_A),
@@ -57,6 +143,7 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         raw = await sample_raw(oracle, wire.next_id)
         require(reply.error is None and reply.body.get('focused') is True, f'{key}: {reply.envelope}')
         current = focus_transition(current, raw, expected, before)
+        witness_log(oracle.directory, f'confirmed-focus:{reply.request["id"]}', raw)
         readback = await call(wire, 'ui_get_focused_element', {})
         require(readback.error is None and readback.body.get('automationId') == expected, 'subsequent focused-element read did not identify the fixture receiver')
         recorder.record(key, 'requested the control once and confirmed its independent keyboard-focus event/state',
@@ -85,6 +172,7 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
     if profile == 'primary':
         require(untitled.error is None and untitled.body == {'focused': True, 'method': 'Window.Focus'} and
                 raw['focus']['foregroundRole'] == raw['focus']['keyboardWindowRole'] == 'A', 'whole-window focus was not independently confirmed')
+        witness_log(oracle.directory, f'confirmed-focus:{untitled.request["id"]}', raw)
     else:
         require(untitled.error == 'At least one search criterion must be provided' and raw['focus']['keyboard'] == current,
                 'an empty fallback selector changed focus or claimed success')

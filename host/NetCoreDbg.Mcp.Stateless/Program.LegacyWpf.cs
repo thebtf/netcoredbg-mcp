@@ -230,13 +230,6 @@ internal static partial class Program
                 _slots.ContainsKey(scope.SessionId) && !cancellation.IsCancellationRequested;
             try
             {
-                if (IsWindowStateTool(name))
-                {
-                    var title = args.TryGetValue("window_title", out var raw) ? raw.GetString() : null;
-                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                    var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
-                    (int First, int Second)? transform = name is "ui_resize_window" or "ui_move_window" && ReadWindowTransform(name, args, out var size) ? size : null;
-                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, transform, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_set_focus")
                 {
                     var selector = new JsonObject();
@@ -258,6 +251,13 @@ internal static partial class Program
                     }
                     return WindowStateReply(state, null, (string?)focusReply["message"] ?? "Control focus could not be confirmed; do not automatically retry.");
                 }
+                if (IsWindowStateTool(name))
+                {
+                    var title = args.TryGetValue("window_title", out var raw) ? raw.GetString() : null;
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
+                    (int First, int Second)? transform = name is "ui_resize_window" or "ui_move_window" && ReadWindowTransform(name, args, out var size) ? size : null;
+                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, transform, Current, cancellation.Token).ConfigureAwait(false);
                     return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }
