@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using NativeDiscoveryFixture;
 
 namespace AvaloniaSmokeApp;
 
@@ -15,7 +16,15 @@ public partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.MainWindow = new MainWindow();
+            var discoveryDirectory = DiscoveryContract.TryGetDirectory();
+            if (discoveryDirectory is not null)
+            {
+                DiscoveryScene.Run(desktop, discoveryDirectory, DiscoveryContract.IsDecoy());
+            }
+            else
+            {
+                desktop.MainWindow = new MainWindow();
+            }
         }
         base.OnFrameworkInitializationCompleted();
     }

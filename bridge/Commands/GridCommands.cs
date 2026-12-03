@@ -49,6 +49,140 @@ public static partial class GridCommands
         };
     }
 
+    /// <summary>
+    /// Released <c>grid_selected_rows</c> over an element the caller already resolved
+    /// inside a revalidated window. Nothing here re-resolves a selector or a window, and
+    /// every row, header and cell is admitted by <paramref name="scope"/> before any
+    /// property of it is read, so a caller that owns the selected-window scope keeps it.
+    /// </summary>
+    internal static JsonObject SelectedRowsOf(AutomationElement grid, UIA3Automation automation, GridReadScope scope)
+    {
+        scope.Admit(grid);
+        if (!grid.Patterns.Selection.TryGetPattern(out _))
+            return Unsupported("SelectionPattern");
+
+        var rows = ScopedGridRows(grid, scope);
+        return new JsonObject
+        {
+            ["status"] = "PASS",
+            ["selected_rows"] = BuildSelectedRows(grid, rows, new List<string>(), scope)
+        };
+    }
+
+    /// <summary>
+    /// Effort and ownership accounting for one <c>grid_selected_rows</c> read over an
+    /// already resolved grid. Every element the read hands out, and every element a
+    /// provider pattern returns into the read, is checked against the bound process and
+    /// the selected root before any property of it is read. One fixed node budget bounds
+    /// the whole read: a grid whose subtree does not fit refuses instead of publishing a
+    /// partial selection.
+    /// </summary>
+    internal sealed class GridReadScope
+    {
+        private const int MaximumNodes = 4_096;
+
+        private readonly NativeRootBoundary _boundary;
+        private readonly int _pid;
+        private readonly int _excludedLimit;
+        private int _excluded;
+        private int _inspections;
+
+        /// <summary>
+        /// A read of one grid. <paramref name="rootCount"/> is the already enumerated live
+        /// top-level window count of the bound process: at most that many direct children
+        /// can be another root's content and be left out of this grid.
+        /// </summary>
+        internal GridReadScope(int pid, NativeRootBoundary boundary, int rootCount)
+        {
+            _pid = pid;
+            _boundary = boundary;
+            _excludedLimit = Math.Clamp(rootCount, 0, MaximumNodes);
+        }
+
+        /// <summary>
+        /// Admits one element the read is about to publish or read from. A foreign
+        /// element, content of another enumerated root, an element whose ownership
+        /// cannot be established, and an exhausted budget each refuse the whole read:
+        /// nothing about the element is published and no partial selection is reported.
+        /// </summary>
+        internal void Admit(AutomationElement element)
+        {
+            if (!AdmitChild(element))
+                throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
+        }
+
+        /// <summary>
+        /// True when the element is content of the selected root and may be read, false
+        /// when it is another live top-level window's content and therefore no part of
+        /// this grid. An element whose ownership cannot be established refuses instead of
+        /// being treated as either, and a read that steps over more separate roots than
+        /// were enumerated refuses rather than claiming covered coverage.
+        /// </summary>
+        private bool AdmitChild(AutomationElement element)
+        {
+            if (++_inspections > MaximumNodes)
+                throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
+            try
+            {
+                if (!element.Properties.ProcessId.TryGetValue(out var pid) || pid != _pid)
+                    throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
+            }
+            catch (Exception ex) when (ex is not NativeWindowReadException and not OutOfMemoryException)
+            {
+                throw new NativeWindowReadException(WindowReadStage.TreeChildOwner, ex);
+            }
+            if (_boundary.IsContentOfRoot(element))
+                return true;
+            if (++_excluded > _excludedLimit)
+                throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
+            return false;
+        }
+
+        /// <summary>
+        /// Direct children of an already admitted node that are this root's content.
+        /// Another live top-level window's child is that window's own root and is left
+        /// out here rather than read.
+        /// </summary>
+        internal AutomationElement[] Children(AutomationElement parent)
+        {
+            var children = parent.FindAllChildren();
+            var admitted = new List<AutomationElement>(children.Length);
+            foreach (var child in children)
+            {
+                if (AdmitChild(child))
+                    admitted.Add(child);
+            }
+            return admitted.ToArray();
+        }
+
+        /// <summary>
+        /// Every descendant of an already admitted node, in preorder, with each
+        /// intermediate node admitted as well, so no control is reached through an
+        /// ancestor that was never verified and another root's subtree is never entered.
+        /// </summary>
+        internal AutomationElement[] PreorderDescendants(AutomationElement root) => PreorderDescendants(Children(root));
+
+        internal AutomationElement[] PreorderDescendants(AutomationElement[] admittedChildren)
+        {
+            var found = new List<AutomationElement>();
+            var pending = new Stack<AutomationElement>();
+            Push(pending, admittedChildren);
+            while (pending.Count != 0)
+            {
+                var current = pending.Pop();
+                found.Add(current);
+                Push(pending, Children(current));
+            }
+            return found.ToArray();
+        }
+
+        private static void Push(Stack<AutomationElement> pending, AutomationElement[] children)
+        {
+            for (var index = children.Length - 1; index >= 0; index--)
+                pending.Push(children[index]);
+        }
+    }
+
     public static JsonNode Snapshot(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
     {
         return VisibleRows(@params, automation, mainWindow);
@@ -527,6 +661,30 @@ public static partial class GridCommands
             cf.ByControlType(ControlType.ListItem));
     }
 
+    /// <summary>
+    /// Released <see cref="GridRows"/> order over a grid whose every candidate is
+    /// admitted by <paramref name="scope"/> first: direct children win, and only a grid
+    /// with no direct row is searched by descendant. The split into selectable-first is
+    /// the released one.
+    /// </summary>
+    private static AutomationElement[] ScopedGridRows(AutomationElement grid, GridReadScope scope)
+    {
+        var children = scope.Children(grid);
+        var directRows = children
+            .Where(IsRowLike)
+            .ToArray();
+        if (directRows.Length > 0)
+            return directRows;
+
+        var descendants = scope.PreorderDescendants(children)
+            .Where(IsRowLike)
+            .ToArray();
+        var selectableRows = descendants
+            .Where(IsSelectableRow)
+            .ToArray();
+        return selectableRows.Length > 0 ? selectableRows : descendants;
+    }
+
     private static bool IsSelectableRow(AutomationElement element)
     {
         return IsRowLike(element) && element.Patterns.SelectionItem.TryGetPattern(out _);
@@ -585,13 +743,14 @@ public static partial class GridCommands
         AutomationElement row,
         int index,
         List<string> columns,
-        List<string> headers)
+        List<string> headers,
+        GridReadScope? scope = null)
     {
-        var cells = BuildCells(row, columns, headers);
+        var cells = BuildCells(row, columns, headers, scope);
         return new JsonObject
         {
             ["index"] = index,
-            ["row_index"] = RowIndex(row, index),
+            ["row_index"] = RowIndex(row, index, scope),
             ["automation_id"] = SafeString(() => row.AutomationId),
             ["name"] = SafeString(() => row.Name),
             ["control_type"] = SafeString(() => row.ControlType.ToString()),
@@ -605,9 +764,10 @@ public static partial class GridCommands
     private static JsonArray BuildSelectedRows(
         AutomationElement grid,
         AutomationElement[] gridRows,
-        List<string> columns)
+        List<string> columns,
+        GridReadScope? scope = null)
     {
-        var headers = ColumnHeaders(grid);
+        var headers = ColumnHeaders(grid, scope);
         var rows = new JsonArray();
         for (var index = 0; index < gridRows.Length; index++)
         {
@@ -616,7 +776,7 @@ public static partial class GridCommands
                 continue;
             if (!itemPattern.IsSelected.Value)
                 continue;
-            rows.Add(BuildRow(row, index, columns, headers));
+            rows.Add(BuildRow(row, index, columns, headers, scope));
         }
         return rows;
     }
@@ -624,13 +784,14 @@ public static partial class GridCommands
     private static (JsonObject Object, JsonArray Array) BuildCells(
         AutomationElement row,
         List<string> columns,
-        List<string> headers)
+        List<string> headers,
+        GridReadScope? scope = null)
     {
-        var patternCells = BuildPatternCells(row, columns, headers);
+        var patternCells = BuildPatternCells(row, columns, headers, scope);
         if (HasCompleteCellCoverage(patternCells, columns, headers))
             return patternCells;
 
-        var descendantCells = BuildDescendantCells(row, columns, headers);
+        var descendantCells = BuildDescendantCells(row, columns, headers, scope);
         return MergeCellEvidence(patternCells, descendantCells);
     }
 
@@ -647,16 +808,17 @@ public static partial class GridCommands
     private static (JsonObject Object, JsonArray Array) BuildDescendantCells(
         AutomationElement row,
         List<string> columns,
-        List<string> headers)
+        List<string> headers,
+        GridReadScope? scope = null)
     {
         var cellMap = new JsonObject();
         var cellValues = new JsonArray();
-        var candidates = row.FindAllChildren()
+        var candidates = Candidates(row, scope)
             .Where(IsCellTextCandidate)
             .ToArray();
         if (candidates.Length == 0)
         {
-            candidates = row.FindAllDescendants()
+            candidates = Descendants(row, scope)
                 .Where(IsCellTextCandidate)
                 .ToArray();
         }
@@ -666,7 +828,7 @@ public static partial class GridCommands
         {
             var currentOrdinal = ordinal;
             ordinal++;
-            var text = ReadCellText(cell);
+            var text = ReadCellText(cell, scope);
             if (string.IsNullOrWhiteSpace(text) ||
                 IsLikelyClrTypeName(text) ||
                 IsLikelyCellPlaceholder(text))
@@ -748,7 +910,8 @@ public static partial class GridCommands
     private static (JsonObject Object, JsonArray Array) BuildPatternCells(
         AutomationElement row,
         List<string> columns,
-        List<string> headers)
+        List<string> headers,
+        GridReadScope? scope = null)
     {
         var cellMap = new JsonObject();
         var cellValues = new JsonArray();
@@ -760,12 +923,13 @@ public static partial class GridCommands
             for (var ordinal = 0; ordinal < cells.Length; ordinal++)
             {
                 var cell = cells[ordinal];
+                scope?.Admit(cell);
                 var columnIndex = CellColumnIndex(cell, ordinal);
                 var text = SafeString(() => cell.Value);
                 if (string.IsNullOrWhiteSpace(text) ||
                     IsLikelyClrTypeName(text) ||
                     IsLikelyCellPlaceholder(text))
-                    text = ReadCellText(cell);
+                    text = ReadCellText(cell, scope);
                 if (string.IsNullOrWhiteSpace(text) ||
                     IsLikelyClrTypeName(text) ||
                     IsLikelyCellPlaceholder(text))
@@ -783,7 +947,7 @@ public static partial class GridCommands
                 });
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not NativeWindowReadException)
         {
             System.Diagnostics.Debug.WriteLine(
                 $"GridCommands.BuildPatternCells fallback after GridRow.Cells failure: {ex}");
@@ -794,7 +958,7 @@ public static partial class GridCommands
         return (cellMap, cellValues);
     }
 
-    private static List<string> ColumnHeaders(AutomationElement grid)
+    private static List<string> ColumnHeaders(AutomationElement grid, GridReadScope? scope = null)
     {
         var headers = new List<string>();
         try
@@ -802,14 +966,15 @@ public static partial class GridCommands
             var gridElement = new Grid(grid.FrameworkAutomationElement);
             foreach (var header in gridElement.ColumnHeaders)
             {
-                var text = ReadCellText(header);
+                scope?.Admit(header);
+                var text = ReadCellText(header, scope);
                 headers.Add(
                     IsLikelyClrTypeName(text) || IsLikelyCellPlaceholder(text)
                         ? ""
                         : text);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not NativeWindowReadException)
         {
             System.Diagnostics.Debug.WriteLine(
                 $"GridCommands.ColumnHeaders best-effort extraction failed: {ex}");
@@ -1045,6 +1210,22 @@ public static partial class GridCommands
                controlType == ControlType.DataItem;
     }
 
+    /// <summary>
+    /// Direct children of a node in a discovery read, each already verified against the
+    /// bound process and the selected root by <paramref name="scope"/>. Without a scope
+    /// this is the released unverified child enumeration.
+    /// </summary>
+    private static AutomationElement[] Candidates(AutomationElement node, GridReadScope? scope) =>
+        scope is null ? node.FindAllChildren() : scope.Children(node);
+
+    /// <summary>
+    /// Descendants of a node in document order for a discovery read, admitting every
+    /// intermediate node on the way down. Without a scope this is the released
+    /// unverified descendant enumeration.
+    /// </summary>
+    private static AutomationElement[] Descendants(AutomationElement node, GridReadScope? scope) =>
+        scope is null ? node.FindAllDescendants() : scope.PreorderDescendants(node);
+
     private static string CellKey(
         AutomationElement cell,
         int columnIndex,
@@ -1081,7 +1262,7 @@ public static partial class GridCommands
         return fallback;
     }
 
-    private static int RowIndex(AutomationElement row, int fallback)
+    private static int RowIndex(AutomationElement row, int fallback, GridReadScope? scope = null)
     {
         try
         {
@@ -1095,23 +1276,25 @@ public static partial class GridCommands
             var gridRow = new GridRow(row.FrameworkAutomationElement);
             foreach (var cell in gridRow.Cells)
             {
+                scope?.Admit(cell);
                 if (cell.Patterns.GridItem.TryGetPattern(out var pattern))
                     return pattern.Row.Value;
             }
         }
+        catch (NativeWindowReadException) { throw; }
         catch { /* fallback */ }
 
         return fallback;
     }
 
-    private static string ReadCellText(AutomationElement element)
+    private static string ReadCellText(AutomationElement element, GridReadScope? scope = null)
     {
         var ownText = ReadOwnCellText(element);
         if (!string.IsNullOrWhiteSpace(ownText) &&
             !IsLikelyCellPlaceholder(ownText))
             return ownText;
 
-        var descendantText = ReadDescendantCellText(element);
+        var descendantText = ReadDescendantCellText(element, scope);
         if (!string.IsNullOrWhiteSpace(descendantText))
             return descendantText;
 
@@ -1145,11 +1328,11 @@ public static partial class GridCommands
         return SafeString(() => element.Name);
     }
 
-    private static string ReadDescendantCellText(AutomationElement element)
+    private static string ReadDescendantCellText(AutomationElement element, GridReadScope? scope = null)
     {
         try
         {
-            foreach (var descendant in element.FindAllDescendants()
+            foreach (var descendant in Descendants(element, scope)
                          .Where(IsCellTextCandidate))
             {
                 var text = ReadOwnCellText(descendant);
@@ -1159,6 +1342,7 @@ public static partial class GridCommands
                     return text;
             }
         }
+        catch (NativeWindowReadException) { throw; }
         catch { /* fallback */ }
 
         return "";

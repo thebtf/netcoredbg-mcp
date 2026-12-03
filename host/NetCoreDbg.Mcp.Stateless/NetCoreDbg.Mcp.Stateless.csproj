@@ -13,8 +13,12 @@
     <PackageReference Include="System.Drawing.Common" Version="8.0.10" Condition="'$(NativeBundleRuntime)' != 'true'" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.14" Condition="'$(NativeBundleRuntime)' == 'true'" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.10" />
+    <PackageReference Include="Interop.UIAutomationClient" Version="10.19041.0" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
+    <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
+    <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/ProjectRootResolver.cs" Link="ProjectRootResolver.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/NativeCodeSearch.cs" Link="NativeCodeSearch.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/NativePrompts.cs" Link="NativePrompts.cs" />
