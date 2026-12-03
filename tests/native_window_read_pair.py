@@ -52,13 +52,13 @@ def diagnostic_profiles(selection):
     raise ValueError(f"unknown installed backend: {selection!r}")
 
 
-def run(card, tools, journey, *, fallback=None):
+def run(card, tools, journey, *, fallback=None, scope="owned-reads"):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
     require(
-        env["PARITY_CARD"] == card and env["PARITY_MODE"] == "owned-reads",
-        "wrong hosted read scope",
+        env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and env["PARITY_MODE"] == scope,
+        "wrong hosted diagnostic scope",
     )
     profiles = diagnostic_profiles(env.get("PARITY_READ_PROFILE", "both"))
     run_id, attempt, job_id = (
@@ -85,7 +85,7 @@ def run(card, tools, journey, *, fallback=None):
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id)
     stamp.update(
         card=card,
-        scope="owned-reads",
+        scope=scope,
         requestedProfiles=list(profiles),
         productStatus="NOT_QUALIFIED",
         fixtureSha256=sha256(fixture),

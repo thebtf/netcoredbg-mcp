@@ -28,6 +28,7 @@ internal sealed class FocusSceneState
     private TextBox? _controlA;
     private TextBox? _controlA2;
     private TextBox? _controlB;
+    private int _mainStateChanges, _secondStateChanges;
     private string? _mainHandle;
     private string? _secondHandle;
 
@@ -52,6 +53,8 @@ internal sealed class FocusSceneState
         _mainHandle = Handle(main);
         _second = CreateSecondWindow();
         _second.SourceInitialized += (_, _) => _secondHandle = Handle(_second);
+        main.StateChanged += (_, _) => _mainStateChanges++;
+        _second.StateChanged += (_, _) => _secondStateChanges++;
         _second.Show();
         _second.UpdateLayout();
         _secondHandle ??= Handle(_second);
@@ -211,7 +214,7 @@ internal sealed class FocusSceneState
         return array;
     }
 
-    private static JsonObject WindowFact(string role, Window? window, string? handle, string rootId,
+    private JsonObject WindowFact(string role, Window? window, string? handle, string rootId,
         params TextBox?[] controls)
     {
         var windowAutomationId = role == "A"
@@ -224,6 +227,9 @@ internal sealed class FocusSceneState
             ["handle"] = handle,
             ["visible"] = window?.IsVisible ?? false,
             ["rootAutomationId"] = rootId,
+            ["title"] = window?.Title,
+            ["visualState"] = window?.WindowState.ToString(),
+            ["stateChanges"] = role == "A" ? _mainStateChanges : _secondStateChanges,
             ["rect"] = window is null ? null : WindowRectOf(window),
             ["dpi"] = window is null ? null : DpiOf(window),
             ["controls"] = Controls(controls),

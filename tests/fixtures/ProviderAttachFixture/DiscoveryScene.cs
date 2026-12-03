@@ -25,6 +25,7 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private int _decoyStateChanges;
 
     private string _rejectionReason = string.Empty;
 
@@ -70,6 +71,7 @@ internal sealed class DiscoveryScene
         if (decoy)
         {
             _main = CreateDecoyWindow();
+            _main.StateChanged += (_, _) => _decoyStateChanges++;
             _main.Show();
         }
         else
@@ -525,7 +527,10 @@ internal sealed class DiscoveryScene
     {
         if (_decoy is not null)
         {
-            _writer.Write(_decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested), force);
+            var snapshot = _decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested);
+            snapshot["visualState"] = _main?.WindowState.ToString();
+            snapshot["stateChanges"] = _decoyStateChanges;
+            _writer.Write(snapshot, force);
             return;
         }
 

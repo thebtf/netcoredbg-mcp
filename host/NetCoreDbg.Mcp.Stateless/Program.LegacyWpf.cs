@@ -22,6 +22,8 @@ internal static partial class Program
             internal int Busy;
             internal JsonObject? Window;
             internal bool WindowExplicitlySelected;
+            internal JsonObject? InitialStateWindow;
+            internal bool InitialStateWindowKnown;
             internal LegacyWpfSelection? Selection;
         }
 
@@ -31,10 +33,21 @@ internal static partial class Program
             "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for" or
             "ui_focus" or "ui_get_focused_element";
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || name is "ui_invoke" or "ui_take_screenshot";
+        private static CallToolResult WindowStateReply(string state, JsonObject? data, string? error = null)
+        {
+            var actions = state == "stopped" ? LegacyActions(state) : ReleasedActions(state);
+            return data is not null ? Result(new { state, next_actions = actions, message = LegacyStateMessage(state), data }, false) :
+                Result(new { error, state, next_actions = actions, message = $"Error: {error}. Try one of the suggested next_actions." }, false);
+        }
+
+        private static bool IsWindowStateTool(string name) => name is "ui_maximize_window" or "ui_minimize_window" or "ui_restore_window";
+
+        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (IsWindowStateTool(name)) return args.Count == 0 || args.Count == 1 && args.TryGetValue("window_title", out var title) &&
+                title.ValueKind is JsonValueKind.String or JsonValueKind.Null;
             if (name == "ui_invoke")
                 return args.Count == 1 && args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                     IsValidUiInvokeAutomationId(id.GetString()!);
@@ -184,6 +197,22 @@ internal static partial class Program
                 _slots.ContainsKey(scope.SessionId) && !cancellation.IsCancellationRequested;
             try
             {
+                if (IsWindowStateTool(name))
+                {
+                    var title = args.TryGetValue("window_title", out var raw) ? raw.GetString() : null;
+                    if (string.IsNullOrEmpty(title) && !scope.WindowExplicitlySelected && scope.InitialStateWindowKnown && scope.InitialStateWindow is null)
+                        return LegacyError("The primary window differs from the bound window. Supply its unique window_title or explicitly select the owned window first.", state);
+                    void RememberInitial(JsonObject? root)
+                    {
+                        if (scope.InitialStateWindowKnown) return;
+                        scope.InitialStateWindow = root?.DeepClone().AsObject();
+                        scope.InitialStateWindowKnown = true;
+                    }
+                    var stateWindow = string.IsNullOrEmpty(title) ? (scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow) : null;
+                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, RememberInitial, Current, cancellation.Token).ConfigureAwait(false);
+                    return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
+                        WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
+                }
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                 if (scope.Selection is not { } selected || !Current())

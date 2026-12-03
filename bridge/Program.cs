@@ -171,6 +171,23 @@ public static class Program
                 return; // A read-only exchange never accepts a second frame or enters the action commit.
             }
 
+            if ((string?)request["operation"] == "prepare_window_state")
+            {
+                var first = NativeWindowStateCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var window);
+                using (window)
+                {
+                    await WriteInvokeResponseAsync(pipe, nonce, correlationId, first);
+                    if (window is null) return;
+                    var frame = await ReadFrameAsync(pipe, maximumInvokeFrameBytes);
+                    if (frame is null || DiscoveryResponseJson.Parse(frame) is not JsonObject commit || commit.Count != 3 ||
+                        (string?)commit["nonce"] != nonce || (string?)commit["correlationId"] != correlationId ||
+                        commit["request"] is not JsonObject decision || decision.Count != 2 || (string?)decision["operation"] != "commit_window_state" ||
+                        decision["window"] is not JsonObject approved) return;
+                    await WriteInvokeResponseAsync(pipe, nonce, correlationId, window.Commit(approved));
+                }
+                return;
+            }
+
             var prepared = NativeUiInvokeCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var command);
             using (command)
             {

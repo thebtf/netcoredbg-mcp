@@ -1,0 +1,85 @@
+using System.Buffers.Binary;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+public sealed class LegacyWindowStateContractTests
+{
+    private static readonly Type Client = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+        Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless")).GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeBridgeClient", true)!;
+    private static JsonObject Window(int id) => new() { ["hwnd"] = "31", ["runtimeId"] = new JsonArray(id) };
+
+    [Theory]
+    [InlineData("ui_maximize_window", "{\"maximized\":false,\"reason\":\"window busy\",\"window_title\":\"A\"}", true)]
+    [InlineData("ui_maximize_window", "{\"maximized\":false,\"window_title\":\"A\"}", false)]
+    [InlineData("ui_minimize_window", "{\"restored\":true,\"window_title\":\"A\"}", false)]
+    [InlineData("ui_restore_window", "{\"restored\":true,\"window_title\":\"B\"}", true)]
+    [InlineData("ui_restore_window", "{\"restored\":true}", false)]
+    public void OnlyTheRequestedOutcomeCanBeReturned(string name, string body, bool expected) =>
+        Assert.Equal(expected, (bool)Client.GetMethod("IsWindowStateReply", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [name, JsonNode.Parse(body)])!);
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    public async Task RefusalBeforeCommitDiffersFromUnconfirmedCommit(bool admit, bool sendReply, bool contradictoryFailure)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance, null, [key, TimeSpan.FromSeconds(4)], null)!;
+        async Task<JsonObject> Read()
+        {
+            var header = new byte[4]; await server.ReadExactlyAsync(header, deadline.Token);
+            var length = BinaryPrimitives.ReadInt32LittleEndian(header); Assert.InRange(length, 1, 8192);
+            var data = new byte[length]; await server.ReadExactlyAsync(data, deadline.Token);
+            return JsonNode.Parse(data)!.AsObject();
+        }
+        async Task Send(JsonObject frame, JsonObject response)
+        {
+            var data = JsonSerializer.SerializeToUtf8Bytes(new { nonce = (string?)frame["nonce"], correlationId = (string?)frame["correlationId"], response });
+            var size = new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(size, data.Length);
+            await server.WriteAsync(size, deadline.Token); await server.WriteAsync(data, deadline.Token); await server.FlushAsync(deadline.Token);
+        }
+        var prepare = new JsonObject { ["operation"] = "prepare_window_state", ["tool"] = "ui_restore_window" };
+        Func<JsonObject, JsonObject?, bool> authorize = (actual, initial) => admit && JsonNode.DeepEquals(actual, Window(7)) && JsonNode.DeepEquals(initial, Window(7));
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["test-nonce", prepare, authorize, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var frame = await Read();
+        if (contradictoryFailure)
+        {
+            await Send(frame, new JsonObject { ["status"] = "failed", ["message"] = "failed to prepare", ["data"] = new JsonObject { ["restored"] = true, ["window_title"] = "Owned" } });
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            var refusal = await exchange;
+            Assert.Null(refusal["data"]);
+            Assert.Contains("before dispatch", (string?)refusal["message"]);
+            return;
+        }
+        await Send(frame, new JsonObject { ["status"] = "ready", ["window"] = Window(7), ["defaultWindow"] = Window(7) });
+        if (!admit)
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.Contains("before dispatch", (string?)(await exchange)["message"]);
+            return;
+        }
+        var commit = await Read();
+        Assert.True(JsonNode.DeepEquals(frame["correlationId"], commit["correlationId"]));
+        Assert.True(JsonNode.DeepEquals(commit["request"], new JsonObject { ["operation"] = "commit_window_state", ["window"] = Window(7) }));
+        if (!sendReply)
+        {
+            server.Dispose();
+            Assert.Contains("do not automatically retry", (string?)(await exchange)["message"]);
+            return;
+        }
+        var changed = new JsonObject { ["restored"] = true, ["window_title"] = "Owned" };
+        await Send(frame, new JsonObject { ["status"] = "complete", ["data"] = changed });
+        Assert.True(JsonNode.DeepEquals(changed, (await exchange)["data"]));
+    }
+}

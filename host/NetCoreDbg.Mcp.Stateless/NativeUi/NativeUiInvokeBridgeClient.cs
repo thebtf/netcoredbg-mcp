@@ -74,6 +74,46 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
     }
 
+    internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
+        Func<JsonObject, JsonObject?, bool> authorizeWindow, CancellationToken token)
+    {
+        static JsonObject Failed(string message) => new() { ["message"] = message };
+        var commitStarted = false;
+        if (Interlocked.Exchange(ref _started, 1) != 0) return Failed("This window operation was already used.");
+        try
+        {
+            var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            await _pipe.ConnectAsync(token).ConfigureAwait(false);
+            await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
+            var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError) return Failed(beforeError);
+            if (ready.Count != 3 || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window || !ready.ContainsKey("defaultWindow") ||
+                !NativeUiDiscoveryContract.IsWindowIdentity(window) || ready["defaultWindow"] is not (null or JsonObject) ||
+                ready["defaultWindow"] is JsonObject initial && !NativeUiDiscoveryContract.IsWindowIdentity(initial) ||
+                !authorizeWindow(window, ready["defaultWindow"] as JsonObject)) return Failed("The owned window changed before dispatch.");
+            token.ThrowIfCancellationRequested();
+            commitStarted = true;
+            await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "commit_window_state", ["window"] = window.DeepClone() }, token).ConfigureAwait(false);
+            var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
+            if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
+                IsWindowStateReply((string)request["tool"]!, body)) return reply;
+        }
+        catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
+        finally { ClosePipe(); }
+        return Failed(commitStarted ? "Window state change could not be confirmed; do not automatically retry."
+            : "The window state provider was unavailable before dispatch.");
+    }
+
+    internal static bool IsWindowStateReply(string tool, JsonObject body)
+    {
+        var key = tool switch { "ui_maximize_window" => "maximized", "ui_minimize_window" => "minimized", "ui_restore_window" => "restored", _ => null };
+        if (key is null || body[key] is not JsonValue flag || !flag.TryGetValue<bool>(out var changed) ||
+            body["window_title"] is not JsonValue title || !title.TryGetValue<string>(out _)) return false;
+        if (changed) return body.Count == 2;
+        return key == "maximized" && body.Count == 3 && NativeUiDiscoveryContract.Text(body, "reason") is "window busy" or "window cannot be maximized";
+    }
+
     private static JsonObject InvalidObservation(Exception? error)
     {
         FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(

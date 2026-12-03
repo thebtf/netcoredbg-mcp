@@ -1039,6 +1039,8 @@ internal static partial class Program
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
+                    if (IsWindowStateTool(name) && state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
+                        return WindowStateReply(state, null, "No debug session is active. Start debugging first.");
                     if (_legacyAttachSession is not null || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
                         return LegacyDiscoveryInputResult(name, arguments, state) ?? LegacyError("An owned local launch is required.", state);
@@ -5254,21 +5256,21 @@ internal static partial class Program
         private static CallToolResult LegacyResponseWithMessage(object data, string state, string message) =>
             Result(new { state, next_actions = LegacyActions(state), message, data }, false);
 
+        private static string[] ReleasedActions(string state) => state switch
+        {
+            "idle" => ["start_debug", "attach_debug", "get_progress"],
+            "initializing" => ["get_debug_state", "get_progress", "stop_debug"],
+            "configured" => ["get_debug_state", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
+            "running" => ["pause_execution", "get_output", "get_output_tail", "search_output", "get_debug_state", "debuggee_activity", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
+            "stopped" => ["get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "get_exception_info", "step_over", "step_into", "step_out", "continue_execution", "add_breakpoint", "add_function_breakpoint", "remove_breakpoint", "clear_breakpoints", "list_breakpoints", "set_variable", "get_progress", "read_memory", "write_memory", "stop_debug", "get_loaded_sources", "disassemble", "get_locations", "ui_get_window_tree", "ui_find_element", "ui_click", "ui_send_keys", "ui_send_keys_focused", "ui_set_focus", "apply_code_change"],
+            "applying_changes" => ["get_debug_state"],
+            "terminated" => ["get_output", "get_output_tail", "search_output", "get_progress", "get_loaded_sources", "stop_debug", "start_debug"],
+            _ => ["get_debug_state", "stop_debug"],
+        };
+
         private static CallToolResult LegacySmokeApplicationError(string error, string state)
         {
-            // The released direct runner uses its application error and recovery hints, not an MCP error.
-            string[] actions = state switch
-            {
-                "idle" => ["start_debug", "attach_debug", "get_progress"],
-                "initializing" => ["get_debug_state", "get_progress", "stop_debug"],
-                "configured" => ["get_debug_state", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
-                "running" => ["pause_execution", "get_output", "get_output_tail", "search_output", "get_debug_state", "debuggee_activity", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
-                "stopped" => ["get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "get_exception_info", "step_over", "step_into", "step_out", "continue_execution", "add_breakpoint", "add_function_breakpoint", "remove_breakpoint", "clear_breakpoints", "list_breakpoints", "set_variable", "get_progress", "read_memory", "write_memory", "stop_debug", "get_loaded_sources", "disassemble", "get_locations", "ui_get_window_tree", "ui_find_element", "ui_click", "ui_send_keys", "ui_send_keys_focused", "ui_set_focus", "apply_code_change"],
-                "applying_changes" => ["get_debug_state"],
-                "terminated" => ["get_output", "get_output_tail", "search_output", "get_progress", "get_loaded_sources", "stop_debug", "start_debug"],
-                _ => ["get_debug_state", "stop_debug"],
-            };
-            var payload = new { error, state, next_actions = actions, message = $"Error: {error}. Try one of the suggested next_actions." };
+            var payload = new { error, state, next_actions = ReleasedActions(state), message = $"Error: {error}. Try one of the suggested next_actions." };
             return new CallToolResult
             {
                 IsError = false,
@@ -9653,6 +9655,9 @@ internal static partial class Program
                 Tool("ui_query", "Read selected fields of matching elements in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["fields"],"title":"ui_queryArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_find_element", "Find an element by selector inside the selected owned window. Observe the element before an action.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_find_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_wait_for", "Wait for a matching element in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"timeout":{"default":5,"title":"Timeout","type":"number"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_wait_forArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_maximize_window", "Maximize a top-level window via WindowPattern.\n\n        Args:\n            window_title: Optional partial title match. Omit to target main window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_maximize_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_minimize_window", "Minimize a top-level window via WindowPattern.\n\n        Args:\n            window_title: Optional partial title match. Omit to target main window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_minimize_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_restore_window", "Restore a minimized or maximized window to normal state via WindowPattern.\n\n        Args:\n            window_title: Optional partial title match. Omit to target main window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_restore_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_focus", "Read bounded focus evidence for a selector without moving focus.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action"],"title":"ui_focusArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_get_focused_element", "Get information about the currently focused UI element.\n\n        Returns the focused element's automationId, name, controlType, and value.\n        Useful for verifying focus state after ui_set_focus or tab navigation.\n\n        Note: Returns focus within the app window, not always OS-level dialogs.\n        ", """{"properties":{},"title":"ui_get_focused_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_invoke", "Invoke the last matching observed element via InvokePattern. Never sends physical input.", ExactUiId, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),

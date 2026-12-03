@@ -132,6 +132,18 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             cancellationToken, expectedTarget, observed);
     }
 
+    internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected, Action<JsonObject?> rememberInitial, Func<bool> current, CancellationToken token)
+    {
+        static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current()) return Deny("The debug session is unavailable or retired.");
+        if (!TryGetBridgePath(out var bridge)) return Deny(_bridgePath is null ? "FlaUI bridge required for WindowPattern" : "The configured window provider is unavailable.");
+        if (_session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
+            return Deny("The bound debuggee process or window cannot be established.");
+        return _uiInvoke.WindowStateAsync(bridge, target, hwnd, tool, title, selected, rememberInitial,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
+                TryGetBoundWindowHandle(out var bound) && bound == hwnd, token);
+    }
+
     internal Task<JsonObject> ObserveWindowTreeAsync(int maxDepth, int maxChildren, Func<bool> isSessionCurrent,
         CancellationToken cancellationToken) => ObserveBoundAsync(isSessionCurrent, cancellationToken,
             (bridge, target, hwnd, current) => _uiInvoke.ObserveAsync(bridge, target, hwnd, maxDepth, maxChildren, current, cancellationToken));
