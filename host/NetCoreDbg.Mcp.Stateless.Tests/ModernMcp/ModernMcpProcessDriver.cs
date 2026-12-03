@@ -131,7 +131,8 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                 scratchDirectory,
                 client,
                 inertProgramPath,
-                options.InitialMeta ?? CurrentMeta(formElicitation: !options.DisableFormElicitation), debuggerPath,
+                options.InitialMeta ?? (options.ClientProtocolVersion is null or CurrentProtocolVersion
+                    ? CurrentMeta(formElicitation: !options.DisableFormElicitation) : null), debuggerPath,
                 options.HostArguments?.Contains("--legacy-compat", StringComparer.Ordinal) == true,
                 OperatingSystem.IsWindows() && debuggerPath == fixture.ExecutablePath
                     && environment.Keys.Count(static key => string.Equals(key, "CONTROLLED_DAP_OPTIONS", StringComparison.OrdinalIgnoreCase)) == 1

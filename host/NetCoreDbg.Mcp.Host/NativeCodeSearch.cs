@@ -127,6 +127,9 @@ internal sealed class NativeCodeSearch
         var timeout = OptionalDouble(arguments, "timeout_seconds", 5.0);
         var maxResults = OptionalInt32(arguments, "max_results", 1000);
         var engine = await CreateEngineAsync(context, cancellationToken).ConfigureAwait(false);
+        if (pattern.Length == 0) throw new ArgumentException("Search pattern must not be empty");
+        if (timeout <= 0) throw new ArgumentException("timeout_seconds must be positive");
+        if (maxResults < 1) throw new ArgumentException("max_results must be at least 1");
         var results = ToJson(engine.SearchSource(pattern, fileGlob, timeout, maxResults, cancellationToken));
         return Success(new JsonObject
         {
@@ -372,7 +375,7 @@ internal static class NativeCodeSearchCatalog
             """{"properties":{"file":{"title":"File","type":"string"},"line":{"title":"Line","type":"integer"},"radius":{"default":10,"title":"Radius","type":"integer"}},"required":["file","line"],"title":"get_source_contextArguments","type":"object"}"""),
         "search_source" => Tool(
             name,
-            "Search project source using case-sensitive .NET regex, not Python re parity. Timeout checks are cooperative and bound each regex match; blocked file I/O or glob matching may exceed it.",
+            "Search project source using case-sensitive Python re syntax. Timeout checks are cooperative and bound regex compilation and matching; blocked file I/O or glob matching may exceed it.",
             """{"properties":{"pattern":{"title":"Pattern","type":"string"},"file_glob":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"File Glob"},"timeout_seconds":{"default":5.0,"title":"Timeout Seconds","type":"number"},"max_results":{"default":1000,"title":"Max Results","type":"integer"}},"required":["pattern"],"title":"search_sourceArguments","type":"object"}"""),
         _ => throw new ArgumentOutOfRangeException(nameof(name)),
     };

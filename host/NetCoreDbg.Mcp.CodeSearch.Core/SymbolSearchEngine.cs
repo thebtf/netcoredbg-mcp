@@ -177,10 +177,28 @@ public sealed class SymbolSearchEngine
         if (maxResults < 1)
             throw new ArgumentOutOfRangeException(nameof(maxResults));
 
-        var timeout = TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(timeoutSeconds * 1000)));
-        var regex = new Regex(pattern, RegexOptions.CultureInvariant, timeout);
+        var started = Stopwatch.GetTimestamp();
+        var timeout = TimeSpan.FromSeconds(timeoutSeconds);
+        TimeSpan Remaining()
+        {
+            var remaining = timeout - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) throw new TimeoutException("search_source exceeded its cooperative timeout");
+            return remaining;
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        PythonRegex regex;
+        try
+        {
+            regex = PythonRegex.Compile(pattern, PythonRegexOptions.None, Remaining());
+        }
+        catch (PythonRegexTimeoutException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new TimeoutException("search_source regex compilation exceeded its timeout");
+        }
+
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout);
+        deadline.CancelAfter(Remaining());
         try
         {
             var operation = StartOperation("search_source", deadline.Token);
@@ -195,7 +213,7 @@ public sealed class SymbolSearchEngine
                 {
                     operation.Check();
                     lineNumber++;
-                    var matches = regex.IsMatch(line.Span);
+                    var matches = SearchLine(regex, line, operation, Remaining());
                     operation.Check();
                     if (!matches)
                         continue;
@@ -221,11 +239,20 @@ public sealed class SymbolSearchEngine
         {
             throw new TimeoutException("search_source exceeded its cooperative timeout");
         }
-        catch (RegexMatchTimeoutException)
+        catch (PythonRegexTimeoutException)
         {
             cancellationToken.ThrowIfCancellationRequested();
             throw new TimeoutException("search_source regex match exceeded its timeout");
         }
+    }
+
+    /// <summary>Remaining cooperative budget is the per-line bound, so one slow line cannot eat the run.</summary>
+    private static bool SearchLine(PythonRegex regex, ReadOnlyMemory<char> line, SearchOperation operation,
+        TimeSpan fallback)
+    {
+        var bound = operation.GetPythonRegexTimeout(fallback);
+        try { return regex.IsMatch(line.ToString(), 0, bound); }
+        catch (PythonRegexTimeoutException) { operation.Check(); throw; }
     }
 
     public SourceContext GetSourceContext(
@@ -1438,6 +1465,23 @@ public sealed class SymbolSearchEngine
         }
 
         private long GetTimestamp() => _timestamp?.Invoke() ?? Stopwatch.GetTimestamp();
+
+        internal TimeSpan GetPythonRegexTimeout(TimeSpan fallback)
+        {
+            if (_deadlineTimestamp is not long deadline)
+            {
+                return fallback;
+            }
+
+            var remaining = deadline - GetTimestamp();
+            if (remaining <= 0)
+            {
+                ThrowFailure(SearchFailure.PreviewSearchBudgetExceeded(Tool));
+            }
+
+            var available = TimeSpan.FromSeconds((double)remaining / Stopwatch.Frequency);
+            return available < fallback ? available : fallback;
+        }
 
         internal TimeSpan GetMatchTimeout()
         {

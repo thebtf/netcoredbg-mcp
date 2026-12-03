@@ -2,19 +2,21 @@ name: Native replacement
 
 run-name: >-
   ${{ inputs.card == 'NCD-037' && 'Native launch diagnostic / NCD-037' ||
+      inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
+      (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
       (inputs.scope == 'winforms-modal' || (!inputs.scope && github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[diagnose-winforms]'))) && 'Window diagnostic / NCD-028' ||
       (inputs.scope == 'preflight' || (!inputs.scope && github.ref_name == 'task/NCD-028' && !contains(github.event.head_commit.message, '[qualify-windows]'))) && 'Window preflight / NCD-028' ||
       format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027')) }}
 
 on:
   push:
-    branches: [task/NCD-027, task/NCD-028]
+    branches: [task/NCD-027, task/NCD-028, task/NCD-008]
   workflow_dispatch:
     inputs:
       card:
         description: Installed contract or lifecycle diagnostic to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-037]
+        options: [NCD-027, NCD-028, NCD-008, NCD-037]
         default: NCD-027
         required: true
       scope:
@@ -23,6 +25,11 @@ on:
         options: [qualification, preflight, winforms-modal]
         default: qualification
         required: true
+      mode:
+        type: choice
+        description: Expression check mode (auto checks without starting installed peers)
+        default: auto
+        options: [auto, preflight, qualification]
       lifecycle_journey:
         description: Run just one target lifetime for compatibility, freshness and activity
         type: choice
@@ -39,12 +46,277 @@ permissions:
   contents: read
 
 jobs:
+  # An ordinary push only builds and checks. The exact receipt title, the exact job
+  # names and the evidence archive exist only in a deliberate qualification, so a
+  # green build run can never be mistaken for an installed proof of NCD-008.
+  expressions:
+    name: ${{ (inputs.card == 'NCD-008' && inputs.mode == 'qualification') && format('NCD-008 / {0}', matrix.platform) || format('Expression preflight / {0}', matrix.platform) }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            image: windows-latest
+          - platform: linux-x64
+            image: ubuntu-24.04
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: ${{ inputs.mode == 'qualification' && 90 || 45 }}
+    steps:
+      - name: Check out the exact source under test
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up the .NET SDKs
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Set up Python for the external proof driver
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the repository Python runners
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
+
+      - name: Check the managed engine against the pinned CPython capture
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.CodeSearch.Core.Tests/NetCoreDbg.Mcp.CodeSearch.Core.Tests.csproj
+          -c Release --filter 'FullyQualifiedName~PythonRegex|FullyQualifiedName~LegacySearchSource_'
+
+      - name: Check the search and output callers that reuse the engine
+        if: matrix.platform == 'windows-x64' && inputs.mode == 'qualification'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~LegacyCompat_OutputEvidence_DeclaredMatchCountAndBoundedPatternEcho|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected|FullyQualifiedName~LegacyRuntimeSmoke_UnsupportedPlanIsBlockedBeforeExecution|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~FileJsonReadsAnEscapedSurrogateKeyButDoesNotPublishAReplacementCharacter|FullyQualifiedName~SearchOutput_EnforcesExactSerializedSizeWithoutPartialResults|FullyQualifiedName~SearchOutput_PatternThatCannotFitInAResultIsRejectedBeforeRegexParsing|FullyQualifiedName~SearchOutput_SplitsAllLogicalLineSeparatorsAndDoesNotAddATrailingLine'
+
+      - name: Check the Linux file reader, selector and public file probe
+        if: matrix.platform == 'linux-x64' && inputs.mode == 'qualification'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -c Release -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~LinuxFileJsonReadsARegularFileAndItsLocalSymlinkInOneBudgetedPlan|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxRegularJsonFileTests|FullyQualifiedName~LegacyJsonPathContractTests|FullyQualifiedName~LinuxFileJsonRefusesNamedPipeWithoutAWriter|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient'
+
+      - name: Check the evidence controls and the receipt refusals
+        run: >-
+          python -m pytest -q -o addopts= -p no:cacheprovider
+          tests/test_native_expression_consumer.py tests/test_native_expression_receipt.py
+
+      - name: Admit this run's disposable hosted worker
+        if: inputs.mode == 'qualification'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "An isolated GitHub-hosted worker is required; found '${RUNNER_ENVIRONMENT:-}'."; exit 1
+          fi
+          if [ -z "${GITHUB_SHA:-}" ] || [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo 'The checkout is not the run source.'; exit 1
+          fi
+          if [ -z "${ImageOS:-}" ] || [ -z "${ImageVersion:-}" ]; then
+            echo "The runner image does not report ImageOS/ImageVersion."; exit 1
+          fi
+          case "${{ matrix.platform }}" in
+            windows-x64) [ "${RUNNER_OS:-}" = "Windows" ] && [ "${RUNNER_ARCH:-}" = "X64" ] || { echo "This matrix entry needs a Windows x64 worker."; exit 1; } ;;
+            linux-x64) [ "${RUNNER_OS:-}" = "Linux" ] && [ "${RUNNER_ARCH:-}" = "X64" ] || { echo "This matrix entry needs a Linux x64 worker."; exit 1; } ;;
+            *) echo "Unknown platform ${{ matrix.platform }}."; exit 1 ;;
+          esac
+          root="${RUNNER_TEMP}/expression-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [ -e "$root" ]; then echo "This run's scratch already exists: $root"; exit 1; fi
+          printf 'NCD008_RUNNER_IMAGE=%s\nNCD008_ROOT=%s\n' "$ImageVersion" "$root" >> "$GITHUB_ENV"
+          echo "Admitted ${ImageOS}:${ImageVersion} for ${{ matrix.platform }} with scratch $root"
+
+      - name: Read the numeric identity of this running job
+        if: inputs.mode == 'qualification'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "NCD-008 / ${{ matrix.platform }}" <<'PY'
+          import json, os, sys, urllib.request
+
+          repo, run, attempt, sha, name = sys.argv[1:6]
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              listing = json.load(response)
+          jobs = listing.get("jobs") or []
+          if listing.get("total_count") != len(jobs):
+              sys.exit("the job listing for this run attempt is truncated or incomplete")
+          found = [
+              job for job in jobs
+              if job.get("name") == name
+              and int(job.get("run_id", 0)) == int(run)
+              and int(job.get("run_attempt", 0)) == int(attempt)
+              and job.get("head_sha") == sha
+              and job.get("status") == "in_progress"
+              and job.get("conclusion") is None
+          ]
+          if len(found) != 1:
+              sys.exit(f"expected exactly one running {name} job; found {len(found)}")
+          job_id = int(found[0]["id"])
+          if job_id <= 0:
+              sys.exit("the running job does not report a positive numeric identity")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"NCD008_JOB_ID={job_id}\n")
+          print(f"running job {name} is {job_id}")
+          PY
+
+      - name: Compare both installed peers using the stock adapter
+        if: inputs.mode == 'qualification'
+        run: python -m tests.native_expression_runner
+
+      - name: Replay the archived evidence into the two case traces
+        if: inputs.mode == 'qualification'
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="$(python - <<'PY'
+          import glob, os, sys
+
+          found = sorted(glob.glob(os.path.join(os.environ["NCD008_ROOT"], "candidate.*")))
+          if len(found) != 1:
+              sys.exit(f"expected exactly one archived candidate package; found {found}")
+          sys.stdout.write(found[0])
+          PY
+          )"
+          if [ -z "$package" ] || [ ! -f "$package" ]; then
+            echo "No single archived candidate package was resolved: '$package'"; exit 1
+          fi
+          echo "NCD008_PACKAGE=$package" >> "$GITHUB_ENV"
+          python -m tests.native_expression_receipt capture \
+            --evidence "$NCD008_ROOT/evidence" \
+            --package "$package" \
+            --platform "${{ matrix.platform }}" \
+            --source-sha "$GITHUB_SHA" \
+            --runner-image "$NCD008_RUNNER_IMAGE" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --job-id "$NCD008_JOB_ID"
+          python - "$NCD008_ROOT" <<'PY'
+          import os, sys
+
+          root = sys.argv[1]
+          for name in ("traces/AC-008-1.json", "traces/AC-008-2.json"):
+              size = os.path.getsize(os.path.join(root, "evidence", name))
+              if not 0 < size <= 4 * 1024 * 1024:
+                  sys.exit(f"{name} is {size} bytes; the judge accepts 1..4194304")
+          print("trace sizes fit the judge's per-member budget")
+          PY
+
+      - name: Preserve the exact archive installed by the two-sided run
+        if: always() && inputs.mode == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-008-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expression-${{ github.run_id }}-${{ github.run_attempt }}/candidate.*
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Retain the archived evidence as the exact judge artifact
+        id: upload
+        if: inputs.mode == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-008-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expression-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+          overwrite: false
+
+      - name: Print the exact evidence receipt
+        if: inputs.mode == 'qualification'
+        shell: bash
+        env:
+          NCD008_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          archive="${NCD008_ARCHIVE_DIGEST#sha256:}"
+          case "$archive" in
+            ""|*[!0-9a-f]*) echo "The uploaded artifact reported no sha256 digest: '${NCD008_ARCHIVE_DIGEST:-}'"; exit 1 ;;
+          esac
+          if [ "${#archive}" -ne 64 ]; then echo "The artifact digest is not a sha256 hex value: $archive"; exit 1; fi
+          python -m tests.native_expression_receipt receipt \
+            --evidence "$NCD008_ROOT/evidence" \
+            --package "$NCD008_PACKAGE" \
+            --platform "${{ matrix.platform }}" \
+            --source-sha "$GITHUB_SHA" \
+            --runner-image "$NCD008_RUNNER_IMAGE" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --job-id "$NCD008_JOB_ID" \
+            --archive-sha256 "$archive"
+
+      - name: Retain the partial captures of a failed qualification
+        if: failure() && inputs.mode == 'qualification' && steps.upload.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-NCD-008-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expression-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: ignore
+          overwrite: false
+
+      - name: Remove only this run's scratch
+        if: always() && inputs.mode == 'qualification'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, shutil, sys
+
+          registered = os.environ.get("NCD008_ROOT") or ""
+          if not registered:
+              print("This run never registered a scratch, so there is nothing of its own to remove.")
+              sys.exit(0)
+          owned = (pathlib.Path(os.environ["RUNNER_TEMP"])
+                   / f"expression-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}").resolve()
+          if pathlib.Path(registered).resolve() != owned:
+              sys.exit(f"This run registered a scratch it does not own: {registered}")
+          if not owned.is_dir():
+              print(f"This run's registered scratch is already gone: {owned}")
+              sys.exit(0)
+          shutil.rmtree(owned)
+          print(f"Removed {owned}")
+          PY
+
+  bootstrap-preflight:
+    name: Bootstrap preflight / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Build without starting an installed session
+        shell: pwsh
+        run: dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$env:RUNNER_TEMP/bootstrap-build" -nr:false
+
   parity:
     name: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }} / windows-x64
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (!inputs.card || inputs.card == 'NCD-027' || inputs.card == 'NCD-028')
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
