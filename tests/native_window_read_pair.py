@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None):
+def run(card, tools, journey, *, fallback=None, after_stop=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -136,6 +136,7 @@ def run(card, tools, journey, *, fallback=None):
                         profile,
                         journey=callback,
                         tools=tools,
+                        after_stop=after_stop,
                     )
                 )
             except Exception as exc:

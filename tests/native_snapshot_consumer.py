@@ -115,11 +115,27 @@ def changes(result: Call, baseline: str, later: str, *, changed: bool) -> None:
     )
 
 
+async def empty_store(wire, recorder, at):
+    result = await call(wire, "ui_diff", {"before": "initial", "after": "later", "fields": FIELDS})
+    data = checked(result, "FAIL")
+    require(
+        data.get("reason") == "snapshot not found" and data.get("available_snapshots") == [],
+        f"{at}: missing-name refusal exposed retained snapshots: {data}",
+    )
+    recorder.record(
+        "tool:ui_diff/" + at,
+        "the idle session reported no saved snapshot names",
+        {"answer": result.envelope},
+        [result],
+    )
+
+
 async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, fallback=False):
     require(framework == "wpf" and oracle_dir != decoy_dir, "expected the owned WPF scene")
     oracle = SnapshotOracle(oracle_dir)
     recorder = Recorder(framework, side, "fallback" if fallback else "primary")
     decoy = DecoyOracle(decoy_dir)
+    await empty_store(wire, recorder, "before-start")
     launch = await call(
         wire,
         "start_debug",
@@ -222,4 +238,10 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
 if __name__ == "__main__":
     from .native_window_read_pair import run
 
-    run("NCD-035", TOOLS, journey, fallback=partial(journey, fallback=True))
+    run(
+        "NCD-035",
+        TOOLS,
+        journey,
+        fallback=partial(journey, fallback=True),
+        after_stop=partial(empty_store, at="after-stop"),
+    )

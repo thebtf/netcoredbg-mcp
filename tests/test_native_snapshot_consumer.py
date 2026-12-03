@@ -10,6 +10,19 @@ def answer(name, data, *, outer_error=False):
     )
 
 
+@pytest.mark.asyncio
+async def test_retirement_with_a_visible_old_name_is_not_an_empty_store(monkeypatch):
+    async def visible_old_name(wire, name, args):
+        return answer(
+            name,
+            {"status": "FAIL", "reason": "snapshot not found", "available_snapshots": ["initial"]},
+        )
+
+    monkeypatch.setattr(observer, "call", visible_old_name)
+    with pytest.raises(ObservationError, match="after-stop"):
+        await observer.empty_store(None, None, "after-stop")
+
+
 def test_a_capture_must_match_the_fixtures_own_fields_and_count():
     values = {observer.MUTABLE: False, observer.KEPT: True}
     data = {

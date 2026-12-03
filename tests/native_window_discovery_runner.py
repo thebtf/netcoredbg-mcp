@@ -244,7 +244,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 )
 
 
-async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *, journey=None, tools=TOOLS):
+async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
+                       journey=None, tools=TOOLS, after_stop=None):
     if journey is None:
         if cell == "fallback":
             from .native_window_fallback_consumer import fallback_journey as journey
@@ -317,6 +318,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     require(
                         not stopped.get("isError") and not _tool_error(stopped), "stop_debug failed"
                     )
+                    if after_stop is not None:
+                        async with asyncio.timeout(15):
+                            await after_stop(wire, observations)
         for root, name in ((oracle, "observation.json"), (decoy, "decoy.json")):
             require(not (root / (name + ".failed.json")).exists(),
                     f"{label}: final {name} was not published")
