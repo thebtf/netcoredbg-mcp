@@ -107,11 +107,11 @@ internal sealed class PythonRegexInstruction
     internal int Z = -1;
     internal int Value;
     internal string? Text;
-    internal int Minimum;
-    internal int Maximum;
+    internal long Minimum;
+    internal long Maximum;
     internal int Flags;
     internal int Group;
-    internal int Width;
+    internal long Width;
     internal int Assertion;
     internal bool Negated;
     internal bool Greedy;
@@ -374,9 +374,9 @@ internal static class PythonRegexCompiler
 
         private int CompileAssertion(PythonRegexNode node, int next, bool positive)
         {
-            // The parser records a lookbehind's fixed width in Minimum and Maximum and leaves both zero for
-            // lookaheads, so the two forms are distinguishable without another node field.
-            var lookBehind = node.Maximum > 0;
+            // The parser marks a lookbehind assertion explicitly and records its fixed width in Maximum, so a
+            // zero-width lookbehind stays distinguishable from a lookahead.
+            var lookBehind = node.LookBehind;
             var kind = (positive, lookBehind) switch
             {
                 (true, false) => PythonRegexAssertion.LookAhead,
@@ -403,6 +403,13 @@ internal static class PythonRegexCompiler
 
         private int CompileRepeat(PythonRegexNode node, int next, bool greedy, bool possessive)
         {
+            if ((node.Flags & PythonRegexFlags.Template) != 0)
+            {
+                // CPython raises this while compiling, not while parsing, and without a pattern offset.
+                var op = possessive ? "POSSESSIVE_REPEAT" : greedy ? "MAX_REPEAT" : "MIN_REPEAT";
+                throw new PythonRegexException($"internal: unsupported template operator {op}");
+            }
+
             var exit = next;
             if (possessive)
             {
@@ -412,8 +419,20 @@ internal static class PythonRegexCompiler
             }
 
             var end = Emit(new PythonRegexInstruction(PythonRegexOpcode.RepeatEnd) { Next = -1 });
-            var body = CompileSequence(node.Items, end);
-            var leaf = IsSingleCodePointStep(body, end);
+            var leaf = IsSingleCodePointStep(node.Items);
+            int body;
+            if (possessive && !leaf)
+            {
+                // Each completed iteration is committed on its own: the alternative a matching iteration
+                // chose must not be revisited when a later iteration fails.
+                var iterationEnd = Emit(new PythonRegexInstruction(PythonRegexOpcode.AtomicEnd) { Next = end });
+                var iteration = CompileSequence(node.Items, iterationEnd);
+                body = Emit(new PythonRegexInstruction(PythonRegexOpcode.AtomicEnter) { Next = iteration });
+            }
+            else
+            {
+                body = CompileSequence(node.Items, end);
+            }
 
             var decide = Emit(new PythonRegexInstruction(PythonRegexOpcode.RepeatDecide)
             {
@@ -448,9 +467,8 @@ internal static class PythonRegexCompiler
         }
 
         /// <summary>True when a repeat body is one side-effect-free instruction that consumes one code point.</summary>
-        private bool IsSingleCodePointStep(int body, int end) => _code[body].Next == end
-            && _code[body].Opcode is PythonRegexOpcode.Character or PythonRegexOpcode.NotCharacter
-                or PythonRegexOpcode.Any or PythonRegexOpcode.Range or PythonRegexOpcode.Category
-                or PythonRegexOpcode.Class;
+        private static bool IsSingleCodePointStep(List<PythonRegexNode> items) => items.Count == 1
+            && items[0].Op is PythonRegexOp.Literal or PythonRegexOp.NotLiteral or PythonRegexOp.Any
+                or PythonRegexOp.Range or PythonRegexOp.Category or PythonRegexOp.In;
     }
 }

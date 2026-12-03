@@ -193,6 +193,7 @@ public sealed class SymbolSearchEngine
         }
         catch (PythonRegexTimeoutException)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             throw new TimeoutException("search_source regex compilation exceeded its timeout");
         }
 

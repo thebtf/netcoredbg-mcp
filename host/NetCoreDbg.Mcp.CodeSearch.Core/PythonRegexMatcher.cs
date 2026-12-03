@@ -23,7 +23,7 @@ internal sealed class PythonRegexMatcher
     private readonly List<(int Group, Capture Before)> _undo = [];
     private readonly List<Choice> _choices = [];
     private readonly record struct Capture(int Open, int Start, int End, bool Participated);
-    private sealed record Repeat(int Count, int OptionalStart, Repeat? Parent);
+    private sealed record Repeat(long Count, int OptionalStart, Repeat? Parent);
     private sealed record Scope(int Choices, int Undo, int Pos, Repeat? Repeat, Scope? Parent);
     private readonly record struct Choice(int Pc, int Pos, int Undo, Repeat? Repeat, Scope? Scope, int Floor = -1);
     private static PythonUnicodeTables Unicode => PythonUnicodeTables.Instance;
@@ -153,7 +153,7 @@ internal sealed class PythonRegexMatcher
                     if (pos < op.Width) { if (!negative) goto Failed; pc = op.Z; continue; }
                     var entering = new Scope(_choices.Count, _undo.Count, pos, repeat, scope);
                     Push(negative ? op.Z : -1, pos);
-                    scope = entering; pos -= op.Width; break;
+                    scope = entering; pos -= (int)op.Width; break;
                 case PythonRegexOpcode.AssertEnd:
                     var assertion = scope!;
                     if (PythonRegexAssertion.IsLookBehind(op.Assertion) && pos != assertion.Pos) goto Failed;
@@ -168,7 +168,7 @@ internal sealed class PythonRegexMatcher
                         var leaf = ops[op.Y];
                         while (pos < _length && pos - begin < op.Maximum && Consumes(leaf, Point(pos))) { Tick(); pos++; }
                         if (pos - begin < op.Minimum) goto Failed;
-                        if (pos - begin > op.Minimum) Push(op.Z, pos - 1, begin + op.Minimum);
+                        if (pos - begin > op.Minimum) Push(op.Z, pos - 1, begin + (int)op.Minimum);
                         pc = op.Z; continue;
                     }
                     repeat = new(0, -1, repeat); break;
@@ -206,7 +206,7 @@ internal sealed class PythonRegexMatcher
         PythonRegexOpcode.Any => cp != '\n' || (op.Flags & PythonRegexFlags.DotAll) != 0,
         PythonRegexOpcode.Category => Category(op.Category, cp, op.Flags) != op.Negated,
         PythonRegexOpcode.Class => InSet(op.Set!, cp, op.Flags) != op.Negated,
-        PythonRegexOpcode.Range => InRange(op.Minimum, op.Maximum, cp, op.Flags),
+        PythonRegexOpcode.Range => InRange((int)op.Minimum, (int)op.Maximum, cp, op.Flags),
         _ => throw new InvalidOperationException("Not a character instruction."),
     };
 
@@ -231,7 +231,7 @@ internal sealed class PythonRegexMatcher
             if (n.Op switch
             {
                 PythonRegexOp.Literal => Equal(n.Value, cp, flags),
-                PythonRegexOp.Range => InRange(n.Minimum, n.Maximum, cp, flags),
+                PythonRegexOp.Range => InRange((int)n.Minimum, (int)n.Maximum, cp, flags),
                 PythonRegexOp.Category => Category(n.Category, cp, flags) != n.Negated,
                 _ => false
             }) return true;

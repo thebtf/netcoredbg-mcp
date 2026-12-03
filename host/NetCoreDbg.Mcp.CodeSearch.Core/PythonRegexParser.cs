@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 
@@ -82,10 +83,15 @@ internal sealed class PythonRegexNode
     internal PythonRegexOp Op { get; set; }
 
     internal int Value { get; set; }
-    internal int Minimum { get; set; }
-    internal int Maximum { get; set; }
-    internal int MinimumWidth { get; set; }
-    internal int MaximumWidth { get; set; }
+    internal long Minimum { get; set; }
+    internal long Maximum { get; set; }
+    /// <summary>True when a repeat has no finite upper bound, so the width is the unbounded ceiling.</summary>
+    internal bool Unbounded { get; set; }
+    /// <summary>Width of a backreference or lookbehind body; <see cref="PythonRegexProgram.MaxWidth" /> when unbounded.</summary>
+    internal long MinimumWidth { get; set; }
+    internal long MaximumWidth { get; set; }
+    /// <summary>Distinguishes a lookbehind assertion from a lookahead one, including a zero-width body.</summary>
+    internal bool LookBehind { get; set; }
     /// <summary>Effective flags where this node is matched, resolved at parse time as CPython does.</summary>
     internal int Flags { get; set; }
     internal PythonRegexCategory Category { get; set; }
@@ -102,14 +108,14 @@ internal sealed class PythonRegexNode
     internal List<PythonRegexNode> Set { get; } = new();
 
     /// <summary>Mirrors <c>SubPattern.getwidth()</c>: the (min, max) width of this node.</summary>
-    internal (int Minimum, int Maximum) Width()
+    internal (long Minimum, long Maximum) Width()
     {
         switch (Op)
         {
             case PythonRegexOp.Branch:
                 {
                     var low = PythonRegexProgram.MaxWidth;
-                    var high = 0;
+                    var high = 0L;
                     foreach (var branch in Branches)
                     {
                         var (branchLow, branchHigh) = branch.Width();
@@ -121,8 +127,8 @@ internal sealed class PythonRegexNode
                 }
             case PythonRegexOp.SubPattern:
                 {
-                    var low = 0;
-                    var high = 0;
+                    var low = 0L;
+                    var high = 0L;
                     foreach (var item in Items)
                     {
                         var (itemLow, itemHigh) = item.Width();
@@ -134,8 +140,8 @@ internal sealed class PythonRegexNode
                 }
             case PythonRegexOp.AtomicGroup:
                 {
-                    var low = 0;
-                    var high = 0;
+                    var low = 0L;
+                    var high = 0L;
                     foreach (var item in Items)
                     {
                         var (itemLow, itemHigh) = item.Width();
@@ -151,7 +157,7 @@ internal sealed class PythonRegexNode
                 {
                     var (bodyLow, bodyHigh) = Items[0].Width();
                     var low = Multiply(bodyLow, Minimum);
-                    var high = Maximum == PythonRegexProgram.MaxRepeat && bodyHigh > 0
+                    var high = Unbounded && bodyHigh > 0
                         ? PythonRegexProgram.MaxWidth
                         : Multiply(bodyHigh, Maximum);
                     return (low, high);
@@ -186,21 +192,16 @@ internal sealed class PythonRegexNode
         }
     }
 
-    private static int Add(int left, int right)
-    {
-        var sum = (long)left + right;
-        return sum >= PythonRegexProgram.MaxWidth ? PythonRegexProgram.MaxWidth : (int)sum;
-    }
+    private static long Add(long left, long right) => Math.Min(left + right, PythonRegexProgram.MaxWidth);
 
-    private static int Multiply(int value, int factor)
+    private static long Multiply(long value, long factor)
     {
         if (value == 0 || factor == 0)
         {
             return 0;
         }
 
-        var product = (long)value * factor;
-        return product >= PythonRegexProgram.MaxWidth ? PythonRegexProgram.MaxWidth : (int)product;
+        return Math.Min(value * factor, PythonRegexProgram.MaxWidth);
     }
 }
 
@@ -224,9 +225,13 @@ public static class PythonRegexFlags
 
 internal sealed class PythonRegexProgram
 {
-    internal const int MaxRepeat = 0x7FFFFFFF;
-    internal const int MaxGroups = 0x7FFFFFFF;
-    internal const int MaxWidth = int.MaxValue;
+    /// <summary>Mirrors CPython <c>re._parser.MAXREPEAT</c>, the sentinel a star or plus repeat stores.</summary>
+    internal const long MaxRepeat = 0xFFFFFFFF;
+    internal const int MaxGroups = 0x3FFFFFFF;
+    /// <summary>Mirrors CPython <c>re._parser</c>: the largest accepted repeat bound, one less than <c>MAXREPEAT</c>.</summary>
+    internal const long MaxRepeatBound = MaxRepeat - 1;
+    /// <summary>Mirrors CPython <c>re._parser.MAXWIDTH</c>: the ceiling <c>getwidth()</c> clamps every sum to.</summary>
+    internal const long MaxWidth = long.MaxValue / 2;
 
     internal PythonRegexProgram(PythonRegexNode root, int groups, int flags,
         Dictionary<string, int> groupIndex, Dictionary<int, int> groupReferencePositions)
@@ -250,7 +255,8 @@ internal sealed class PythonRegexProgram
 /// </summary>
 internal sealed class PythonRegexParser
 {
-    private const int MaxCode = 0x10FFFF;
+    /// <summary>Mirrors CPython <c>re._compiler.MAXCODE</c>: the ceiling a fixed lookbehind width may not exceed.</summary>
+    private const long MaxCode = 0xFFFFFFFF;
 
     private const string AsciiLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     private const string SpecialCharacters = @".\[{()*+?^$|";
@@ -418,6 +424,11 @@ internal sealed class PythonRegexParser
     {
         if ((flags & PythonRegexFlags.Ascii) != 0)
         {
+            if ((flags & PythonRegexFlags.Unicode) != 0)
+            {
+                throw new PythonRegexException("ASCII and UNICODE flags are incompatible");
+            }
+
             return flags & ~PythonRegexFlags.Unicode;
         }
 
@@ -515,7 +526,7 @@ internal sealed class PythonRegexParser
             {
                 throw Error(result.Length == 0
                     ? "missing " + name
-                    : $"missing {terminator}, unterminated name");
+                    : $"missing {terminator}, unterminated name", result.Length);
             }
 
             var current = _next;
@@ -537,34 +548,35 @@ internal sealed class PythonRegexParser
     private PythonRegexException Error(string message, int offset = 0) =>
         PythonRegexException.At(message, _pattern, Math.Max(0, Tell() - offset));
 
-    private static bool IsIdentifier(string name)
+    private bool IsIdentifier(string name)
     {
         if (name.Length == 0)
         {
             return false;
         }
 
-        var first = name[0];
-        if (first != '_' && !char.IsLetter(first))
+        var rest = name.AsSpan();
+        var first = true;
+        while (!rest.IsEmpty)
         {
-            return false;
-        }
-
-        foreach (var character in name)
-        {
-            if (character == '_')
-            {
-                continue;
-            }
-
-            var category = char.GetUnicodeCategory(character);
-            if (!char.IsLetterOrDigit(character)
-                && category is not (UnicodeCategory.NonSpacingMark
-                    or UnicodeCategory.SpacingCombiningMark
-                    or UnicodeCategory.ConnectorPunctuation))
+            if (Rune.DecodeFromUtf16(rest, out var rune, out var consumed) != OperationStatus.Done)
             {
                 return false;
             }
+
+            if (rune.Value != '_')
+            {
+                var allowed = first
+                    ? _unicode.IsIdentifierStart(rune.Value)
+                    : _unicode.IsIdentifierContinue(rune.Value);
+                if (!allowed)
+                {
+                    return false;
+                }
+            }
+
+            first = false;
+            rest = rest[consumed..];
         }
 
         return true;
@@ -588,6 +600,11 @@ internal sealed class PythonRegexParser
         if (CategoryEscapes.TryGetValue(escape, out var category))
         {
             return (PythonRegexOp.Category, (int)category.Category | (category.Negated ? 0x100 : 0));
+        }
+
+        if (escape.Length > 2)
+        {
+            return (PythonRegexOp.Literal, EscapeCodePoint(escape));
         }
 
         var kind = escape.Length > 1 ? escape[1] : '\0';
@@ -637,13 +654,13 @@ internal sealed class PythonRegexParser
             throw Error($"incomplete escape {escape}", escape.Length);
         }
 
-        var value = Convert.ToInt32(escape[2..], 16);
+        var value = Convert.ToUInt32(escape[2..], 16);
         if (value > 0x10FFFF)
         {
             throw Error($"bad escape {escape}", escape.Length);
         }
 
-        return (PythonRegexOp.Literal, value);
+        return (PythonRegexOp.Literal, (int)value);
     }
 
     private (PythonRegexOp Op, int Value) LiteralNamed(string escape)
@@ -685,6 +702,11 @@ internal sealed class PythonRegexParser
             return new PythonRegexNode(PythonRegexOp.Literal) { Value = literal.Value };
         }
 
+        if (escape.Length > 2)
+        {
+            return new PythonRegexNode(PythonRegexOp.Literal) { Value = EscapeCodePoint(escape) };
+        }
+
         var kind = escape.Length > 1 ? escape[1] : '\0';
         return kind switch
         {
@@ -700,6 +722,11 @@ internal sealed class PythonRegexParser
             _ => SingletonEscape(escape),
         };
     }
+
+    /// <summary>The code point a one-character escape denotes; a non-BMP payload arrives as a surrogate pair.</summary>
+    private static int EscapeCodePoint(string escape) => escape.Length == 2
+        ? escape[1]
+        : char.ConvertToUtf32(escape[1], escape[2]);
 
     private PythonRegexNode SingletonEscape(string escape)
     {
@@ -745,7 +772,7 @@ internal sealed class PythonRegexParser
             }
 
             CheckLookBehindGroup(group);
-            return new PythonRegexNode(PythonRegexOp.GroupRef) { Group = group };
+            return _state.GroupReference(group);
         }
 
         throw Error($"invalid group reference {group}", escape.Length - 1);
@@ -933,7 +960,7 @@ internal sealed class PythonRegexParser
                         nodes.Add(new PythonRegexNode(PythonRegexOp.Any));
                         break;
                     case '(':
-                        ParseGroup(nodes, verbose, nested, first);
+                        verbose = ParseGroup(nodes, verbose, nested, first) ?? verbose;
                         break;
                     case '^':
                         nodes.Add(new PythonRegexNode(PythonRegexOp.At) { Anchor = PythonRegexAnchor.Beginning });
@@ -971,7 +998,7 @@ internal sealed class PythonRegexParser
                 break;
             }
 
-            items.Add(ParseSetMember(current, start, out var stop));
+            ParseSetMember(items, current, start, out var stop);
             if (stop)
             {
                 break;
@@ -998,7 +1025,7 @@ internal sealed class PythonRegexParser
         return set;
     }
 
-    private PythonRegexNode ParseSetMember(string current, int start, out bool stop)
+    private void ParseSetMember(List<PythonRegexNode> items, string current, int start, out bool stop)
     {
         stop = false;
         if (current[0] == '\\')
@@ -1006,22 +1033,26 @@ internal sealed class PythonRegexParser
             var escaped = ClassEscape(current);
             if (!Match("-"))
             {
-                return CategoryOrLiteral(escaped);
+                items.Add(CategoryOrLiteral(escaped));
+                return;
             }
 
-            return ParseRangeTail(current, escaped, start, out stop);
+            ParseRangeTail(items, current, escaped, start, out stop);
+            return;
         }
 
         var first = (Op: PythonRegexOp.Literal, Value: CodePoint(current));
         if (!Match("-"))
         {
-            return new PythonRegexNode(PythonRegexOp.Literal) { Value = first.Value };
+            items.Add(new PythonRegexNode(PythonRegexOp.Literal) { Value = first.Value });
+            return;
         }
 
-        return ParseRangeTail(current, first, start, out stop);
+        ParseRangeTail(items, current, first, start, out stop);
     }
 
-    private PythonRegexNode ParseRangeTail(string current, (PythonRegexOp Op, int Value) first, int start, out bool stop)
+    private void ParseRangeTail(List<PythonRegexNode> items, string current,
+        (PythonRegexOp Op, int Value) first, int start, out bool stop)
     {
         stop = false;
         var upper = _next;
@@ -1033,14 +1064,10 @@ internal sealed class PythonRegexParser
         Get();
         if (upper == "]")
         {
-            var literal = CategoryOrLiteral(first);
-            var tail = new PythonRegexNode(PythonRegexOp.SubPattern);
-            tail.Items.Add(literal);
-            tail.Items.Add(new PythonRegexNode(PythonRegexOp.Literal) { Value = '-' });
+            items.Add(CategoryOrLiteral(first));
+            items.Add(new PythonRegexNode(PythonRegexOp.Literal) { Value = '-' });
             stop = true;
-            var pair = new PythonRegexNode(PythonRegexOp.In);
-            pair.Set.AddRange(tail.Items);
-            return pair;
+            return;
         }
 
         var second = upper[0] == '\\'
@@ -1059,7 +1086,7 @@ internal sealed class PythonRegexParser
         var range = new PythonRegexNode(PythonRegexOp.Range) { Value = first.Value };
         range.Minimum = first.Value;
         range.Maximum = second.Value;
-        return range;
+        items.Add(range);
     }
 
     private static PythonRegexNode CategoryOrLiteral((PythonRegexOp Op, int Value) escaped)
@@ -1107,8 +1134,9 @@ internal sealed class PythonRegexParser
     private void ParseRepeat(List<PythonRegexNode> nodes, string current)
     {
         var start = Tell();
-        int minimum;
-        int maximum;
+        long minimum;
+        long maximum;
+        var unbounded = false;
         switch (current[0])
         {
             case '?':
@@ -1118,10 +1146,12 @@ internal sealed class PythonRegexParser
             case '*':
                 minimum = 0;
                 maximum = PythonRegexProgram.MaxRepeat;
+                unbounded = true;
                 break;
             case '+':
                 minimum = 1;
                 maximum = PythonRegexProgram.MaxRepeat;
+                unbounded = true;
                 break;
             default:
                 if (_next == "}")
@@ -1159,22 +1189,16 @@ internal sealed class PythonRegexParser
 
                 minimum = 0;
                 maximum = PythonRegexProgram.MaxRepeat;
+                unbounded = true;
                 if (lower.Length > 0)
                 {
-                    minimum = int.Parse(lower.ToString(), CultureInfo.InvariantCulture);
-                    if (minimum >= PythonRegexProgram.MaxRepeat)
-                    {
-                        throw Error("the repetition number is too large");
-                    }
+                    minimum = ParseRepeatBound(lower);
                 }
 
                 if (upper.Length > 0)
                 {
-                    maximum = int.Parse(upper.ToString(), CultureInfo.InvariantCulture);
-                    if (maximum >= PythonRegexProgram.MaxRepeat)
-                    {
-                        throw Error("the repetition number is too large");
-                    }
+                    maximum = ParseRepeatBound(upper);
+                    unbounded = false;
 
                     if (maximum < minimum)
                     {
@@ -1210,26 +1234,42 @@ internal sealed class PythonRegexParser
 
         if (Match("?"))
         {
-            nodes[^1] = Wrap(PythonRegexOp.MinRepeat, minimum, maximum, body);
+            nodes[^1] = Wrap(PythonRegexOp.MinRepeat, minimum, maximum, unbounded, body);
         }
         else if (Match("+"))
         {
-            nodes[^1] = Wrap(PythonRegexOp.PossessiveRepeat, minimum, maximum, body);
+            nodes[^1] = Wrap(PythonRegexOp.PossessiveRepeat, minimum, maximum, unbounded, body);
         }
         else
         {
-            nodes[^1] = Wrap(PythonRegexOp.MaxRepeat, minimum, maximum, body);
+            nodes[^1] = Wrap(PythonRegexOp.MaxRepeat, minimum, maximum, unbounded, body);
         }
     }
 
-    private static PythonRegexNode Wrap(PythonRegexOp op, int minimum, int maximum, PythonRegexNode body)
+    /// <summary>
+    /// Parses one decimal repeat bound. CPython accepts any bound below <c>MAXREPEAT</c> (4294967295) and raises an
+    /// unpositioned <c>OverflowError</c> at or above it, so this raises the same message without a pattern position.
+    /// </summary>
+    private static long ParseRepeatBound(StringBuilder digits)
     {
-        var node = new PythonRegexNode(op) { Minimum = minimum, Maximum = maximum };
+        if (!long.TryParse(digits.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            || value > PythonRegexProgram.MaxRepeatBound)
+        {
+            throw new PythonRegexException("the repetition number is too large");
+        }
+
+        return value;
+    }
+
+    private static PythonRegexNode Wrap(PythonRegexOp op, long minimum, long maximum, bool unbounded,
+        PythonRegexNode body)
+    {
+        var node = new PythonRegexNode(op) { Minimum = minimum, Maximum = maximum, Unbounded = unbounded };
         node.Items.Add(body);
         return node;
     }
 
-    private void ParseGroup(List<PythonRegexNode> nodes, bool verbose, int nested, bool first)
+    private bool? ParseGroup(List<PythonRegexNode> nodes, bool verbose, int nested, bool first)
     {
         var start = Tell() - 1;
         var capture = true;
@@ -1252,7 +1292,7 @@ internal sealed class PythonRegexParser
                     name = ParsePythonExtension(nodes, name);
                     if (name is null)
                     {
-                        return;
+                        return null;
                     }
 
                     break;
@@ -1271,14 +1311,14 @@ internal sealed class PythonRegexParser
 
                         if (Get() == ")")
                         {
-                            return;
+                            return null;
                         }
                     }
 
                 case '=':
                 case '!':
                     nodes.Add(ParseAssertion(kind[0] == '=', 1, verbose, nested, start));
-                    return;
+                    return null;
 
                 case '<':
                     {
@@ -1295,12 +1335,12 @@ internal sealed class PythonRegexParser
                         }
 
                         nodes.Add(ParseAssertion(direction == "=", -1, verbose, nested, start));
-                        return;
+                        return null;
                     }
 
                 case '(':
                     ParseConditional(nodes, verbose, nested, start);
-                    return;
+                    return null;
 
                 case '>':
                     capture = false;
@@ -1322,8 +1362,7 @@ internal sealed class PythonRegexParser
                                 throw Error("global flags not at the start of the expression", Tell() - start);
                             }
 
-                            verbose = (_state.Flags & PythonRegexFlags.Verbose) != 0;
-                            return;
+                            return (_state.Flags & PythonRegexFlags.Verbose) != 0;
                         }
 
                         (addFlags, removeFlags) = parsed.Value;
@@ -1336,6 +1375,13 @@ internal sealed class PythonRegexParser
         int group = 0;
         if (capture)
         {
+            if (name is not null && _state.GroupNames.TryGetValue(name, out var existing))
+            {
+                throw Error(
+                    $"redefinition of group name '{name}' as group {_state.Groups}; was group {existing}",
+                    name.Length + 1);
+            }
+
             group = _state.OpenGroup(name);
         }
 
@@ -1357,7 +1403,7 @@ internal sealed class PythonRegexParser
             var node = new PythonRegexNode(PythonRegexOp.AtomicGroup);
             node.Items.Add(body);
             nodes.Add(node);
-            return;
+            return null;
         }
 
         var sub = new PythonRegexNode(PythonRegexOp.SubPattern)
@@ -1368,6 +1414,7 @@ internal sealed class PythonRegexParser
         };
         sub.Items.Add(body);
         nodes.Add(sub);
+        return null;
     }
 
     private string? ParsePythonExtension(List<PythonRegexNode> nodes, string? name)
@@ -1394,7 +1441,7 @@ internal sealed class PythonRegexParser
             }
 
             CheckLookBehindGroup(group);
-            nodes.Add(new PythonRegexNode(PythonRegexOp.GroupRef) { Group = group });
+            nodes.Add(_state.GroupReference(group));
             return null;
         }
 
@@ -1443,7 +1490,7 @@ internal sealed class PythonRegexParser
 
         var node = new PythonRegexNode(positive ? PythonRegexOp.Assert : PythonRegexOp.AssertNot)
         {
-            Minimum = direction < 0 ? minimum : 0,
+            LookBehind = direction < 0,
             Maximum = direction < 0 ? maximum : 0,
         };
         node.Items.Add(body);
@@ -1456,15 +1503,16 @@ internal sealed class PythonRegexParser
         int group;
         if (IsAsciiDecimal(condition))
         {
-            group = int.Parse(condition, CultureInfo.InvariantCulture);
+            if (!long.TryParse(condition, NumberStyles.None, CultureInfo.InvariantCulture, out var numeric)
+                || numeric >= PythonRegexProgram.MaxGroups)
+            {
+                throw Error($"invalid group reference {condition}", condition.Length + 1);
+            }
+
+            group = (int)numeric;
             if (group == 0)
             {
                 throw Error("bad group number", condition.Length + 1);
-            }
-
-            if (group >= PythonRegexProgram.MaxGroups)
-            {
-                throw Error($"invalid group reference {group}", condition.Length + 1);
             }
 
             _state.GroupReferencePositions.TryAdd(group, Tell() - condition.Length - 1);
@@ -1640,7 +1688,7 @@ internal sealed class PythonRegexParser
     private sealed class State
     {
         internal int Flags;
-        internal readonly List<int?> GroupWidths = new() { null };
+        internal readonly List<(long Minimum, long Maximum)?> GroupWidths = new() { null };
         internal readonly Dictionary<string, int> GroupNames = new(StringComparer.Ordinal);
         internal readonly Dictionary<int, int> GroupReferencePositions = new();
         internal int? LookBehindGroups;
@@ -1665,8 +1713,15 @@ internal sealed class PythonRegexParser
             return group;
         }
 
-        internal void CloseGroup(int group, PythonRegexNode body) => GroupWidths[group] = body.Width().Minimum;
+        internal void CloseGroup(int group, PythonRegexNode body) => GroupWidths[group] = body.Width();
 
         internal bool CheckGroup(int group) => group < Groups && GroupWidths[group] is not null;
+
+        internal PythonRegexNode GroupReference(int group) => new(PythonRegexOp.GroupRef)
+        {
+            Group = group,
+            MinimumWidth = GroupWidths[group]!.Value.Minimum,
+            MaximumWidth = GroupWidths[group]!.Value.Maximum,
+        };
     }
 }

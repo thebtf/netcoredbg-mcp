@@ -8,7 +8,8 @@ public sealed class PythonRegex
 {
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(2);
     private static readonly SearchValues<char> Syntax = SearchValues.Create(@".\[]{}()*+?|^$");
-    private static readonly IReadOnlyDictionary<string, int> NoNames = new Dictionary<string, int>();
+    private static readonly IReadOnlyDictionary<string, int> NoNames =
+        new Dictionary<string, int>(StringComparer.Ordinal).AsReadOnly();
     private readonly PythonRegexCode _code;
     private readonly TimeSpan _timeout;
 

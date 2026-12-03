@@ -224,6 +224,17 @@
     "case-sensitive": {
       "status": "no_match"
     },
+    "finite-upper-bound-above-int32": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        3
+      ],
+      "status": "match",
+      "text": "aaa"
+    },
     "first-empty-match": {
       "groupSpans": [],
       "groups": [],
@@ -326,6 +337,17 @@
       ],
       "status": "match",
       "text": "XY"
+    },
+    "negative-wide-lookbehind": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        2
+      ],
+      "status": "match",
+      "text": "x"
     },
     "plain": {
       "groupSpans": [],
@@ -472,7 +494,7 @@
       "text": "word"
     }
   },
-  "sourceSha256": "335ba7ef55d793e2730a333a639ebe5c610bd09e477ab3a6f5868988652dbafc",
+  "sourceSha256": "91bd7769282d9dca9e420541b3383e054e8bf87ff71f617b5700a1debf546dee",
   "versions": {
     "interpreter": "cpython",
     "jsonpath-ng": "1.8.0",

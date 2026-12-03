@@ -140,6 +140,7 @@ internal sealed class JsonLite
 
             if (character != '\\')
             {
+                if (character < 0x20) throw new FormatException("Unescaped control character in JSON string.");
                 builder.Append(character);
                 continue;
             }
