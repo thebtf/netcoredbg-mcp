@@ -12,10 +12,11 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 internal static class NativeControlFocus
 {
     internal const string Mode = "--native-ui-control-focus-pipe";
-    internal static NativeUiHelperLaunch? ResolveLaunch()
+    internal static NativeUiHelperLaunch? ResolveLaunch(string mode = Mode)
     {
         if (NativeUiFallbackHelper.ResolveLaunch() is not { } launch || launch.Prefix[^1] != NativeUiFallbackDiscovery.PipeMode) return null;
-        launch.Prefix[^1] = Mode;
+        if (mode is not (Mode or NativeForeground.Mode)) return null;
+        launch.Prefix[^1] = mode;
         return launch;
     }
 
@@ -46,7 +47,8 @@ internal static class NativeControlFocus
 
     internal static int Run(string[] arguments)
     {
-        if (!OperatingSystem.IsWindows() || !NativeUiFallbackDiscovery.TryParseLaunch(arguments, Mode, out var launch)) return 2;
+        var mode = arguments.FirstOrDefault();
+        if (!OperatingSystem.IsWindows() || mode is not (Mode or NativeForeground.Mode) || !NativeUiFallbackDiscovery.TryParseLaunch(arguments, mode, out var launch)) return 2;
         try
         {
             using var pipe = new NamedPipeServerStream(launch.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
@@ -59,11 +61,13 @@ internal static class NativeControlFocus
                 id = value;
                 return e["request"] as JsonObject;
             }
-            if (Read(null, out var id) is not { Count: 9 } req || (string?)req["operation"] != "prepare_window_state" ||
+            if (Read(null, out var id) is not { } req) return 1;
+            void Send(JsonObject response) => NativeUiFallbackHelper.WriteFrame(pipe, new JsonObject { ["nonce"] = launch.Nonce, ["correlationId"] = id, ["response"] = response });
+            if (mode == NativeForeground.Mode) return NativeForeground.Exchange(launch, req, Send, () => Read(id, out _));
+            if (req.Count != 9 || (string?)req["operation"] != "prepare_window_state" ||
                 (string?)req["tool"] != "ui_set_focus" || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
                 (long?)req["hwnd"] != launch.RootHwnd || !req.ContainsKey("windowTitle") || req["windowTitle"] is not null ||
                 !req.ContainsKey("selectedWindow") || req["focusSelector"] is not JsonObject args || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
-            void Send(JsonObject response) => NativeUiFallbackHelper.WriteFrame(pipe, new JsonObject { ["nonce"] = launch.Nonce, ["correlationId"] = id, ["response"] = response });
             int Fail(string reason) { Send(new JsonObject { ["status"] = "failed", ["message"] = reason }); return 0; }
             if (SelectorRefusal(args, primary) is { } reason) return Fail(reason);
             using var retained = Process.GetProcessById(launch.ProcessId);
@@ -97,7 +101,7 @@ internal static class NativeControlFocus
             var missing = false;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
             {
-                var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd);
+                var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd, useRichTitle: !primary);
                 if (found.Outcome == NativeUiFallbackReader.SearchOutcome.Unique) return found.Element;
                 missing = found.Outcome == NativeUiFallbackReader.SearchOutcome.Missing;
                 refused = found.Outcome switch
@@ -147,19 +151,32 @@ internal static class NativeControlFocus
             if (!HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId())) return Fail("The original window changed before dispatch.");
             var live = Resolve(liveRoot);
             if (live is null || !eid.AsSpan().SequenceEqual(live.GetRuntimeId()) || !InPinnedRoot(live) || !SessionHolds()) return Fail("The requested control changed before dispatch.");
-            if (GetForegroundWindow() != hwnd)
+            if (primary && GetForegroundWindow() != hwnd)
             {
+                // The FlaUI route requests ordinary activation once. Across input queues its visible effect may be asynchronous.
                 _ = SetForegroundWindow(hwnd);
-                if (GetForegroundWindow() != hwnd) return Fail("Windows did not foreground the selected window; control focus was not dispatched.");
+                var wait = Stopwatch.StartNew();
+                while (GetForegroundWindow() != hwnd && SessionHolds() && wait.ElapsedMilliseconds < 750) Thread.Sleep(15);
+                if (GetForegroundWindow() != hwnd) return Fail("Foreground was requested, but the selected window was not confirmed in front; control focus was not dispatched.");
                 live = Resolve(liveRoot);
             }
             if (live is null || !SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()) ||
                 !InPinnedRoot(live) || !eid.AsSpan().SequenceEqual(live.GetRuntimeId())) return Fail("The control changed before focus dispatch.");
             live.SetFocus();
-            var focused = automation.GetFocusedElement();
-            var confirmed = Resolve(liveRoot);
-            if (confirmed is null || !eid.AsSpan().SequenceEqual(confirmed.GetRuntimeId()) || GetForegroundWindow() != hwnd || focused is null || !InPinnedRoot(focused) || !scopeIsWindow && !eid.AsSpan().SequenceEqual(focused.GetRuntimeId()) || !SessionHolds())
-            { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
+            var settled = Stopwatch.StartNew();
+            while (true)
+            {
+                if (!SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()))
+                { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
+                var focused = automation.GetFocusedElement();
+                if (GetForegroundWindow() == hwnd && focused is not null && InPinnedRoot(focused) && (scopeIsWindow || eid.AsSpan().SequenceEqual(focused.GetRuntimeId())))
+                {
+                    var confirmed = Resolve(liveRoot);
+                    if (confirmed is not null && eid.AsSpan().SequenceEqual(confirmed.GetRuntimeId()) && SessionHolds()) break;
+                }
+                if (settled.ElapsedMilliseconds >= 750) { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
+                Thread.Sleep(15); // Observe only: never repeat SetFocus or request foreground again.
+            }
             var data = new JsonObject { ["focused"] = true, ["method"] = scopeIsWindow ? "Window.Focus" : "UIA.Focus" };
             if (primary && !scopeIsWindow) { data["automationId"] = autoId; data["name"] = name; }
             Send(new JsonObject { ["status"] = "complete", ["data"] = data });

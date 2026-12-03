@@ -262,7 +262,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
-        if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") == "control-focus":
+        if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") in ("control-focus", "foreground"):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [host, "--project", fixture.parent]
@@ -342,6 +342,10 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
                                          witnesses, target["pid"], cell)
             save(output / f"{label}-focus-execution.json", receipts)
+        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") == "foreground":
+            from .native_foreground_consumer import native_receipt
+            receipt = native_receipt(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"), observations.rows['tool:ui_bring_to_front']['facts'])
+            save(output / f"{label}-foreground-execution.json", receipt)
         proof[side] = shares["peer"]
         proof[side + "Decoy"] = shares["decoy"]
         return observations

@@ -52,7 +52,7 @@ def diagnostic_profiles(selection):
     raise ValueError(f"unknown installed backend: {selection!r}")
 
 
-def run(card, tools, journey, *, fallback=None, scope="owned-reads"):
+def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_foreground=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -92,15 +92,29 @@ def run(card, tools, journey, *, fallback=None, scope="owned-reads"):
         referenceBridgeSha256=sha256(reference_bridge),
         stockDebuggerSha256=sha256(adapter),
     )
-    root, output = scratch / "installed-read", scratch / "read-diagnostic"
-    root.mkdir()
-    output.mkdir()
-    wheel = fetch_wheel(root)
-    compare(
-        REFERENCE,
-        install_and_capture(root / "released", wheel, release_dependencies(root), adapter),
-    )
-    reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
+    stamp["journey"] = env.get("PARITY_STATE_CASE")
+    root = scratch / ("installed-foreground" if maintained_foreground else "installed-read")
+    output = scratch / "read-diagnostic"
+    if maintained_foreground: output /= "foreground"
+    root.mkdir(); output.mkdir(parents=True)
+    cached = scratch / "installed-read"
+    if maintained_foreground and (cached / "released/captured").is_dir():
+        from .installed_python_reference import WHEEL
+        require(sha256(cached / WHEEL) == DIGEST, "wrong immutable published wheel in this run")
+        compare(REFERENCE, cached / "released/captured")
+        dependencies = release_dependencies(root)
+    else:
+        wheel = fetch_wheel(root)
+        dependencies = release_dependencies(root)
+        compare(REFERENCE, install_and_capture(root / "released", wheel, dependencies, adapter))
+    if maintained_foreground:
+        from .native_foreground_consumer import maintained_install
+        require(env.get("PARITY_STATE_CASE") == "foreground" and tuple(tools) == ("ui_bring_to_front",), "wrong maintained foreground scope")
+        reference, maintained_bridge, active_reference = maintained_install(root, dependencies, 'primary' in profiles)
+        stamp["activeReference"] = active_reference
+        if maintained_bridge is not None: reference_bridge = maintained_bridge
+    else:
+        reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
     candidate = unpack(package, root / "candidate")
     bridge = (candidate.parent / "bridge/FlaUIBridge.exe").resolve(strict=True)
     require(
@@ -159,10 +173,12 @@ def run(card, tools, journey, *, fallback=None, scope="owned-reads"):
             )
         if set(sides) == {"reference", "candidate"}:
             try:
-                save(
-                    output / f"{profile}-comparison.json",
-                    compare_pair(sides["reference"], sides["candidate"], tools),
-                )
+                if maintained_foreground:
+                    from .native_foreground_consumer import compare_foreground
+                    comparison = compare_foreground(sides["reference"], sides["candidate"])
+                else:
+                    comparison = compare_pair(sides["reference"], sides["candidate"], tools)
+                save(output / f"{profile}-comparison.json", comparison)
             except ValueError as exc:
                 errors[profile] = str(exc)
     save(

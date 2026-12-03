@@ -151,6 +151,25 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             session.TryGetNativeUiInvokeTargetIdentity(out var still) && still.Equals(target) ? new(target, window, packaged) : null;
     }
 
+    internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
+            return new JsonObject { ["message"] = "The bound debuggee window is unavailable." };
+        if (NativeControlFocus.ResolveLaunch(NativeForeground.Mode) is not { } launch)
+            return new JsonObject { ["message"] = "The packaged foreground helper is unavailable." };
+        bool Current() => Volatile.Read(ref _disposed) == 0 && current() && !token.IsCancellationRequested &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) && TryGetBoundWindowHandle(out var live) && live == hwnd;
+        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, token).ConfigureAwait(false);
+        if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
+        {
+            var last = NativeForeground.Observe(hwnd, target.ProcessId, (bool)result["activation_attempted"]!, (bool?)result["activation_api_result"], Current());
+            last["activated"] = (bool)result["activated"]! && (bool)last["activated"]! && Current();
+            reply["data"] = last;
+        }
+        return reply;
+    }
+
     internal Task<JsonObject> SetControlFocusAsync(JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
         Func<bool> current, CancellationToken token)
     {

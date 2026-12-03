@@ -623,7 +623,7 @@ internal static class NativeUiFallbackReader
     /// empty. Only two confirmed matches prove ambiguity.
     /// </summary>
     internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false)
+        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, bool useRichTitle = false)
     {
         var context = new ReadContext(automation, processId, rootHwnd);
         var pending = new Queue<IUIAutomationElement>();
@@ -653,7 +653,7 @@ internal static class NativeUiFallbackReader
                     continue;
 
                 case ElementScope.Content:
-                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType)))
+                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType, useRichTitle)))
                     {
                         case FallbackMatch.Confirmed:
                             match ??= current;
@@ -689,7 +689,7 @@ internal static class NativeUiFallbackReader
     /// released default: the tolerant row reads exist for the published payload, where an
     /// unread field is reported as its default, and must not decide a match.
     /// </summary>
-    private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType)
+    private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType, bool useRichTitle)
     {
         var visible = TryReadInt(element, UiaIsOffscreen, out var offscreen);
         var actualId = string.Empty;
@@ -697,8 +697,9 @@ internal static class NativeUiFallbackReader
         var actualType = 0;
         bool inspect = !visible || offscreen == 0;
         var automationId = inspect && wantedId is not null && TryReadString(element, UiaAutomationId, out actualId);
-        var name = inspect && wantedName is not null && TryReadString(element, UiaName, out actualName);
         var controlType = inspect && wantedType is not null && TryReadInt(element, UiaControlType, out actualType);
+        var viable = (!automationId || actualId == wantedId) && (!controlType || string.Equals(ControlTypeName(actualType), wantedType, StringComparison.OrdinalIgnoreCase));
+        var name = inspect && viable && wantedName is not null && (useRichTitle ? TryFocusTitle(element, wantedName, out actualName) : TryReadString(element, UiaName, out actualName));
         return new NativeUiFallbackSelection.MatchFacts(
             visible,
             visible && offscreen == 0,
@@ -710,7 +711,24 @@ internal static class NativeUiFallbackReader
             controlType ? ControlTypeName(actualType) : string.Empty);
     }
 
-    /// <summary>UIA control type id to the released pywinauto control type name.</summary>
+    // pywinauto uses a control's TextPattern document as its title when available.
+    private static bool TryFocusTitle(IUIAutomationElement element, string wanted, out string observed)
+    {
+        observed = string.Empty;
+        if (!TryReadString(element, UiaClassName, out var className)) return false;
+        if (className.Length == 0) return TryReadString(element, UiaName, out observed);
+        if (!TryReadInt(element, UIA_PropertyIds.UIA_IsTextPatternAvailablePropertyId, out var textAvailable)) return false;
+        if (textAvailable == 0) return TryReadString(element, UiaName, out observed);
+        if (!TryReadInt(element, UIA_PropertyIds.UIA_IsPasswordPropertyId, out var password) || password != 0) return false;
+        try
+        {
+            if (element.GetCurrentPattern(UIA_PatternIds.UIA_TextPatternId) is not IUIAutomationTextPattern text) return false;
+            observed = text.DocumentRange.GetText(wanted.Length + 1);
+            return observed is not null;
+        }
+        catch (COMException) { return false; }
+    }
+
     private static string ControlTypeName(int controlType) => controlType switch
     {
         50000 => "Button",

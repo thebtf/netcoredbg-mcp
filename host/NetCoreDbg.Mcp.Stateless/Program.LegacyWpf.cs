@@ -60,10 +60,11 @@ internal static partial class Program
             return g.Second <= 0 ? WindowStateReply(state, null, $"height must be positive, got {g.Second}") : null;
         }
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus";
+        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (name == "ui_bring_to_front") return args.Count == 0;
             if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
                 p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
             if (IsWindowStateTool(name))
@@ -230,6 +231,19 @@ internal static partial class Program
                 _slots.ContainsKey(scope.SessionId) && !cancellation.IsCancellationRequested;
             try
             {
+                if (name == "ui_bring_to_front")
+                {
+                    var reply = await binding.RequestForegroundAsync(Current, cancellation.Token).ConfigureAwait(false);
+                    if ((string?)reply["status"] != "complete" || reply["data"] is not JsonObject data)
+                        return WindowStateReply(state, null, (string?)reply["message"] ?? "Foreground activation could not be confirmed; do not automatically retry.");
+                    if (reply["foregroundExecution"] is JsonObject trace)
+                    {
+                        trace["requestId"] = requestId.ToString();
+                        Console.Error.WriteLine("NATIVE_FOREGROUND " + trace.ToJsonString());
+                    }
+                    if (!Current()) data["activated"] = false;
+                    return WindowStateReply(state, data);
+                }
                 if (name == "ui_set_focus")
                 {
                     var selector = new JsonObject();

@@ -9,7 +9,7 @@ internal static class NativeCommandLine
 {
     internal static async Task<bool> HandleAsync(string[] arguments)
     {
-        if (arguments.FirstOrDefault() == NativeUi.NativeControlFocus.Mode)
+        if (arguments.FirstOrDefault() is NativeUi.NativeControlFocus.Mode or NativeUi.NativeForeground.Mode)
         {
             Environment.ExitCode = NativeUi.NativeControlFocus.Run(arguments);
             return true;

@@ -173,6 +173,8 @@ internal sealed class FocusSceneState
         var foregroundText = foreground.ToInt64().ToString(CultureInfo.InvariantCulture);
         return new JsonObject
         {
+            ["observedForegroundHwnd"] = foreground == IntPtr.Zero ? null : foreground.ToInt64(),
+            ["observedForegroundPid"] = foreground != IntPtr.Zero && GetWindowThreadProcessId(foreground, out var fgPid) != 0 ? fgPid : null,
             ["foregroundRole"] = foregroundText == _mainHandle ? "A" : foregroundText == _secondHandle ? "B" : null,
             ["keyboardWindowRole"] = keyboardWindow is null ? null : ReferenceEquals(keyboardWindow, _main) ? "A" : ReferenceEquals(keyboardWindow, _second) ? "B" : null,
             ["focused"] = KeyOf(keyboard),
@@ -305,6 +307,9 @@ internal sealed class FocusSceneState
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr handle, out NativeRect rect);

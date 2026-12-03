@@ -62,7 +62,7 @@ def transition(before, after, role=None, wanted=None):
     return {key: val['state'] for key, val in after['windows'].items()}
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False, control_focus=False):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False, control_focus=False, foreground=False):
     require(not initial_only or profile == 'primary', 'initial binding requires the primary bridge')
     require(framework == 'wpf' and profile in ('primary', 'fallback') and oracle_dir != decoy_dir, 'wrong window-state scene')
     recorder, oracle, decoy = Recorder(framework, side), FocusOracle(oracle_dir), DecoyOracle(decoy_dir)
@@ -70,7 +70,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         idle = await call(wire, 'ui_set_focus', {'automation_id': 'FocusControlA'})
         require(idle.error == 'No debug session is active. Start debugging first.', 'incorrect idle control-focus result')
         recorder.record('control-focus/idle', 'the client had no active window or debug session', idle.envelope, [idle])
-    for name in (() if initial_only or geometry_only or control_focus else TOOLS):
+    for name in (() if initial_only or geometry_only or control_focus or foreground else TOOLS):
         idle = await call(wire, name, {})
         require(idle.error == 'No debug session is active. Start debugging first.' and idle.envelope.get('state') == 'idle', 'incorrect no-session reply')
         recorder.record(name + '/idle', 'no window or session was available', idle.envelope, [idle])
@@ -84,7 +84,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     foreign = await decoy_observation(decoy_dir)
     started = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
                          'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), FOCUS_FLAG: '1'},
-                         'pre_build': False, 'stop_at_entry': False})
+                         'pre_build': False, 'stop_at_entry': False, **({'stealth_mode': False} if foreground else {})})
     require(started.error is None and started.body.get('success') is True, 'fixture launch refused')
     async with asyncio.timeout(40):
         while (raw := read_observation(oracle_dir)) is None or len((raw.get('focus') or {}).get('windows', [])) != 2:
@@ -92,6 +92,9 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     before = await sample(oracle, wire.next_id)
     require(foreign['pid'] != before['pid'] and all(w['hwnd'] != foreign['handle'] and w['state'] == 'Normal'
             for w in before['windows'].values()), 'expected two normal owned windows distinct from the decoy')
+    if foreground:
+        from .native_foreground_consumer import observe
+        return await observe(wire, recorder, oracle, decoy, before, profile)
     if control_focus:
         from .native_control_focus_consumer import observe
         return await observe(wire, recorder, oracle, decoy, before, profile)
@@ -202,14 +205,38 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     return recorder
 
 
-if __name__ == '__main__':
+def run_case(case):
     from .native_window_read_pair import run
-    initial_only = os.environ.get('PARITY_STATE_CASE') == 'initial-default'
+    initial_only = case == 'initial-default'
     require(not initial_only or os.environ.get('PARITY_READ_PROFILE') == 'primary', 'do not replay the fallback backend for primary binding')
-    geometry_only = os.environ.get('PARITY_STATE_CASE') == 'geometry-close'
-    control_focus = os.environ.get('PARITY_STATE_CASE') == 'control-focus'
-    tools = (('ui_set_focus',) if control_focus else ('ui_move_window', 'ui_resize_window', 'ui_close_window') if geometry_only
+    geometry_only = case == 'geometry-close'
+    control_focus = case == 'control-focus'
+    foreground = case == 'foreground'
+    tools = (('ui_bring_to_front',) if foreground else ('ui_set_focus',) if control_focus else ('ui_move_window', 'ui_resize_window', 'ui_close_window') if geometry_only
              else ('ui_maximize_window', 'ui_restore_window') if initial_only else TOOLS)
-    run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only, control_focus=control_focus),
-        fallback=partial(journey, profile='fallback', geometry_only=geometry_only, control_focus=control_focus),
-        scope='owned-window-states')
+    run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only, control_focus=control_focus, foreground=foreground),
+        fallback=partial(journey, profile='fallback', geometry_only=geometry_only, control_focus=control_focus, foreground=foreground),
+        scope='owned-window-states', maintained_foreground=foreground)
+
+
+if __name__ == '__main__':
+    case = os.environ.get('PARITY_STATE_CASE', 'transitions')
+    if case != 'remaining-optional':
+        run_case(case)
+    else:
+        import json
+        from pathlib import Path
+        from .native_window_read_pair import drained
+        require(os.environ.get('PARITY_READ_PROFILE') == 'fallback', 'the correction must not repeat primary focus')
+        errors = {}
+        for stage in ('control-focus', 'foreground'):
+            os.environ['PARITY_STATE_CASE'] = stage
+            try:
+                run_case(stage)
+            except ValueError as exc:
+                errors[stage] = str(exc)
+                if stage == 'control-focus':
+                    output = Path(os.environ['PARITY_SCRATCH']) / 'read-diagnostic'
+                    require(all(drained(json.loads((output / f'fallback-wpf-{side}-processes.json').read_text())) for side in ('reference','candidate')),
+                            'no second stage after an unconfirmed process exit')
+        require(not errors, f'remaining optional discrepancies: {errors}')

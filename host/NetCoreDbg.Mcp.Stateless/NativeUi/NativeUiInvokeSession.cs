@@ -91,6 +91,14 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
     }
 
+    internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
+        Func<bool> current, CancellationToken token)
+    {
+        var request = TargetRequest(NativeForeground.Prepare, target, hwnd);
+        request["tool"] = NativeForeground.Tool;
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch);
+    }
+
     internal Task<JsonObject> FocusAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, JsonObject selector,
         bool primary, JsonObject? window, Func<bool> current, CancellationToken token)
     {
@@ -108,13 +116,15 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null, bool packagedObserver = false)
     {
-        var windowState = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
+        var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
+        var windowState = foreground || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
-        bool ApproveWindow(JsonObject window) => authorizeDispatch() && OwnedWindow(window) &&
-            MatchesWindowStateRequest(request, window) && authorizeDispatch();
+        bool ApproveWindow(JsonObject window) => authorizeDispatch() && (foreground
+            ? NativeForeground.MatchesPin(request, window) && IsOwnedTopLevel(new IntPtr(hwnd), target.ProcessId)
+            : OwnedWindow(window) && MatchesWindowStateRequest(request, window)) && authorizeDispatch();
         JsonObject Refused(string suffix) => windowState ? new JsonObject
         {
             ["message"] = suffix switch

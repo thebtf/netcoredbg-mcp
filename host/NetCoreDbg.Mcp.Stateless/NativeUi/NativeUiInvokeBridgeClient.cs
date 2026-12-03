@@ -100,12 +100,13 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError) return Failed(beforeError);
             var focus = (string?)request["tool"] == "ui_set_focus";
+            var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
-                !NativeUiDiscoveryContract.IsWindowIdentity(window) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
+                !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
-            var decision = new JsonObject { ["operation"] = "commit_window_state", ["window"] = window.DeepClone() };
+            var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
             if (focus) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
@@ -113,6 +114,16 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
                 IsCommittedWindowReply(request, window, body))
             {
+                if (foreground && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                    reply["foregroundExecution"] = new JsonObject
+                    {
+                        ["executor"] = "SetForegroundWindow",
+                        ["helperPid"] = helper.Id,
+                        ["target"] = window.DeepClone(),
+                        ["dispatchCount"] = (bool)body["activation_attempted"]! ? 1 : 0,
+                        ["apiResult"] = body["activation_api_result"]?.DeepClone(),
+                        ["correlationId"] = id
+                    };
                 if (focus)
                 {
                     reply["optionalBackend"] = (bool?)request["primary"] == false;
@@ -138,6 +149,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal static bool IsCommittedWindowReply(JsonObject request, JsonObject prepared, JsonObject body)
     {
         var tool = (string?)request["tool"];
+        if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
         if (tool == "ui_set_focus")
         {
             if (request["focusSelector"] is not JsonObject selector || (bool?)body["focused"] != true) return false;

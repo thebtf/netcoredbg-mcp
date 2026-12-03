@@ -66,6 +66,41 @@ public sealed class LegacyWindowStateContractTests
             .Invoke(null, [request, Window(7), JsonNode.Parse(data)])!);
     }
 
+    [Theory]
+    [InlineData(true, true, false, 1, 1)]
+    [InlineData(true, false, true, 1, 0)]
+    [InlineData(false, true, true, 0, 0)]
+    public void ForegroundRefusalNeverRetriesAndRevocationPreventsDispatch(bool start, bool retained, bool api, int expectedRestore, int expectedCalls)
+    {
+        var count = 0; var restores = 0; var checks = 0;
+        Func<bool> current = () => ++checks == 1 ? start : retained;
+        Action restore = () => restores++;
+        Func<bool> front = () => { count++; return api; };
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!.GetMethod("Request", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var actual = (bool?)method.Invoke(null, [current, restore, front]);
+        Assert.Equal(expectedRestore, restores); Assert.Equal(expectedCalls, count);
+        Assert.Equal(expectedCalls == 1 ? api : (bool?)null, actual);
+    }
+
+    [Theory]
+    [InlineData(8, 58L, 8, false, false, false)]
+    [InlineData(8, 58L, 8, true, false, false)]
+    [InlineData(8, 32L, 8, false, true, true)]
+    [InlineData(8, null, null, true, null, false)]
+    [InlineData(null, 32L, 8, true, null, false)]
+    public void ForegroundApiReturnDoesNotProveWhichWindowIsNowInFront(int? observed, long? front, int? owner, bool api, bool? matches, bool activated)
+    {
+        var t = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!;
+        var result = (JsonObject)t.GetMethod("Project", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [32L, 8, observed, front, owner, true, api, true])!;
+        Assert.Equal(activated, (bool?)result["activated"]); Assert.Equal(matches, (bool?)result["foreground_matches_target"]);
+        Assert.Equal((bool?)api, (bool?)result["activation_api_result"]);
+        var req = new JsonObject { ["hwnd"] = 32L, ["processId"] = 8 };
+        var verify = t.GetMethod("IsReport", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.True((bool)verify.Invoke(null, [req, result])!);
+        result["target"]!["hwnd"] = 58L;
+        Assert.False((bool)verify.Invoke(null, [req, result])!);
+    }
+
     private sealed class WindowsPipeTheoryAttribute : TheoryAttribute
     {
         public WindowsPipeTheoryAttribute() { if (!OperatingSystem.IsWindows()) Skip = "Requires Windows named-pipe peer identity."; }

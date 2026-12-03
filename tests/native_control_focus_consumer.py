@@ -65,6 +65,7 @@ async def observe_optional(wire, recorder, oracle, decoy, before):
         ('optional-id-b', 'id', {'automation_id':CONTROL_B}, CONTROL_B),
         ('optional-name-a', 'name', {'name':NAME_A}, CONTROL_A),
         ('optional-name-b', 'name', {'name':'Focus control B'}, CONTROL_B),
+        ('optional-text-title-b', 'name', {'name':'focus control B value'}, CONTROL_B),
         ('optional-scoped-a', 'scoped', {'root_id':MAIN_ROOT_ID, 'automation_id':CONTROL_A2, 'control_type':'Edit'}, CONTROL_A2),
         ('optional-scoped-b', 'scoped', {'root_id':SECOND_ROOT_ID, 'automation_id':CONTROL_B, 'control_type':'Edit'}, CONTROL_B),
         ('optional-root-only-a', 'root-only', {'root_id':CONTROL_A}, CONTROL_A),

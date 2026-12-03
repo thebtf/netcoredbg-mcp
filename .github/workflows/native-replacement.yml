@@ -41,7 +41,15 @@ on:
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
-        options: [transitions, initial-default, geometry-close, control-focus]
+        options:
+          [
+            transitions,
+            initial-default,
+            geometry-close,
+            control-focus,
+            foreground,
+            remaining-optional,
+          ]
         default: transitions
       mode:
         type: choice
@@ -528,7 +536,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $filter = 'FullyQualifiedName~LegacyWindowStateContractTests'
-          if ($env:PARITY_STATE_CASE -eq 'control-focus') {
+          if ($env:PARITY_STATE_CASE -in @('control-focus','remaining-optional','foreground')) {
             $filter += '|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput'
           }
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter
