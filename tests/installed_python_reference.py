@@ -65,15 +65,21 @@ def release_dependencies(scratch: Path) -> Path:
     return out
 
 
-def install_and_capture(root: Path, wheel: Path, requirements: Path, debugger: Path) -> Path:
+def install_reference(root: Path, wheel: Path, requirements: Path) -> tuple[Path, Path]:
     root.mkdir()
     venv = root / "env"
-    python = venv / "Scripts" / "python.exe"
+    scripts = venv / ("Scripts" if os.name == "nt" else "bin")
+    python = scripts / ("python.exe" if os.name == "nt" else "python")
     run("uv", "venv", "--python", "3.12.12", venv, cwd=root)
     install = ("uv", "pip", "install", "--python", python, "--link-mode", "copy")
     run(*install, "--require-hashes", "-r", requirements, cwd=root)
     run(*install, "--no-deps", wheel, cwd=root)
     run("uv", "pip", "check", "--python", python, cwd=root)
+    return python, scripts / ("netcoredbg-mcp.exe" if os.name == "nt" else "netcoredbg-mcp")
+
+
+def install_and_capture(root: Path, wheel: Path, requirements: Path, debugger: Path) -> Path:
+    python, _ = install_reference(root, wheel, requirements)
     output = root / "captured"
     # Only the consumer owns the live subprocess tree and its shutdown deadline.
     run(
