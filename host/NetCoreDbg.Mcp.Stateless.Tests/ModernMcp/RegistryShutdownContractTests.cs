@@ -531,6 +531,21 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(1, observed?["value"]?["matched_line_count"]?.GetValue<int>());
             Assert.Equal("output:before", observed?["evidence_ref"]?.GetValue<string>());
 
+            foreach (var spelling in new[] { "1", "1e0" })
+            {
+                var capped = Probe();
+                capped["required"] = new JsonArray("[");
+                capped["max_matches"] = JsonNode.Parse(spelling);
+                var limited = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
+                    new JsonObject { ["plan"] = Plan(capped) }, "limit-" + spelling, owner));
+                Assert.Equal(1, (int?)limited["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["matched_line_count"]);
+            }
+            var fractional = Probe();
+            fractional["max_matches"] = JsonNode.Parse("1.5");
+            var refusedFraction = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan",
+                new JsonObject { ["plan"] = Plan(fractional) }, "fractional-output-limit", owner));
+            Assert.False((bool?)refusedFraction["data"]?["can_run"]);
+
             var forbidden = Probe();
             forbidden["forbidden"] = new JsonArray("fatal [x]");
             forbidden["max_matches"] = 0;
@@ -541,11 +556,21 @@ public sealed class RegistryShutdownContractTests
                 new JsonObject { ["plan"] = Plan(Probe("missing")) }, "output-missing", owner));
             Assert.Equal("FAIL", missing["data"]?["status"]?.GetValue<string>());
 
-            var unsupported = Probe();
-            unsupported["regex"] = true;
-            var rejected = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_probe",
-                new JsonObject { ["probe"] = unsupported }, "output-regex", owner));
-            Assert.Equal("BLOCKED", rejected["data"]?["status"]?.GetValue<string>());
+            var regexProbe = Probe();
+            regexProbe["regex"] = true;
+            regexProbe["required"] = new JsonArray("ready .1.");
+            regexProbe["max_matches"] = long.MinValue;
+            var admitted = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_probe",
+                new JsonObject { ["probe"] = regexProbe.DeepClone() }, "output-regex", owner));
+            Assert.Equal("PASS", admitted["data"]?["status"]?.GetValue<string>());
+            var regexResult = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
+                new JsonObject { ["plan"] = Plan(regexProbe.DeepClone().AsObject()) }, "output-regex-run", owner));
+            Assert.Equal("PASS", regexResult["data"]?["status"]?.GetValue<string>());
+            Assert.Equal(0, regexResult["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["matched_line_count"]?.GetValue<int>());
+            regexProbe["required"] = new JsonArray("(");
+            var invalidPattern = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
+                new JsonObject { ["plan"] = Plan(regexProbe) }, "output-invalid-pattern", owner));
+            Assert.Equal("invalid regex", invalidPattern["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["reason"]?.GetValue<string>());
             var denied = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe",
                 new JsonObject { ["probe"] = Probe() }, "output-foreign", "other-owner"));
             Assert.NotNull(denied["error"]);
@@ -1012,7 +1037,7 @@ public sealed class RegistryShutdownContractTests
     [InlineData("not-ready", "FAIL")]
     public async Task LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected(string expected, string status)
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
         var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "smoke-state.json");
@@ -1134,8 +1159,6 @@ public sealed class RegistryShutdownContractTests
     [InlineData("action")]
     [InlineData("cleanup")]
     [InlineData("baseline")]
-    [InlineData("jsonpath")]
-    [InlineData("numeric")]
     public async Task LegacyRuntimeSmoke_UnsupportedPlanIsBlockedBeforeExecution(string unsupported)
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
@@ -1154,12 +1177,6 @@ public sealed class RegistryShutdownContractTests
                 break;
             case "baseline":
                 plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" }) };
-                break;
-            case "jsonpath":
-                transition["probes"]![0]!["jsonpath"] = "$['run_id']";
-                break;
-            case "numeric":
-                transition["probes"]![0]!["expected"] = 9007199254740992L;
                 break;
         }
 
@@ -1283,7 +1300,7 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
-    public async Task LegacyRuntimeSmoke_NonWindowsFilePlansAreBlocked()
+    public async Task LegacyRuntimeSmoke_WindowsDrivePathIsNotAPosixPath()
     {
         if (OperatingSystem.IsWindows()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
@@ -1316,6 +1333,156 @@ public sealed class RegistryShutdownContractTests
         Assert.Null(evidence["case_id"]);
         Assert.Equal(40000, evidence["case_id_length"]?.GetValue<int>());
         Assert.Contains(evidence["omitted_fields"]?.AsArray() ?? [], item => item?.GetValue<string>() == "case_id");
+    }
+
+    [Theory]
+    [InlineData("$.items[*]['id']", "[2,1]", "PASS", "[2,1]")]
+    [InlineData("$.missing", "null", "PASS", "null")]
+    [InlineData("$.items[0].id", "3", "FAIL", "2")]
+    [InlineData("$.items[?(@.id)]", "null", "FAIL", "null")]
+    [InlineData("$.items[1].id", "1.0", "PASS", "1")]
+    [InlineData("$.items[1].id", "true", "PASS", "1")]
+    [InlineData("$.large", "9007199254740992.0", "FAIL", "9007199254740993")]
+    [InlineData("$.dup", "2", "PASS", "2")]
+    public async Task FileJsonSelectsTheReleasedDialectThroughTheClient(string expression, string expected, string outcome, string selected)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        using var sample = new LocalJsonFixture();
+        var path = sample.Name;
+        await File.WriteAllTextAsync(path, """{"items":[{"id":2},{"id":1}],"large":9007199254740993,"dup":1,"dup":2}""");
+        var plan = FileJsonSmokePlan(path, "");
+        var args = plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!;
+        args["jsonpath"] = expression;
+        args["expected"] = JsonNode.Parse(expected);
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "file-json-expression"));
+        var probe = reply["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal(outcome, probe?["status"]?.GetValue<string>());
+        Assert.Equal(selected, probe?["value"]?.ToJsonString() ?? "null");
+        if (expression.Contains('?')) Assert.Equal("jsonpath evaluation failed", probe?["reason"]?.GetValue<string>());
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData("$[-9223372036854775808]", "list index out of range")]
+    [InlineData("$[::0]", "slice step cannot be zero")]
+    public async Task FileJsonSelectsTheReleasedDialectThroughTheClient_ReportsEvaluationErrors(string selector, string expected)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        using var sample = new LocalJsonFixture();
+        var path = sample.Name;
+        await File.WriteAllTextAsync(path, "[1]");
+        var plan = FileJsonSmokePlan(path, "");
+        plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["jsonpath"] = selector;
+        var reply = await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "file-json-error");
+        Assert.False(reply.IsError);
+        Assert.Null(reply.StructuredContent);
+        var data = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text)!;
+        Assert.Equal(expected, (string?)data["error"]);
+        Assert.Equal("idle", (string?)data["state"]);
+        Assert.Equal(new[] { "start_debug", "attach_debug", "get_progress" }, data["next_actions"]!.Deserialize<string[]>());
+        Assert.Equal($"Error: {expected}. Try one of the suggested next_actions.", (string?)data["message"]);
+        Assert.Null(data["data"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task FileJsonReadsAnEscapedSurrogateKeyButDoesNotPublishAReplacementCharacter()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        using var sample = new LocalJsonFixture();
+        var path = sample.Name;
+        await File.WriteAllTextAsync(path, """{"\ud800":7,"text":"\udfff"}""");
+        async Task<JsonNode?> Probe(string selector)
+        {
+            var plan = FileJsonSmokePlan(path, "");
+            var probe = plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!.AsObject();
+            probe.Remove("expected");
+            probe["jsonpath"] = selector;
+            var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "surrogate-json"));
+            return reply["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        }
+        var unrepresentable = await Probe("$.text");
+        Assert.Equal("FAIL", unrepresentable?["status"]?.GetValue<string>());
+        Assert.Contains("unpaired Unicode surrogate", unrepresentable?["reason"]?.GetValue<string>());
+        Assert.Null(unrepresentable?["value"]);
+        await File.WriteAllTextAsync(path, """{"\ud800":7}""");
+        var selected = await Probe("$.*");
+        Assert.Equal("PASS", selected?["status"]?.GetValue<string>());
+        Assert.Equal(7, selected?["value"]?.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task LinuxFileJsonReadsARegularFileAndItsLocalSymlinkInOneBudgetedPlan()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        using var sample = new LocalJsonFixture();
+        var original = sample.Name;
+        var link = original + ".link";
+        await File.WriteAllTextAsync(original, """{"run_id":"ready"}""");
+        File.CreateSymbolicLink(link, Path.GetFileName(original));
+        try
+        {
+            var plan = FileJsonSmokePlan(original, "ready");
+            plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 5 };
+            var probes = plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray();
+            var second = probes[0]!.DeepClone();
+            second["path"] = link;
+            second["name"] = "alias";
+            probes.Add(second);
+            var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "two-local-json-observations"));
+            var result = reply["data"]!;
+            Assert.Equal("PASS", (string?)result["status"]);
+            var observations = result["cases"]![0]!["transitions"]![0]!["probes"]!["after"]!.AsArray();
+            Assert.Equal(2, observations.Count);
+            Assert.All(observations, observation =>
+            {
+                Assert.Equal("ready", (string?)observation!["value"]);
+                Assert.Equal(original, (string?)observation["resolved_path"]);
+            });
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+        finally { File.Delete(link); }
+    }
+
+    private sealed class LocalJsonFixture : IDisposable
+    {
+        internal string Name { get; } = Path.Combine(OperatingSystem.IsLinux() ? "/dev/shm" : Path.GetTempPath(),
+            $"native-json-{Guid.NewGuid():N}.json");
+        internal LocalJsonFixture() => File.Open(Name, FileMode.CreateNew, FileAccess.Write, FileShare.None).Dispose();
+        public void Dispose() => File.Delete(Name);
+    }
+
+    [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]
+    private static extern int CreateFixtureFifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+
+    [Fact]
+    public async Task LinuxFileJsonRefusesNamedPipeWithoutAWriter()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            HostArguments: ["--legacy-compat"], ClientProtocolVersion: "2025-11-25"));
+        var pipe = Path.Combine(Path.GetDirectoryName(driver.InertProgramPath)!, "unopened.json");
+        Assert.Equal(0, CreateFixtureFifo(pipe, 0x180));
+        try
+        {
+            // The client deadline runs outside the process doing the file observation.
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var reply = Content(await driver.CallToolAsync("run_runtime_smoke", new JsonObject { ["plan"] = FileJsonSmokePlan(pipe, "ready") },
+                cancellationToken: deadline.Token));
+            var probe = reply["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal("FAIL", probe?["status"]?.GetValue<string>());
+            Assert.Equal("path is not a file", probe?["reason"]?.GetValue<string>());
+            Assert.Equal("file", probe?["missing_side"]?.GetValue<string>());
+        }
+        finally { File.Delete(pipe); }
     }
 
     private static JsonObject FileJsonSmokePlan(string path, string expected) => new()
@@ -5338,8 +5505,9 @@ public sealed class RegistryShutdownContractTests
         {
             var type = registry.GetType();
             var generation = Assert.IsType<long>(type.GetField("_legacySessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
-            var method = type.GetMethod("CreateLegacySmokeOutputObserver", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner]));
+            var method = type.GetMethod("CreateLegacySmokeObserver", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(method);
+            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner, null]));
         }
         public SemaphoreSlim LegacySessionAdmissionGate
         {

@@ -1,0 +1,592 @@
+{
+  "regex": [
+    {
+      "id": "plain",
+      "pattern": "token",
+      "text": "two token values"
+    },
+    {
+      "id": "case-sensitive",
+      "pattern": "token",
+      "text": "TOKEN"
+    },
+    {
+      "id": "ignore-case-ascii",
+      "pattern": "token",
+      "text": "TOKEN",
+      "ignoreCase": true
+    },
+    {
+      "id": "unicode-ignore-case",
+      "pattern": "[a-z]+",
+      "text": "İıſK",
+      "ignoreCase": true
+    },
+    {
+      "id": "python-named-group-backref",
+      "pattern": "(?P<word>\\w+)=(?P=word)",
+      "text": "🛰 alpha=alpha"
+    },
+    {
+      "id": "astral-group-name",
+      "pattern": "(?P<𐐀>x)(?P=𐐀)",
+      "text": "xx"
+    },
+    {
+      "id": "middle-dot-id-continue",
+      "pattern": "(?P<a·b>x)(?P=a·b)",
+      "text": "xx"
+    },
+    {
+      "id": "invalid-symbol-id-start",
+      "pattern": "(?P<🛰>x)",
+      "text": "x"
+    },
+    {
+      "id": "trailing-class-hyphen",
+      "pattern": "[a-]+",
+      "text": "x-a!"
+    },
+    {
+      "id": "negated-trailing-class-hyphen",
+      "pattern": "[^a-]+",
+      "text": "-aXY-"
+    },
+    {
+      "id": "fixed-groupref-lookbehind",
+      "pattern": "(ab)(?<=\\1)c",
+      "text": "abc"
+    },
+    {
+      "id": "variable-groupref-lookbehind",
+      "pattern": "(?P<g>a+)(?<=(?P=g))b",
+      "text": "aab"
+    },
+    {
+      "id": "unmatched-optional-group",
+      "pattern": "(?P<a>a)?b",
+      "text": "b"
+    },
+    {
+      "id": "unicode-name",
+      "pattern": "\\N{SNOWMAN}",
+      "text": "☃"
+    },
+    {
+      "id": "unicode-name-alias",
+      "pattern": "a\\N{LF}b",
+      "text": "a\nb"
+    },
+    {
+      "id": "algorithmic-cjk",
+      "pattern": "\\N{CJK UNIFIED IDEOGRAPH-20000}",
+      "text": "x𠀀y"
+    },
+    {
+      "id": "algorithmic-hangul",
+      "pattern": "\\N{HANGUL SYLLABLE GAG}",
+      "text": "각"
+    },
+    {
+      "id": "unknown-unicode-name",
+      "pattern": "\\N{NONEXISTENT PARITY CHARACTER}",
+      "text": ""
+    },
+    {
+      "id": "astral-dot-one-scalar",
+      "pattern": "^.$",
+      "text": "🛰"
+    },
+    {
+      "id": "astral-capture-offsets",
+      "pattern": "(?P<name>🛰+)z",
+      "text": "🍏🛰🛰z"
+    },
+    {
+      "id": "surrogate-literal",
+      "pattern": "\\ud800",
+      "text": "x\ud800y"
+    },
+    {
+      "id": "surrogate-not-astral",
+      "pattern": "\\ud83d",
+      "text": "🛰"
+    },
+    {
+      "id": "ascii-word-mode",
+      "pattern": "(?a:\\w+)",
+      "text": "é_42"
+    },
+    {
+      "id": "word-boundary",
+      "pattern": "\\bword\\b",
+      "text": "sword word!"
+    },
+    {
+      "id": "lookbehind",
+      "pattern": "(?<=tag:)\\d+",
+      "text": "tag:42"
+    },
+    {
+      "id": "fixed-lookbehind-rejection",
+      "pattern": "(?<=x+)y",
+      "text": "xxy"
+    },
+    {
+      "id": "python-anchor-end",
+      "pattern": "end\\Z",
+      "text": "end\n"
+    },
+    {
+      "id": "finite-upper-bound-above-int32",
+      "pattern": "a{0,4294967294}",
+      "text": "aaa!"
+    },
+    {
+      "id": "negative-wide-lookbehind",
+      "pattern": "(?<!a{2147483648})x",
+      "text": "ax"
+    },
+    {
+      "id": "possessive-iteration-commits",
+      "pattern": "(?:a|ab){2}+c",
+      "text": "abac"
+    },
+    {
+      "id": "global-verbose-flag",
+      "pattern": "(?x) a",
+      "text": "a"
+    },
+    {
+      "id": "possessive-repeat",
+      "pattern": "a++a",
+      "text": "aaa"
+    },
+    {
+      "id": "atomic-group",
+      "pattern": "(?>a|ab)c",
+      "text": "abc"
+    },
+    {
+      "id": "first-empty-match",
+      "pattern": "(?=a)",
+      "text": "ba"
+    },
+    {
+      "id": "unclosed-group",
+      "pattern": "(",
+      "text": "x"
+    }
+  ],
+  "jsonpath": [
+    {
+      "id": "root",
+      "expression": "$",
+      "document": {
+        "a": 1
+      }
+    },
+    {
+      "id": "dotted",
+      "expression": "$.child.name",
+      "document": {
+        "child": {
+          "name": "ok"
+        }
+      }
+    },
+    {
+      "id": "quoted-dot-key",
+      "expression": "$['a.b']",
+      "document": {
+        "a.b": "☃",
+        "a": {
+          "b": false
+        }
+      }
+    },
+    {
+      "id": "bare-field-union",
+      "expression": "$.a,b",
+      "document": {
+        "a": 1,
+        "b": 2
+      }
+    },
+    {
+      "id": "field-union",
+      "expression": "$['b','a']",
+      "document": {
+        "a": 1,
+        "b": 2
+      }
+    },
+    {
+      "id": "index",
+      "expression": "$.items[1]",
+      "document": {
+        "items": [
+          0,
+          2
+        ]
+      }
+    },
+    {
+      "id": "negative-index",
+      "expression": "$[-1]",
+      "document": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "id": "slice",
+      "expression": "$[1:3]",
+      "document": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "id": "wildcard",
+      "expression": "$.items[*].name",
+      "document": {
+        "items": [
+          {
+            "name": "🛰"
+          },
+          {
+            "name": "other"
+          }
+        ]
+      }
+    },
+    {
+      "id": "recursive-descent",
+      "expression": "$..x",
+      "document": {
+        "x": 1,
+        "inner": [
+          {
+            "x": 2
+          },
+          {
+            "x": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "missing",
+      "expression": "$.absent",
+      "document": {
+        "a": null
+      }
+    },
+    {
+      "id": "matched-null",
+      "expression": "$.a",
+      "document": {
+        "a": null
+      }
+    },
+    {
+      "id": "surrogate-value",
+      "expression": "$.text",
+      "document": {
+        "text": "\udfff"
+      }
+    },
+    {
+      "id": "surrogate-key",
+      "expression": "$['\ud800']",
+      "document": {
+        "\ud800": 7
+      }
+    },
+    {
+      "id": "filter-dialect",
+      "expression": "$.items[?(@.active)]",
+      "document": {
+        "items": [
+          {
+            "active": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "unsupported-astral-token",
+      "expression": "$.\ud83d\udef0",
+      "document": {}
+    },
+    {
+      "id": "first-token-before-lexer",
+      "expression": "]?",
+      "document": {}
+    },
+    {
+      "id": "lexer-before-grammar",
+      "expression": "?]",
+      "document": {}
+    },
+    {
+      "id": "named-lexer-lookahead",
+      "expression": "`oops`?",
+      "document": {}
+    },
+    {
+      "id": "named-parser-lookahead",
+      "expression": "`oops`]",
+      "document": {}
+    },
+    {
+      "id": "named-reduces-before-later-error",
+      "expression": "`oops`.?",
+      "document": {}
+    },
+    {
+      "id": "undefined-intersection",
+      "expression": "a & b",
+      "document": {
+        "a": 1,
+        "b": 2
+      }
+    },
+    {
+      "id": "minimum-signed-index",
+      "expression": "$[-9223372036854775808]",
+      "document": [
+        1
+      ]
+    },
+    {
+      "id": "invalid-bracket",
+      "expression": "$[",
+      "document": [
+        1
+      ]
+    },
+    {
+      "id": "quoted-raw-lf-single",
+      "expression": "$['a\nb']",
+      "document": {
+        "a\nb": 1
+    }
+    },
+    {
+      "id": "quoted-raw-lf-double",
+      "expression": "$[\"a\nb\"]",
+      "document": {
+        "a\nb": 2
+    }
+    },
+    {
+      "id": "quoted-raw-cr-single",
+      "expression": "$['a\rb']",
+      "document": {
+        "a\rb": 3
+    }
+    },
+    {
+      "id": "quoted-raw-crlf-single",
+      "expression": "$['a\r\nb']",
+      "document": {
+        "a\r\nb": 4
+    }
+    },
+    {
+      "id": "quoted-escape-quote",
+      "expression": "$['a\\'b']",
+      "document": {
+        "a'b": 5
+    }
+    },
+    {
+      "id": "quoted-escape-quote-double",
+      "expression": "$[\"a\\\"b\"]",
+      "document": {
+        "a\"b": 6
+    }
+    },
+    {
+      "id": "quoted-escape-backslash",
+      "expression": "$['a\\\\b']",
+      "document": {
+        "a\\b": 7
+    }
+    },
+    {
+      "id": "quoted-escape-tab",
+      "expression": "$['a\\\tb']",
+      "document": {
+        "a\tb": 8
+    }
+    },
+    {
+      "id": "quoted-escape-astral",
+      "expression": "$['a\\\ud83d\ude00b']",
+      "document": {
+        "a\ud83d\ude00b": 9
+    }
+    },
+    {
+      "id": "quoted-escape-cr",
+      "expression": "$['a\\\rb']",
+      "document": {
+        "a\rb": 10
+    }
+    },
+    {
+      "id": "quoted-escape-crlf",
+      "expression": "$['a\\\r\nb']",
+      "document": {
+        "a\r\nb": 11
+    }
+    },
+    {
+      "id": "quoted-escape-lf-single",
+      "expression": "$['a\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-double",
+      "expression": "$[\"a\\\nb\"]",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-backtick",
+      "expression": "$.`a\\\nb`",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-after-astral",
+      "expression": "$['\ud83d\ude00\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-after-raw-lf",
+      "expression": "$['a\n\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-second-line",
+      "expression": "$\n['a\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-eof",
+      "expression": "$['a\\",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-eof-backtick",
+      "expression": "$.`a\\",
+      "document": {}
+    },
+    {
+      "id": "quoted-eof-single",
+      "expression": "$['ab",
+      "document": {}
+    },
+    {
+      "id": "quoted-eof-backtick",
+      "expression": "$.`ab",
+      "document": {}
+    },
+    {
+      "id": "quoted-raw-lf-token-column",
+      "expression": "$['a\nb']?",
+      "document": {}
+    },
+    {
+      "id": "quoted-escape-lf-after-astral-prefix",
+      "expression": "$['\ud83d\ude00']['a\\\nb']",
+      "document": {}
+    },
+    {
+      "id": "quoted-astral-token-column",
+      "expression": "$['\ud83d\ude00']?",
+      "document": {}
+    },
+    {
+      "id": "quoted-escaped-backslash-then-raw-lf",
+      "expression": "$['a\\\\\nb']",
+      "document": {
+        "a\\\nb": 1
+      }
+    },
+    {
+      "id": "quoted-single-in-double",
+      "expression": "$[\"a'b\"]",
+      "document": {
+        "a'b": 2
+      }
+    },
+    {
+      "id": "parent-missing-then-descendants",
+      "expression": "`parent`..name",
+      "document":       {
+        "name": "Ada"
+      }
+    },
+    {
+      "id": "parent-missing-descendants-right-error",
+      "expression": "`parent`..(a & b)",
+      "document":       {
+        "name": "Ada"
+      }
+    },
+    {
+      "id": "descendants-right-parent",
+      "expression": "$..`parent`",
+      "document":       {
+        "a": 1
+      }
+    },
+    {
+      "id": "parent-descendants-null-document",
+      "expression": "`parent`..a",
+      "document":       null
+    },
+    {
+      "id": "descendants-null-root",
+      "expression": "$..name",
+      "document":       null
+    },
+    {
+      "id": "descendants-scalar-root",
+      "expression": "$..name",
+      "document":       "Ada"
+    },
+    {
+      "id": "descendants-array-root",
+      "expression": "$..name",
+      "document":       [
+        {
+          "name": "Ada"
+        }
+      ]
+    },
+    {
+      "id": "descendants-json-null-child",
+      "expression": "$..a",
+      "document":       {
+        "a": null,
+        "b": {
+          "a": 1
+        }
+      }
+    },
+    {
+      "id": "descendants-slice-scalar",
+      "expression": "$.x[*]..name",
+      "document":       {
+        "x": 7
+      }
+    }
+  ]
+}

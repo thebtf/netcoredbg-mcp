@@ -217,25 +217,35 @@ or one regex match exceeds 100 ms. This does not change the modern API or Python
 default.
 
 Legacy `search_output` is a shared, non-consuming read using case-insensitive,
-culture-invariant .NET regex, category filtering before line splitting, a total
-match count and at most 50 returned matches. Checkpoint creation and assertion
-require the active mux owner; an idle checkpoint survives the first successful
-start, natural termination retains it and successful stop clears it, including
-when the host is already idle and cleanup is confirmed. Output
+culture-invariant Python-compatible regex, category filtering before line
+splitting, a total match count and at most 50 returned matches. Checkpoint
+creation and assertion require the active mux owner; an idle checkpoint survives
+the first successful start, natural termination retains it and successful stop
+clears it, including when the host is already idle and cleanup is confirmed. Output
 removed by whole-buffer clear, entry truncation or retention trimming after a
 checkpoint makes the assertion fail. Filtered reads do not clear output.
 If adapter startup was attempted but the start is refused, cancelled, or otherwise
 not published, existing checkpoints conservatively fail even when no output was
 observed: unpublished output may have been lost. Pre-adapter validation failures
 do not invalidate them. Unconfirmed cleanup rejects idle checkpoint operations.
-Assertions support literal and case-sensitive .NET regex matching. Unlike the
-Python implementation, forbidden matches still fail when `max_matches` is zero
-or negative. `forbidden_count` reports all matched pattern/line pairs even when
+Assertions support case-sensitive Python-compatible regex and literal matching.
+Unlike the Python implementation, forbidden matches still fail when `max_matches`
+is zero or negative. `forbidden_count` reports all matched pattern/line pairs even when
 evidence is capped; evidence limits do not change assertion truth. Native assertions
 limit checkpoints to 1024, patterns to 256 of up to 4096 UTF-16 code units,
-captured text to 2 Mi UTF-16 code units, evidence per list to 256 matches and
-serialized responses to 256 KiB; time and size limits return errors. Regex and
-Unicode behavior are not full Python parity (#549).
+captured text to 2 Mi UTF-16 code units, evidence per list to 256 stored matches
+and serialized responses to 256 KiB; time and size limits return errors.
+`max_matches` bounds the stored evidence per list: a declared value above the
+stored count is accepted, and the count, 256 KiB evidence budget and assertion
+truth still bound what is materialized. A declared value above 256 with more
+than 256 real required matches fails as `OUTPUT_ASSERT_TOO_LARGE` instead of
+passing with a silently capped list; 256 or fewer real matches still pass.
+An invalid pattern is reported as `invalid regex` with the formatted detail in
+`regex_error`; `search_output` reports it as `Invalid regex: <reason> at
+position <offset>`. A `search_output` pattern is echoed rather than generated, so
+the echo is bounded at 1 MiB of serialized JSON while generated evidence keeps
+256 KiB; the complete `search_output` result is therefore bounded at 1,327,104
+bytes. Regex and Unicode behavior are not full Python parity (#549).
 
 `restart_debug` retains the last successful launch configuration. Its default
 `rebuild=true` requires a saved `build_project`; `rebuild=false` preserves the
@@ -770,14 +780,13 @@ returns all lines and a negative `lines: -N` skips the first N lines.
 
 `search_output(debugSessionId, pattern, contextLines?, category?)` searches a
 non-consuming, category-filtered output snapshot. It uses case-insensitive,
-culture-invariant .NET regular expressions; their syntax and Unicode case
-behavior are not Python `re` parity. It counts every matching line and returns
+Python `re` syntax using the native managed matcher. It counts every matching line and returns
 the first 50 matches with one-based line numbers and context (two lines by
 default). A pattern over 262,142 UTF-16 code units is rejected before parsing
 with `OUTPUT_SEARCH_TOO_LARGE`; other invalid patterns return
-`OUTPUT_SEARCH_INVALID_PATTERN`. A regex match exceeding 100 ms or search work
-exceeding two seconds returns `OUTPUT_SEARCH_TIMEOUT`. Regex construction and
-obtaining the retained snapshot cannot be interrupted by that work budget.
+`OUTPUT_SEARCH_INVALID_PATTERN`. Compilation or a match exceeding 100 ms, or
+search work exceeding two seconds, returns `OUTPUT_SEARCH_TIMEOUT`. Obtaining
+the retained snapshot is outside that work budget.
 Serialized application content over 256 KiB returns `OUTPUT_SEARCH_TOO_LARGE`,
 with no partial results or buffer clearing. The surrounding MCP response can be
 larger because it carries both text and structured content.
@@ -1513,23 +1522,27 @@ one transition and up to 16 after-phase `file.json`, `output.since`,
 stop later probes, and `FAIL` takes precedence over `BLOCKED` and `IMPASSE`.
 An unknown evaluation outcome stops later probes and reports `IMPASSE`.
 Duplicate probe paths are rejected before execution. A
-`file.json` probe is Windows-only and requires an absolute path on a drive that
-Windows reports as fixed. JSONPath is limited to dotted identifiers; expected
-values are strings or null, and files are limited to 16 MiB. Device paths,
-reparse points, `diagnostic-latest.json`, and file-based plan inputs are refused.
-Path checks are point-in-time checks, not a guarantee against concurrent
-replacement. Process metrics are reported as unavailable.
+`file.json` probe reads an explicitly named, absolute JSON file of up to 16 MiB.
+Windows requires a fixed drive and rejects device paths and reparse points; its
+path checks are point-in-time. On 64-bit Linux, the probe checks the open file's
+type before reading it. Selectors use the base `jsonpath-ng` dialect, not its
+filter extension. Zero matches yield `null`, one yields that value, and multiple
+matches yield a list in selection order. `diagnostic-latest.json` and file-based
+plan inputs are still refused. Process metrics are reported as unavailable.
 
-An `output.since` probe uses an existing named output checkpoint and requires
-`regex=false`; patterns are literal strings. An `output.field` probe reads the
-first matching `field=` value on a line containing its requested `source=` and
+An `output.since` probe uses an existing named output checkpoint. Patterns are
+regular expressions by default; set `regex=false` to match literal strings.
+`max_matches` accepts a 64-bit JSON integer, including a declared value above 256;
+the 256 stored-evidence and 256 KiB work bounds still apply, and a declared
+value above 256 with more than 256 real required matches fails as
+`OUTPUT_ASSERT_TOO_LARGE` rather than passing with a capped list. An
+`output.field` probe reads the first matching `field=` value on a line
+containing its requested `source=` and
 `reason=` markers, with optional exact or `contains:` expectations. Its checkpoint
 and locator fields must be strings or null, at most 4,096 characters each. A
 missing or trimmed checkpoint, session replacement, or unavailable output cannot pass.
 Observations describe the captured session at the time of the check, not later
-output or state. Regex probes remain blocked until Python regex compatibility is
-established. An idle-buffer smoke was exercised on Linux; nonempty debugger
-output on Linux and the macOS path have not yet been verified.
+output or state. This opt-in path is not the default Python release.
 
 A `debug.evaluate` probe requires `get_call_stack` to have selected a frame in
 the current stopped context for the same mux owner. The observed value is the
@@ -1548,8 +1561,14 @@ start durable runs. Use `runtime_smoke_wait_for_result`, `runtime_smoke_get_resu
 additional sources and `agent_mode` are blocked. `runtime_smoke_cleanup_contract`
 reports the current host process only and cannot clear unconfirmed cleanup. A new
 host does not prove cleanup in a previous host. Only the default probe budgets
-are supported; UI scenarios and cross-platform file observation still require
-Python. Python remains the installed default.
+are supported. The native `file.json` probe reads regular local files on Windows
+and Linux. On Linux, use a recognized disk filesystem such as ext4 or XFS, or a tmpfs.
+Network, FUSE, overlay, and other unrecognized mounts are refused before reading file contents.
+If complete file observations and their projections exceed the 255 KiB evidence budget,
+the largest selections are marked `BLOCKED` without returning partial values; the remaining
+1 KiB is reserved for the public response metadata.
+Use the default Python release for UI smoke scenarios or other
+platforms outside this subset.
 
 ### Input provenance
 
