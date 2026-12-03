@@ -34,7 +34,9 @@ from pathlib import Path, PurePosixPath
 
 import psutil
 
+from . import native_protocol_active as active_stage
 from . import native_protocol_content as content
+from . import native_protocol_negotiation as negotiation
 from . import native_protocol_subscriptions as subscriptions
 from .installed_python_reference import (
     DIGEST,
@@ -259,7 +261,7 @@ def packaged_host_sha(package: Path, host: str) -> str:
 
 
 def environment(workspace: Path, executable: Path, adapter: Path) -> dict:
-    """Private homes and a PATH drawn only from the install and the system directory."""
+    """Private homes and a PATH drawn only from the install, the .NET host and the system."""
     env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
     env.update(
         dict.fromkeys(
@@ -268,6 +270,9 @@ def environment(workspace: Path, executable: Path, adapter: Path) -> dict:
         )
     )
     path = [str(executable.parent)]
+    host = dotnet_host()
+    if host is not None:
+        path.append(str(host.parent))
     if os.name == "nt":
         path.append(str(Path(env["SystemRoot"]) / "System32"))
     env.update(
@@ -276,7 +281,16 @@ def environment(workspace: Path, executable: Path, adapter: Path) -> dict:
         PYTHONUTF8="1",
         PYTHONNOUSERSITE="1",
     )
+    for name in ("DOTNET_ROOT", "DOTNET_ROOT_X64"):
+        if name in os.environ:
+            env[name] = os.environ[name]
     return env
+
+
+def dotnet_host() -> Path | None:
+    """The .NET host this runner installed, so a framework-dependent target can launch."""
+    found = shutil.which("dotnet")
+    return Path(found).resolve() if found else None
 
 
 def require_no_python(env: dict) -> list[str]:
@@ -303,11 +317,17 @@ async def capture(
     env: dict,
     stderr: Path,
     evidence: Path,
+    active: dict | None = None,
 ) -> dict:
     """Record a whole content capture from one installed peer over its own frames.
 
     ``evidence`` is where a failed capture leaves the wire it already recorded, so
     a refusal or a crash stays diagnosable instead of becoming one error string.
+
+    ``active`` is the prepared owned console fixture. When it is supplied, the
+    active stage runs *after* the read-only content capture on the same
+    connection, so idle evidence is already recorded and its own claim about a
+    debugger never covers this stage's launch.
     """
     workspace.mkdir(parents=True)
     command_line = [str(executable), *arguments, "--project", str(fixture)]
@@ -342,9 +362,9 @@ async def capture(
                 )
                 await wire.send(method="notifications/initialized", params={})
                 live = await subscriptions.capture(wire, fixture / "Marker.cs")
+                idle = subscriptions.summarize(live, wire.frames, fixture / "Marker.cs")
                 save(evidence.with_name(executable.name + "-subscriptions.json"), {
-                    "capture": live, "frames": wire.frames,
-                    "observed": subscriptions.summarize(live, wire.frames, fixture / "Marker.cs"),
+                    "capture": live, "frames": wire.frames, "observed": idle,
                 })
                 catalog = {"initialize": init, "order": {}, "pages": {}}
                 for method, field, key in content.FAMILIES:
@@ -361,6 +381,18 @@ async def capture(
                 }
                 record = await content.capture(wire, supplied)
                 binding = content.verify_capture(record, wire.exchanges)
+                idle_children = sorted(child.name() for child in owner.children(recursive=True))
+                stage = None
+                if active is not None:
+                    stage = await active_stage.observe(wire, active)
+                    save(evidence.with_name(executable.name + "-active.json"), {
+                        "capture": stage,
+                        "deliveries": stage.get("deliveries"),
+                        "unbound": stage.get("unbound"),
+                        "afterUnsubscribe": stage.get("afterUnsubscribe"),
+                        "binding": stage.get("binding"),
+                        "cleanup": stage.get("cleanup"),
+                    })
                 observed.update(owner.children(recursive=True))
                 children = sorted(child.name() for child in observed if child.pid != owner.pid)
                 stdin, stdout = process.stdin, process.stdout
@@ -406,9 +438,10 @@ async def capture(
         "arguments": arguments,
         "protocol": init["protocolVersion"],
         "catalog": catalog,
-        "subscriptions": subscriptions.summarize(live, wire.frames, fixture / "Marker.cs"),
+        "subscriptions": idle,
         "capture": record,
         "binding": binding,
+        "active": stage,
         "exchanges": wire.exchanges,
         "frames": wire.frames,
         "eof": {
@@ -417,6 +450,10 @@ async def capture(
             "stdout_residue": residue.decode("utf-8", errors="replace"),
             "forced": False,
             "natural": True,
+        },
+        "idleChildren": {
+            "names": idle_children,
+            "debuggerStarted": any(name.startswith("netcoredbg") for name in idle_children),
         },
         "children": {
             "count": len(children),
@@ -647,6 +684,11 @@ def run_owned(args, checkout, scratch, output):
     fixture.mkdir()
     (fixture / "Marker.cs").write_bytes(FIXTURE)
     (work / "logs").mkdir()
+    active = active_stage.prepare(checkout, work / "active")
+    require(
+        Path(active["program"]).is_relative_to(work),
+        "the owned active target must be built inside this run's scratch",
+    )
 
     hashes = {
         "sourceSha": args.source_sha,
@@ -659,6 +701,9 @@ def run_owned(args, checkout, scratch, output):
         "rid": RIDS[args.platform],
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
         "stockAdapterSha256": sha256(adapter),
+        "activeFixture": active["sources"],
+        "activeProgramSha256": active["programSha256"],
+        "activeBreakpointLine": active["breakpointLine"],
     }
     require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
 
@@ -667,7 +712,7 @@ def run_owned(args, checkout, scratch, output):
         "candidate": (executable, ["--legacy-compat"], work / "run" / "candidate"),
     }
     try:
-        recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout)
+        recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active)
     except Exception as error:
         try:
             save(output / "summary.json", gap_summary(args.stamp, hashes, error))
@@ -677,7 +722,7 @@ def run_owned(args, checkout, scratch, output):
     return compare_sides(args.stamp, hashes, recorded, frames, output)
 
 
-def capture_sides(sides, fixture, adapter, work, output, checkout):
+def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
     """Drive both installed peers; a failure leaves its own gap archive and re-raises."""
     recorded, frames = {}, {}
     for label, (peer, arguments, workspace) in sides.items():
@@ -688,15 +733,18 @@ def capture_sides(sides, fixture, adapter, work, output, checkout):
         env = environment(workspace, peer, adapter)
         path = require_no_python(env) if label == "candidate" else env["PATH"].split(os.pathsep)
         stderr = work / "logs" / f"{label}.stderr"
+        probe = work / "negotiation" / label
+        neg = asyncio.run(negotiation.capture(peer, arguments, probe, environment(probe, peer, adapter)))
+        save(output / "raw" / f"{label}-negotiation.json", neg)
         recorded[label] = asyncio.run(
             capture(
                 peer, arguments, fixture, workspace, env, stderr,
-                output / "raw" / f"{label}-failure.json",
+                output / "raw" / f"{label}-failure.json", active,
             )
         )
         frames[label] = verify_frames(recorded[label], label)
         require(
-            not recorded[label]["children"]["debuggerStarted"],
+            not recorded[label]["idleChildren"]["debuggerStarted"],
             f"the {label} peer started a debugger; idle content data must not need one",
         )
         recorded[label]["environment"] = {
@@ -728,6 +776,11 @@ def compare_sides(stamp, hashes, recorded, frames, output):
     save(output / "comparison.json", report)
     summary = summarize(stamp, hashes, counts, report, frames)
     summary["subscriptions"] = {side: row["subscriptions"] for side, row in recorded.items()}
+    active = active_stage.compare(
+        recorded["reference"]["active"] or {}, recorded["candidate"]["active"] or {}
+    )
+    save(output / "active.json", active)
+    summary["active"] = active
     save(output / "summary.json", summary)
     return summary
 
