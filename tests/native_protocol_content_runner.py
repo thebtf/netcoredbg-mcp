@@ -7,8 +7,14 @@ checkout (the repository ``NativeBundle.proj`` on Windows, ``dotnet publish`` fo
 environment with :func:`tests.installed_python_reference.install_reference`, hashes
 and extracts the candidate package into a fresh install outside the checkout, then
 launches each peer alone under private homes, with a verified stock adapter available and
-no Python on the candidate's PATH. Only the two installed server children this
-module starts are observed and stopped.
+no Python on the candidate's PATH. Only the installed peer processes this module starts
+are observed and stopped.
+
+The package, adapter, install and environment steps come from
+:mod:`tests.native_installed_pair`, the setup the hosted native diagnostics share; this
+module keeps its own card, archive layout and claim. The scratch label
+``043-content`` and the archive label ``043`` are what the negotiation stage and the
+workflow name, so they are pinned here rather than derived.
 
 The archive is a diagnostic, not a receipt: a read-only content slice can report
 its own gaps and still leave the product ``NOT_QUALIFIED``. This module never
@@ -19,21 +25,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
-import platform
-import re
 import shutil
 import subprocess
-import sys
-import tarfile
-import urllib.request
-import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import psutil
 
+from . import native_installed_pair as pair
 from . import native_protocol_active as active_stage
 from . import native_protocol_content as content
 from . import native_protocol_negotiation as negotiation
@@ -50,50 +50,22 @@ from .installed_python_reference import (
 from .installed_reference_consumer import PROTOCOL, require
 
 CARD = "NCD-043"
+SCRATCH_LABEL = "043-content"
+EVIDENCE_LABEL = "043"
 SLICE = "read-only prompt and resource content (AC-043-2 component)"
-HOSTS = {"windows-x64": "NetCoreDbg.Mcp.Stateless.exe", "linux-x64": "NetCoreDbg.Mcp.Stateless"}
-RIDS = {"windows-x64": "win-x64", "linux-x64": "linux-x64"}
-RUNNERS = {"windows-x64": ("Windows", "win32"), "linux-x64": ("Linux", "linux")}
 FAMILIES = ("tools", "prompts", "resources", "resourceTemplates")
 FIXTURE = b"public class ContentMarker {}\n"
-BUILD_TIMEOUT = 2400
 SESSION_TIMEOUT = 300
 EOF_TIMEOUT = 20
 STREAM_LIMIT = 4 * 1024 * 1024
 TAIL_BYTES = 4096
-MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
-PYTHON_NAMES = frozenset({"python", "python3", "python.exe", "python3.exe"})
-
-
-def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def save(path: Path, value) -> None:
-    data = json.dumps(
-        value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-    ).encode("utf-8")
-    require(len(data) <= MAX_ARTIFACT_BYTES, f"{path.name} exceeds the artifact size bound")
-    with path.open("xb") as stream:
-        stream.write(data + b"\n")
-
-
-def tail_text(path: Path, limit: int = TAIL_BYTES) -> dict:
-    """The bounded end of one captured stream, plus the size it had."""
-    require(path.is_file(), f"missing diagnostic stream {path.name}")
-    size = path.stat().st_size
-    with path.open("rb") as stream:
-        stream.seek(max(0, size - limit))
-        data = stream.read(limit)
-    return {"bytes": size, "tail": data.decode("utf-8", errors="replace")}
-
-
-def command(argv: list[str], cwd: Path, timeout: int) -> None:
-    result = subprocess.run(argv, cwd=cwd, timeout=timeout, capture_output=True)
-    if result.returncode != 0:
-        output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
-        raise ValueError(f"{argv[:2]} failed with {result.returncode}:\n{output[-4000:]}")
+SIDES = ("reference", "candidate")
+# A side starts one process for the content capture, and the negotiation stage starts
+# one more per dialect it drives (modern discovery, release-era cancel-and-recover).
+CAPTURE_PROCESSES = 1
+NEGOTIATION_DIALECTS = 2
+PEER_PROCESSES_PER_SIDE = CAPTURE_PROCESSES + NEGOTIATION_DIALECTS
+OWNED_CHILDREN = len(SIDES) * PEER_PROCESSES_PER_SIDE
 
 
 # ── admission and owned scratch ──────────────────────────────────────────
@@ -101,209 +73,12 @@ def command(argv: list[str], cwd: Path, timeout: int) -> None:
 
 def scratch_root(platform_key: str, run_id: int, attempt: int) -> Path:
     """The one scratch directory this run may create and remove."""
-    return _runner_temp() / f"ncd-043-content-{platform_key}-{run_id}-{attempt}"
+    return pair.owned_scratch(SCRATCH_LABEL, platform_key, run_id, attempt)
 
 
 def evidence_root(platform_key: str, run_id: int, attempt: int) -> Path:
     """The archive this run writes; it outlives the scratch so it can be uploaded."""
-    return _runner_temp() / f"ncd-043-evidence-{platform_key}-{run_id}-{attempt}"
-
-
-def _runner_temp() -> Path:
-    temp = os.environ.get("RUNNER_TEMP") or ""
-    require(bool(temp) and Path(temp).is_dir(), "the runner reports no temporary directory")
-    return Path(temp).resolve()
-
-
-def admission(platform_key: str, checkout: Path, source_sha: str) -> dict:
-    """Refuse to run anywhere but an isolated hosted runner at the given source."""
-    runner_os, sys_platform = RUNNERS[platform_key]
-    require(
-        os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
-        "an isolated GitHub-hosted runner is required",
-    )
-    require(os.environ.get("RUNNER_OS") == runner_os, f"the runner is not {runner_os}")
-    require(os.environ.get("RUNNER_ARCH", "").upper() == "X64", "the runner is not x64")
-    require(sys.platform == sys_platform, f"this platform is not {platform_key}")
-    require(platform.machine().lower() in {"amd64", "x86_64"}, "the machine is not x86-64")
-    head = subprocess.check_output(
-        ["git", "rev-parse", "--verify", "HEAD"], cwd=checkout, text=True, encoding="utf-8"
-    ).strip()
-    require(
-        re.fullmatch("[0-9a-f]{40}", source_sha) is not None and head == source_sha,
-        "the checkout is not the run source",
-    )
-    image = ":".join(
-        filter(None, (os.environ.get("ImageOS", ""), os.environ.get("ImageVersion", "")))
-    )
-    require(bool(image), "the runner image is not reported")
-    return {
-        "card": CARD,
-        "platform": platform_key,
-        "sourceSha": source_sha,
-        "runnerImage": image,
-        "runnerOs": runner_os,
-        "runnerArch": os.environ["RUNNER_ARCH"],
-        "ownedChildren": 2,
-    }
-
-
-# ── candidate package ────────────────────────────────────────────────────
-
-
-def build(platform_key: str, checkout: Path, scratch: Path) -> Path:
-    """Build the self-contained candidate and package it as one hashed ZIP."""
-    target = scratch / "bundle"
-    require(not target.exists(), "the candidate build output already exists")
-    if platform_key == "windows-x64":
-        command(
-            [
-                "dotnet",
-                "msbuild",
-                "tools/native-bundle/NativeBundle.proj",
-                "-restore",
-                "-target:Publish",
-                "-p:Configuration=Release",
-                f"-p:NativeBundleOutput={target}",
-                "-nr:false",
-            ],
-            checkout,
-            BUILD_TIMEOUT,
-        )
-    else:
-        command(
-            [
-                "dotnet",
-                "publish",
-                "host/NetCoreDbg.Mcp.Stateless/NetCoreDbg.Mcp.Stateless.csproj",
-                "-c",
-                "Release",
-                "-r",
-                RIDS[platform_key],
-                "--self-contained",
-                "true",
-                "-p:NativeBundleRuntime=true",
-                "-o",
-                str(target),
-            ],
-            checkout,
-            BUILD_TIMEOUT,
-        )
-    host = target / HOSTS[platform_key]
-    require(host.is_file(), f"the candidate build produced no {HOSTS[platform_key]}")
-    package = scratch / f"netcoredbg-mcp-native-{platform_key}.zip"
-    with zipfile.ZipFile(package, "x") as archive:
-        for path in sorted(target.rglob("*")):
-            if path.is_dir():
-                continue
-            name = path.relative_to(target).as_posix()
-            require("\\" not in name, "the candidate build produced a non-portable member name")
-            info = zipfile.ZipInfo(name)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = (0o100755 if path == host else 0o100644) << 16
-            with path.open("rb") as source, archive.open(info, "w") as member:
-                shutil.copyfileobj(source, member)
-    return package
-
-
-def stock_adapter(platform_key: str, work: Path) -> Path:
-    archive_name, expected, executable = {
-        "windows-x64": ("netcoredbg-win64.zip", "3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a", "netcoredbg.exe"),
-        "linux-x64": ("netcoredbg-linux-amd64.tar.gz", "080eb3b2d2152465f599d3b33d1ee6e747794e11cc0a3773ec689f5e5f2c5afa", "netcoredbg"),
-    }[platform_key]
-    download = work / archive_name
-    url = "https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/" + archive_name
-    with urllib.request.urlopen(url, timeout=90) as response, download.open("xb") as target:
-        shutil.copyfileobj(response, target)
-    require(sha256(download) == expected, "stock debugger archive digest differs")
-    root = work / "stock"
-    root.mkdir()
-    if platform_key == "windows-x64":
-        with zipfile.ZipFile(download) as archive:
-            archive.extractall(root)
-    else:
-        with tarfile.open(download, "r:gz") as archive:
-            archive.extractall(root, filter="data")
-    found = [path for path in root.rglob(executable) if path.is_file() and os.access(path, os.X_OK)]
-    require(len(found) == 1, "the stock archive has no unique executable")
-    return found[0]
-
-
-def unpack(package: Path, root: Path, host: str) -> Path:
-    """Extract the hashed package into a fresh install and return its executable."""
-    root.mkdir()
-    with zipfile.ZipFile(package) as archive:
-        for member in archive.infolist():
-            path = PurePosixPath(member.filename)
-            require(
-                not path.is_absolute() and ".." not in path.parts and "\\" not in member.filename,
-                "invalid native package path",
-            )
-            require(
-                (member.external_attr >> 16) & 0o170000 != 0o120000,
-                "unexpected link in the native package",
-            )
-        archive.extractall(root)
-    executable = root / host
-    require(executable.is_file(), f"the extracted install has no {host}")
-    if os.name != "nt":
-        executable.chmod(0o755)
-    return executable
-
-
-def packaged_host_sha(package: Path, host: str) -> str:
-    with zipfile.ZipFile(package) as archive:
-        with archive.open(host) as member:
-            return hashlib.file_digest(member, "sha256").hexdigest()
-
-
-# ── peer environment ─────────────────────────────────────────────────────
-
-
-def environment(workspace: Path, executable: Path, adapter: Path) -> dict:
-    """Private homes and a PATH drawn only from the install, the .NET host and the system."""
-    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
-    env.update(
-        dict.fromkeys(
-            ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "TMPDIR"),
-            str(workspace),
-        )
-    )
-    path = [str(executable.parent)]
-    host = dotnet_host()
-    if host is not None:
-        path.append(str(host.parent))
-    if os.name == "nt":
-        path.append(str(Path(env["SystemRoot"]) / "System32"))
-    env.update(
-        PATH=os.pathsep.join(path),
-        NETCOREDBG_PATH=str(adapter),
-        PYTHONUTF8="1",
-        PYTHONNOUSERSITE="1",
-    )
-    for name in ("DOTNET_ROOT", "DOTNET_ROOT_X64"):
-        if name in os.environ:
-            env[name] = os.environ[name]
-    return env
-
-
-def dotnet_host() -> Path | None:
-    """The .NET host this runner installed, so a framework-dependent target can launch."""
-    found = shutil.which("dotnet")
-    return Path(found).resolve() if found else None
-
-
-def require_no_python(env: dict) -> list[str]:
-    """Refuse a candidate PATH that would expose an interpreter to the native host."""
-    directories = [directory for directory in env["PATH"].split(os.pathsep) if Path(directory).is_dir()]
-    found = sorted(
-        str(Path(directory) / entry)
-        for directory in directories
-        for entry in os.listdir(directory)
-        if entry.casefold() in PYTHON_NAMES
-    )
-    require(not found, f"the candidate PATH exposes Python: {found}")
-    return directories
+    return pair.owned_evidence(EVIDENCE_LABEL, platform_key, run_id, attempt)
 
 
 # ── one installed peer ───────────────────────────────────────────────────
@@ -363,7 +138,7 @@ async def capture(
                 await wire.send(method="notifications/initialized", params={})
                 live = await subscriptions.capture(wire, fixture / "Marker.cs")
                 idle = subscriptions.summarize(live, wire.frames, fixture / "Marker.cs")
-                save(evidence.with_name(executable.name + "-subscriptions.json"), {
+                pair.save(evidence.with_name(executable.name + "-subscriptions.json"), {
                     "capture": live, "frames": wire.frames, "observed": idle,
                 })
                 catalog = {"initialize": init, "order": {}, "pages": {}}
@@ -385,7 +160,7 @@ async def capture(
                 stage = None
                 if active is not None:
                     stage = await active_stage.observe(wire, active)
-                    save(evidence.with_name(executable.name + "-active.json"), {
+                    pair.save(evidence.with_name(executable.name + "-active.json"), {
                         "capture": stage,
                         "deliveries": stage.get("deliveries"),
                         "unbound": stage.get("unbound"),
@@ -431,7 +206,7 @@ async def capture(
                 if failure is not None:
                     _, alive = await asyncio.to_thread(psutil.wait_procs, observed, timeout=5)
                     failure["eof"].update(forced=bool(killed), signalled=killed, remaining=[p.pid for p in alive], exit_code=process.returncode)
-                    save(evidence, failure)
+                    pair.save(evidence, failure)
     require((fixture / "Marker.cs").read_bytes() == FIXTURE, "the owned fixture changed during the run")
     return {
         "command": command_line,
@@ -473,7 +248,7 @@ def failure_record(label, error, wire, stderr, observed, owner) -> dict:
         "exchanges": list(getattr(wire, "exchanges", [])),
         "frames": list(getattr(wire, "frames", []) or []),
         "observedProcesses": sorted(child.pid for child in observed),
-        "streams": {"stderr": tail_text(stderr)},
+        "streams": {"stderr": pair.tail_text(stderr)},
         "eof": {"natural": False, "forced": None},
     }
 
@@ -605,6 +380,9 @@ def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
         "runnerImage": stamp["runnerImage"],
         "runId": stamp["runId"],
         "attempt": stamp["attempt"],
+        "declaredOwnedChildren": stamp.get("ownedChildren"),
+        "peerProcesses": {},
+        "ownedChildren": None,
         "contentComplete": False,
         "productStatus": "NOT_QUALIFIED",
         "receipt": None,
@@ -619,7 +397,21 @@ def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
     }
 
 
-def summarize(stamp: dict, hashes: dict, counts: dict, report: dict, frames: dict) -> dict:
+def summarize(
+    stamp: dict,
+    hashes: dict,
+    counts: dict,
+    report: dict,
+    frames: dict,
+    peer_processes: dict[str, int] | None = None,
+) -> dict:
+    """The archive's own account of this run.
+
+    ``peer_processes`` is what the run actually started per side, so the reported
+    child count is an observation. ``ownedChildren`` stays the declared bound that
+    admission admitted this run for; the two are compared by the caller, never
+    conflated.
+    """
     return {
         "card": CARD,
         "slice": SLICE,
@@ -628,6 +420,9 @@ def summarize(stamp: dict, hashes: dict, counts: dict, report: dict, frames: dic
         "runnerImage": stamp["runnerImage"],
         "runId": stamp["runId"],
         "attempt": stamp["attempt"],
+        "declaredOwnedChildren": stamp.get("ownedChildren"),
+        "peerProcesses": dict(peer_processes or {}),
+        "ownedChildren": sum(peer_processes.values()) if peer_processes else None,
         "contentComplete": report["complete"],
         "productStatus": "NOT_QUALIFIED",
         "receipt": None,
@@ -666,11 +461,11 @@ def run_owned(args, checkout, scratch, output):
     output.mkdir()
     (output / "raw").mkdir()
 
-    package = build(args.platform, checkout, work)
-    host = HOSTS[args.platform]
-    executable = unpack(package, work / "install", host)
+    package = pair.build(args.platform, checkout, work)
+    host = pair.HOSTS[args.platform]
+    executable = pair.unpack(package, work / "install", host)
     require(
-        sha256(executable) == packaged_host_sha(package, host),
+        pair.sha256(executable) == pair.packaged_host_sha(package, host),
         "the extracted host differs from the packaged bytes",
     )
     wheel = fetch_wheel(work)
@@ -679,7 +474,7 @@ def run_owned(args, checkout, scratch, output):
     require(python.is_file(), "the reference environment has no interpreter")
     require(reference.is_file(), "the reference install produced no released server")
 
-    adapter = stock_adapter(args.platform, work)
+    adapter = pair.stock_adapter(args.platform, work)
     fixture = work / "fixture"
     fixture.mkdir()
     (fixture / "Marker.cs").write_bytes(FIXTURE)
@@ -692,15 +487,15 @@ def run_owned(args, checkout, scratch, output):
 
     hashes = {
         "sourceSha": args.source_sha,
-        "packageSha256": sha256(package),
-        "hostSha256": sha256(executable),
-        "wheelSha256": sha256(wheel),
+        "packageSha256": pair.sha256(package),
+        "hostSha256": pair.sha256(executable),
+        "wheelSha256": pair.sha256(wheel),
         "wheelName": WHEEL,
         "referenceCommit": RELEASE,
         "hostName": host,
-        "rid": RIDS[args.platform],
+        "rid": pair.RIDS[args.platform],
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
-        "stockAdapterSha256": sha256(adapter),
+        "stockAdapterSha256": pair.sha256(adapter),
         "activeFixture": active["sources"],
         "activeProgramSha256": active["programSha256"],
         "activeBreakpointLine": active["breakpointLine"],
@@ -715,7 +510,7 @@ def run_owned(args, checkout, scratch, output):
         recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active)
     except Exception as error:
         try:
-            save(output / "summary.json", gap_summary(args.stamp, hashes, error))
+            pair.save(output / "summary.json", gap_summary(args.stamp, hashes, error))
         except ValueError:
             pass
         raise
@@ -730,18 +525,31 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
             not workspace.is_relative_to(checkout),
             f"the {label} peer must run outside the checkout",
         )
-        env = environment(workspace, peer, adapter)
-        path = require_no_python(env) if label == "candidate" else env["PATH"].split(os.pathsep)
+        env = pair.environment(workspace, peer, adapter)
+        if label == "candidate":
+            path = pair.require_no_python(env)
+        else:
+            path = env["PATH"].split(os.pathsep)
         stderr = work / "logs" / f"{label}.stderr"
         probe = work / "negotiation" / label
-        neg = asyncio.run(negotiation.capture(peer, arguments, probe, environment(probe, peer, adapter)))
-        save(output / "raw" / f"{label}-negotiation.json", neg)
+        neg = asyncio.run(
+            negotiation.capture(
+                peer, arguments, probe, pair.environment(probe, peer, adapter)
+            )
+        )
+        pair.save(output / "raw" / f"{label}-negotiation.json", neg)
+        require(
+            len(neg) == NEGOTIATION_DIALECTS,
+            f"the negotiation stage ran {len(neg)} processes on {label}; "
+            f"this run declares {NEGOTIATION_DIALECTS} and must be updated to match",
+        )
         recorded[label] = asyncio.run(
             capture(
                 peer, arguments, fixture, workspace, env, stderr,
                 output / "raw" / f"{label}-failure.json", active,
             )
         )
+        recorded[label]["peerProcesses"] = CAPTURE_PROCESSES + len(neg)
         frames[label] = verify_frames(recorded[label], label)
         require(
             not recorded[label]["idleChildren"]["debuggerStarted"],
@@ -753,12 +561,12 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
             "installed": str(peer.parent),
             "debugger": {
                 "configured": adapter.name,
-                "sha256": sha256(adapter),
+                "sha256": pair.sha256(adapter),
                 "launched": recorded[label]["children"]["debuggerStarted"],
             },
-            "streams": {"stderr": tail_text(stderr)},
+            "streams": {"stderr": pair.tail_text(stderr)},
         }
-        save(output / "raw" / f"{label}.json", recorded[label])
+        pair.save(output / "raw" / f"{label}.json", recorded[label])
     return recorded, frames
 
 
@@ -773,36 +581,50 @@ def compare_sides(stamp, hashes, recorded, frames, output):
         f"the installed reference is not the pinned release catalog: {counts['reference']}",
     )
     report = content.compare(recorded["reference"]["capture"], recorded["candidate"]["capture"])
-    save(output / "comparison.json", report)
-    summary = summarize(stamp, hashes, counts, report, frames)
+    pair.save(output / "comparison.json", report)
+    started = {side: row["peerProcesses"] for side, row in recorded.items()}
+    require(
+        started.keys() == set(SIDES),
+        f"both installed peers must be observed, not {sorted(started)}",
+    )
+    summary = summarize(stamp, hashes, counts, report, frames, started)
     summary["subscriptions"] = {side: row["subscriptions"] for side, row in recorded.items()}
     active = active_stage.compare(
         recorded["reference"]["active"] or {}, recorded["candidate"]["active"] or {}
     )
-    save(output / "active.json", active)
+    pair.save(output / "active.json", active)
     summary["active"] = active
-    save(output / "summary.json", summary)
+    pair.save(output / "summary.json", summary)
     return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--platform", choices=sorted(HOSTS), required=True)
+    parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
     args = parser.parse_args()
 
-    require(args.run_id > 0 and args.attempt > 0, "missing run identity")
     require(bool(args.source_sha), "--source-sha is required to run the diagnostic")
+    # The shared admission checks the checkout against this SHA; these two keep the
+    # check that the job itself, not only the tree, is this repository's run.
+    require(
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_SHA") == args.source_sha,
+        "the diagnostic must belong to this repository and hosted attempt",
+    )
     checkout = Path(__file__).resolve().parent.parent
-    stamp = admission(args.platform, checkout, args.source_sha)
-    stamp.update(runId=args.run_id, attempt=args.attempt)
+    stamp = pair.admission(
+        CARD,
+        args.platform,
+        checkout,
+        args.source_sha,
+        run_id=args.run_id,
+        attempt=args.attempt,
+        owned_children=OWNED_CHILDREN,
+    )
     args.stamp = stamp
-    require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp"
-            and os.environ.get("GITHUB_SHA") == args.source_sha
-            and os.environ.get("GITHUB_RUN_ID") == str(args.run_id) and os.environ.get("GITHUB_RUN_ATTEMPT") == str(args.attempt),
-            "the diagnostic must belong to this repository and hosted attempt")
     summary = run(args, checkout)
 
     print(

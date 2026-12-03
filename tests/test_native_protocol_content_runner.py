@@ -172,56 +172,9 @@ def test_the_summary_never_issues_a_product_receipt():
     assert summary["contentComplete"] is False
 
 
-def test_admission_refuses_a_runner_that_is_not_isolated(monkeypatch, tmp_path):
-    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
-    with pytest.raises(ValueError, match="isolated GitHub-hosted runner"):
-        runner.admission("linux-x64", tmp_path, "a" * 40)
-
-
-def test_admission_refuses_the_wrong_platform(monkeypatch, tmp_path):
-    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
-    monkeypatch.setenv("RUNNER_OS", "Windows")
-    monkeypatch.setenv("RUNNER_ARCH", "X64")
-    with pytest.raises(ValueError, match="the runner is not Linux"):
-        runner.admission("linux-x64", tmp_path, "a" * 40)
-
-
-def test_admission_refuses_a_checkout_that_is_not_the_run_source(monkeypatch, tmp_path):
-    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
-    monkeypatch.setenv("RUNNER_OS", "Linux")
-    monkeypatch.setenv("RUNNER_ARCH", "X64")
-    monkeypatch.setattr(runner.sys, "platform", "linux")
-    monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: "b" * 40)
-    with pytest.raises(ValueError, match="not the run source"):
-        runner.admission("linux-x64", tmp_path, "a" * 40)
-
-
-def test_the_peer_environment_carries_no_shared_home(monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", "/shared")
-    monkeypatch.setenv("APPDATA", "/shared/appdata")
-    executable = tmp_path / "install" / "NetCoreDbg.Mcp.Stateless"
-    executable.parent.mkdir()
-    executable.write_bytes(b"")
-    env = runner.environment(tmp_path / "workspace", executable, tmp_path / "debugger")
-    for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"):
-        assert env[name] == str(tmp_path / "workspace"), f"{name} leaked a shared location"
-    assert env["PATH"].split(runner.os.pathsep)[0] == str(executable.parent)
-
-
-def test_python_on_the_peer_path_is_refused(monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    executable = tmp_path / "install" / "host"
-    executable.parent.mkdir()
-    executable.write_bytes(b"")
-    python = (executable.parent / ("python.exe" if runner.os.name == "nt" else "python"))
-    python.write_bytes(b"")
-    env = runner.environment(tmp_path / "workspace", executable, tmp_path / "debugger")
-    with pytest.raises(ValueError, match="exposes Python"):
-        runner.require_no_python(env)
-
-
-def test_owned_paths_are_distinct_and_named_for_this_run(monkeypatch, tmp_path):
+def test_this_run_uses_the_labels_the_workflow_and_negotiation_stage_name(monkeypatch, tmp_path):
+    """The workflow uploads these exact paths and the negotiation stage re-derives the
+    scratch from them, so a rename here breaks a hosted run and nothing on a workstation."""
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     scratch = runner.scratch_root("linux-x64", 7, 2)
     evidence = runner.evidence_root("linux-x64", 7, 2)
@@ -229,6 +182,52 @@ def test_owned_paths_are_distinct_and_named_for_this_run(monkeypatch, tmp_path):
     assert scratch.name == "ncd-043-content-linux-x64-7-2"
     assert evidence.name == "ncd-043-evidence-linux-x64-7-2"
     assert scratch.parent == evidence.parent == tmp_path.resolve()
+    assert runner.SCRATCH_LABEL == "043-content"
+    assert runner.EVIDENCE_LABEL == "043"
+
+
+def test_the_admitted_child_bound_is_the_number_of_peers_this_run_starts():
+    """Admission admits an observed scope; a stage that starts more must move the number."""
+    assert runner.OWNED_CHILDREN == len(runner.SIDES) * (
+        runner.CAPTURE_PROCESSES + runner.NEGOTIATION_DIALECTS
+    )
+
+
+class AdmissionHandedOffError(Exception):
+    """Raised by the fake run so this test stops before any peer could start."""
+
+
+def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch):
+    """The runner no longer repeats the hosted checks; it hands them to the shared admission."""
+    admitted = {}
+
+    def fake_admission(card, platform_key, checkout, source_sha, **kwargs):
+        admitted.update(card=card, platform_key=platform_key, source_sha=source_sha, **kwargs)
+        raise AdmissionHandedOffError
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setattr(runner.pair, "admission", fake_admission)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "runner",
+            "--platform",
+            "linux-x64",
+            "--source-sha",
+            "a" * 40,
+            "--run-id",
+            "7",
+            "--attempt",
+            "2",
+        ],
+    )
+    with pytest.raises(AdmissionHandedOffError):
+        runner.main()
+    assert admitted["card"] == "NCD-043"
+    assert admitted["platform_key"] == "linux-x64"
+    assert admitted["run_id"] == 7 and admitted["attempt"] == 2
+    assert admitted["owned_children"] == runner.OWNED_CHILDREN
 
 
 @pytest.mark.parametrize("occupied", ["scratch", "evidence"])
@@ -260,12 +259,6 @@ def test_a_run_that_stops_early_archives_the_gap_and_no_receipt():
     assert summary["card"] == "NCD-043"
 
 
-def test_a_saved_artifact_beyond_the_size_bound_is_refused(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "MAX_ARTIFACT_BYTES", 16)
-    with pytest.raises(ValueError, match="exceeds the artifact size bound"):
-        runner.save(tmp_path / "big.json", {"padding": "x" * 64})
-
-
 def test_a_failed_side_keeps_the_wire_it_already_recorded(tmp_path):
     """A refused list request must leave its own exchanges behind, not just a message."""
     stderr = tmp_path / "candidate.stderr"
@@ -285,3 +278,94 @@ def test_a_failed_side_keeps_the_wire_it_already_recorded(tmp_path):
     assert record["streams"]["stderr"]["tail"] == "boom\n"
     assert record["eof"] == {"natural": False, "forced": None}
     assert record["observedProcesses"] == []
+
+
+def test_the_summary_reports_the_observed_child_count_not_the_declared_bound():
+    """The old archive claimed two children whatever ran; negotiation starts more."""
+    stamp = {
+        "platform": "linux-x64",
+        "sourceSha": "a" * 40,
+        "runnerImage": "img",
+        "runId": 1,
+        "attempt": 1,
+        "ownedChildren": 6,
+    }
+    report = {
+        "complete": True,
+        "findings": [],
+        "prompts": [],
+        "resources": [],
+        "templates": {"empty": True},
+        "notice": {"occurrences": 0, "absent": 0, "altered_prefix_lengths": []},
+        "references": {
+            "counts": {},
+            "blocking": [],
+            "unresolved_total": 0,
+            "released_unresolved": {},
+            "candidate_regressions": {},
+            "candidate_new_references": {},
+            "candidate_only": {},
+        },
+    }
+    summary = runner.summarize(
+        stamp,
+        hashes={"sourceSha": stamp["sourceSha"]},
+        counts={"reference": {}, "candidate": {}},
+        report=report,
+        frames={"reference": {}, "candidate": {}},
+        peer_processes={"reference": 3, "candidate": 3},
+    )
+    assert summary["declaredOwnedChildren"] == 6
+    assert summary["peerProcesses"] == {"reference": 3, "candidate": 3}
+    assert summary["ownedChildren"] == 6
+
+
+def test_a_summary_without_observed_processes_claims_no_child_count():
+    stamp = {
+        "platform": "linux-x64",
+        "sourceSha": "a" * 40,
+        "runnerImage": "img",
+        "runId": 1,
+        "attempt": 1,
+    }
+    summary = runner.summarize(
+        stamp,
+        hashes={"sourceSha": stamp["sourceSha"]},
+        counts={},
+        report={
+            "complete": False,
+            "findings": [],
+            "prompts": [],
+            "resources": [],
+            "templates": {"empty": True},
+            "notice": {"occurrences": 0, "absent": 0, "altered_prefix_lengths": []},
+            "references": {
+                "counts": {},
+                "blocking": [],
+                "unresolved_total": 0,
+                "released_unresolved": {},
+                "candidate_regressions": {},
+                "candidate_new_references": {},
+                "candidate_only": {},
+            },
+        },
+        frames={},
+    )
+    assert summary["ownedChildren"] is None
+    assert summary["peerProcesses"] == {}
+    assert summary["declaredOwnedChildren"] is None
+
+
+def test_a_gap_records_no_observed_child_count():
+    stamp = {
+        "platform": "windows-x64",
+        "sourceSha": "b" * 40,
+        "runnerImage": "img",
+        "runId": 3,
+        "attempt": 1,
+    }
+    summary = runner.gap_summary(
+        stamp, {"sourceSha": stamp["sourceSha"]}, ValueError("boom")
+    )
+    assert summary["ownedChildren"] is None
+    assert summary["peerProcesses"] == {}
