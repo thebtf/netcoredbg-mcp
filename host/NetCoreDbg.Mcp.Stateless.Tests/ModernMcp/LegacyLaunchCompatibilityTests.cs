@@ -67,6 +67,7 @@ public sealed class LegacyLaunchCompatibilityTests
         Assert.Equal("unknown", verdict);
         Assert.Null(compatible);
         Assert.NotNull(warning);
+        Assert.Contains("cached dbgshim matches the target major", warning, StringComparison.Ordinal);
         Assert.Contains("does not replace the shared debugger copy", warning, StringComparison.Ordinal);
     }
 

@@ -79,7 +79,7 @@ internal static class LegacyLaunchCompatibility
         // reports compatible_after_swap. This peer never replaces it, and whether it stages
         // a private copy depends on its own install receipt, so the verdict stays unknown.
         if (selected)
-            return ("unknown", null, "The cached dbgshim targets a different runtime major and this peer does not replace the shared debugger copy; the loaded shim and runtime compatibility are not verified.");
+            return ("unknown", null, "The cached dbgshim matches the target major, but the adjacent dbgshim does not. This server does not replace the shared debugger copy; use of a session-private copy has not been verified.");
         if (candidateStatus == "unreadable")
             return ("unknown", null, "The dbgshim cache could not be read; compatibility cannot be determined.");
         return ("blocked_no_matching_shim", false, "No cached dbgshim matches the target runtime; start_debug remains fail-open.");
