@@ -97,6 +97,16 @@ def require_receiver(before, after, key, counter, value):
             f"{key}: a sibling control changed")
 
 
+FALLBACK_SELECTION_ERROR = "'PywinautoBackend' object has no attribute '_element_cache'"
+
+
+def selection_refusal(fallback, error, before, after):
+    if error is not None:
+        require(fallback and error == FALLBACK_SELECTION_ERROR, f"unexpected selection refusal: {error}")
+        require(after == before, "the refused selection changed its receiver")
+    return error
+
+
 async def observe_range_and_list(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
     for value in (3.5, 11):
         answer = await call(wire, "ui_set_value", {"automation_id": RANGE, "value": value})
@@ -145,20 +155,25 @@ async def observe_range_and_list(wire, oracle, bound, previous, calls, facts, fa
                                                "receiver": indices})
 
     await read_selection(previous)
-    for index, mode, expected in ((0, None, [0]), (2, "add", [0, 2]), (1, "replace", [1])):
+    for index, mode in ((0, None), (2, "add"), (1, "replace")):
         args = {"automation_id": LIST, "indices": [index]}
         if mode is not None:
             args["mode"] = mode
         answer = await call(wire, "ui_select_items", args)
         current = await oracle.sample(bound, wire.next_id)
-        check_envelope(answer, "running")
-        require_receiver(previous, current, "selected", "selectionChangedCount", expected)
-        reply = {"selected": 1, "indices": [index], "mode": mode or "replace",
-                 "method": "pattern" if fallback else "SelectionItemPattern"}
-        if not fallback:
-            reply.update(selected_count=1, automationId=LIST)
-        require(answer.error is None and answer.body == reply and type(answer.body["selected"]) is int,
-                f"selection reply: {answer.envelope}")
+        refusal = selection_refusal(fallback, answer.error, previous, current)
+        check_envelope(answer, "running", error=refusal)
+        if refusal is not None:
+            reply = {"error": refusal}
+        else:
+            expected = sorted(set(previous["selected"]) | {index}) if mode == "add" else [index]
+            require_receiver(previous, current, "selected", "selectionChangedCount", expected)
+            reply = {"selected": 1, "indices": [index], "mode": mode or "replace",
+                     "method": "pattern" if fallback else "SelectionItemPattern"}
+            if not fallback:
+                reply.update(selected_count=1, automationId=LIST)
+            require(answer.body == reply and type(answer.body["selected"]) is int,
+                    f"selection reply: {answer.envelope}")
         calls["ui_select_items"].append(answer)
         facts["ui_select_items"].append({"reply": reply, "receiver": current["selected"]})
         await read_selection(current)

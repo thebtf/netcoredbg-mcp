@@ -329,15 +329,18 @@ public sealed class NativeUiActionContractTests
             ("operation", "prepare_action"), ("action", "toggle"))])!);
     }
 
-    [Fact]
-    public void TheBridgeSelectorUsesTheReleasedCamelCaseKeys()
+    [Theory]
+    [InlineData("Toggle", """{"automation_id":"Cue","name":"Cue","control_type":"CheckBox","root_id":"Root","xpath":"//B"}""")]
+    [InlineData("Expand", """{"automation_id":"Branch"}""")]
+    [InlineData("Collapse", """{"automation_id":"Branch"}""")]
+    [InlineData("SetValue", """{"automation_id":"Volume","value":4.5}""")]
+    [InlineData("SelectItems", """{"automation_id":"Items","indices":[2,0],"mode":"add"}""")]
+    public void BothPrivateTransportsCanReadTheActionTheyWereSent(string kind, string arguments)
     {
-        var request = Parse("Toggle", Arguments(("automation_id", "Cue"), ("name", "Cue"),
-            ("control_type", "CheckBox"), ("root_id", "Root"), ("xpath", "//B")));
-        var selector = (JsonObject)Method("BridgeSelector", RequestType).Invoke(null, [request])!;
-        Assert.Equal(
-            """{"automationId":"Cue","name":"Cue","controlType":"CheckBox","rootAutomationId":"Root","xpath":"//B"}""",
-            selector.ToJsonString());
+        var input = JsonNode.Parse(arguments)!.AsObject();
+        var selector = (JsonObject)Method("BridgeSelector", RequestType).Invoke(null, [Parse(kind, input)])!;
+        Assert.True(Accepts(kind, selector));
+        Assert.True(JsonNode.DeepEquals(input, selector));
     }
 
     [Fact]
@@ -427,7 +430,7 @@ public sealed class NativeUiActionContractTests
     {
         var request = Parse("SetValue", Arguments(("automation_id", "VolumeSlider"), ("value", 42.5)));
         var selector = (JsonObject)Method("BridgeSelector", RequestType).Invoke(null, [request])!;
-        Assert.Equal("""{"automationId":"VolumeSlider","value":42.5}""", selector.ToJsonString());
+        Assert.Equal("""{"automation_id":"VolumeSlider","value":42.5}""", selector.ToJsonString());
     }
 
     [Fact]

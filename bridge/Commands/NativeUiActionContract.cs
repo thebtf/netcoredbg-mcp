@@ -710,18 +710,18 @@ internal static class NativeUiActionContract
             ? values.Select(value => value!.GetValue<int>()).ToArray()
             : [];
 
-    /// <summary>The released selector block an action sends to the bridge.</summary>
+    /// <summary>Both native helpers decode this private selector with TryReadSelector.</summary>
     internal static JsonObject BridgeSelector(UiActionRequest request)
     {
         var selector = new JsonObject();
         if (!string.IsNullOrEmpty(request.AutomationId))
-            selector["automationId"] = request.AutomationId;
+            selector["automation_id"] = request.AutomationId;
         if (!string.IsNullOrEmpty(request.Name))
             selector["name"] = request.Name;
         if (!string.IsNullOrEmpty(request.ControlType))
-            selector["controlType"] = request.ControlType;
+            selector["control_type"] = request.ControlType;
         if (!string.IsNullOrEmpty(request.RootId))
-            selector["rootAutomationId"] = request.RootId;
+            selector["root_id"] = request.RootId;
         if (!string.IsNullOrEmpty(request.XPath))
             selector["xpath"] = request.XPath;
         // ui_set_value publishes the value beside automation_id, and ui_select_items

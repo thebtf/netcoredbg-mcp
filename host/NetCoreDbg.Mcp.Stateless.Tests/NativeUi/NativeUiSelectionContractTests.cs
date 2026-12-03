@@ -235,7 +235,7 @@ public sealed class NativeUiSelectionContractTests
             Arguments(("automation_id", "ItemsList"), ("indices", new JsonArray(0, 2)), ("mode", "add"))).Request;
         var selector = (JsonObject)Method(ActionContract, "BridgeSelector", RequestType)
             .Invoke(null, [request])!;
-        Assert.Equal("""{"automationId":"ItemsList","indices":[0,2],"mode":"add"}""", selector.ToJsonString());
+        Assert.Equal("""{"automation_id":"ItemsList","indices":[0,2],"mode":"add"}""", selector.ToJsonString());
     }
 
     [Fact]
