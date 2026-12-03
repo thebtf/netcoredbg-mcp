@@ -481,7 +481,11 @@ async def drive(
             for row in admitted["clients"]
         }
         cleanup = await drain(
-            daemon, shims, [row["pid"] for row in processes], timeout=timeout, handle=handle
+            daemon,
+            shims,
+            sorted({row["pid"] for row in processes} | {row["pid"] for row in started}),
+            timeout=timeout,
+            handle=handle,
         )
         if live:
             evidence(out_dir, live, admitted["endpoint"])
