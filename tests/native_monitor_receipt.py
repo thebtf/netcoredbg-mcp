@@ -107,6 +107,7 @@ class Capture:
         self._witnesses: dict[tuple[str, str, str], list] = {}
         self._comparisons: dict[str, dict] | None = None
         self._scenes: dict[tuple[str, str], list] = {}
+        self._lifetimes = {}
 
     def bounded(self, path: Path):
         require(
@@ -118,14 +119,19 @@ class Capture:
         return path
 
     def identity(self):
-        check_equal(load(self.output / "identity.json"), self.stamp, "installed monitor identity")
-        summary = load(self.output / "summary.json")
+        check_equal(load(self.bounded(self.output / "identity.json")), self.stamp, "installed monitor identity")
+        summary = load(self.bounded(self.output / "summary.json"))
         check_equal({key: summary[key] for key in self.stamp}, self.stamp, "monitor capture summary")
         require(summary.get("errors") == {}, f"the capture recorded failures: {summary.get('errors')}")
         require(
             sorted(summary.get("comparedProfiles") or []) == sorted(CELLS),
             f"the capture did not compare both installed cells: {summary.get('comparedProfiles')}",
         )
+
+    def lifetime(self, side):
+        if side not in self._lifetimes:
+            self._lifetimes[side] = load(self.bounded(self.output / f"lifetime-{side}.json"))
+        return self._lifetimes[side]
 
     def comparisons(self):
         if self._comparisons is None:
@@ -277,7 +283,11 @@ class Capture:
             second["nextRequest"] >= first["nextRequest"],
             f"{cell}/{side}: the decoy samples are not in the order they were taken",
         )
-        return {"pid": first["observation"]["pid"], "handle": first["observation"].get("handle")}
+        identity = lambda raw: (raw["pid"], raw["processStartTicks"], raw.get("handle"))
+        a, b = identity(first["observation"]), identity(second["observation"])
+        require(a == b and str(a[2]).isdecimal() and int(a[2]) > 0,
+                f"{cell}/{side}: decoy process incarnation or window handle changed")
+        return {"pid": a[0], "handle": a[2]}
 
     # ── the one comparison file both peers are stored in ───────────────────────
 
@@ -390,6 +400,8 @@ def _snapshot(call):
     )
     if limit is None:
         require(body["element_count"] == len(rows), "an unbounded capture omitted rows")
+    elif limit > 0:
+        require(len(rows) <= limit, "a capture exceeded the requested max_results")
     return rows
 
 
@@ -479,8 +491,9 @@ def _events(body):
     return shapes, deltas
 
 
-def _cursors(body, identity):
-    for name in ("cursor", "next_cursor", "oldest_cursor", "retained_event_count", "dropped_count"):
+def _cursors(body, identity, requested):
+    require(type(body.get("cursor")) is int and body["cursor"] == requested, f"{identity}: cursor differs from request")
+    for name in ("next_cursor", "oldest_cursor", "retained_event_count", "dropped_count"):
         require(type(body.get(name)) is int and body[name] >= 0, f"{identity}: missing or negative {name}")
     require(
         body["retained_event_count"] >= body.get("event_count", 0),
@@ -515,7 +528,7 @@ def _start(call):
     require(body.get(key) == identity, f"{call.name} stored another name")
     require(body.get("source") == "polling", f"{call.name} did not report the released polling source")
     require(
-        body.get("fields") == call.arguments.get("fields")
+        body.get("fields") == (call.arguments.get("fields") or ["focus", "selection", "text"])
         and body.get("event_count") == 0
         and body.get("dropped_count") == 0
         and body.get("cursor") == 0
@@ -538,7 +551,7 @@ def _page(call):
     require(body.get(key) == identity, f"{call.name} answered for another name")
     shapes, deltas = _events(body)
     if monitor:
-        _cursors(body, identity)
+        _cursors(body, identity, call.arguments.get("after_cursor", 0))
     else:
         require(
             body.get("event_count") == len(body["events"]) and type(body.get("dropped_count")) is int,
@@ -565,7 +578,7 @@ def _timeout(call):
     require(body.get("reason") == WAIT_TIMEOUT, f"{call.name} blocked for another reason: {body.get('reason')!r}")
     require(body.get("next_step"), "the blocked wait offered no next step")
     require(body.get("event_count") == 0, "a timed-out wait borrowed retained events")
-    _cursors(body, call.arguments.get("monitor_id"))
+    _cursors(body, call.arguments.get("monitor_id"), call.arguments.get("after_cursor", 0))
     require(body.get("stale_cursor") is False, "a timed-out wait reported a stale cursor")
     return body
 
@@ -704,6 +717,8 @@ def _tool_calls(calls, key):
 
 def _pair(cell, key, sides):
     """Both peers, asked the same question in one cell, must answer with the same shapes."""
+    requests = {side: [(c.name, c.arguments) for c in sides[side]] for side in SIDES}
+    check_equal(requests["candidate"], requests["reference"], f"{cell}/{key}: ordered requested operations and arguments")
     facts = {side: [shape(call, cell) for call in sides[side]] for side in SIDES}
     for side in SIDES:
         require(facts[side], f"{cell}/{key}/{side}: the peer's profile produced no reply")
@@ -772,7 +787,7 @@ def timeline(capture, cell, side):
     last_seq, last_request = base["seq"], 0
     for mark in transitions:
         require(
-            mark["seq"] > last_seq and mark["request"] >= last_request,
+            mark["seq"] > last_seq and mark["request"] > last_request,
             f"{cell}/{side}: the fixture's transitions are not in the order it applied them",
         )
         following = dict(mark["controls"])
@@ -897,6 +912,8 @@ def _case_effects(capture, cell, side):
             f"{cell}/{side}: the baseline capture disagrees with the fixture's starting controls",
         )
 
+    _, frames = capture.wire(cell, side)
+    positions = {(f["direction"], json.loads(f["text"]).get("id")): i for i, f in enumerate(frames)}
     diffs = []
     for call in calls:
         item = shape(call, cell)
@@ -907,6 +924,8 @@ def _case_effects(capture, cell, side):
             before in captures and after in captures,
             f"{cell}/{side}: the diff compares a capture this peer never stored: {before}/{after}",
         )
+        require(all(positions["received", captures[name]["request"]] < positions["sent", call.request["id"]]
+                    for name in (before, after)), f"{cell}/{side}: diff requested before its source capture returned")
         left = _state_at(base, states, captures[before]["request"])
         right = _state_at(base, states, captures[after]["request"])
         expected = _expected_diff(left, right)
@@ -961,22 +980,26 @@ def _expected_diff(left, right):
 
 def _explained(cell, side, states, pages, transitions, *, forward):
     """Every delivered event is explained by a witnessed transition, and each transition once."""
+    first = {}
+    for page in pages:
+        body = page["body"]
+        if body.get("monitor_id") == "monitor":
+            for event in body["events"]:
+                sequence = event.get("sequence")
+                require(type(sequence) is int, "root monitor event lacks its sequence")
+                previous, _ = first.setdefault(sequence, (event, page["request"]))
+                require(previous == event, "root monitor rewrote a delivered sequence")
     explained = []
     for transition in transitions:
-        delta = transition["changed"].get(CHANGED)
+        delta = transition["changed"][CHANGED]
         membership = "added" if forward else "removed"
-        matched = None
-        for page in pages:
-            if page["request"] < transition["request"]:
-                continue
-            if delta not in page["deltas"].get(CHANGED, []):
-                continue
-            if not any(
-                label == f"{membership}:{ADDED}" for label in page.get("shapes") or ()
-            ):
-                continue
-            matched = page["request"]
-            break
+        end = next((s["request"] for s in states if s["request"] > transition["request"]), None)
+        new = [(e, request) for e, request in first.values() if request >= transition["request"]
+               and (end is None or request < end)]
+        changed_at = [r for e, r in new if e["kind"] == "changed" and e.get("element_id") == CHANGED
+                      and e.get("changes") == delta]
+        member_at = [r for e, r in new if e["kind"] == membership and e.get("element", {}).get("element_id") == ADDED]
+        matched = max(changed_at[0], member_at[0]) if len(changed_at) == len(member_at) == 1 else None
         require(
             matched is not None,
             f"{cell}/{side}: no monitor of this peer reported the fixture's "
@@ -1023,6 +1046,16 @@ def _cancellations(capture, cell, side):
         require(positions["sent", key] < pos < positions.get(("received", key), len(frames)),
                 f"{cell}/{side}: cancellation was not sent after the wait and before any response")
         ack = index.get(("received", key))
+        if ack is None:
+            # The same stdio registration may receive an abandoned A1 reply after reopening A2.
+            suffix = capture.output / f"lifetime-{side}.json"
+            if suffix.is_file():
+                trace = capture.lifetime(side)
+                require(trace["wires"]["A"] == frames, "late reply belongs to a different registration")
+                late = [json.loads(f["text"]) for f in trace["wires"]["A2"] if f["direction"] == "received"]
+                found = [msg for msg in late if msg.get("id") == key]
+                require(len(found) <= 1, "duplicate late cancellation reply")
+                ack = next(iter(found), None)
         if side == "reference" or ack is not None:
             require(ack == {"jsonrpc": "2.0", "id": key, "error": {"code": 0, "message": "Request cancelled"}},
                     f"{cell}/{side}: expected the recorded legacy cancellation response, got {ack}")
@@ -1091,7 +1124,7 @@ def _delivered(cell, side, calls):
                 "request": call.request["id"],
                 "name": call.arguments.get("monitor_id") or call.arguments.get("buffer_id"),
                 "monitor": item["monitor"],
-                "cursor": body.get("cursor"),
+                "cursor": call.arguments.get("after_cursor", 0) if item["monitor"] else None,
                 "next": body.get("next_cursor"),
                 "events": body.get("event_count") or 0,
                 "shapes": item["shapes"],
@@ -1132,7 +1165,7 @@ def _deduplicated(cell, side, pages):
             )
         if page["monitor"]:
             require(
-                type(page["cursor"]) is int and type(page["next"]) is int,
+                isinstance(page["cursor"], (int, float)) and not isinstance(page["cursor"], bool) and type(page["next"]) is int,
                 f"{cell}/{side}: request {page['request']} reported no cursor window",
             )
             require(
@@ -1141,6 +1174,12 @@ def _deduplicated(cell, side, pages):
             )
         delivered += page["events"]
     return delivered
+
+
+def _retired_listing(call, body, stopped_at):
+    gone = {name for identity, name in stopped_at.items() if identity < call.request["id"]}
+    leftover = gone.intersection(body["available_buffers"])
+    require(not leftover, f"request {call.request['id']} still listed a buffer stopped earlier: {sorted(leftover)}")
 
 
 def _case_boundaries(capture, cell, side):
@@ -1161,10 +1200,11 @@ def _case_boundaries(capture, cell, side):
                     and json.loads(frame["text"]).get("id") == stop)
     subsequent = {json.loads(frame["text"]).get("id") for frame in frames[returned + 1:]
                   if frame["direction"] == "sent"}
+    following = [(c, i) for c, i in facts if c.request["id"] in subsequent]
     for field, kind in (("available_buffers", "missing-name"), ("available_snapshots", "missing-capture")):
-        require(any(call.request["id"] in subsequent and item["kind"] == kind
-                    and item["body"].get(field) == [] for call, item in facts),
-                f"{cell}/{side}: no post-stop empty {field}")
+        readers = [item for call, item in following if (call.name in MONITORS) == (kind == "missing-name")]
+        require(readers and all(item["kind"] == kind and item["body"].get(field) == [] for item in readers),
+                f"{cell}/{side}: no post-stop empty {field} for every reader")
     if cell == "fallback":
         require(
             all(item["kind"] in REFUSALS for _, item in facts),
@@ -1202,13 +1242,7 @@ def _case_boundaries(capture, cell, side):
     missing = [(call, item) for call, item in facts if item["kind"] == "missing-name"]
     require(missing, f"{cell}/{side}: this peer recorded no stale or foreign handle")
     for call, item in missing:
-        listed = set(item["body"].get("available_buffers") or ())
-        retired = {name for identity, name in stopped_at.items() if identity < call.request["id"]}
-        require(
-            not listed & retired,
-            f"{cell}/{side}: request {call.request['id']} still listed a buffer stopped earlier: "
-            f"{sorted(listed & retired)}",
-        )
+        _retired_listing(call, item["body"], stopped_at)
     require(
         any(item["body"].get("available_buffers") == [] for _, item in missing),
         f"{cell}/{side}: after its session retired this peer still listed a buffer",
@@ -1225,7 +1259,7 @@ def _case_boundaries(capture, cell, side):
     fixture = capture.base(cell, side, "main")
     require(
         foreign["pid"] != fixture["pid"],
-        f"{cell}/{side}: the refused foreign window is the owned fixture",
+        f"{cell}/{side}: the independently observed decoy is the owned fixture",
     )
     return {
         "kind": "observed",
@@ -1422,7 +1456,7 @@ def verify_evidence(output: Path, stamp: dict):
     capture = Capture(output, stamp)
     capture.identity()
     required = _coverage(capture)
-    index = load(output / "profiles.json")
+    index = load(capture.bounded(output / "profiles.json"))
     check_equal({key: index[key] for key in capture.header}, capture.header, "profile index provenance")
     check_equal([row["id"] for row in index["rows"]], profiles(), "monitor profile index")
     rebuilt = {key: _index_row(recheck_record(capture, output, key)) for key in required}
@@ -1465,7 +1499,7 @@ def receipt(output: Path, stamp: dict, archive_sha256: str):
         for cell in CELLS:
             for call in capture.peer_calls(cell, side):
                 legacy_wire_result(call)
-        lifetime = load(capture.bounded(output / f"lifetime-{side}.json"))
+        lifetime = capture.lifetime(side)
         require(lifetime["side"] == side and lifetime["wires"]["A"] == capture.wire("primary", side)[1]
                 and lifetime["peers"]["A"] == capture.processes("primary", side)["peer"], "unrelated lifetime registration")
         results[side] = verify_lifetime(lifetime)

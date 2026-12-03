@@ -36,6 +36,7 @@ CHANGED = "SnapshotChanged"
 KEPT = "SnapshotKept"
 ADDED = "SnapshotAdded"
 FIELDS = ["enabled"]
+DEFAULT_FIELDS = ["focus", "selection", "text"]
 #: One named page on the scene root: the change then fills the page and drops the older event.
 PAGE = 1
 CONTROL_TYPE = "Button"
@@ -196,7 +197,7 @@ def flow_body(body: dict, *, buffer: str, event_count: int, dropped: int) -> Non
     )
 
 
-def start_body(body: dict, *, identifier: str, baseline_count: int | None = None) -> None:
+def start_body(body: dict, *, identifier: str, baseline_count: int | None = None, fields=FIELDS) -> None:
     if baseline_count is None:
         correct_start = "monitor_id" not in body and "baseline_count" not in body
     else:
@@ -207,7 +208,7 @@ def start_body(body: dict, *, identifier: str, baseline_count: int | None = None
         body.get("status") == "PASS"
         and body.get("buffer_id") == identifier and correct_start
         and body.get("source") == "polling"
-        and body.get("fields") == FIELDS
+        and body.get("fields") == fields
         and body.get("event_count") == 0
         and body.get("dropped_count") == 0
         and body.get("cursor") == 0
@@ -292,6 +293,38 @@ class EventFlow:
                 backend_refusal(result)
             else:
                 start_body(checked(result, "PASS"), identifier=arguments["buffer_id"])
+        for name in ("ui_events", "ui_monitor_start"):
+            for mode, option, cap in (("omit", {}, 1.0), ("null", {"fields": None}, 20.0), ("empty", {"fields": []}, 4294967296)):
+                identifier = f"default-{name}-{mode}"
+                selector = {"control_type": "Button", "root_id": ROOT, "max_events": cap, **option}
+                args = ({"action": "start", "buffer_id": identifier} if name == "ui_events" else {"monitor_id": identifier})
+                result = await call(self.wire, name, {**args, **selector})
+                calls.append(result)
+                if self.fallback:
+                    backend_refusal(result)
+                    continue
+                count = (1 if cap == 1 else 2) if name == "ui_monitor_start" else None
+                start_body(checked(result, "PASS"), identifier=identifier, baseline_count=count, fields=DEFAULT_FIELDS)
+                if name == "ui_monitor_start" and mode == "empty":
+                    for cursor in (-1, 2.0, 2147483648, 9223372036854775808123):
+                        page = await call(self.wire, "ui_monitor_events", {"monitor_id": identifier, "after_cursor": cursor})
+                        calls.append(page)
+                        monitor_body(checked(page, "PASS"), monitor=identifier, cursor=cursor, event_count=0,
+                                     oldest=1, next_cursor=0, stale=False, dropped=0, retained=0)
+                    wait = await call(self.wire, "ui_monitor_wait", {"monitor_id": identifier, "timeout_ms": 0.0,
+                                      "poll_interval_ms": 20.0, "after_cursor": 2.0})
+                    calls.append(wait)
+                    require(checked(wait, "BLOCKED").get("reason") == "ui monitor wait timed out", "wrong immediate wait")
+                stopped = await call(self.wire, "ui_events", {"action": "stop", "buffer_id": identifier})
+                calls.append(stopped)
+                checked(stopped, "PASS")
+        typed = await call(self.wire, "ui_events", {"action": "start", "buffer_id": "group-only", "root_id": ROOT,
+                           "control_type": "Group", "fields": FIELDS})
+        calls.append(typed)
+        if self.fallback:
+            backend_refusal(typed)
+        else:
+            start_body(checked(typed, "PASS"), identifier="group-only")
         return calls
 
     async def after_change(self) -> tuple[list[Call], list[Call]]:
@@ -299,6 +332,15 @@ class EventFlow:
         if self.fallback:
             return await self._refused_reads(), []
         calls: list[Call] = []
+
+        group = await call(self.wire, "ui_events", {"action": "read", "buffer_id": "group-only"})
+        calls.append(group)
+        group_body = checked(group, "PASS")
+        flow_body(group_body, buffer="group-only", event_count=0, dropped=0)
+        require(group_body.get("events") == [], "a button event escaped the Group-only filter")
+        stop_group = await call(self.wire, "ui_events", {"action": "stop", "buffer_id": "group-only"})
+        checked(stop_group, "PASS")
+        calls.append(stop_group)
 
         poll = await call(self.wire, "ui_monitor_poll",
                           {"monitor_id": "monitor", "after_cursor": 0})

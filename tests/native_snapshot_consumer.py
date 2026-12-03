@@ -311,6 +311,9 @@ class Session:
             ],
             f"the retained reverse diff is wrong: {back}",
         )
+        by_type = await self.capture("type-alone", {"root_id": ROOT, "control_type": "Button"})
+        calls.append(by_type)
+        capture_rows(by_type, "type-alone", {MUTABLE: True, KEPT: True}, {"root_id": ROOT, "control_type": "Button"})
         return calls, boundary_calls
 
     async def _fallback_body(self, initial: Call, values: dict) -> list[Call]:

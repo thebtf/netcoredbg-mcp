@@ -122,6 +122,36 @@ async def test_recovery_never_depends_on_when_or_whether_a_cancel_reply_arrives(
     assert json.loads(writer.getvalue().splitlines()[2])["params"]["requestId"] == 1
 
 
+def test_shutdown_retains_only_one_late_response_to_the_abandoned_request():
+    from .native_replacement_probe import RecordingWire
+    wire = RecordingWire(None)
+    wire._abandoned[8] = False
+    def line(key):
+        return json.dumps({"jsonrpc": "2.0", "id": key, "error": {"code": 0, "message": "Request cancelled"}}).encode() + b"\n"
+    for malformed in (line(9), b"not JSON\n", b'{}\n', line(8).rstrip()):
+        with pytest.raises(ValueError):
+            wire.accept_tail(malformed)
+    assert not wire.frames
+    wire.accept_tail(line(8))
+    assert wire.frames[-1]["text"].encode() == line(8) and wire.frames[-1]["monotonicNs"] > 0
+    with pytest.raises(ValueError, match="duplicate"):
+        wire.accept_tail(line(8))
+
+
+@pytest.mark.parametrize("options", ({}, {"fields": None}, {"fields": []}))
+@pytest.mark.parametrize("tool", ("ui_events", "ui_monitor_start"))
+def test_released_start_defaults_require_the_actual_three_fields(options, tool):
+    from .native_monitor_receipt import _start
+    args = {"action": "start", "buffer_id": "s"} if tool == "ui_events" else {"monitor_id": "s"}
+    body = dict(status="PASS", source="polling", buffer_id="s", fields=["focus", "selection", "text"],
+                event_count=0, dropped_count=0, cursor=0, next_cursor=0, oldest_cursor=1, stale_cursor=False)
+    if tool == "ui_monitor_start":
+        body.update(monitor_id="s", baseline_count=1)
+    assert _start(answer(tool, body, arguments={**args, **options}))["fields"] == body["fields"]
+    with pytest.raises(ValueError, match="baseline"):
+        _start(answer(tool, {**body, "fields": []}, arguments={**args, **options}))
+
+
 def test_every_selector_start_names_a_frozen_property_and_the_mutable_control():
     released = observer.KEYS
     starts = [("ui_events", item) for _, item in observer.BUFFER_STARTS] + [
@@ -223,5 +253,7 @@ def test_an_outer_transport_error_is_never_a_pass_or_a_refusal():
     body = {"status": "PASS"}
     with pytest.raises(ObservationError):
         observer.checked(answer("ui_monitor_poll", body, outer_error=True), "PASS")
+    with pytest.raises(ObservationError):
+        observer.refusal(answer("ui_monitor_poll", {"status": "FAIL", "reason": "event buffer not found"}, outer_error=True), "event buffer not found")
     with pytest.raises(ObservationError, match="refused with"):
         observer.refusal(answer("ui_monitor_poll", {"status": "FAIL", "reason": "event buffer not found"}), "snapshot not found")

@@ -156,7 +156,7 @@ def _confirm_windows_wait(processes, inventory):
 
 
 @asynccontextmanager
-async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
+async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=None):
     is_peer = decoy_dir is None
     proc = await asyncio.create_subprocess_exec(
         *command,
@@ -216,8 +216,12 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 proc.stdin.close()
             tail, _ = await asyncio.wait_for(proc.communicate(), 20)
             if tail and tail.strip():
-                proof["unexpectedEofOutput"] = {"bytes": len(tail), "prefix": tail[:4096].decode("utf-8", errors="replace")}
-                raise ValueError("unexpected MCP messages on EOF")
+                try:
+                    require(on_eof is not None, "unexpected MCP messages on EOF")
+                    on_eof(tail)
+                except Exception:
+                    proof["unexpectedEofOutput"] = {"bytes": len(tail), "prefix": tail[:4096].decode("utf-8", errors="replace")}
+                    raise
             _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
             remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
             require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")
@@ -289,7 +293,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 shares["decoy"],
                 decoy_dir=decoy,
             ) as (decoy_proc, _):
-                async with managed(command, fixture.parent, env, pe, shares["peer"]) as (
+                async with managed(command, fixture.parent, env, pe, shares["peer"], on_eof=lambda tail: wire.accept_tail(tail)) as (
                     proc,
                     seen,
                 ):

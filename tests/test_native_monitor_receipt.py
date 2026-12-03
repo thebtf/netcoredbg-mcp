@@ -358,6 +358,8 @@ def primary_journey(side="reference"):
         wire.frames[-1]["monotonicNs"] = (1 + number) * 1_000_000_000
     wire.call("ui_snapshot", {"snapshot": "again", "fields": FIELDS, "root_id": ROOT}, snapshot("again", BASE))
     wire.frames[-1]["monotonicNs"] = 4_000_000_000
+    for tool in TOOLS:
+        satisfy_properties(wire, tool)
     # The session retires, so every store it held is gone and nothing is listed.
     stop, _ = wire.begin("stop_debug", {})
     wire.reply(stop, {"success": True})
@@ -387,6 +389,8 @@ def fallback_journey():
               {"monitor_id": "by-id", "fields": FIELDS, "automation_id": CHANGED}, blocked)
     wire.call("ui_events", {"action": "start", "buffer_id": "flow", "fields": FIELDS,
                             "root_id": ROOT}, blocked)
+    for tool in TOOLS:
+        satisfy_properties(wire, tool, refused=True)
     stop, _ = wire.begin("stop_debug", {})
     wire.reply(stop, {"success": True})
     for name, arguments in (
@@ -436,7 +440,10 @@ def satisfy_properties(wire, tool, *, refused=False):
             continue
         unique = f"probe-{tool}-{prop}"
         arguments = _probe_arguments(tool, prop, unique)
-        body = _REFUSAL_FOR.get(tool, REFUSED) if refused else _probe_body(tool, prop, unique)
+        if refused and tool in {"ui_monitor_poll", "ui_monitor_wait", "ui_monitor_events"}:
+            body = missing_buffer(Call(tool, arguments, {}, {}), [])
+        else:
+            body = _REFUSAL_FOR.get(tool, REFUSED) if refused else _probe_body(tool, prop, unique)
         wire.call(tool, arguments, body)
 
 
@@ -447,15 +454,15 @@ _REFUSAL_FOR = {
 
 
 def _probe_arguments(tool, prop, unique):
-    selector = {} if prop in {"fields", "snapshot", "monitor_id", "buffer_id"} else {
-        prop: "Button" if prop == "control_type" else unique
-    }
+    options = {"control_type": "Button", "automation_id": CHANGED, "name": CHANGED, "root_id": ROOT,
+               "xpath": f"//*[@AutomationId='{CHANGED}']", "max_results": 1, "max_events": 1, "poll_interval_ms": 5}
+    selector = {prop: options[prop]} if prop in options else {}
     if tool == "ui_snapshot":
         return {"snapshot": unique, "fields": list(FIELDS), **selector}
     if tool == "ui_monitor_start":
         return {"monitor_id": unique, "fields": list(FIELDS), **selector}
     if tool == "ui_events":
-        if prop in {"automation_id", "control_type", "name", "xpath", "root_id"}:
+        if prop in {"automation_id", "control_type", "name", "xpath", "root_id", "max_events"}:
             return {"action": "start", "buffer_id": unique, "fields": list(FIELDS), **selector}
         return {"action": "read", "buffer_id": "flow", **selector}
     if tool == "ui_monitor_wait":
@@ -467,10 +474,13 @@ def _probe_arguments(tool, prop, unique):
 
 def _probe_body(tool, prop, unique):
     if tool == "ui_snapshot":
-        return snapshot(unique, BASE)
+        body = snapshot(unique, BASE)
+        if prop == "max_results":
+            body.update(elements=body["elements"][:1], returned_count=1, omitted_count=2)
+        return body
     if tool == "ui_monitor_start":
         return start(unique)
-    if tool == "ui_events" and prop in {"automation_id", "control_type", "name", "xpath", "root_id"}:
+    if tool == "ui_events" and prop in {"automation_id", "control_type", "name", "xpath", "root_id", "max_events"}:
         return start(unique, monitor_id=False)
     if tool == "ui_diff":
         return diff("initial", "baseline", BASE, BASE)
@@ -490,10 +500,7 @@ def _probe_body(tool, prop, unique):
 
 def _peer_journey(cell, side="reference"):
     """One peer's whole wire for one cell, built once so every profile row can share it."""
-    wire = primary_journey(side) if cell == "primary" else fallback_journey()
-    for tool in TOOLS:
-        satisfy_properties(wire, tool, refused=cell == "fallback")
-    return wire
+    return primary_journey(side) if cell == "primary" else fallback_journey()
 
 
 def _rows(cell, wire, keys):
@@ -540,7 +547,7 @@ def journey_capture(tmp_path, *, keys):
         json.dumps({
             "label": tag,
             "observation": {"schemaVersion": 1, "role": "decoy", "visible": True, "seq": number,
-                            "sampledSeq": number, "pid": 5555,
+                            "sampledSeq": number, "pid": 5555, "handle": "1234",
                             "processStartTicks": "639318997328174949"},
             "nextRequest": request,
         })
@@ -657,13 +664,15 @@ def test_the_snapshot_only_archive_is_refused_with_the_profiles_it_never_exercis
 
 
 def test_a_comparison_merged_across_arguments_is_not_a_covered_profile(tmp_path):
-    needs_archive()
-    output, stamp = archived(tmp_path)
-    comparison = json.loads((output / "primary-comparison.json").read_text(encoding="utf-8"))
-    merged = "tool:ui_snapshot/automation_id,name"
-    comparison[merged] = comparison.pop("tool:ui_snapshot")
-    (output / "primary-comparison.json").write_text(json.dumps(comparison), encoding="utf-8")
-    with pytest.raises(ValueError, match="not qualified"):
+    keys = [*CASES, *profiles()]
+    output, stamp = journey_capture(tmp_path, keys=keys)
+    assert _coverage(Capture(output, stamp)) == keys
+    for cell in CELLS:
+        path = output / f"{cell}-comparison.json"
+        comparison = load(path)
+        comparison["tool:ui_snapshot/automation_id,name"] = comparison.pop("tool:ui_snapshot/automation_id")
+        path.write_bytes(encoded(comparison))
+    with pytest.raises(ValueError, match="not qualified.*tool:ui_snapshot/automation_id"):
         _coverage(Capture(output, stamp))
 
 
@@ -681,6 +690,46 @@ def test_both_peers_replies_come_from_the_frames_they_exchanged(tmp_path):
     (output / "primary-comparison.json").write_text(json.dumps(rewritten), encoding="utf-8")
     with pytest.raises(ValueError, match="recorded replies are not the ones exchanged"):
         Capture(output, stamp).sides("primary", "tool:ui_snapshot")
+
+
+def test_same_body_does_not_substitute_for_same_input():
+    body = snapshot("s", BASE)
+    def request(root):
+        return Call("ui_snapshot", {"snapshot": "s", "fields": FIELDS, "root_id": root}, {},
+                    {"result": {"structuredContent": {"data": body}}})
+    with pytest.raises(ValueError, match="ordered requested operations and arguments"):
+        _pair("primary", "tool:ui_snapshot/root_id", {"reference": [request(ROOT)], "candidate": [request(KEPT)]})
+
+
+def test_diff_must_follow_both_source_responses(tmp_path):
+    output, stamp = journey_capture(tmp_path, keys=list(CASES))
+    path = output / "wpf-candidate-wire.json"
+    frames = load(path)
+    delayed = next(f for f in frames if f["direction"] == "received" and json.loads(f["text"]).get("id") == 2)
+    frames.remove(delayed)
+    frames.append(delayed)
+    path.write_bytes(encoded(frames))
+    with pytest.raises(ValueError, match="before its source capture returned"):
+        _case_effects(Capture(output, stamp), "primary", "candidate")
+
+
+@pytest.mark.parametrize("cursor", (-1, 0, 2.0, 2147483648, 9223372036854775808123))
+def test_history_uses_the_requested_cursor_even_when_empty(cursor):
+    body = monitor("m", cursor=int(cursor))
+    def page(body):
+        return Call("ui_monitor_events", {"monitor_id": "m", "after_cursor": cursor}, {},
+                    {"result": {"structuredContent": {"data": body}}})
+    assert _page(page(body))["body"]["cursor"] == cursor
+    with pytest.raises(ValueError, match="cursor differs from request"):
+        _page(page({**body, "cursor": int(cursor) + 1}))
+
+
+def test_snapshot_cannot_exceed_the_requested_page():
+    base = snapshot("s", BASE)
+    call = Call("ui_snapshot", {"snapshot": "s", "fields": FIELDS, "max_results": 1}, {},
+                {"result": {"structuredContent": {"data": base}}})
+    with pytest.raises(ValueError, match="exceeded the requested max_results"):
+        shape(call, "primary")
 
 
 def test_a_reply_that_never_crossed_the_wire_is_refused(tmp_path):
@@ -797,12 +846,19 @@ def test_removal_cannot_be_credited_before_the_fixture_removed_the_item():
                "changed": {CHANGED: changed}}
     restore = {"request": 46, "label": "snapshot-restore", "added": [], "removed": [ADDED],
                "changed": {CHANGED: {"enabled": {"before": False, "after": True}}}}
-    pages = [{"request": 26, "shapes": [f"added:{ADDED}", f"changed:{CHANGED}"], "deltas": {CHANGED: [changed]}},
-             {"request": 45, "shapes": [f"removed:{ADDED}"], "deltas": {}}]
+    body = monitor("monitor", sequences=(1, 2), next_cursor=2, retained=2,
+                   shape=(("changed-forward", CHANGED), ("added", ADDED)))
+    pages = [{"request": 26, "shapes": [f"changed:{CHANGED}", f"added:{ADDED}"],
+              "deltas": {CHANGED: [changed]}, "body": body},
+             {"request": 45, "shapes": [f"removed:{ADDED}"], "deltas": {}, "body": {}}]
     with pytest.raises(ValueError, match="earlier fixture transition"):
         _explained("primary", "candidate", [forward, restore], pages, [forward], forward=True)
     pages[1]["request"] = 47
     assert _explained("primary", "candidate", [forward, restore], pages, [forward], forward=True) == [26]
+    repeated = {**forward, "request": 70}
+    pages.append({**pages[0], "request": 71})
+    with pytest.raises(ValueError, match="no monitor"):
+        _explained("primary", "candidate", [forward, restore, repeated], pages, [forward, repeated], forward=True)
 
 
 def test_each_peer_has_its_own_fixture_and_its_own_witnesses(tmp_path):
@@ -929,21 +985,13 @@ def test_the_boundary_case_cannot_be_claimed_from_the_snapshot_slice(tmp_path):
         _case_boundaries(capture, "primary", "candidate")
 
 
-def test_a_read_taken_before_a_stop_may_still_list_the_buffer(tmp_path):
-    needs_archive()
-    output, stamp = archived(tmp_path)
-    capture = Capture(output, stamp)
-    sides, _ = capture.sides("primary", "tool:ui_diff")
-    calls = sorted(sides["candidate"], key=lambda call: call.request["id"])
-    listing = Call(
-        "ui_events",
-        {"action": "stop", "buffer_id": "live"},
-        calls[0].request,
-        {"result": {"structuredContent": {"data": {
-            "status": "PASS", "buffer_id": "live", "source": "polling",
-            "event_count": 0, "dropped_count": 0, "next_cursor": 0, "oldest_cursor": 1}}}},
-    )
-    assert shape(listing, "primary")["kind"] == "stop"
+def test_a_read_taken_before_a_stop_may_still_list_the_buffer():
+    from .native_monitor_receipt import _retired_listing
+    request = Call("ui_events", {"action": "read", "buffer_id": "absent"}, {"id": 4}, {})
+    body = missing_buffer(request, ["live"])
+    _retired_listing(request, body, {5: "live"})
+    with pytest.raises(ValueError, match="still listed a buffer"):
+        _retired_listing(request, body, {3: "live"})
 
 
 def test_the_foreign_window_is_its_own_process_and_its_acknowledgements_are_ordered(tmp_path):
@@ -1018,12 +1066,10 @@ def test_a_missing_buffer_stop_is_not_a_successful_stop():
     assert shape(call, "primary")["kind"] == "missing-name"
 
 
-def test_a_bridge_less_stop_is_classified_by_its_refusal(tmp_path):
-    needs_archive()
-    output, stamp = archived(tmp_path)
-    capture = Capture(output, stamp)
-    sides, _ = capture.sides("fallback", "tool:ui_diff")
-    assert all(shape(call, "fallback")["kind"] in REFUSALS for call in sides["candidate"])
+def test_a_bridge_less_stop_is_classified_by_its_refusal():
+    pair, = [p for p in fallback_journey().rows if p["request"]["params"]["arguments"].get("action") == "stop"]
+    call = Call("ui_events", pair["request"]["params"]["arguments"], pair["request"], pair["response"])
+    assert shape(call, "fallback")["kind"] == "missing-name"
 
 
 # ── what a trace for a profile the archive really recorded looks like ──────────

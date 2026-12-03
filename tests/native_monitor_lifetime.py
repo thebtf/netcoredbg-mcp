@@ -159,7 +159,8 @@ def verify(trace):
     indexed, clocks = {}, {}
     for owner, stream in frames.items():
         record = peers[owner]
-        require(record['exit_code'] == 0 and record['forced'] is False and record['remaining_observed_processes'] == 0,
+        require(type(record['exit_code']) is int and record['exit_code'] == 0 and record['forced'] is False
+                and type(record['remaining_observed_processes']) is int and record['remaining_observed_processes'] == 0,
                 f'{owner}: unconfirmed normal EOF/cleanup')
         require('unexpectedEofOutput' not in record and 'journeyFailure' not in record, 'connection did not close normally')
         if trace['side'] == 'candidate':

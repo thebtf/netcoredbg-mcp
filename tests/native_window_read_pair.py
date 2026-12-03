@@ -29,9 +29,10 @@ def drained(record):
             isinstance(row, dict)
             and type(row.get("pid")) is int
             and row["pid"] > 0
-            and row.get("exit_code") == 0
+            and type(row.get("exit_code")) is int and row["exit_code"] == 0
             and row.get("forced") is False
-            and row.get("remaining_observed_processes") == 0
+            and type(row.get("remaining_observed_processes")) is int
+            and row["remaining_observed_processes"] == 0
             for row in record.values()
         )
     )
