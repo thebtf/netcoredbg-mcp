@@ -647,7 +647,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         CancellationToken cancellationToken, Action<string>? resourceEventObserver = null, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
         Action<object>? jobObservationForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
         Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null,
-        NativeShimStage? shimStage = null)
+        NativeShimStage? shimStage = null, Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(debuggerPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(programPath);
@@ -699,7 +699,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 ? debuggerPath : DapLaunchEnvironment.FindExecutable(debuggerPath);
             session._encHookPresent = OperatingSystem.IsWindows() && resolvedDebugger is not null
                 && File.Exists(Path.Combine(Path.GetDirectoryName(resolvedDebugger)!, "ncdbhook.dll"));
-            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken, functionBreakpoints).ConfigureAwait(false);
+            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken, functionBreakpoints, progressObserver).ConfigureAwait(false);
             return session;
         }
         catch (Exception startupFailure)
@@ -2239,14 +2239,19 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         IReadOnlyDictionary<string, string>? launchEnvironment,
         IReadOnlyList<DapSourceBreakpoint> breakpoints,
         DapLaunchOptions? launchOptions,
-        CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null)
+        CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
+        Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null)
     {
+        if (progressObserver is not null)
+            await progressObserver(LegacyLaunchStage.AdapterInitializing, cancellationToken).ConfigureAwait(false);
         await InitializeProtocolAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
         if (_encHookPresent)
         {
             _ = await SendRequestAsync("setHotReload", new { enable = true }, _requestTimeout, cancellationToken).ConfigureAwait(false);
             _encEnabled = true;
         }
+        if (progressObserver is not null)
+            await progressObserver(LegacyLaunchStage.BreakpointsSetting, cancellationToken).ConfigureAwait(false);
         await ConfigureBreakpointsAsync(breakpoints, cancellationToken).ConfigureAwait(false);
         if (functionBreakpoints is not null)
         {
@@ -2280,6 +2285,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             lock (_nativeSceneTargetIdentityGate)
                 _nativeSceneLaunchPending = _nativeSceneCaptureAuthorityInvalidated == 0 && HasNativeLaunchHistory();
         }
+        if (progressObserver is not null)
+            await progressObserver(LegacyLaunchStage.ProgramLaunching, cancellationToken).ConfigureAwait(false);
         var launch = await BeginRequestAsync(
             "launch",
             launchArguments,

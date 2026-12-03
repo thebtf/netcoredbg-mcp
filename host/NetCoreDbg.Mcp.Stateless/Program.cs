@@ -957,6 +957,12 @@ internal static partial class Program
                 }
             }
             var lifecycleHeld = false;
+            // The token belongs to this request only: a start or restart reports through it and no
+            // other call does. A request without a token allocates nothing and sends nothing.
+            LegacyLaunchTarget? progressTarget = null;
+            if (LegacyCompat && name is StartDebug or RestartDebug && context.Params.ProgressToken is { } progressToken)
+                progressTarget = new LegacyLaunchTarget(context.Server, progressToken,
+                    name == RestartDebug ? LegacyLaunchMode.Restart : LegacyLaunchMode.Start);
             var gateHeld = false;
             var breakpointHeld = false;
             var compositeEvaluationHeld = false;
@@ -1654,6 +1660,7 @@ internal static partial class Program
                     if (admission is not null) return admission;
                 }
                 var restarting = name == RestartDebug;
+                LegacyLaunchUpdate? restartAnnouncement = null;
                 if (restarting)
                 {
                     if (arguments.TryGetValue("rebuild", out var rebuildValue) && rebuildValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -1663,11 +1670,15 @@ internal static partial class Program
                     if (rebuild && (!_legacyLaunchConfig.TryGetValue("build_project", out var project)
                         || project.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(project.GetString())))
                         return LegacyError("Cannot rebuild on restart: no build_project in saved configuration");
+                    if (progressTarget is { } restartTarget)
+                        restartAnnouncement = new LegacyLaunchUpdate(0, LegacyLaunchProgress.RestartStartingMessage(rebuild));
                     cancellationToken.ThrowIfCancellationRequested();
                     JsonObject? smokeStop = null;
                     _legacyStopping = true;
                     _legacyGate.Release();
                     gateHeld = false;
+                    if (restartAnnouncement is { } announcement && progressTarget is { } announcedTarget)
+                        await LegacyLaunchProgress.ReportAsync(announcedTarget, announcement, cancellationToken).ConfigureAwait(false);
                     try { smokeStop = await _legacySmoke.StopActiveAsync(muxId, CancellationToken.None).ConfigureAwait(false); }
                     finally
                     {
@@ -1960,7 +1971,7 @@ internal static partial class Program
                             generation.Observe(eventName);
                             if (eventName == "stopped") ScheduleLegacyTrace(traceGeneration);
                         }, breakpointOptions, _legacyFunctionBreakpoints.ToArray(), restarting ? _legacyResolvedLaunch : null, value => resolvedLaunch = value,
-                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId)).ConfigureAwait(false);
+                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), progressTarget).ConfigureAwait(false);
                         startCompleted = true;
                     }
                     finally
@@ -5469,7 +5480,8 @@ internal static partial class Program
             RequestContext<CallToolRequestParams> context,
             CancellationToken cancellationToken, IDictionary<string, JsonElement>? argumentsOverride = null, Action<string>? resourceObserver = null, LegacyRequestedLine[]? breakpointOptions = null,
             LegacyFunctionBreakpoint[]? functionBreakpoints = null, LegacyResolvedLaunch? resolvedLaunch = null, Action<LegacyResolvedLaunch>? captureResolvedLaunch = null,
-            Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default)
+            Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default,
+            LegacyLaunchTarget? progress = null)
         {
             var arguments = argumentsOverride ?? context.Params.Arguments;
             if (!TryReadProgram(arguments, out var program, out var hasProgram)
@@ -5633,6 +5645,8 @@ internal static partial class Program
                 {
                     if (!DapBuildCoordinator.TryCreatePlan(projectRoot, preBuild.Project, preBuild.Configuration, out var plan))
                         return Error("start_debug_build_project_invalid", "START_DEBUG_BUILD_PROJECT_INVALID");
+                    if (progress is { } buildTarget)
+                        await LegacyLaunchProgress.ReportAsync(buildTarget, LegacyLaunchStage.BuildStarting, startupCancellation.Token).ConfigureAwait(false);
                     DapBuildResult build;
                     string? buildStage = null;
                     var buildTimer = Stopwatch.StartNew();
@@ -5677,6 +5691,8 @@ internal static partial class Program
                         return Error("start_debug_program_unavailable", "START_DEBUG_PROGRAM_UNAVAILABLE");
                     if (launchOptions?.WorkingDirectory is { } builtWorkingDirectory && !Directory.Exists(builtWorkingDirectory))
                         return Error("start_debug_cwd_unavailable", "START_DEBUG_CWD_UNAVAILABLE");
+                    if (progress is { } buildDoneTarget)
+                        await LegacyLaunchProgress.ReportAsync(buildDoneTarget, LegacyLaunchStage.BuildCompleted, startupCancellation.Token).ConfigureAwait(false);
                 }
                 if (argumentsOverride is not null && !preBuild.Enabled)
                 {
@@ -5753,6 +5769,8 @@ internal static partial class Program
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
                 adapterStartAttempted?.Invoke();
+                if (progress is { } debuggerTarget && !preBuild.Enabled)
+                    await LegacyLaunchProgress.ReportAsync(debuggerTarget, LegacyLaunchStage.DebuggerStarting, startupCancellation.Token).ConfigureAwait(false);
                 session = await NetCoreDbgSession.StartAsync(
                     launchDebuggerPath,
                     program!,
@@ -5764,7 +5782,9 @@ internal static partial class Program
                     _failedStartCleanupCompleted,
                     launchOptions,
                     startupCancellation.Token, resourceObserver, functionBreakpoints, _jobObservationForTest,
-                    _launchPhaseForTest, _launchTerminateForTest, _launchWaitForTest, shimStage).ConfigureAwait(false);
+                    _launchPhaseForTest, _launchTerminateForTest, _launchWaitForTest, shimStage,
+                    progress is { } observed ? (stage, stageToken) =>
+                        LegacyLaunchProgress.ReportAsync(observed, stage, stageToken) : null).ConfigureAwait(false);
                 shimStage = null;
                 _beforePublishForTest?.Invoke(session);
                 binding.AttachSession(session);
@@ -5805,6 +5825,9 @@ internal static partial class Program
                     OnRetirementRequested(token, session);
                 }
                 captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile));
+
+                if (progress is { } startedTarget && _isUsable(session) && !session.IsRetirementRequested)
+                    await LegacyLaunchProgress.ReportAsync(startedTarget, LegacyLaunchStage.SessionStarted, cancellationToken).ConfigureAwait(false);
 
                 var metadata = profile.Metadata;
                 return Result(new StartDebugSuccessContent(
