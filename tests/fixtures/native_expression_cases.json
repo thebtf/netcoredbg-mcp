@@ -28,6 +28,41 @@
       "text": "🛰 alpha=alpha"
     },
     {
+      "id": "astral-group-name",
+      "pattern": "(?P<𐐀>x)(?P=𐐀)",
+      "text": "xx"
+    },
+    {
+      "id": "middle-dot-id-continue",
+      "pattern": "(?P<a·b>x)(?P=a·b)",
+      "text": "xx"
+    },
+    {
+      "id": "invalid-symbol-id-start",
+      "pattern": "(?P<🛰>x)",
+      "text": "x"
+    },
+    {
+      "id": "trailing-class-hyphen",
+      "pattern": "[a-]+",
+      "text": "x-a!"
+    },
+    {
+      "id": "negated-trailing-class-hyphen",
+      "pattern": "[^a-]+",
+      "text": "-aXY-"
+    },
+    {
+      "id": "fixed-groupref-lookbehind",
+      "pattern": "(ab)(?<=\\1)c",
+      "text": "abc"
+    },
+    {
+      "id": "variable-groupref-lookbehind",
+      "pattern": "(?P<g>a+)(?<=(?P=g))b",
+      "text": "aab"
+    },
+    {
       "id": "unmatched-optional-group",
       "pattern": "(?P<a>a)?b",
       "text": "b"
@@ -103,6 +138,16 @@
       "text": "end\n"
     },
     {
+      "id": "possessive-iteration-commits",
+      "pattern": "(?:a|ab){2}+c",
+      "text": "abac"
+    },
+    {
+      "id": "global-verbose-flag",
+      "pattern": "(?x) a",
+      "text": "a"
+    },
+    {
       "id": "possessive-repeat",
       "pattern": "a++a",
       "text": "aaa"
@@ -148,6 +193,14 @@
         "a": {
           "b": false
         }
+      }
+    },
+    {
+      "id": "bare-field-union",
+      "expression": "$.a,b",
+      "document": {
+        "a": 1,
+        "b": 2
       }
     },
     {

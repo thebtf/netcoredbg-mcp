@@ -27,6 +27,7 @@ from pathlib import Path
 _sre = importlib.import_module("_sre")
 
 FLAG_WORD, FLAG_SPACE, FLAG_DIGIT = 1, 2, 4
+FLAG_ID_START, FLAG_ID_CONTINUE = 8, 16
 
 
 def flags_for(cp: int) -> int:
@@ -39,6 +40,10 @@ def flags_for(cp: int) -> int:
         value |= FLAG_SPACE
     if ch.isdecimal():
         value |= FLAG_DIGIT
+    if ch.isidentifier():
+        value |= FLAG_ID_START | FLAG_ID_CONTINUE
+    elif ("a" + ch).isidentifier():
+        value |= FLAG_ID_CONTINUE
     return value
 
 

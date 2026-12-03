@@ -12,6 +12,8 @@ internal sealed class PythonUnicodeTables
     private const int FlagWord = 1;
     private const int FlagSpace = 2;
     private const int FlagDigit = 4;
+    private const int FlagIdStart = 8;
+    private const int FlagIdContinue = 16;
 
     private readonly int[] _flagEnds;
     private readonly byte[] _flagValues;
@@ -42,6 +44,8 @@ internal sealed class PythonUnicodeTables
     internal bool IsWord(int codePoint) => HasFlag(codePoint, FlagWord);
     internal bool IsSpace(int codePoint) => HasFlag(codePoint, FlagSpace);
     internal bool IsDigit(int codePoint) => HasFlag(codePoint, FlagDigit);
+    internal bool IsIdentifierStart(int codePoint) => HasFlag(codePoint, FlagIdStart);
+    internal bool IsIdentifierContinue(int codePoint) => HasFlag(codePoint, FlagIdContinue);
 
     internal bool RangeContainsCase(int lo, int hi, int folded)
     {

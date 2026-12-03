@@ -1,5 +1,16 @@
 {
   "jsonpath": {
+    "bare-field-union": {
+      "matches": [
+        1,
+        2
+      ],
+      "status": "selected",
+      "value": [
+        1,
+        2
+      ]
+    },
     "dotted": {
       "matches": [
         "ok"
@@ -187,6 +198,26 @@
       "status": "match",
       "text": "\ud83d\udef0"
     },
+    "astral-group-name": {
+      "groupSpans": [
+        [
+          0,
+          1
+        ]
+      ],
+      "groups": [
+        "x"
+      ],
+      "named": {
+        "\ud801\udc00": "x"
+      },
+      "span": [
+        0,
+        2
+      ],
+      "status": "match",
+      "text": "xx"
+    },
     "atomic-group": {
       "status": "no_match"
     },
@@ -204,10 +235,39 @@
       "status": "match",
       "text": ""
     },
+    "fixed-groupref-lookbehind": {
+      "groupSpans": [
+        [
+          0,
+          2
+        ]
+      ],
+      "groups": [
+        "ab"
+      ],
+      "named": {},
+      "span": [
+        0,
+        3
+      ],
+      "status": "match",
+      "text": "abc"
+    },
     "fixed-lookbehind-rejection": {
       "message": "look-behind requires fixed-width pattern",
       "position": null,
       "status": "invalid"
+    },
+    "global-verbose-flag": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        1
+      ],
+      "status": "match",
+      "text": "a"
     },
     "ignore-case-ascii": {
       "groupSpans": [],
@@ -220,6 +280,11 @@
       "status": "match",
       "text": "TOKEN"
     },
+    "invalid-symbol-id-start": {
+      "message": "bad character in group name '\ud83d\udef0'",
+      "position": 4,
+      "status": "invalid"
+    },
     "lookbehind": {
       "groupSpans": [],
       "groups": [],
@@ -231,6 +296,37 @@
       "status": "match",
       "text": "42"
     },
+    "middle-dot-id-continue": {
+      "groupSpans": [
+        [
+          0,
+          1
+        ]
+      ],
+      "groups": [
+        "x"
+      ],
+      "named": {
+        "a\u00b7b": "x"
+      },
+      "span": [
+        0,
+        2
+      ],
+      "status": "match",
+      "text": "xx"
+    },
+    "negated-trailing-class-hyphen": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        2,
+        4
+      ],
+      "status": "match",
+      "text": "XY"
+    },
     "plain": {
       "groupSpans": [],
       "groups": [],
@@ -241,6 +337,9 @@
       ],
       "status": "match",
       "text": "token"
+    },
+    "possessive-iteration-commits": {
+      "status": "no_match"
     },
     "possessive-repeat": {
       "status": "no_match"
@@ -281,6 +380,17 @@
     },
     "surrogate-not-astral": {
       "status": "no_match"
+    },
+    "trailing-class-hyphen": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        3
+      ],
+      "status": "match",
+      "text": "-a"
     },
     "unclosed-group": {
       "message": "missing ), unterminated subpattern",
@@ -345,6 +455,11 @@
       "status": "match",
       "text": "b"
     },
+    "variable-groupref-lookbehind": {
+      "message": "look-behind requires fixed-width pattern",
+      "position": null,
+      "status": "invalid"
+    },
     "word-boundary": {
       "groupSpans": [],
       "groups": [],
@@ -357,7 +472,7 @@
       "text": "word"
     }
   },
-  "sourceSha256": "0b2223c8f01be114e239739454528bd116722e70091488b577d28b9766c70614",
+  "sourceSha256": "335ba7ef55d793e2730a333a639ebe5c610bd09e477ab3a6f5868988652dbafc",
   "versions": {
     "interpreter": "cpython",
     "jsonpath-ng": "1.8.0",
