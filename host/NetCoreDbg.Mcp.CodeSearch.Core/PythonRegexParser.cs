@@ -108,8 +108,9 @@ internal sealed class PythonRegexNode
     internal List<PythonRegexNode> Set { get; } = new();
 
     /// <summary>Mirrors <c>SubPattern.getwidth()</c>: the (min, max) width of this node.</summary>
-    internal (long Minimum, long Maximum) Width()
+    internal (long Minimum, long Maximum) Width(Action? budget = null)
     {
+        budget?.Invoke();
         switch (Op)
         {
             case PythonRegexOp.Branch:
@@ -118,7 +119,7 @@ internal sealed class PythonRegexNode
                     var high = 0L;
                     foreach (var branch in Branches)
                     {
-                        var (branchLow, branchHigh) = branch.Width();
+                        var (branchLow, branchHigh) = branch.Width(budget);
                         low = Math.Min(low, branchLow);
                         high = Math.Max(high, branchHigh);
                     }
@@ -131,7 +132,7 @@ internal sealed class PythonRegexNode
                     var high = 0L;
                     foreach (var item in Items)
                     {
-                        var (itemLow, itemHigh) = item.Width();
+                        var (itemLow, itemHigh) = item.Width(budget);
                         low = Add(low, itemLow);
                         high = Add(high, itemHigh);
                     }
@@ -144,7 +145,7 @@ internal sealed class PythonRegexNode
                     var high = 0L;
                     foreach (var item in Items)
                     {
-                        var (itemLow, itemHigh) = item.Width();
+                        var (itemLow, itemHigh) = item.Width(budget);
                         low = Add(low, itemLow);
                         high = Add(high, itemHigh);
                     }
@@ -155,7 +156,7 @@ internal sealed class PythonRegexNode
             case PythonRegexOp.MinRepeat:
             case PythonRegexOp.PossessiveRepeat:
                 {
-                    var (bodyLow, bodyHigh) = Items[0].Width();
+                    var (bodyLow, bodyHigh) = Items[0].Width(budget);
                     var low = Multiply(bodyLow, Minimum);
                     var high = Unbounded && bodyHigh > 0
                         ? PythonRegexProgram.MaxWidth
@@ -166,10 +167,10 @@ internal sealed class PythonRegexNode
                 return (MinimumWidth, MaximumWidth);
             case PythonRegexOp.GroupReferenceExists:
                 {
-                    var (yesLow, yesHigh) = Yes!.Width();
+                    var (yesLow, yesHigh) = Yes!.Width(budget);
                     if (No is not null)
                     {
-                        var (noLow, noHigh) = No.Width();
+                        var (noLow, noHigh) = No.Width(budget);
                         yesLow = Math.Min(yesLow, noLow);
                         yesHigh = Math.Max(yesHigh, noHigh);
                     }
@@ -313,11 +314,14 @@ internal sealed class PythonRegexParser
     private readonly PythonUnicodeTables _unicode = PythonUnicodeTables.Instance;
     private readonly long _deadline;
     private int _index;
+    private readonly Action _traversalTick;
+    private int _budgetSteps;
     private string? _next;
 
     private PythonRegexParser(string pattern, TimeSpan timeout)
     {
         _pattern = pattern;
+        _traversalTick = CheckTraversalBudget;
         _deadline = timeout == Timeout.InfiniteTimeSpan
             ? long.MaxValue
             : Environment.TickCount64 + Math.Max(1L, (long)timeout.TotalMilliseconds);
@@ -344,15 +348,17 @@ internal sealed class PythonRegexParser
         }
 
         var effective = FixFlags(parser._state.Flags);
-        ApplyFlags(root, effective);
+        parser.ApplyFlags(root, effective);
+        parser.CheckBudget();
         return new PythonRegexProgram(root, parser._state.Groups - 1, effective,
             new Dictionary<string, int>(parser._state.GroupNames, StringComparer.Ordinal),
             new Dictionary<int, int>(parser._state.GroupReferencePositions));
     }
 
     /// <summary>Resolves the flags in force for every node, exactly as CPython's compiler combines them.</summary>
-    private static void ApplyFlags(PythonRegexNode node, int flags)
+    private void ApplyFlags(PythonRegexNode node, int flags)
     {
+        CheckTraversalBudget();
         node.Flags = flags;
         switch (node.Op)
         {
@@ -389,6 +395,14 @@ internal sealed class PythonRegexParser
 
             case PythonRegexOp.Assert:
             case PythonRegexOp.AssertNot:
+                // The release validates lookbehind width only after the full pattern parsed.
+                if (node.LookBehind)
+                {
+                    var (minimum, maximum) = node.Items[0].Width(_traversalTick);
+                    if (minimum > MaxCode) throw new PythonRegexException("looks too much behind");
+                    if (minimum != maximum) throw new PythonRegexException("look-behind requires fixed-width pattern");
+                    node.Maximum = maximum;
+                }
                 foreach (var item in node.Items)
                 {
                     ApplyFlags(item, flags);
@@ -445,8 +459,14 @@ internal sealed class PythonRegexParser
         }
     }
 
+    private void CheckTraversalBudget()
+    {
+        if ((++_budgetSteps & 255) == 0) CheckBudget();
+    }
+
     private void Advance()
     {
+        CheckTraversalBudget();
         if (_index >= _pattern.Length)
         {
             _next = null;
@@ -1396,7 +1416,7 @@ internal sealed class PythonRegexParser
 
         if (capture)
         {
-            _state.CloseGroup(group, body);
+            _state.CloseGroup(group, body, _traversalTick);
         }
 
         if (atomic)
@@ -1475,24 +1495,9 @@ internal sealed class PythonRegexParser
             throw Error("missing ), unterminated subpattern", Tell() - start);
         }
 
-        var (minimum, maximum) = body.Width();
-        if (direction < 0)
-        {
-            if (minimum > MaxCode)
-            {
-                throw Error("looks too much behind");
-            }
-
-            if (minimum != maximum)
-            {
-                throw new PythonRegexException("look-behind requires fixed-width pattern");
-            }
-        }
-
         var node = new PythonRegexNode(positive ? PythonRegexOp.Assert : PythonRegexOp.AssertNot)
         {
             LookBehind = direction < 0,
-            Maximum = direction < 0 ? maximum : 0,
         };
         node.Items.Add(body);
         return node;
@@ -1714,7 +1719,7 @@ internal sealed class PythonRegexParser
             return group;
         }
 
-        internal void CloseGroup(int group, PythonRegexNode body) => GroupWidths[group] = body.Width();
+        internal void CloseGroup(int group, PythonRegexNode body, Action budget) => GroupWidths[group] = body.Width(budget);
 
         internal bool CheckGroup(int group) => group < Groups && GroupWidths[group] is not null;
 

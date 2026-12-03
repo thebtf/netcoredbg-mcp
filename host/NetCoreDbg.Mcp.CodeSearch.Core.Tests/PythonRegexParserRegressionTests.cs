@@ -69,6 +69,14 @@ public sealed class PythonRegexParserRegressionTests
         Assert.Equal(new PythonRegexGroup(0, 2, "ab"), hit.NamedGroups["n"]);
     }
 
+    [Fact]
+    public void InvalidLaterSyntaxPrecedesLookbehindWidthValidation()
+    {
+        var error = Assert.Throws<PythonRegexException>(() => PythonRegex.Compile("(?<=a*)["));
+        Assert.Equal("unterminated character set", error.Reason);
+        Assert.Equal(7, error.Position);
+    }
+
     // CPython rejects each of these with "look-behind requires fixed-width pattern".
     [Theory]
     [InlineData(@"(a+)(?<=\1)b")]
