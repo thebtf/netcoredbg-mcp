@@ -1,6 +1,8 @@
 """Compare installed WPF clients once per backend; qualify only complete monitor evidence."""
 
 import asyncio
+import json
+import subprocess
 import os
 import shutil
 from pathlib import Path
@@ -95,6 +97,11 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
         install_and_capture(root / "released", wheel, release_dependencies(root), adapter),
     )
     reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
+    if qualifying:
+        python = reference.with_name("python.exe")
+        data = subprocess.run([python, "-I", Path(__file__).with_name("native_snapshot_reference_retention.py")],
+                              cwd=root, check=True, capture_output=True, timeout=30)
+        save(output / "reference-retention.json", json.loads(data.stdout))
     candidate = unpack(package, root / "candidate")
     bridge = (candidate.parent / "bridge/FlaUIBridge.exe").resolve(strict=True)
     require(

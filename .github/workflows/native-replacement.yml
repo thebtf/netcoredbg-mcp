@@ -1,7 +1,7 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
+  ${{ inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
       (inputs.scope == 'winforms-modal' || (!inputs.scope && github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[diagnose-winforms]'))) && 'Window diagnostic / NCD-028' ||
@@ -43,12 +43,52 @@ permissions:
   contents: read
 
 jobs:
+  invalid-window-scope:
+    if: github.event_name == 'workflow_dispatch' && ((contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope) && inputs.card != 'NCD-035') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028'))
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
+
+  monitor-data:
+    name: Monitor contracts / windows-x64
+    if: inputs.card == 'NCD-035' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Exercise named retention and monitor data without starting a GUI or debugger
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install uv==0.13.5
+      - name: Compare the installed historical wheel's actual data store at the former limit
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, subprocess, tempfile
+          from pathlib import Path
+          from tests.installed_python_reference import TESTS, fetch_wheel, install_reference, release_dependencies
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as root:
+              root = Path(root)
+              python, _ = install_reference(root / 'released', fetch_wheel(root), release_dependencies(root))
+              subprocess.run([python, '-I', TESTS / 'native_snapshot_reference_retention.py'], cwd=root, check=True, timeout=30)
+          PY
+
   # An ordinary push only builds and checks. The exact receipt title, the exact job
   # names and the evidence archive exist only in a deliberate qualification, so a
   # green build run can never be mistaken for an installed proof of NCD-008.
   expressions:
     name: ${{ (inputs.card == 'NCD-008' && inputs.mode == 'qualification') && format('NCD-008 / {0}', matrix.platform) || format('Expression preflight / {0}', matrix.platform) }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
     strategy:
       fail-fast: false
       matrix:
@@ -292,7 +332,7 @@ jobs:
 
   bootstrap-preflight:
     name: Bootstrap preflight / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -313,7 +353,7 @@ jobs:
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-035' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) || (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) || (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
@@ -460,7 +500,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-035'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests.Start_|FullyQualifiedName~LegacyUiEventEvidenceTests.Monitor_FiltersByCursor|FullyQualifiedName~LegacyUiEventEvidenceTests.MonitorRead_CanJoin|FullyQualifiedName~EmptyEventFieldListsObserve'
+          --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests'
 
       - name: Inspect one installed WinForms modal without running the other desktop journeys
         if: env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'winforms-modal'

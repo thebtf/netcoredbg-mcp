@@ -1437,6 +1437,16 @@ def verify_evidence(output: Path, stamp: dict):
     return _summary(stamp, rebuilt)
 
 
+def legacy_wire_result(call):
+    result = call.response.get("result")
+    require(isinstance(result, dict) and set(result) == {"content", "isError"} and type(result["isError"]) is bool,
+            f"{call.name}: extra or missing released MCP result member")
+    blocks = result["content"]
+    require(isinstance(blocks, list) and len(blocks) == 1 and set(blocks[0]) == {"text", "type"}
+            and blocks[0]["type"] == "text" and isinstance(blocks[0]["text"], str)
+            and isinstance(json.loads(blocks[0]["text"]), dict), f"{call.name}: expected a released JSON text block")
+
+
 def receipt(output: Path, stamp: dict, archive_sha256: str):
     require(
         isinstance(archive_sha256, str) and re.fullmatch(r"[a-f0-9]{64}", archive_sha256),
@@ -1445,8 +1455,16 @@ def receipt(output: Path, stamp: dict, archive_sha256: str):
     from .native_monitor_lifetime import verify as verify_lifetime
 
     capture = Capture(output, stamp)
+    retained = load(capture.bounded(output / "reference-retention.json"))
+    require(retained.get("version") == "0.23.17" and retained.get("names") == 65
+            and retained["logicalUtf8Bytes"] > 16 * 1024**2 and retained["before"] == "s00" and retained["after"] == "s64"
+            and retained["changed"] == [{"element_id": "x", "changes": {"value": {"before": 0, "after": 64}}}],
+            "released retention boundary not observed")
     results = {}
     for side in SIDES:
+        for cell in CELLS:
+            for call in capture.peer_calls(cell, side):
+                legacy_wire_result(call)
         lifetime = load(capture.bounded(output / f"lifetime-{side}.json"))
         require(lifetime["side"] == side and lifetime["wires"]["A"] == capture.wire("primary", side)[1]
                 and lifetime["peers"]["A"] == capture.processes("primary", side)["peer"], "unrelated lifetime registration")

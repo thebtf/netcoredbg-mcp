@@ -169,9 +169,9 @@ public sealed class LegacyUiEventEvidenceTests
         Assert.Equal("monitor", started["monitor_id"]!.GetValue<string>());
         Assert.Equal(1, started["baseline_count"]!.GetValue<int>());
 
-        Call(store, "MonitorPoll", "monitor", Observation("row-1", ("text", "B")), 0);
-        Call(store, "MonitorPoll", "monitor", Observation("row-1", ("text", "C")), 1);
-        var history = Call(store, "MonitorEvents", "monitor", 1)!;
+        Call(store, "MonitorPoll", "monitor", Observation("row-1", ("text", "B")), JsonValue.Create(0));
+        Call(store, "MonitorPoll", "monitor", Observation("row-1", ("text", "C")), JsonValue.Create(1));
+        var history = Call(store, "MonitorEvents", "monitor", JsonValue.Create(1))!;
 
         Assert.Equal("PASS", history["status"]!.GetValue<string>());
         Assert.Equal("monitor", history["monitor_id"]!.GetValue<string>());
@@ -192,7 +192,7 @@ public sealed class LegacyUiEventEvidenceTests
     {
         var store = NewStore();
         Call(store, "MonitorStart", "monitor", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
-        var history = Call(store, "MonitorEvents", "monitor", 0)!;
+        var history = Call(store, "MonitorEvents", "monitor", JsonValue.Create(0))!;
 
         var blocked = LegacyUiEventBufferStoreWaitTimedOut(history);
 
@@ -236,7 +236,7 @@ public sealed class LegacyUiEventEvidenceTests
         Call(store, "Start", "alpha", Selector(), DefaultFields(), 20, Observation("row-1"));
 
         Assert.Null(Call(store, "Read", "missing", Observation("row-1")));
-        Assert.Null(Call(store, "MonitorEvents", "missing", 0));
+        Assert.Null(Call(store, "MonitorEvents", "missing", JsonValue.Create(0)));
 
         var missing = (JsonObject)Method("Missing").Invoke(store, ["missing", true])!;
         Assert.Equal("FAIL", missing["status"]!.GetValue<string>());
@@ -365,13 +365,42 @@ public sealed class LegacyUiEventEvidenceTests
             missing["data"]!["available_buffers"]!.AsArray().Select(node => node!.GetValue<string>()));
     }
 
+    [Theory]
+    [InlineData("2.0", "2", 0)]
+    [InlineData("-1e1", "-10", 1)]
+    [InlineData("2147483648", "2147483648", 0)]
+    [InlineData("9223372036854775808123", "9223372036854775808123", 0)]
+    public void IntegralEventArgumentsFilterAndEchoTheClientsActualCursor(string input, string echoed, int returned)
+    {
+        var events = NewStore();
+        Call(events, "Start", "m", Selector(), new[] { "text" }, 20, Observation("row", ("text", "A")));
+        Call(events, "MonitorPoll", "m", Observation("row", ("text", "B")), JsonValue.Create(0));
+        var args = JsonNode.Parse("{\"monitor_id\":\"m\",\"after_cursor\":" + input + "}")!.AsObject();
+        var reply = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null, ["ui_monitor_events", args, "running", events])!);
+        Assert.Equal(echoed, reply["data"]!["cursor"]!.ToJsonString());
+        Assert.Equal(returned, reply["data"]!["event_count"]!.GetValue<int>());
+    }
+
+    [Theory]
+    [InlineData("2e1", 20)]
+    [InlineData("5.0", 5)]
+    [InlineData("4000000000", 20)]
+    [InlineData("-17", 1)]
+    public void IntegralEventStartUsesTheReleasedPageBound(string number, int expected)
+    {
+        var args = JsonNode.Parse("{\"max_events\":" + number + "}")!.AsObject();
+        var limit = (int)RegistryMethod("LegacyEventLimit").Invoke(null, [args])!;
+        var query = (JsonObject)RegistryMethod("LegacyEventQuery").Invoke(null, [args, limit])!;
+        Assert.Equal(expected, query["max_results"]!.GetValue<int>());
+    }
+
     [Fact]
     public void Host_AnswersAWaitAtOnceWhenHistoryAlreadyHasEventsOrTimeoutIsZero()
     {
         var scope = NewScope();
         var events = EventsOf(scope);
         Call(events, "Start", "monitor", Selector(), new[] { "text" }, 20, Observation("row-1", ("text", "A")));
-        Call(events, "MonitorPoll", "monitor", Observation("row-1", ("text", "B")), 0);
+        Call(events, "MonitorPoll", "monitor", Observation("row-1", ("text", "B")), JsonValue.Create(0));
 
         var immediate = Envelope((CallToolResult)RegistryMethod("LegacyEventInputResult").Invoke(null,
             ["ui_monitor_wait", new JsonObject { ["monitor_id"] = "monitor", ["after_cursor"] = 0 }, "idle", events])!);

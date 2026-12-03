@@ -11,9 +11,16 @@ namespace NetCoreDbg.Mcp.Stateless;
 
 internal static partial class Program
 {
+    private static bool IsLegacySnapshotTool(string name) => name is "ui_snapshot" or "ui_diff";
+
+    private static bool IsLegacyEventTool(string name) => name is
+        "ui_events" or "ui_monitor_start" or "ui_monitor_poll" or "ui_monitor_wait" or "ui_monitor_events";
+
     private sealed partial class DebugSessionRegistry
     {
         private LegacyWpfScope? _legacyWpfScope;
+
+        private void RetireLegacyWpfScope() => Interlocked.Exchange(ref _legacyWpfScope, null)?.Snapshots.Dispose();
 
         private sealed class LegacyWpfScope(string sessionId, string? owner)
         {
@@ -47,11 +54,6 @@ internal static partial class Program
 
         private static bool IsLegacyDiscoveryTool(string name) => name is
             "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for";
-
-        private static bool IsLegacySnapshotTool(string name) => name is "ui_snapshot" or "ui_diff";
-
-        private static bool IsLegacyEventTool(string name) => name is
-            "ui_events" or "ui_monitor_start" or "ui_monitor_poll" or "ui_monitor_wait" or "ui_monitor_events";
 
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
@@ -208,14 +210,18 @@ internal static partial class Program
             if (!current()) return LegacyError("The selected window changed before the snapshot was published.", state);
             var snapshot = NativeUi.LegacyUiSnapshotProjection.Snapshot(data, name,
                 NativeUi.LegacyUiSnapshotProjection.Selector(arguments));
-            if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(snapshot)) > MaximumSerializedInspectionBytes)
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot);
+            if (bytes.Length > MaximumSerializedInspectionBytes)
                 return LegacyError("Inspection result exceeds 256 KiB.", state);
-            return scope.Snapshots.Save(name, snapshot) switch
+            var saved = scope.Snapshots.Save(name, bytes);
+            if (saved == NativeUi.LegacyUiSnapshotSave.Retired || !current())
+                return LegacyError("The selected window changed before the snapshot was published.", state);
+            return saved switch
             {
                 NativeUi.LegacyUiSnapshotSave.Saved => LegacyResponse(snapshot, state),
                 NativeUi.LegacyUiSnapshotSave.Duplicate =>
                     LegacyResponse(NativeUi.LegacyUiSnapshotProjection.Duplicate(name, scope.Snapshots), state),
-                _ => LegacyError("UI snapshot storage for this session is full; retire the session to capture more.", state),
+                _ => throw new InvalidOperationException("Unknown snapshot storage outcome."),
             };
         }
 
@@ -277,12 +283,12 @@ internal static partial class Program
             var known = events.Contains(id);
             if (name == "ui_monitor_wait")
             {
-                var afterCursor = arguments["after_cursor"]?.GetValue<int>() ?? 0;
+                var afterCursor = arguments["after_cursor"];
                 if (!known) return LegacyResponse(events.Missing(id), state);
                 // A wait answers at once when history already holds something above the cursor.
                 if (events.MonitorEvents(id, afterCursor) is { } history && history["events"]!.AsArray().Count != 0)
                     return LegacyResponse(history, state);
-                var timeout = Math.Max(0, arguments["timeout_ms"]?.GetValue<int>() ?? 1000);
+                var timeout = Math.Max(0, LegacyEventInteger(arguments, "timeout_ms", 1000));
                 return timeout == 0
                     ? LegacyResponse(NativeUi.LegacyUiEventBufferStore.WaitTimedOut(
                         events.MonitorEvents(id, afterCursor) ?? events.Missing(id)), state)
@@ -305,6 +311,13 @@ internal static partial class Program
             var candidate = new JsonObject { ["fields"] = JsonSerializer.SerializeToNode(LegacyEventRequestedFields(arguments)) };
             return FlaUIBridge.Commands.LegacyQueryProjection.InvalidFields(candidate);
         }
+
+        private static long LegacyEventInteger(JsonObject arguments, string key, long fallback) =>
+            arguments[key] is not { } input ? fallback : JsonIntegerInput.TryRead(input, out var value) ? value
+                : throw new InvalidDataException($"Invalid monitor integer: {key}.");
+
+        private static int LegacyEventLimit(JsonObject arguments) => (int)Math.Clamp(
+            LegacyEventInteger(arguments, "max_events", 20), 1, NativeUi.LegacyUiEventBufferStore.MaximumEvents);
 
         private static string[] LegacyEventRequestedFields(JsonObject arguments) =>
             arguments["fields"] is JsonArray { Count: > 0 } fields
@@ -330,7 +343,7 @@ internal static partial class Program
         {
             if (name == "ui_monitor_events")
                 return LegacyResponse(events.MonitorEvents(arguments["monitor_id"]!.GetValue<string>(),
-                    arguments["after_cursor"]?.GetValue<int>() ?? 0) ?? events.Missing(arguments["monitor_id"]!.GetValue<string>()), state);
+                    arguments["after_cursor"]) ?? events.Missing(arguments["monitor_id"]!.GetValue<string>()), state);
             if (name != "ui_events") return null;
 
             var bufferId = arguments["buffer_id"]!.GetValue<string>();
@@ -357,7 +370,7 @@ internal static partial class Program
             // is not here, and a wait with nothing retained or no time left. What remains always
             // has its buffer, so one stored selector drives at most one observation here.
             var id = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
-            var afterCursor = arguments["after_cursor"]?.GetValue<int>() ?? 0;
+            var afterCursor = arguments["after_cursor"];
 
             if (name == "ui_monitor_wait")
             {
@@ -367,14 +380,18 @@ internal static partial class Program
                 if (history["status"]!.GetValue<string>() != "PASS" || history["events"]!.AsArray().Count != 0)
                     return LegacyResponse(history, state);
 
-                var timeout = Math.Max(0, arguments["timeout_ms"]?.GetValue<int>() ?? 1000);
-                var interval = Math.Max(1, arguments["poll_interval_ms"]?.GetValue<int>() ?? 100);
+                var timeout = Math.Max(0, LegacyEventInteger(arguments, "timeout_ms", 1000));
+                var interval = Math.Max(1, LegacyEventInteger(arguments, "poll_interval_ms", 100));
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                deadline.CancelAfter(timeout);
+                var began = Stopwatch.GetTimestamp();
+                if (timeout <= int.MaxValue) deadline.CancelAfter((int)timeout);
                 try
                 {
                     while (true)
                     {
+                        var remaining = timeout - (long)Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+                        if (remaining <= 0) deadline.Cancel();
+                        else if (timeout > int.MaxValue && remaining <= int.MaxValue) deadline.CancelAfter((int)remaining);
                         await scope.MonitorSample.WaitAsync(deadline.Token).ConfigureAwait(false);
                         try
                         {
@@ -395,7 +412,13 @@ internal static partial class Program
                             if (polled["events"]!.AsArray().Count != 0) return LegacyResponse(polled, state);
                         }
                         finally { scope.MonitorSample.Release(); }
-                        await Task.Delay(interval, deadline.Token).ConfigureAwait(false);
+                        remaining = timeout - (long)Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+                        for (var delay = Math.Min(interval, remaining); delay > 0;)
+                        {
+                            var chunk = (int)Math.Min(int.MaxValue, delay);
+                            await Task.Delay(chunk, deadline.Token).ConfigureAwait(false);
+                            delay -= chunk;
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
@@ -413,7 +436,7 @@ internal static partial class Program
             var starting = name == "ui_monitor_start" ||
                 (name == "ui_events" && arguments["action"]!.GetValue<string>() == "start");
             var query = starting
-                ? LegacyEventQuery(arguments, arguments["max_events"]?.GetValue<int>() ?? 20)
+                ? LegacyEventQuery(arguments, LegacyEventLimit(arguments))
                 : scope.Events.QueryArguments(id);
             if (query is null) return LegacyResponse(scope.Events.Missing(id, includeMonitorId: name != "ui_events"), state);
             var observation = await binding.ObserveLegacyDiscoveryAsync("ui_query", query, scope.Window, current, token)
@@ -429,7 +452,7 @@ internal static partial class Program
             {
                 var selector = NativeUi.LegacyUiSnapshotProjection.Selector(arguments);
                 var fields = LegacyEventRequestedFields(arguments);
-                var limit = arguments["max_events"]?.GetValue<int>() ?? 20;
+                var limit = LegacyEventLimit(arguments);
                 return LegacyResponse(name == "ui_monitor_start"
                     ? scope.Events.MonitorStart(id, selector, fields, limit, data)
                     : scope.Events.Start(id, selector, fields, limit, data), state);

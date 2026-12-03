@@ -1,3 +1,4 @@
+using System.IO.MemoryMappedFiles;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -176,75 +177,88 @@ internal static class LegacyUiSnapshotProjection
     }
 }
 
-/// <summary>
-/// Session-scoped snapshot storage. Every value enters and leaves as a copy, so a caller
-/// cannot reach retained evidence and change a later diff. A name is kept for the life of
-/// the owner scope, as the released store keeps it for the life of the session; a capture
-/// past the retained ceiling is refused and never replaces an earlier name.
-/// </summary>
-internal sealed class LegacyUiSnapshotStore
+/// <summary>Names live for the owner scope. Bytes past its managed payload budget use private,
+/// unnamed OS-backed pages; no snapshot is evicted and no named capture file is created.</summary>
+internal sealed class LegacyUiSnapshotStore : IDisposable
 {
-    /// <summary>
-    /// The default retained ceiling for one session scope: 64 captures of the largest
-    /// per-capture size the host already accepts. It bounds the scope and never removes a
-    /// stored name.
-    /// </summary>
-    internal const int MaximumRetainedBytes = 64 * 256 * 1024;
+    internal const int ResidentPayloadBudget = 16 * 1024 * 1024;
+    private const int ChunkBytes = 1024 * 1024;
+    private readonly Dictionary<string, Entry> _snapshots = new(StringComparer.Ordinal);
+    private readonly List<MemoryMappedFile> _chunks = [];
+    private int _residentRemaining;
+    private int _chunkOffset;
+    private bool _retired;
 
-    private readonly Dictionary<string, JsonObject> _snapshots = new(StringComparer.Ordinal);
-    private readonly int _maximumRetainedBytes;
+    private readonly record struct Entry(byte[]? Bytes, MemoryMappedFile? Chunk, int Offset, int Length);
 
-    internal LegacyUiSnapshotStore(int maximumRetainedBytes = MaximumRetainedBytes)
+    internal LegacyUiSnapshotStore(int residentBudget = ResidentPayloadBudget)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRetainedBytes);
-        _maximumRetainedBytes = maximumRetainedBytes;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(residentBudget);
+        _residentRemaining = residentBudget;
     }
-
-    /// <summary>Bytes already retained by this scope, charged at capture time.</summary>
-    private int _retainedBytes;
 
     internal bool Contains(string name)
     {
-        lock (_snapshots)
-            return _snapshots.ContainsKey(name);
+        lock (_snapshots) return _snapshots.ContainsKey(name);
     }
 
-    /// <summary>Released <c>names()</c>: sorted, so a refusal lists them in one order.</summary>
     internal string[] Names()
     {
-        lock (_snapshots)
-            return [.. _snapshots.Keys.OrderBy(static name => name, LegacyUiSnapshotProjection.EvidenceOrder)];
+        lock (_snapshots) return [.. _snapshots.Keys.OrderBy(static name => name, LegacyUiSnapshotProjection.EvidenceOrder)];
     }
 
     internal JsonObject? Get(string name)
     {
         lock (_snapshots)
-            return _snapshots.TryGetValue(name, out var snapshot) ? snapshot.DeepClone().AsObject() : null;
+        {
+            if (!_snapshots.TryGetValue(name, out var entry)) return null;
+            if (entry.Bytes is { } bytes) return JsonNode.Parse(bytes)!.AsObject();
+            using var view = entry.Chunk!.CreateViewStream(entry.Offset, entry.Length, MemoryMappedFileAccess.Read);
+            return JsonNode.Parse(view)!.AsObject();
+        }
     }
 
-    /// <summary>
-    /// Stores one named capture. An existing name is never replaced, and a capture that
-    /// passes <see cref="MaximumRetainedBytes"/> is refused with the retained state intact.
-    /// </summary>
-    internal LegacyUiSnapshotSave Save(string name, JsonObject snapshot)
+    // The caller transfers the separately serialized, size-checked payload to this store.
+    internal LegacyUiSnapshotSave Save(string name, byte[] bytes)
     {
-        var retained = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(snapshot));
         lock (_snapshots)
         {
-            if (_snapshots.ContainsKey(name))
-                return LegacyUiSnapshotSave.Duplicate;
-            if (retained > _maximumRetainedBytes - _retainedBytes)
-                return LegacyUiSnapshotSave.Capacity;
-            _snapshots[name] = snapshot.DeepClone().AsObject();
-            _retainedBytes += retained;
+            if (_retired) return LegacyUiSnapshotSave.Retired;
+            if (_snapshots.ContainsKey(name)) return LegacyUiSnapshotSave.Duplicate;
+            Entry entry;
+            if (bytes.Length <= _residentRemaining)
+            {
+                entry = new(bytes, null, 0, bytes.Length);
+                _residentRemaining -= bytes.Length;
+            }
+            else
+            {
+                if (_chunks.Count == 0 || bytes.Length > ChunkBytes - _chunkOffset)
+                {
+                    _chunks.Add(MemoryMappedFile.CreateNew(null, ChunkBytes, MemoryMappedFileAccess.ReadWrite));
+                    _chunkOffset = 0;
+                }
+                var chunk = _chunks[^1];
+                using (var view = chunk.CreateViewStream(_chunkOffset, bytes.Length, MemoryMappedFileAccess.Write))
+                    view.Write(bytes);
+                entry = new(null, chunk, _chunkOffset, bytes.Length);
+                _chunkOffset += bytes.Length;
+            }
+            _snapshots.Add(name, entry);
             return LegacyUiSnapshotSave.Saved;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_snapshots)
+        {
+            _retired = true;
+            _snapshots.Clear();
+            foreach (var chunk in _chunks) chunk.Dispose();
+            _chunks.Clear();
         }
     }
 }
 
-internal enum LegacyUiSnapshotSave
-{
-    Saved,
-    Duplicate,
-    Capacity,
-}
+internal enum LegacyUiSnapshotSave { Saved, Duplicate, Retired }

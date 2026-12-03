@@ -1161,6 +1161,16 @@ def test_a_forged_cancellation_is_refused_on_the_derived_wire(tmp_path):
         _cancellations(capture, "primary", "candidate")
 
 
+def test_legacy_wire_result_checks_the_transport_members_not_only_the_decoded_data():
+    from .native_monitor_receipt import legacy_wire_result
+    body = {"state": "running", "data": {"status": "PASS"}}
+    base = {"content": [{"type": "text", "text": json.dumps(body)}], "isError": False}
+    legacy_wire_result(Call("ui_monitor_events", {}, {}, {"result": base}))
+    for change in ({"structuredContent": body}, {"resultType": "complete"}, {"isError": 0}, {"content": []}):
+        with pytest.raises(ValueError):
+            legacy_wire_result(Call("ui_monitor_events", {}, {}, {"result": {**base, **change}}))
+
+
 def test_a_cancel_sent_after_its_acknowledgement_is_refused(tmp_path):
     write, stamp = journey_capture(tmp_path, keys=list(CASES))
     capture = Capture(write, stamp)

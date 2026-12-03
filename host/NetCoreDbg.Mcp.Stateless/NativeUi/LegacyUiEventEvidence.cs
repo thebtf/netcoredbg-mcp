@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
@@ -154,14 +155,14 @@ internal sealed class LegacyUiEventBufferStore
     }
 
     /// <summary>Released <c>monitor_poll</c>: fold one observation, then answer by cursor.</summary>
-    internal JsonObject? MonitorPoll(string monitorId, JsonObject current, int afterCursor)
+    internal JsonObject? MonitorPoll(string monitorId, JsonObject current, JsonNode? cursor)
     {
         lock (_gate)
         {
             if (!_buffers.TryGetValue(monitorId, out var buffer))
                 return null;
             Append(buffer, current);
-            return Events(buffer, monitorId, afterCursor);
+            return Events(buffer, monitorId, cursor);
         }
     }
 
@@ -183,10 +184,10 @@ internal sealed class LegacyUiEventBufferStore
     }
 
     /// <summary>Released <c>monitor_events</c>: retained history above the cursor, no observation.</summary>
-    internal JsonObject? MonitorEvents(string monitorId, int afterCursor)
+    internal JsonObject? MonitorEvents(string monitorId, JsonNode? cursor)
     {
         lock (_gate)
-            return _buffers.TryGetValue(monitorId, out var buffer) ? Events(buffer, monitorId, afterCursor) : null;
+            return _buffers.TryGetValue(monitorId, out var buffer) ? Events(buffer, monitorId, cursor) : null;
     }
 
     /// <summary>Released <c>_monitor_wait_timed_out</c>: a passing payload becomes a bounded block.</summary>
@@ -248,8 +249,11 @@ internal sealed class LegacyUiEventBufferStore
         buffer.Baseline = current.DeepClone().AsObject();
     }
 
-    private static JsonObject Events(LegacyUiEventBuffer buffer, string monitorId, int afterCursor)
+    private static JsonObject Events(LegacyUiEventBuffer buffer, string monitorId, JsonNode? cursor)
     {
+        var afterCursor = 0L;
+        if (cursor is not null && !JsonIntegerInput.TryRead(cursor, out afterCursor))
+            throw new InvalidDataException("Invalid monitor cursor.");
         var events = new JsonArray();
         foreach (var stored in buffer.Events)
             if (stored["sequence"]!.GetValue<int>() > afterCursor)
@@ -264,7 +268,9 @@ internal sealed class LegacyUiEventBufferStore
             ["events"] = events,
             ["event_count"] = events.Count,
             ["retained_event_count"] = buffer.Events.Count,
-            ["cursor"] = afterCursor,
+            // The filter only needs an Int64 boundary; a client can still send and get back a larger integer.
+            ["cursor"] = afterCursor is long.MaxValue or -long.MaxValue or long.MinValue ? cursor!.DeepClone()
+                : afterCursor is >= int.MinValue and <= int.MaxValue ? JsonValue.Create((int)afterCursor) : JsonValue.Create(afterCursor),
             ["next_cursor"] = buffer.NextSequence - 1,
             ["oldest_cursor"] = oldest,
             ["dropped_count"] = buffer.DroppedCount,

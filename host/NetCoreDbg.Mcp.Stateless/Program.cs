@@ -117,9 +117,19 @@ internal static partial class Program
             .WithCallToolHandler(async (context, cancellationToken) =>
             {
                 if (sessions.LegacyCompat)
-                    return NativeCodeSearch.IsNativeTool(context.Params.Name) || context.Params.Name == "search_source"
-                        ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
-                        : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                {
+                    var name = context.Params.Name;
+                    if (NativeCodeSearch.IsNativeTool(name) || name == "search_source")
+                        return await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false);
+                    var legacy = await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                    if (context.JsonRpcRequest.Context?.ProtocolVersion != "2026-07-28" &&
+                        (IsLegacySnapshotTool(name) || IsLegacyEventTool(name)))
+                    {
+                        legacy.StructuredContent = null;
+                        legacy.ResultType = null;
+                    }
+                    return legacy;
+                }
                 if (!NativeCodeSearch.IsNativeTool(context.Params.Name))
                     return await sessions.CallAsync(context, cancellationToken).ConfigureAwait(false);
 
@@ -1021,7 +1031,7 @@ internal static partial class Program
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
                     {
-                        Volatile.Write(ref _legacyWpfScope, null);
+                        RetireLegacyWpfScope();
                         _legacyHasOwner = false;
                         _legacyOwner = null;
                     }
@@ -1035,7 +1045,7 @@ internal static partial class Program
                     if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
                 if (name is StartDebug or StopDebug or RestartDebug or TerminateDebug or AttachDebug)
-                    Volatile.Write(ref _legacyWpfScope, null);
+                    RetireLegacyWpfScope();
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
@@ -1060,8 +1070,15 @@ internal static partial class Program
                             return snapshotRefusal;
                         return LegacyError("An owned local launch is required.", state);
                     }
-                    if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
-                        Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
+                    LegacyWpfScope scope;
+                    lock (_lifetimeGate)
+                    {
+                        if (_shutdownRequested) return LegacyError("The debug session is shutting down.", state);
+                        if (_legacyWpfScope is { } existing && existing.SessionId == id && existing.Owner == muxId)
+                            scope = existing;
+                        else
+                            Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Snapshots.Dispose();
+                    }
                     var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
                     if (!scope.TryEnter(monitorRead))
                         return LegacyError("Another window operation is in progress.", state);
@@ -7967,6 +7984,7 @@ internal static partial class Program
                 cancelProvision = !_startShutdownDisposed;
                 shutdownToken = _startShutdownDisposed ? cancellationToken : _startShutdown.Token;
             }
+            RetireLegacyWpfScope();
             var provisionCancellation = cancelProvision ? _provisionShutdown.CancelAsync() : Task.CompletedTask;
 
             var closes = slots.ToDictionary(static slot => slot, slot => slot.CloseAndDrainAsync(shutdownToken));

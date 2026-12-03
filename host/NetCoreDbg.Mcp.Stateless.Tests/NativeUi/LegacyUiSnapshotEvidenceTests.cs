@@ -47,11 +47,11 @@ public sealed class LegacyUiSnapshotEvidenceTests
             args: [maximumRetainedBytes ?? DefaultCeiling], culture: null)!;
 
     private static readonly int DefaultCeiling = (int)Store
-        .GetField("MaximumRetainedBytes", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)!
+        .GetField("ResidentPayloadBudget", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)!
         .GetRawConstantValue()!;
 
     private static string Save(object store, JsonObject snapshot) =>
-        Method(Store, "Save").Invoke(store, [snapshot["snapshot"]!.GetValue<string>(), snapshot])!.ToString()!;
+        Method(Store, "Save").Invoke(store, [snapshot["snapshot"]!.GetValue<string>(), JsonSerializer.SerializeToUtf8Bytes(snapshot)])!.ToString()!;
 
     private static JsonObject? Get(object store, string name) =>
         (JsonObject?)Method(Store, "Get").Invoke(store, [name]);
@@ -200,23 +200,45 @@ public sealed class LegacyUiSnapshotEvidenceTests
     }
 
     [Fact]
-    public void Store_RefusesACapturePastTheCeilingWithoutErasingEarlierNames()
+    public void Store_DiffsBeyondTheResidentBudgetAndRetiresEveryCapture()
     {
-        var kept = Capture("kept");
-        var store = NewStore(PayloadBytes(kept));
-
-        Assert.Equal("Saved", Save(store, kept));
-
-        // The first name exactly filled the ceiling, so a further name cannot be stored.
-        var pending = Capture("second");
-        Assert.Equal("Capacity", Save(store, pending));
-
-        Assert.Equal(new[] { "kept" }, Names(store));
-        Assert.Equal("kept", Get(store, "kept")!["snapshot"]!.GetValue<string>());
-        Assert.Null(Get(store, "second"));
+        var first = Capture("first", ("x", new JsonObject { ["text"] = "before" }));
+        var next = Capture("next", ("x", new JsonObject { ["text"] = "after" }));
+        using var store = (IDisposable)NewStore(PayloadBytes(first));
+        Assert.Equal("Saved", Save(store, first));
+        Assert.Equal("Saved", Save(store, next));
+        next["status"] = "MUTATED";
+        Assert.Equal("PASS", Get(store, "next")!["status"]!.GetValue<string>());
+        var args = new JsonObject { ["before"] = "first", ["after"] = "next", ["fields"] = new JsonArray("text") };
+        var result = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null, [args, "running", store])!;
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"element_id":"x","changes":{"text":{"before":"before","after":"after"}}}]"""),
+            Envelope(result)["data"]!["changed"]));
+        Assert.Equal("Duplicate", Save(store, Capture("next")));
+        store.Dispose();
+        Assert.Empty(Names(store));
+        Assert.Null(Get(store, "next"));
+        Assert.Equal("Retired", Save(store, Capture("late")));
     }
 
-    /// <summary>What one capture is charged against the scope ceiling.</summary>
+    [Fact]
+    public void Store_AdmitsTheSixtyFifthNameAcrossTheFormerProductionBoundary()
+    {
+        using var store = (IDisposable)NewStore();
+        for (var i = 0; i < 65; i++)
+        {
+            var capture = Capture($"s{i:00}", ("x", new JsonObject { ["text"] = "", ["value"] = i }));
+            if (i < 64)
+                capture["elements"]![0]!["text"] = new string('x', 256 * 1024 - PayloadBytes(capture));
+            Assert.Equal("Saved", Save(store, capture));
+        }
+        var args = new JsonObject { ["before"] = "s00", ["after"] = "s64", ["fields"] = new JsonArray("value") };
+        var result = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null, [args, "running", store])!;
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"element_id":"x","changes":{"value":{"before":0,"after":64}}}]"""),
+            Envelope(result)["data"]!["changed"]));
+        Assert.Equal(65, Names(store).Length);
+    }
+
+    /// <summary>What one serialized capture occupies.</summary>
     private static int PayloadBytes(JsonObject capture) =>
         System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(capture));
 
