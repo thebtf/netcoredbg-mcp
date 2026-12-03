@@ -1,6 +1,6 @@
 name: Native replacement
 
-run-name: Native replacement / ${{ inputs.card || 'NCD-027' }}
+run-name: ${{ inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) || format('Native replacement / {0}', inputs.card || 'NCD-027') }}
 
 on:
   push:
@@ -13,6 +13,12 @@ on:
         required: true
         default: NCD-027
         options: [NCD-027, NCD-046]
+      install_platform:
+        description: One install platform for diagnosis, or all five for acceptance
+        type: choice
+        default: all
+        options:
+          [all, windows-x64, linux-x64, linux-arm64, macos-x64, macos-arm64]
 
 permissions:
   actions: read
@@ -37,17 +43,12 @@ jobs:
     needs: verify-stock-metadata
     name: NCD-046 / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'
-    runs-on: ${{ matrix.image }}
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { platform: windows-x64, image: windows-latest }
-          - { platform: linux-x64, image: ubuntu-24.04 }
-          - { platform: linux-arm64, image: ubuntu-24.04-arm }
-          - { platform: macos-x64, image: macos-15-intel }
-          - { platform: macos-arm64, image: macos-15 }
+        platform: ${{ fromJSON((!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
     env:
       INSTALL_PLATFORM: ${{ matrix.platform }}
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -99,6 +100,7 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: error
       - name: Print the receipt for this uploaded artifact
+        if: "!inputs.install_platform || inputs.install_platform == 'all'"
         shell: pwsh
         env:
           INSTALL_ARCHIVE_DIGEST: ${{ steps.archive.outputs.artifact-digest }}
