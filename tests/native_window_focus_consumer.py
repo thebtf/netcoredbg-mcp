@@ -682,6 +682,21 @@ async def journey(
         require_focus_pixels(scoped_read, moved, "B", CONTROL_B)
         observed_b["afterExplicitSwitch"] = {"window": selected, "read": read, "assert": assertion}
         second_window_calls.extend((switched, scoped_read, scoped_assert))
+    for label, selector in (
+        ('control_type', {'control_type': CONTROL_TYPE}),
+        ('root_id', {'root_id': SECOND_ROOT_ID, 'control_type': CONTROL_TYPE}),
+        ('xpath', {'xpath': f"//*[@AutomationId='{CONTROL_B}']"}),
+    ):
+        answer = await call(wire, 'ui_focus', {'action': 'assert', **selector})
+        if profile == 'primary':
+            facts = assert_facts(answer)
+            require(facts['status'] == 'PASS' and facts['focused'] is True and
+                    facts['expected']['automationId'] == (facts['actual'] or {}).get('automationId') == CONTROL_B,
+                    f'{side}: {selector} did not resolve the focused control inside B: {answer.envelope}')
+        else:
+            facts = refusal_facts(answer)
+            require(facts == {'status': 'UNSUPPORTED', 'reason': UNSUPPORTED_REASON}, f'{side}: {selector} produced fallback focus evidence')
+        recorder.record('tool:ui_focus/' + label, 'queried the focused control in the second owned window', facts, [answer])
     final = await oracle.moved(SAMPLE, next_request=wire.next_id)
     require(
         final["focused"] == "B" and focus_witness(final) == witness_after,

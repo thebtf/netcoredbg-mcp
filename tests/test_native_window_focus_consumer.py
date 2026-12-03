@@ -472,8 +472,15 @@ class FakeWire:
             "A": (CONTROL_A, NAME_A),
             "A2": (CONTROL_A2, NAME_A2),
         }
+        root = MAIN_ROOT_ID if self.selected_role == "A" else SECOND_ROOT_ID
+        if selector.get("root_id", root) != root:
+            return None
         for key, (automation_id, name) in by_key.items():
             if selector.get("automation_id") == automation_id or selector.get("name") == name:
+                return key
+            if selector.get("xpath") == f"//*[@AutomationId='{automation_id}']":
+                return key
+            if not (selector.keys() - {"control_type", "root_id"}) and selector.get("control_type") == CONTROL_TYPE:
                 return key
         return None
 
@@ -574,6 +581,9 @@ def test_journey_records_every_primary_row(peer, tmp_path):
         "tool:ui_get_focused_element",
         "tool:ui_get_focused_element/freshness",
         "tool:ui_focus/action",
+        "tool:ui_focus/control_type",
+        "tool:ui_focus/root_id",
+        "tool:ui_focus/xpath",
         "tool:ui_focus",
         "tool:ui_focus/name",
         "tool:ui_focus/mismatch",
@@ -604,6 +614,9 @@ def test_journey_records_the_bridge_less_refusal_only(peer, tmp_path):
         "tool:ui_get_focused_element",
         "tool:ui_get_focused_element/freshness",
         "tool:ui_focus/action",
+        "tool:ui_focus/control_type",
+        "tool:ui_focus/root_id",
+        "tool:ui_focus/xpath",
         "tool:ui_focus",
         "AC-029-1",
         "AC-029-2",
