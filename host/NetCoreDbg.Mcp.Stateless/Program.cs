@@ -51,6 +51,13 @@ internal static partial class Program
             await RunUnixProcessGroupProxyAsync(arguments[1], arguments[2]).ConfigureAwait(false);
             return;
         }
+        if (!OperatingSystem.IsWindows()
+            && arguments.Length == 1
+            && string.Equals(arguments[0], LinuxFileObservationWire.WorkerArgument, StringComparison.Ordinal))
+        {
+            await LinuxFileObservationWire.RunAsync().ConfigureAwait(false);
+            return;
+        }
         if (await NativeCommandLine.HandleAsync(arguments).ConfigureAwait(false))
             return;
 

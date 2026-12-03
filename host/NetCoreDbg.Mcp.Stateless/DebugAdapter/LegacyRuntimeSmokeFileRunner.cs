@@ -170,38 +170,55 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool settled = false;
         bool timedOut = false;
         bool unknownEffect = false;
+        string? fileCleanupFailure = null;
+        LinuxFileObservationSession? fileObservation = null;
+        if (OperatingSystem.IsLinux() && probes.Any(node => Text(node?["kind"]) == "file.json"))
+            fileObservation = new LinuxFileObservationSession();
         try
         {
-            executionToken.ThrowIfCancellationRequested();
-            if (transition.ContainsKey("action"))
-                actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
-            if (idleMs != 0) await Task.Delay(idleMs, executionToken).ConfigureAwait(false);
-            settled = true;
-            metricClock.Stop();
-            foreach (var node in probes)
+            try
             {
-                var probe = (JsonObject)node!;
                 executionToken.ThrowIfCancellationRequested();
-                var observation = Text(probe["kind"]) is "output.since" or "output.field" or "debug.evaluate"
-                    ? probeObserver is null
-                        ? new JsonObject { ["name"] = Text(probe["name"]) ?? Text(probe["kind"]), ["kind"] = Text(probe["kind"]), ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
-                        : await probeObserver(probe, executionToken).ConfigureAwait(false)
-                    : await ObserveAsync(probe, executionToken).ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                observed.Add(observation);
-                if (observation["outcome_unknown"]?.GetValue<bool>() == true)
+                if (transition.ContainsKey("action"))
+                    actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
+                if (idleMs != 0) await Task.Delay(idleMs, executionToken).ConfigureAwait(false);
+                settled = true;
+                metricClock.Stop();
+                foreach (var node in probes)
                 {
-                    unknownEffect = true;
-                    break;
+                    var probe = (JsonObject)node!;
+                    executionToken.ThrowIfCancellationRequested();
+                    var observation = Text(probe["kind"]) is "output.since" or "output.field" or "debug.evaluate"
+                        ? probeObserver is null
+                            ? new JsonObject { ["name"] = Text(probe["name"]) ?? Text(probe["kind"]), ["kind"] = Text(probe["kind"]), ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
+                            : await probeObserver(probe, executionToken).ConfigureAwait(false)
+                        : await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    observed.Add(observation);
+                    if (observation["outcome_unknown"]?.GetValue<bool>() == true)
+                    {
+                        unknownEffect = true;
+                        break;
+                    }
+                    if (budgeted && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5))) { timedOut = true; break; }
                 }
-                if (budgeted && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5))) { timedOut = true; break; }
+            }
+            catch (OperationCanceledException) when (budgeted && !cancellationToken.IsCancellationRequested && executionToken.IsCancellationRequested)
+            {
+                timedOut = true;
             }
         }
-        catch (OperationCanceledException) when (budgeted && !cancellationToken.IsCancellationRequested && executionToken.IsCancellationRequested)
+        finally
         {
-            timedOut = true;
+            metricClock.Stop();
+            // The worker is drained on every exit path, so its ownership is either confirmed by
+            // an observed exit or reported as unconfirmed. Every wait here is bounded.
+            if (fileObservation is not null)
+            {
+                try { await fileObservation.DisposeAsync().ConfigureAwait(false); }
+                finally { fileCleanupFailure = fileObservation.CleanupFailure; }
+            }
         }
-        metricClock.Stop();
         cancellationToken.ThrowIfCancellationRequested();
         if (timedOut) observed.Clear();
         var fileBudget = observed.Any(node => Text(node?["kind"]) == "file.json") ? new FileEvidenceBudget(observed, probes) : null;
@@ -289,6 +306,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             };
             var cleanup = Cleanup();
             if (unconfirmedEffect) MarkUnconfirmed(cleanup);
+            if (fileCleanupFailure is not null) MarkWorkerCleanupUnconfirmed(cleanup, fileCleanupFailure);
             cleanup["failed_case_cleanups"] = new JsonArray();
             long elapsed = started.ElapsedMilliseconds;
             var result = new JsonObject
@@ -381,7 +399,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
-    private static async Task<JsonObject> ObserveAsync(JsonObject probe, CancellationToken cancellationToken)
+    private static async Task<JsonObject> ObserveAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
+        CancellationToken cancellationToken)
     {
         string path = Text(probe["path"])!;
         string expression = Text(probe["jsonpath"])!;
@@ -390,6 +409,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            byte[] content;
+            string resolvedPath = path;
             if (OperatingSystem.IsWindows())
             {
                 string current = Path.GetPathRoot(path)!;
@@ -408,32 +429,39 @@ internal static class LegacyRuntimeSmokeFileRunner
                         return result;
                     }
                 }
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            var resolvedPath = path;
-            await using var stream = OperatingSystem.IsWindows()
-                ? new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 8192, FileOptions.Asynchronous | FileOptions.SequentialScan)
-                : LinuxRegularJsonFile.Open(path, MaxFileBytes, out resolvedPath);
-            result["resolved_path"] = resolvedPath;
-            if (!stream.CanSeek || stream.Length > MaxFileBytes)
-            {
-                result["reason"] = $"file is not a regular file or exceeds {MaxFileBytes} bytes";
-                return result;
-            }
-            using var buffer = new MemoryStream((int)Math.Min(stream.Length, MaxFileBytes));
-            var bytes = new byte[8192];
-            int count;
-            while ((count = await stream.ReadAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false)) != 0)
-            {
-                if (buffer.Length + count > MaxFileBytes)
+                cancellationToken.ThrowIfCancellationRequested();
+                await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, 8192, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                if (!stream.CanSeek || stream.Length > MaxFileBytes)
                 {
-                    result["reason"] = $"file exceeds {MaxFileBytes} bytes";
+                    result["reason"] = $"file is not a regular file or exceeds {MaxFileBytes} bytes";
                     return result;
                 }
-                buffer.Write(bytes, 0, count);
+                using var buffer = new MemoryStream((int)Math.Min(stream.Length, MaxFileBytes));
+                var bytes = new byte[8192];
+                int count;
+                while ((count = await stream.ReadAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false)) != 0)
+                {
+                    if (buffer.Length + count > MaxFileBytes)
+                    {
+                        result["reason"] = $"file exceeds {MaxFileBytes} bytes";
+                        return result;
+                    }
+                    buffer.Write(bytes, 0, count);
+                }
+                content = buffer.ToArray();
+            }
+            else
+            {
+                // The path lookup, the mount classification and the read happen in a child this
+                // run owns, so a kernel-side block cannot outlive the deadline.
+                if (fileObservation is null)
+                    throw new LinuxFileObservationUnavailableException("The Linux file observation worker was not prepared for this run.");
+                (content, resolvedPath) = await fileObservation.ObserveAsync(path, MaxFileBytes, cancellationToken).ConfigureAwait(false);
+                result["resolved_path"] = resolvedPath;
             }
             cancellationToken.ThrowIfCancellationRequested();
-            var document = LegacySmokeJson.Read(buffer.GetBuffer().AsSpan(0, checked((int)buffer.Length)));
+            var document = LegacySmokeJson.Read(content);
             var matches = LegacyJsonPath.Select(expression, document, cancellationToken);
             JsonNode? value = matches.Count switch { 0 => null, 1 => matches[0], _ => new JsonArray(matches.ToArray()) };
             result["jsonpath"] = expression;
@@ -466,6 +494,18 @@ internal static class LegacyRuntimeSmokeFileRunner
             result["reason"] = "jsonpath evaluation failed";
             result["jsonpath"] = expression;
             result["error"] = ex.Message;
+        }
+        catch (LinuxFileObservationTimeoutException ex)
+        {
+            result["status"] = "BLOCKED";
+            result["reason"] = ex.Message;
+            result["jsonpath"] = expression;
+        }
+        catch (LinuxFileObservationUnavailableException ex)
+        {
+            result["status"] = "BLOCKED";
+            result["reason"] = ex.Message;
+            result["jsonpath"] = expression;
         }
         catch (NotRegularJsonFileException) { result["reason"] = "path is not a file"; result["missing_side"] = "file"; }
         catch (FileNotFoundException) { result["reason"] = "json file missing"; result["missing_side"] = "file"; }
@@ -551,6 +591,18 @@ internal static class LegacyRuntimeSmokeFileRunner
     {
         cleanup["status"] = "FAIL";
         cleanup["failures"] = new JsonArray("evaluation outcome is unconfirmed");
+    }
+
+    // An uninterruptible kernel wait cannot be observed from managed code, so the child's exit
+    // is what closes its cleanup. Until that exit is observed the ownership stays reported.
+    private static void MarkWorkerCleanupUnconfirmed(JsonObject cleanup, string reason)
+    {
+        cleanup["status"] = "FAIL";
+        if (cleanup["failures"] is JsonArray failures)
+        {
+            if (!failures.Any(node => Text(node) == reason)) failures.Add(reason);
+        }
+        else cleanup["failures"] = new JsonArray(reason);
     }
 
 
