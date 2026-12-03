@@ -111,8 +111,9 @@ directory; a cleanup failure reports its path. An invalid
 explicit debugger or `FLAUI_BRIDGE_PATH` fails without falling back. A valid
 explicit bridge takes precedence; on Windows setup then checks the managed
 bridge and finally `bridge/FlaUIBridge.exe` beside the native host. Setup does
-not build or start the bridge. Diagnostics go to stderr. On Windows, setup
-caches discovered runtime dbgshim files without overwriting a different existing cached file;
+not build or start the bridge. Diagnostics go to stderr. Setup caches discovered
+runtime `dbgshim.dll` files on Windows and `libdbgshim.so` files on Linux and
+macOS (the filename used by the released CLI). A different cached file is never overwritten;
 conflicts and partial failures are reported. Each file is limited to 32 MiB,
 and a run adds at most 256 MiB; this is not a lifetime cache quota. Existing
 reparse-point cache directories are refused, but the path checks do not pin
@@ -129,8 +130,9 @@ configured debugger in use without staging. During verification and while a
 private copy is owned, ancestor directory handles may prevent those directories
 from being renamed or removed until cleanup completes. The receipt records local
 consistency, not authenticity against a concurrent same-user writer.
-Linux and macOS shim caching remains unimplemented. Setup does not edit client
-configuration or modify PATH. File checks and release digests do not prove binary
+On Linux and macOS the cache scan checks `DOTNET_ROOT` first, then platform
+installations and `~/.dotnet`. Caching a file does not enable the Windows-only
+private shim staging feature. Setup does not edit client configuration or modify PATH. File checks and release digests do not prove binary
 compatibility. Python remains the installed default.
 
 For a Windows x64 source candidate, use the .NET 10 SDK to publish the host,
