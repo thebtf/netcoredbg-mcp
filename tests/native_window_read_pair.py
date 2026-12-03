@@ -50,8 +50,9 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
     env = os.environ
     mode = env["PARITY_MODE"]
     qualifying = card == "NCD-035" and mode == "qualification"
+    lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
     require(
-        env["PARITY_CARD"] == card and (mode == "owned-reads" or qualifying),
+        env["PARITY_CARD"] == card and (mode == "owned-reads" or qualifying or lifetime_only),
         "wrong hosted read scope",
     )
     run_id, attempt, job_id = (
@@ -107,7 +108,12 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
         raise ValueError("no .NET runtime for the fixture")
     runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
     errors = {}
+    from .native_monitor_lifetime import Lifetime, verify as verify_lifetime
+
+    lifetime_results = {}
     for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
+        if lifetime_only and profile != "primary":
+            continue
         host, selected = candidate, bridge
         if profile == "fallback":
             host = unpack(package, root / "optional-bridge-install")
@@ -127,12 +133,28 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
             ("candidate", host, selected),
         ):
             label = ("fallback-" if profile == "fallback" else "") + "wpf-" + side
+            paths = (fixture, entry, helper, adapter, runtime)
+            lifetime = Lifetime(side, paths, root / ("lifetime-" + side), output) if profile == "primary" and (qualifying or lifetime_only) else None
+            if lifetime_only:
+                try:
+                    asyncio.run(lifetime.standalone())
+                    lifetime_results[side] = verify_lifetime(lifetime.trace)
+                except Exception as exc:
+                    errors[label] = f"{type(exc).__name__}: {exc}"
+                    save(output / f"{label}-error.json", {"error": errors[label]})
+                finally:
+                    save(output / f"lifetime-{side}.json", lifetime.trace)
+                owners = lifetime.trace["peers"]
+                require(owners and all(row.get("exit_code") == 0 and row.get("forced") is False
+                                      and row.get("remaining_observed_processes") == 0 for row in owners.values()),
+                        f"{label}: registration cleanup unconfirmed; no further fixture may start")
+                continue
             try:
                 sides[side] = asyncio.run(
                     capture_side(
                         side,
                         "wpf",
-                        (fixture, entry, helper, adapter, runtime),
+                        paths,
                         root / f"{profile}-{side}",
                         output,
                         {},
@@ -140,11 +162,17 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
                         journey=callback,
                         tools=tools,
                         after_stop=after_stop,
+                        reopen=lifetime.reopen if lifetime is not None else None,
                     )
                 )
+                if lifetime is not None:
+                    lifetime_results[side] = verify_lifetime(lifetime.trace)
             except Exception as exc:
                 errors[label] = f"{type(exc).__name__}: {exc}"
                 save(output / f"{label}-error.json", {"error": errors[label]})
+            finally:
+                if lifetime is not None:
+                    save(output / f"lifetime-{side}.json", lifetime.trace)
             cleanup = output / f"{label}-processes.json"
             require(
                 cleanup.is_file() and drained(load(cleanup)),
@@ -158,11 +186,15 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
                 )
             except ValueError as exc:
                 errors[profile] = str(exc)
+    if (qualifying or lifetime_only) and (set(lifetime_results) != {"reference", "candidate"}
+            or lifetime_results["reference"] != lifetime_results["candidate"]):
+        errors["lifetimes"] = "incomplete or different installed-client EOF and session-retirement outcomes"
     save(
         output / "summary.json",
         {
             **stamp,
             "errors": errors,
+            "verifiedSessionLifetimes": lifetime_results,
             "comparedProfiles": [
                 p for p in ("primary", "fallback") if (output / f"{p}-comparison.json").is_file()
             ],

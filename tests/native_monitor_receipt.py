@@ -1334,6 +1334,8 @@ def _record(capture, key):
             for cell in CELLS
         }
         record[stored] = {"cells": answers}
+    if key == "AC-035-2":
+        record["registrationTraces"] = {side: f"lifetime-{side}.json" for side in SIDES}
     return record
 
 
@@ -1440,5 +1442,15 @@ def receipt(output: Path, stamp: dict, archive_sha256: str):
         isinstance(archive_sha256, str) and re.fullmatch(r"[a-f0-9]{64}", archive_sha256),
         "missing uploaded archive digest",
     )
+    from .native_monitor_lifetime import verify as verify_lifetime
+
+    capture = Capture(output, stamp)
+    results = {}
+    for side in SIDES:
+        lifetime = load(capture.bounded(output / f"lifetime-{side}.json"))
+        require(lifetime["side"] == side and lifetime["wires"]["A"] == capture.wire("primary", side)[1]
+                and lifetime["peers"]["A"] == capture.processes("primary", side)["peer"], "unrelated lifetime registration")
+        results[side] = verify_lifetime(lifetime)
+    check_equal(results["reference"], results["candidate"], "paired monitor lifetimes")
     result = {**verify_evidence(output, stamp), "archiveSha256": archive_sha256}
     print("NATIVE_REPLACEMENT_EVIDENCE " + json.dumps(result, separators=(",", ":")))

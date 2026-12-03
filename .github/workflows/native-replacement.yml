@@ -1,7 +1,7 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
+  ${{ inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
       (inputs.scope == 'winforms-modal' || (!inputs.scope && github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[diagnose-winforms]'))) && 'Window diagnostic / NCD-028' ||
@@ -22,7 +22,14 @@ on:
       scope:
         description: Full acceptance, build checks only, or one WinForms modal diagnostic
         type: choice
-        options: [qualification, preflight, winforms-modal, owned-reads]
+        options:
+          [
+            qualification,
+            preflight,
+            winforms-modal,
+            owned-reads,
+            monitor-lifetime,
+          ]
         default: qualification
         required: true
       mode:
@@ -321,8 +328,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (($env:PARITY_MODE -eq 'owned-reads' -and $env:PARITY_CARD -ne 'NCD-035') -or
-              ($env:PARITY_CARD -eq 'NCD-035' -and $env:PARITY_MODE -notin 'owned-reads','qualification')) {
+          if (($env:PARITY_MODE -in 'owned-reads','monitor-lifetime' -and $env:PARITY_CARD -ne 'NCD-035') -or
+              ($env:PARITY_CARD -eq 'NCD-035' -and $env:PARITY_MODE -notin 'owned-reads','monitor-lifetime','qualification')) {
             throw 'NCD-035 supports an owned-reads diagnostic or full monitor qualification.'
           }
           if ($env:PARITY_MODE -eq 'winforms-modal' -and $env:PARITY_CARD -ne 'NCD-028') {
@@ -495,12 +502,12 @@ jobs:
             dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
           }
 
-      - name: Compare installed named snapshots against the WPF fixture's own controls
-        if: env.PARITY_MODE == 'owned-reads'
+      - name: Run the selected installed monitor diagnostic
+        if: env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime'
         run: python -m tests.native_snapshot_consumer
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && env.PARITY_MODE == 'owned-reads'
+        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
