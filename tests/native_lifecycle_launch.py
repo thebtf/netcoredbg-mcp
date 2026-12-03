@@ -1,0 +1,1262 @@
+"""Observe launch and stop of the owned NativePauseApp fixture through an installed peer.
+
+Both installed peers (the native stateless host in its implicit ``--legacy-compat`` route
+and the released Python CLI) are driven with the same snake_case request and judged by the
+fixture's own output, not by the reply alone:
+
+* the fixture prints one ``NCD037_FACTS`` line per opt-in launch, carrying its PID, its own
+  start time, its current directory, its argv and three fixed environment values;
+* each fact is compared with an independently retained identity: the exact
+  ``(pid, create_time)`` of a descendant of the one peer process this observer spawned,
+  proven by its immediate-parent chain, whose command line names the staged assembly and
+  whose working directory is read from the OS, never from the reply;
+* redaction is checked on the whole ``start_debug`` reply: launch metadata may name the
+  variables, never quote a value, and an ambient canary must not appear anywhere.
+
+Nothing here stands in for the card's judged run; this module is the callable observer the
+hosted runner drives. It refuses before any subprocess is created unless the machine is a
+disposable GitHub-hosted Linux x64 or Windows x64 runner for this repository at the given
+SHA, so a developer workstation never starts the product or the fixture.
+
+    python -m tests.native_lifecycle_launch --peer native --platform windows-x64 \\
+        --entry <installed host> --debugger <stock netcoredbg> \\
+        --program <built NativePauseApp.dll> --sha <checkout sha> \\
+        --root <fresh dir> --output <fresh dir> -- --legacy-compat
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import platform
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypeVar
+
+import psutil
+
+T = TypeVar("T")
+
+# The implicit session route this observer is written against. Both peers speak it.
+PROTOCOL = "2025-11-25"
+CLIENT = {"name": "native-lifecycle-launch", "version": "1"}
+REQUIRED_TOOLS = ("get_debug_state", "get_output", "start_debug", "stop_debug")
+
+FACTS_PREFIX = "NCD037_FACTS "
+FACT_ENVIRONMENT = ("NCD037_ENV_A", "NCD037_ENV_B", "NCD037_ENV_C")
+GENERATION_VARIABLE = "NCD037_FACTS"
+CANARY_VARIABLE = "NCD037_CANARY"
+CANARY_VALUE = "ncd037-ambient-canary"
+
+PROFILE_FILE = ".netcoredbg-mcp.launch.json"
+PROFILE_NAME = "lifecycle"
+MISSING_PROFILE = "ncd037-absent-profile"
+PROFILE_VALUE_A = "ncd037-profile-a"
+PROFILE_VALUE_C = "ncd037-profile-c"
+TOOL_VALUE_B = "ncd037-tool-b"
+TOOL_VALUE_C = "ncd037-tool-c"
+
+ARMED_ENVIRONMENT = FACT_ENVIRONMENT + (GENERATION_VARIABLE,)
+SECRET_VALUES = (PROFILE_VALUE_A, PROFILE_VALUE_C, TOOL_VALUE_B, TOOL_VALUE_C, CANARY_VALUE)
+ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
+
+PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
+MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
+
+# States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
+# and a missing state are never accepted as evidence of a running launch.
+LIVE_STATES = ("running", "continued", "launch")
+TERMINAL_STATES = ("idle", "terminated", "exited")
+
+# ``Process.StartTime`` (fixture side) and ``psutil`` create time (observer side) read the
+# same OS record at different resolutions; a second is generous without admitting another
+# process, and the exact PID plus the live handle carry the identity.
+BIRTH_TOLERANCE_MS = 1000
+BOOT_TIMEOUT = 45.0
+CALL_TIMEOUT = 180.0
+FACT_TIMEOUT = 90.0
+STATE_TIMEOUT = 60.0
+EXIT_TIMEOUT = 60.0
+JOURNEY_TIMEOUT = BOOT_TIMEOUT + 8 * CALL_TIMEOUT
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def need(value: T | None, message: str) -> T:
+    if value is None:
+        raise ValueError(message)
+    return value
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def same_path(left: str | Path, right: str | Path) -> bool:
+    return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(
+        os.path.abspath(str(right))
+    )
+
+
+def same_program(left: str | Path, right: str | Path) -> bool:
+    """True only for the same staged target: the identical file or its own apphost.
+
+    The .NET build emits ``App.dll`` and ``App.exe`` for one target, so those two may be
+    compared. Any other pairing (``App.pdb``, ``Other.dll``, ``App.runtimeconfig.json``) is
+    a different file and is rejected here.
+    """
+    left_path = os.path.abspath(str(left))
+    right_path = os.path.abspath(str(right))
+    if os.path.normcase(left_path) == os.path.normcase(right_path):
+        return True
+    left_stem, left_extension = os.path.splitext(left_path)
+    right_stem, right_extension = os.path.splitext(right_path)
+    allowed = {".dll", ".exe"}
+    left_extension = left_extension.lower()
+    right_extension = right_extension.lower()
+    if left_extension not in allowed or right_extension not in allowed:
+        return False
+    if left_extension == right_extension:
+        return False
+    return os.path.normcase(left_stem) == os.path.normcase(right_stem)
+
+
+# ------------------------------------------------------------------ admission
+
+
+def admit(platform_label: str, sha: str) -> None:
+    """Refuse before a subprocess or a directory exists on a non-disposable machine."""
+    require(
+        platform_label in PLATFORMS,
+        f"Only windows-x64 and linux-x64 are supported, not {platform_label!r}",
+    )
+    expected_os, expected_arch = PLATFORMS[platform_label]
+    env = os.environ
+    require(
+        env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted",
+        "A disposable GitHub-hosted runner is required; this refuses to start anything locally",
+    )
+    require(
+        env.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp",
+        "The runner does not belong to this repository",
+    )
+    require(
+        (env.get("RUNNER_OS"), env.get("RUNNER_ARCH")) == (expected_os, expected_arch),
+        f"Runner labels {env.get('RUNNER_OS')}/{env.get('RUNNER_ARCH')} are not {platform_label}",
+    )
+    require(
+        MACHINES.get(platform.machine().lower()) == expected_arch,
+        f"Process architecture {platform.machine()} is not {platform_label}",
+    )
+    require(
+        platform.system() == expected_os,
+        f"Process OS {platform.system()} is not {expected_os}",
+    )
+    require(env.get("GITHUB_SHA") == sha, "The runner checkout does not match the requested SHA")
+
+
+# ------------------------------------------------------------- facts contract
+
+
+def parse_facts(text: str, generation: str) -> list[dict[str, Any]]:
+    """Return every well-formed facts line of ``text`` carrying ``generation``."""
+    found: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith(FACTS_PREFIX):
+            continue
+        try:
+            facts = json.loads(line[len(FACTS_PREFIX) :])
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Malformed facts line: {line!r}") from error
+        validate_facts(facts)
+        if facts["generation"] == generation:
+            found.append(facts)
+    return found
+
+
+def validate_facts(facts: Any) -> dict[str, Any]:
+    """Reject facts that do not describe a process identity and the fixed three names."""
+    require(isinstance(facts, dict), f"Facts are not an object: {facts!r}")
+    require(
+        set(facts) == {"generation", "pid", "startedUnixMs", "cwd", "argv", "env"},
+        f"Unexpected facts fields: {sorted(facts)}",
+    )
+    require(isinstance(facts["generation"], str) and facts["generation"], "Empty generation")
+    require(
+        type(facts["pid"]) is int and facts["pid"] > 0,
+        f"Facts carry no positive PID: {facts['pid']!r}",
+    )
+    require(
+        type(facts["startedUnixMs"]) is int and facts["startedUnixMs"] > 0,
+        "Facts carry no process start time",
+    )
+    require(
+        isinstance(facts["cwd"], str) and os.path.isabs(facts["cwd"]),
+        f"Facts carry no absolute current directory: {facts['cwd']!r}",
+    )
+    require(
+        isinstance(facts["argv"], list)
+        and facts["argv"]
+        and all(isinstance(item, str) for item in facts["argv"]),
+        "Facts carry no argv",
+    )
+    environment = facts["env"]
+    require(isinstance(environment, dict), "Facts carry no environment object")
+    require(
+        set(environment) == set(FACT_ENVIRONMENT),
+        "The fixture reported environment names outside the fixed contract: "
+        f"{sorted(environment)}",
+    )
+    for name, value in environment.items():
+        require(
+            value is None or isinstance(value, str),
+            f"Environment value {name} is neither a string nor null",
+        )
+    return facts
+
+
+def fact_environment(facts: dict[str, Any]) -> dict[str, str | None]:
+    return {name: facts["env"][name] for name in FACT_ENVIRONMENT}
+
+
+def compare_observation(facts: dict[str, Any], expected: dict[str, Any]) -> list[str]:
+    """Name every mismatch between the fixture's own facts and the requested launch."""
+    problems: list[str] = []
+    if not same_path(facts["cwd"], expected["cwd"]):
+        problems.append(f"cwd {facts['cwd']!r} is not the requested {expected['cwd']!r}")
+    # The fixture may name itself directly (argv[0] is the apphost) or through the .NET host
+    # (argv[0] is the host, the next element the assembly). The exact staged path, the parent
+    # chain and the retained identity are proven separately, so the base name is enough here.
+    name = Path(str(expected["program"])).stem.lower()
+    if not any(Path(str(argument)).stem.lower() == name for argument in facts["argv"][:2]):
+        problems.append(
+            f"argv {facts['argv'][:2]!r} does not start the owned fixture {expected['program']}"
+        )
+    tail = facts["argv"][-len(ARGUMENTS) :]
+    if list(ARGUMENTS) != tail:
+        problems.append(f"argv tail {tail!r} is not the requested {list(ARGUMENTS)!r}")
+    environment = fact_environment(facts)
+    for name, value in expected["env"].items():
+        if environment.get(name) != value:
+            problems.append(f"{name} is {environment.get(name)!r}, expected {value!r}")
+    return problems
+
+
+# --------------------------------------------------------- launch metadata
+
+
+def launch_metadata(body: dict[str, Any]) -> dict[str, Any] | None:
+    """Read the launch metadata of either peer, whose field spelling differs."""
+    candidates = [body]
+    nested = body.get("data")
+    if isinstance(nested, dict):
+        candidates.append(nested)
+    for candidate in candidates:
+        for key in ("launch_environment", "launchEnvironment"):
+            value = candidate.get(key)
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def metadata_names(metadata: dict[str, Any] | None) -> list[str] | None:
+    if metadata is None:
+        return None
+    for key in ("variable_names", "variableNames"):
+        value = metadata.get(key)
+        if isinstance(value, list):
+            return sorted(item for item in value if isinstance(item, str))
+    return None
+
+
+def metadata_count(metadata: dict[str, Any] | None) -> int | None:
+    if metadata is None:
+        return None
+    for key in ("applied_count", "appliedCount"):
+        value = metadata.get(key)
+        if type(value) is int:
+            return value
+    return None
+
+
+def redaction_problems(
+    reply: dict[str, Any], metadata: dict[str, Any] | None, observed: dict[str, Any]
+) -> list[str]:
+    """Environment values must never be quoted by the start reply or the fixture facts."""
+    problems: list[str] = []
+    serialized = json.dumps(reply, ensure_ascii=False)
+    for value in SECRET_VALUES:
+        if value in serialized:
+            problems.append(f"The start reply quotes the environment value {value!r}")
+    if CANARY_VALUE in json.dumps(observed, ensure_ascii=False):
+        problems.append("The fixture reported a variable outside the fixed three-name contract")
+    if metadata is None:
+        return problems
+    names = metadata_names(metadata)
+    if names != sorted(ARMED_ENVIRONMENT):
+        problems.append(f"Launch metadata names {names!r}, expected {sorted(ARMED_ENVIRONMENT)!r}")
+    if metadata_count(metadata) != len(ARMED_ENVIRONMENT):
+        problems.append(f"Launch metadata counts {metadata_count(metadata)!r} applied variables")
+    return problems
+
+
+# ------------------------------------------------------------- reply shapes
+
+
+def payload(reply: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Return ``(is_error, payload)`` for either peer's tool result envelope."""
+    is_error = reply.get("isError") is True
+    structured = reply.get("structuredContent")
+    content = reply.get("content") or []
+    text = None
+    if len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == "text":
+        text = content[0].get("text")
+    if isinstance(structured, dict):
+        parsed = structured
+        if isinstance(text, str) and text.strip().startswith("{"):
+            require(
+                json.loads(text) == parsed,
+                "The text mirror and the structured content disagree",
+            )
+    elif isinstance(text, str):
+        parsed = json.loads(text)
+        require(isinstance(parsed, dict), "Tool text is not a JSON object")
+    else:
+        raise ValueError(f"Tool result carries no payload: {reply}")
+    return is_error, parsed
+
+
+def data_of(body: dict[str, Any]) -> dict[str, Any]:
+    nested = body.get("data")
+    if isinstance(nested, dict) and ("error" in body or "state" in body):
+        return nested
+    return body
+
+
+def refusal_of(is_error: bool, body: dict[str, Any]) -> str | None:
+    """Return the observed refusal text when the request started nothing."""
+    if is_error:
+        return str(body.get("error") or body.get("message") or body.get("kind"))
+    if "error" in body:
+        return str(body["error"])
+    if body.get("success") is False:
+        return str(body.get("error") or "unsuccessful reply")
+    return None
+
+
+def state_event(body: dict[str, Any]) -> str | None:
+    state = body.get("state")
+    if isinstance(state, dict):
+        return state.get("event")
+    if isinstance(state, str):
+        return state
+    return None
+
+
+def output_text(body: dict[str, Any]) -> str:
+    value = data_of(body).get("output")
+    return value if isinstance(value, str) else ""
+
+
+def launch_request(program: Path, cwd: Path, generation: str) -> dict[str, Any]:
+    """The snake_case launch both released peers accept on the implicit route."""
+    return {
+        "program": str(program),
+        "cwd": str(cwd),
+        "args": list(ARGUMENTS),
+        "env": {
+            GENERATION_VARIABLE: generation,
+            "NCD037_ENV_B": TOOL_VALUE_B,
+            "NCD037_ENV_C": TOOL_VALUE_C,
+        },
+        "launch_profile": PROFILE_NAME,
+        "pre_build": False,
+        "stop_at_entry": False,
+    }
+
+
+# ------------------------------------------------------------------ transport
+
+
+class Peer:
+    """One line-delimited MCP peer with request correlation and a recorded trace."""
+
+    def __init__(self, process: asyncio.subprocess.Process, frames: list[dict[str, Any]]):
+        self.process = process
+        self.stdin = need(process.stdin, "Peer stdin is unavailable")
+        self.stdout = need(process.stdout, "Peer stdout is unavailable")
+        self.frames = frames
+        self.next_id = 1
+        self.notifications: list[dict[str, Any]] = []
+
+    async def send(self, **fields: Any) -> None:
+        line = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=True) + "\n"
+        self.frames.append({"direction": "sent", **json.loads(line)})
+        self.stdin.write(line.encode("utf-8"))
+        await self.stdin.drain()
+
+    async def receive(self) -> dict[str, Any]:
+        line = await asyncio.wait_for(self.stdout.readline(), CALL_TIMEOUT)
+        require(bool(line), "The peer closed stdout while a reply was expected")
+        message = json.loads(line)
+        require(message.get("jsonrpc") == "2.0", f"Non-protocol stdout: {line!r}")
+        self.frames.append({"direction": "received", **message})
+        return message
+
+    async def await_response(self, request_id: int) -> dict[str, Any]:
+        while True:
+            message = await self.receive()
+            if "method" in message:
+                self.notifications.append(message)
+                if "id" in message:
+                    await self.send(
+                        id=message["id"],
+                        error={"code": -32601, "message": "Not supported by the observer"},
+                    )
+                continue
+            require(
+                type(message.get("id")) is int and message["id"] == request_id,
+                f"Unexpected reply {message.get('id')} while waiting for {request_id}",
+            )
+            return message
+
+    async def initialize(self) -> dict[str, Any]:
+        request_id = self.next_id
+        self.next_id += 1
+        await self.send(
+            id=request_id,
+            method="initialize",
+            params={"protocolVersion": PROTOCOL, "clientInfo": CLIENT, "capabilities": {}},
+        )
+        reply = await self.await_response(request_id)
+        require("result" in reply, f"initialize failed: {reply.get('error')}")
+        await self.send(method="notifications/initialized", params={})
+        return reply["result"]
+
+    async def catalog(self) -> list[str]:
+        request_id = self.next_id
+        self.next_id += 1
+        await self.send(id=request_id, method="tools/list", params={})
+        reply = await self.await_response(request_id)
+        require("result" in reply, f"tools/list failed: {reply.get('error')}")
+        tools = reply["result"].get("tools") or []
+        return [
+            name
+            for tool in tools
+            if isinstance(tool, dict) and isinstance(name := tool.get("name"), str)
+        ]
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        request_id = self.next_id
+        self.next_id += 1
+        await self.send(
+            id=request_id, method="tools/call", params={"name": name, "arguments": arguments}
+        )
+        reply = await self.await_response(request_id)
+        require("result" in reply, f"{name} failed at protocol level: {reply.get('error')}")
+        return payload(reply["result"])
+
+
+# ------------------------------------------------------------ process owners
+
+
+def identity(process: psutil.Process) -> tuple[int, float]:
+    return int(process.pid), float(process.create_time())
+
+
+def live(pid: int, birth: float) -> psutil.Process | None:
+    """A fresh object each call: a cached ``create_time`` cannot prove no PID reuse."""
+    try:
+        process = psutil.Process(pid)
+        if process.create_time() != birth or process.status() == psutil.STATUS_ZOMBIE:
+            return None
+        return process if process.is_running() else None
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return None
+
+
+class Owned:
+    """Track exactly the peer this observer spawned and the descendants it creates.
+
+    The anchor is the one PID ``spawn`` returned, read immediately, so nothing here depends
+    on a pre-launch snapshot or on a process name. Ownership of every other row is proven by
+    walking immediate-parent links up to that anchor identity. Reads are not atomic: an
+    observed reuse or reparenting is rejected and reported, and nothing is ever signalled by
+    name.
+    """
+
+    MAX_DEPTH = 32
+
+    def __init__(
+        self, anchor: tuple[int, float], parent: tuple[int, float], host: Path,
+        debugger: Path, program: Path,
+    ) -> None:
+        self.anchor = anchor
+        self.parent = parent
+        self.host = host
+        self.debugger = debugger
+        self.program = program
+        self.known: dict[int, dict[str, Any]] = {
+            anchor[0]: {
+                "pid": anchor[0],
+                "birth": anchor[1],
+                "role": "peer",
+                "parent": parent,
+                "image": str(host),
+                "arguments": [],
+            }
+        }
+        self.generations: dict[str, tuple[int, float]] = {}
+
+    @classmethod
+    def anchor_at(
+        cls, pid: int, host: Path, debugger: Path, program: Path
+    ) -> Owned:
+        """Read the spawned peer's own identity before anything else is awaited."""
+        process = need(live_pid_any(pid), f"The spawned peer PID {pid} is already gone")
+        anchor = identity(process)
+        parent_pid = int(process.ppid())
+        require(
+            parent_pid == os.getpid(),
+            f"The spawned peer's parent is {parent_pid}, not this observer {os.getpid()}",
+        )
+        parent = need(
+            live_pid_any(parent_pid), f"This observer's own PID {parent_pid} is gone"
+        )
+        return cls(anchor, identity(parent), host, debugger, program)
+
+    def names_program(self, process: psutil.Process, arguments: list[str]) -> bool:
+        """True when the command line names the staged assembly and the cwd agrees.
+
+        A relative argument only counts from the staged program's own directory, so a
+        same-named assembly somewhere else is never mistaken for the owned fixture.
+        """
+        for argument in arguments:
+            if os.path.isabs(argument):
+                if same_program(argument, self.program):
+                    return True
+                continue
+            if Path(argument).name.lower() != self.program.name.lower():
+                continue
+            try:
+                working = process.cwd()
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied, OSError):
+                continue
+            if not same_path(working, self.program.parent):
+                continue
+            if same_program(os.path.join(working, argument), self.program):
+                return True
+        return False
+
+    def sample(self) -> list[dict[str, Any]]:
+        """Admit every new descendant of the anchor, breadth-first, while it is alive."""
+        fresh: list[dict[str, Any]] = []
+        queue = [self.anchor]
+        seen: set[tuple[int, float]] = set()
+        depth = 0
+        while queue and depth <= self.MAX_DEPTH:
+            depth += 1
+            next_queue: list[tuple[int, float]] = []
+            for parent_id in queue:
+                parent = live(*parent_id)
+                if parent is None:
+                    continue
+                try:
+                    children = parent.children()
+                except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+                    continue
+                for child in children:
+                    try:
+                        child_id = identity(child)
+                    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                        continue
+                    if child_id in seen:
+                        continue
+                    seen.add(child_id)
+                    next_queue.append(child_id)
+                    existing = self.known.get(child_id[0])
+                    if existing is not None and existing["birth"] == child_id[1]:
+                        continue
+                    row = self.admit(child_id, parent_id)
+                    if row is not None:
+                        fresh.append(row)
+            queue = next_queue
+        return fresh
+
+    def admit(
+        self, candidate: tuple[int, float], parent: tuple[int, float]
+    ) -> dict[str, Any] | None:
+        process = live(*candidate)
+        if process is None:
+            return None
+        try:
+            executable = process.exe()
+            arguments = process.cmdline()
+            if int(process.ppid()) != parent[0]:
+                return None
+        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied, OSError):
+            return None
+        if same_path(executable, self.host):
+            role = "peer"
+        elif same_path(executable, self.debugger):
+            role = "adapter"
+        elif self.names_program(process, arguments):
+            role = "fixture"
+        else:
+            role = "descendant"
+        # Re-read after the metadata calls: the identity must be unchanged.
+        if live(*candidate) is None:
+            return None
+        row = {
+            "pid": candidate[0],
+            "birth": candidate[1],
+            "role": role,
+            "parent": parent,
+            "image": executable,
+            "arguments": arguments,
+        }
+        self.known[candidate[0]] = row
+        return row
+
+    def ancestry(self, candidate: tuple[int, float]) -> bool:
+        """Walk the immediate-parent chain from ``candidate`` up to the anchor identity."""
+        current = candidate
+        for _ in range(self.MAX_DEPTH):
+            if current == self.anchor:
+                return True
+            process = live(*current)
+            if process is None:
+                return False
+            parent_pid = int(process.ppid())
+            if parent_pid == self.anchor[0]:
+                if live(*self.anchor) is None:
+                    return False
+                current = self.anchor
+                continue
+            row = self.known.get(parent_pid)
+            if row is None or live(parent_pid, row["birth"]) is None:
+                return False
+            current = (parent_pid, row["birth"])
+        return False
+
+    def live_fixtures(self) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in self.known.values()
+            if row["role"] == "fixture" and live(row["pid"], row["birth"]) is not None
+        ]
+
+    def retain(self, facts: dict[str, Any], generation: str) -> dict[str, Any]:
+        """Bind one launched generation to exactly one retained, proven fixture identity."""
+        row = need(
+            self.known.get(facts["pid"]),
+            f"Fixture PID {facts['pid']} was never admitted as a descendant of the peer",
+        )
+        require(
+            row["role"] == "fixture",
+            f"PID {row['pid']} runs {row['image']!r}, not the staged fixture {self.program}",
+        )
+        require(
+            self.ancestry((row["pid"], row["birth"])),
+            f"PID {row['pid']} is not linked to the spawned peer {self.anchor[0]}",
+        )
+        require(
+            [str(item) for item in row["arguments"][-len(ARGUMENTS) :]] == list(ARGUMENTS),
+            f"PID {row['pid']} was not started with the requested arguments",
+        )
+        require(
+            abs(facts["startedUnixMs"] - row["birth"] * 1000.0) <= BIRTH_TOLERANCE_MS,
+            f"Fixture start time {facts['startedUnixMs']} disagrees with the retained "
+            f"{row['birth'] * 1000.0:.0f}",
+        )
+        require(
+            (row["pid"], row["birth"]) not in self.generations.values(),
+            f"Generation {generation} reuses an already retained process identity",
+        )
+        self.generations[generation] = (row["pid"], row["birth"])
+        return row
+
+    def remaining(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "pid": row["pid"],
+                "birth": row["birth"],
+                "role": row["role"],
+            }
+            for row in self.known.values()
+            if live(row["pid"], row["birth"]) is not None
+        ]
+
+    async def gone(self, generation: str, timeout: float = EXIT_TIMEOUT) -> bool:
+        bound = self.generations.get(generation)
+        require(bound is not None, f"Generation {generation} was never retained")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if live(*bound) is None:
+                return True
+            await asyncio.sleep(0.1)
+        return False
+
+    async def settled(self, timeout: float = EXIT_TIMEOUT) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.sample()
+            alive = self.remaining()
+            if not alive:
+                return []
+            await asyncio.sleep(0.1)
+        return self.remaining()
+
+
+def live_pid_any(pid: int) -> psutil.Process | None:
+    """Read a PID that was just created, before its creation time is known."""
+    try:
+        process = psutil.Process(pid)
+        if process.status() == psutil.STATUS_ZOMBIE:
+            return None
+        return process if process.is_running() else None
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return None
+
+
+# ------------------------------------------------------------------ the journey
+
+
+def write_profile(project: Path) -> Path:
+    path = project / PROFILE_FILE
+    path.write_text(
+        json.dumps(
+            {
+                "defaultProfile": PROFILE_NAME,
+                "profiles": {
+                    PROFILE_NAME: {
+                        "env": {
+                            "NCD037_ENV_A": PROFILE_VALUE_A,
+                            "NCD037_ENV_C": PROFILE_VALUE_C,
+                        }
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def stage_program(program: Path, project: Path) -> Path:
+    """Place the owned fixture inside the project the peer is configured with."""
+    require(program.suffix.lower() == ".dll", f"A .NET assembly is required, not {program}")
+    require(
+        program.with_suffix(".runtimeconfig.json").is_file(),
+        f"Missing owned prerequisite: {program.with_suffix('.runtimeconfig.json')}",
+    )
+    staged = project / program.name
+    if same_path(staged, program):
+        return staged
+    for source in (
+        program,
+        program.with_suffix(".runtimeconfig.json"),
+        program.with_suffix(".deps.json"),
+        program.with_suffix(".pdb"),
+    ):
+        if source.is_file():
+            shutil.copyfile(source, project / source.name)
+    return staged
+
+
+def child_environment(
+    root: Path, entry: Path, debugger: Path, dotnet: Path | None
+) -> dict[str, str]:
+    """A private environment: owned home, the stock adapter, no inherited credentials."""
+    allowed = (
+        "SystemRoot",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "LD_LIBRARY_PATH",
+        "LANG",
+        "LC_ALL",
+    )
+    env = {name: os.environ[name] for name in allowed if name in os.environ}
+    home = root / "home"
+    temporary = root / "tmp"
+    for directory in (home, temporary):
+        directory.mkdir(parents=True, exist_ok=True)
+    search = [entry.parent]
+    if dotnet is not None:
+        search += [dotnet.parent, dotnet.parent / "shared"]
+    if os.name == "nt":
+        search.append(Path(env["SystemRoot"]) / "System32")
+    env.update(
+        {
+            "PATH": os.pathsep.join(str(item) for item in search),
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "TEMP": str(temporary),
+            "TMP": str(temporary),
+            "TMPDIR": str(temporary),
+            "DOTNET_CLI_HOME": str(root / "dotnet-home"),
+            "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+            "DOTNET_NOLOGO": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONNOUSERSITE": "1",
+            "NETCOREDBG_PATH": str(debugger),
+            "LOG_LEVEL": "WARNING",
+            # Present in the peer's environment only. The fixture must never report it.
+            CANARY_VARIABLE: CANARY_VALUE,
+        }
+    )
+    if dotnet is not None:
+        env["DOTNET_ROOT"] = str(dotnet.parent)
+    return env
+
+
+async def spawn(
+    entry: Path, arguments: list[str], project: Path, env: dict[str, str]
+) -> asyncio.subprocess.Process:
+    options: dict[str, Any] = {}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
+    else:
+        options["start_new_session"] = True
+    return await asyncio.create_subprocess_exec(
+        str(entry),
+        *arguments,
+        cwd=str(project),
+        env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=4 * 1024 * 1024,
+        **options,
+    )
+
+
+async def recover(process: asyncio.subprocess.Process) -> str:
+    """Read whatever the peer wrote to stderr without blocking its shutdown."""
+    if process.stderr is None:
+        return ""
+    try:
+        chunk = await asyncio.wait_for(process.stderr.read(), 10)
+    except (asyncio.TimeoutError, ValueError):
+        return ""
+    return chunk.decode("utf-8", "replace")[-4000:]
+
+
+async def await_facts(
+    peer: Peer, generation: str, timeout: float = FACT_TIMEOUT
+) -> tuple[dict[str, Any], str]:
+    deadline = time.monotonic() + timeout
+    text = ""
+    while time.monotonic() < deadline:
+        is_error, body = await peer.call("get_output", {})
+        require(not is_error and not refusal_of(is_error, body), f"Output read refused: {body}")
+        text = output_text(body)
+        found = parse_facts(text, generation)
+        if found:
+            require(
+                len(found) == 1,
+                f"Generation {generation} reported {len(found)} facts lines",
+            )
+            return found[0], text
+        if state_event(body) in TERMINAL_STATES and state_event(body) != "idle":
+            raise ValueError(f"Generation {generation} terminated before it reported facts")
+        await asyncio.sleep(0.1)
+    raise ValueError(f"Generation {generation} never reported its facts; tail {text[-800:]!r}")
+
+
+async def await_idle(peer: Peer, timeout: float = STATE_TIMEOUT) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        is_error, body = await peer.call("get_debug_state", {})
+        require(not is_error, f"get_debug_state refused: {body}")
+        if state_event(body) == "idle":
+            return body
+        await asyncio.sleep(0.1)
+    raise ValueError("The session never returned to idle")
+
+
+async def await_running(peer: Peer, generation: str, timeout: float = STATE_TIMEOUT) -> str:
+    """Require an explicitly live state; ``unknown`` or a missing state is not evidence."""
+    deadline = time.monotonic() + timeout
+    observed: str | None = None
+    while time.monotonic() < deadline:
+        is_error, body = await peer.call("get_debug_state", {})
+        require(not is_error, f"get_debug_state refused after {generation}: {body}")
+        observed = state_event(body)
+        if observed in LIVE_STATES:
+            return observed
+        require(
+            observed not in TERMINAL_STATES,
+            f"Generation {generation} is not in a live session; state is {observed!r}",
+        )
+        await asyncio.sleep(0.1)
+    raise ValueError(
+        f"Generation {generation} never reported a live state; last state was {observed!r}"
+    )
+
+
+async def launch_and_observe(
+    peer: Peer, owned: Owned, program: Path, cwd: Path, generation: str
+) -> dict[str, Any]:
+    is_error, body = await peer.call("start_debug", launch_request(program, cwd, generation))
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"Launch {generation} was refused: {refusal}")
+    # Admit the adapter and the fixture while both are alive: a later read cannot prove it.
+    owned.sample()
+    facts, text = await await_facts(peer, generation)
+    owned.sample()
+
+    row = owned.retain(facts, generation)
+    process = need(live(row["pid"], row["birth"]), "The retained fixture identity is not live")
+
+    # Independent OS reads of the same identity: working directory and command line.
+    observed_cwd = need(process.cwd(), "The retained fixture's cwd is unreadable")
+    require(
+        same_path(observed_cwd, facts["cwd"]),
+        f"OS cwd {observed_cwd!r} disagrees with the fixture's {facts['cwd']!r}",
+    )
+    observed_arguments = process.cmdline()
+    require(
+        [str(item) for item in observed_arguments[-len(ARGUMENTS) :]] == list(ARGUMENTS),
+        f"OS argv tail {observed_arguments[-len(ARGUMENTS):]!r} is not the requested arguments",
+    )
+
+    expected_environment = {
+        "NCD037_ENV_A": PROFILE_VALUE_A,
+        "NCD037_ENV_B": TOOL_VALUE_B,
+        "NCD037_ENV_C": TOOL_VALUE_C,
+    }
+    problems = compare_observation(
+        facts, {"cwd": str(cwd), "program": program, "env": expected_environment}
+    )
+    require(not problems, "; ".join(problems))
+
+    metadata = launch_metadata(body)
+    problems = redaction_problems(body, metadata, facts["env"])
+    require(not problems, "; ".join(problems))
+
+    state = await await_running(peer, generation)
+    return {
+        "generation": generation,
+        "pid": row["pid"],
+        "birth": row["birth"],
+        "program": str(program),
+        "cwd": facts["cwd"],
+        "argv": facts["argv"],
+        "environment": fact_environment(facts),
+        "metadata": (
+            {
+                "available": True,
+                "names": metadata_names(metadata),
+                "count": metadata_count(metadata),
+                "source": metadata.get("source"),
+                "profile": metadata.get("profile"),
+            }
+            if metadata is not None
+            else {
+                "available": False,
+                "reason": "this peer returns no launch metadata in its reply",
+            }
+        ),
+        "state": state,
+        "factsLine": next(line for line in text.splitlines() if line.startswith(FACTS_PREFIX)),
+    }
+
+
+async def stop_and_confirm(peer: Peer, owned: Owned, generation: str) -> dict[str, Any]:
+    """Stop the session, then prove this generation's fixture died and the peer answers."""
+    is_error, body = await peer.call("stop_debug", {})
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"stop_debug was refused: {refusal}")
+    require(await owned.gone(generation), f"Generation {generation} survived stop_debug")
+    idle = await await_idle(peer)
+    return {
+        "kind": body.get("kind") or "stop_debug_success",
+        "generation": generation,
+        "state": state_event(idle),
+        "remainingOwned": [row["pid"] for row in owned.remaining()],
+        "liveFixtures": len(owned.live_fixtures()),
+    }
+
+
+async def refusal_case(
+    peer: Peer, owned: Owned, program: Path, cwd: Path, profile: str, label: str
+) -> dict[str, Any]:
+    """An invalid launch setting must be refused while no live fixture is observed."""
+    request = launch_request(program, cwd, generation=f"refused-{label}")
+    request["launch_profile"] = profile
+    is_error, body = await peer.call("start_debug", request)
+    refusal = refusal_of(is_error, body)
+    require(refusal is not None, f"The invalid launch profile {profile!r} was not refused: {body}")
+    owned.sample()
+    live_fixtures = owned.live_fixtures()
+    require(
+        live_fixtures == [],
+        f"A live fixture was observed despite the refusal: {live_fixtures}",
+    )
+    require(state_event(await await_idle(peer)) == "idle", "A refusal changed the session state")
+    return {
+        "case": label,
+        "profile": profile,
+        "refusal": refusal,
+        "fixtureStartObserved": False,
+        "note": "no live fixture was observed after the refusal; a short-lived one is not excluded",
+    }
+
+
+async def corrupt_profile_case(
+    peer: Peer, owned: Owned, profile: Path, program: Path, cwd: Path
+) -> dict[str, Any]:
+    original = profile.read_bytes()
+    profile.write_text("{ not json", encoding="utf-8")
+    try:
+        request = launch_request(program, cwd, generation="refused-corrupt")
+        is_error, body = await peer.call("start_debug", request)
+        refusal = refusal_of(is_error, body)
+        require(refusal is not None, f"A corrupt launch profile was not refused: {body}")
+        owned.sample()
+        live_fixtures = owned.live_fixtures()
+        require(
+            live_fixtures == [],
+            f"A live fixture was observed despite the refusal: {live_fixtures}",
+        )
+    finally:
+        profile.write_bytes(original)
+    return {
+        "case": "corrupt-profile",
+        "refusal": refusal,
+        "fixtureStartObserved": False,
+        "note": "no live fixture was observed after the refusal; a short-lived one is not excluded",
+    }
+
+
+# ----------------------------------------------------------------------- driver
+
+
+@dataclass
+class Inputs:
+    peer: str
+    platform: str
+    entry: Path
+    arguments: list[str]
+    debugger: Path
+    program: Path
+    root: Path
+    output: Path
+    sha: str
+
+
+def prepare(arguments: argparse.Namespace) -> Inputs:
+    admit(arguments.platform, arguments.sha)
+    entry = arguments.entry.resolve(strict=True)
+    debugger = arguments.debugger.resolve(strict=True)
+    program = arguments.program.resolve(strict=True)
+    require(debugger.is_file(), f"The stock adapter is not a file: {debugger}")
+    require(program.is_file(), f"The owned fixture is not a file: {program}")
+    require(
+        os.access(entry, os.X_OK) or os.name == "nt",
+        f"The installed peer is not executable: {entry}",
+    )
+    root = arguments.root.resolve(strict=True)
+    output = arguments.output.resolve(strict=True)
+    require(not any(root.iterdir()), f"The project root must be fresh: {root}")
+    require(not any(output.iterdir()), f"The output directory must be fresh: {output}")
+    peer_arguments = list(arguments.peer_arguments)
+    if arguments.peer == "native":
+        require(
+            "--legacy-compat" in peer_arguments,
+            "The native peer must be started in its --legacy-compat implicit route",
+        )
+    elif "--legacy-compat" in peer_arguments:
+        raise ValueError("The Python peer takes no native host flags")
+    # The fresh project is pinned by this observer, so a caller-supplied pin would either
+    # duplicate the flag or point the peer at a directory that is not the staged one.
+    require(
+        not any(
+            item == "--project" or item.startswith("--project=") or item == "--project-from-cwd"
+            for item in peer_arguments
+        ),
+        "The observer pins --project itself; remove it from the peer arguments",
+    )
+    return Inputs(
+        peer=arguments.peer,
+        platform=arguments.platform,
+        entry=entry,
+        arguments=peer_arguments,
+        debugger=debugger,
+        program=program,
+        root=root,
+        output=output,
+        sha=arguments.sha,
+    )
+
+
+def write_evidence(directory: Path, name: str, value: Any) -> None:
+    (directory / name).write_text(
+        json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+async def quiet(peer: Peer, timeout: float = EXIT_TIMEOUT) -> dict[str, Any]:
+    """Close the peer's stdin and let it exit on its own; escalate only to that process."""
+    if not peer.stdin.is_closing():
+        peer.stdin.close()
+        try:
+            await peer.stdin.wait_closed()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+    escalated = False
+    try:
+        code = await asyncio.wait_for(peer.process.wait(), timeout)
+    except asyncio.TimeoutError:
+        escalated = True
+        peer.process.kill()
+        code = await asyncio.wait_for(peer.process.wait(), timeout)
+    try:
+        residual = await asyncio.wait_for(peer.stdout.read(), 10)
+    except (asyncio.TimeoutError, ValueError):
+        residual = b""
+    return {
+        "exit_code": code,
+        "escalated": escalated,
+        "residual_stdout": residual.decode("utf-8", "replace"),
+    }
+
+
+async def journey(
+    inputs: Inputs, peer: Peer, owned: Owned, profile: Path, program: Path, cwd: Path
+) -> dict[str, Any]:
+    initialized = await peer.initialize()
+    tools = await peer.catalog()
+    missing = [name for name in REQUIRED_TOOLS if name not in tools]
+    require(not missing, f"The installed peer does not advertise {missing}")
+    owned.sample()
+
+    refusals = [
+        await refusal_case(peer, owned, program, cwd, MISSING_PROFILE, "unknown-profile")
+    ]
+    refusals.append(await corrupt_profile_case(peer, owned, profile, program, cwd))
+
+    nonce = secrets.token_hex(6)
+    first = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g1")
+    stopped = await stop_and_confirm(peer, owned, first["generation"])
+    second = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g2")
+    require(
+        (second["pid"], second["birth"]) != (first["pid"], first["birth"]),
+        "The second generation reused the first process identity",
+    )
+    stopped_again = await stop_and_confirm(peer, owned, second["generation"])
+
+    return {
+        "peer": inputs.peer,
+        "platform": inputs.platform,
+        "protocol": initialized.get("protocolVersion"),
+        "server": initialized.get("serverInfo"),
+        "tools": tools,
+        "refusals": refusals,
+        "launches": [first, second],
+        "stops": [stopped, stopped_again],
+        "provenance": {
+            "entry": str(inputs.entry),
+            "entrySha256": sha256(inputs.entry),
+            "program": str(program),
+            "programSha256": sha256(program),
+            "debugger": str(inputs.debugger),
+            "debuggerSha256": sha256(inputs.debugger),
+            "peerPid": owned.anchor[0],
+            "sha": inputs.sha,
+        },
+    }
+
+
+async def observe(inputs: Inputs) -> dict[str, Any]:
+    project = inputs.root / "project"
+    project.mkdir()
+    profile = write_profile(project)
+    program = stage_program(inputs.program, project)
+    dotnet = shutil.which("dotnet")
+    env = child_environment(
+        inputs.root, inputs.entry, inputs.debugger, Path(dotnet) if dotnet else None
+    )
+    frames: list[dict[str, Any]] = []
+    peer_arguments = inputs.arguments + ["--project", str(project)]
+    process = await spawn(inputs.entry, peer_arguments, project, env)
+    owned = Owned.anchor_at(process.pid, inputs.entry, inputs.debugger, program)
+    peer = Peer(process, frames)
+    outcome: dict[str, Any] | None = None
+    failure: BaseException | None = None
+    spoken: dict[str, Any] = {}
+    diagnostics = ""
+    remaining: list[dict[str, Any]] = []
+    try:
+        outcome = await asyncio.wait_for(
+            journey(inputs, peer, owned, profile, program, project), JOURNEY_TIMEOUT
+        )
+    except BaseException as caught:  # noqa: BLE001 - recorded, then re-raised below
+        failure = caught
+    finally:
+        # One shutdown path: ask the peer to close, let it clean up, then read what it left.
+        spoken = await quiet(peer)
+        diagnostics = await recover(process)
+        remaining = await owned.settled()
+        write_evidence(inputs.output, "frames.json", frames)
+        if diagnostics:
+            (inputs.output / "peer.stderr").write_text(diagnostics, encoding="utf-8")
+        write_evidence(
+            inputs.output,
+            "cleanup.json",
+            {
+                "eof": spoken,
+                "remaining": remaining,
+                "diagnostics": diagnostics,
+                "failure": None if failure is None else f"{type(failure).__name__}: {failure}",
+            },
+        )
+    if failure is not None:
+        raise failure
+    assert outcome is not None
+    require(spoken["exit_code"] == 0, f"Unclean peer EOF: {spoken['exit_code']} {diagnostics}")
+    require(not spoken["residual_stdout"].strip(), "Unexpected stdout after the last reply")
+    require(not remaining, f"Owned processes outlived the peer: {remaining}")
+    outcome["eof"] = {"exit_code": 0, "remaining": 0}
+    write_evidence(inputs.output, "observation.json", outcome)
+    return outcome
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--peer", required=True, choices=("native", "python"))
+    parser.add_argument("--platform", required=True, choices=sorted(PLATFORMS))
+    parser.add_argument("--entry", required=True, type=Path)
+    parser.add_argument("--debugger", required=True, type=Path)
+    parser.add_argument("--program", required=True, type=Path)
+    parser.add_argument("--sha", required=True)
+    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("peer_arguments", nargs="*", default=[])
+    arguments = parser.parse_args(argv)
+    inputs = prepare(arguments)
+    outcome = asyncio.run(observe(inputs))
+    print("NCD037_LIFECYCLE_OBSERVED", json.dumps(outcome["stops"]), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
