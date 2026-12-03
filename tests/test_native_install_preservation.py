@@ -17,6 +17,7 @@ from tests.native_install_preservation import (
     compare,
     environment,
     excluded_secrets,
+    interrupt_temp,
     proxy_variables,
     read_probe,
     require,
@@ -24,6 +25,24 @@ from tests.native_install_preservation import (
     snapshot,
     supplied_entries,
 )
+
+
+def test_interruption_can_keep_a_complete_runtime_socket_name_under_a_long_runner_path(tmp_path: Path) -> None:
+    import os
+    import socket
+
+    root = tmp_path / ("qualification-" * 8)
+    root.mkdir()
+    with interrupt_temp(root) as directory:
+        temp = Path(directory)
+        if os.name == "nt":
+            assert temp.parent == root
+        else:
+            name = "dotnet-diagnostic-2147483647-18446744073709551615-socket"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                channel.bind(str(temp / name))
+                assert (temp / name).is_socket() and temp.stat().st_mode & 0o777 == 0o700
+    assert not temp.exists()
 
 
 def test_snapshot_compares_bytes_not_reported_state(tmp_path: Path) -> None:

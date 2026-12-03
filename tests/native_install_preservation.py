@@ -595,6 +595,12 @@ async def stop_on_connection(process, endpoint: Endpoint, *, grace: float = 10.0
     }
 
 
+def interrupt_temp(root: Path):
+    # A long runner path truncates the diagnostic socket basename on Darwin.
+    # mkdtemp creates an exclusive 0700 directory; only the exact child's entries are admitted.
+    return tempfile.TemporaryDirectory(prefix="ncd-i-", dir=root if os.name == "nt" else "/tmp")
+
+
 async def case_interrupt(root: Path, output: Path, platform: str, host: Path, store: Path,
                          env: dict) -> dict:
     """A setup stopped during its first network exchange publishes nothing."""
@@ -604,7 +610,7 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
     # A forced exit may leave the CLR's own socket/FIFOs in the OS temp directory.
     # Give this one process a private temp, record those entries before cleanup,
     # and still require the entire client store to be unchanged.
-    with tempfile.TemporaryDirectory(prefix="interrupt-runtime-", dir=root) as directory:
+    with interrupt_temp(root) as directory:
         temp = Path(directory)
         async with Endpoint("hold") as endpoint:
             result = await run(host, ["--legacy-compat", "setup"], cwd=store,
