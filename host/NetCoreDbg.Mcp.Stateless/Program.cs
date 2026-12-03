@@ -1962,6 +1962,12 @@ internal static partial class Program
                     var adapterStartAttempted = false;
                     LegacyResourceOwner.Generation? generation = null;
                     LegacyResolvedLaunch? resolvedLaunch = null;
+                    // A legacy start streams its pre-build to the client that asked for it, but only
+                    // when it actually builds: a restart runs its launch without a callback in the
+                    // released server, and a start without pre_build runs no build at all.
+                    var buildReporter = !restarting && arguments["pre_build"].ValueKind == JsonValueKind.True
+                        ? context.Server
+                        : null;
                     try
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -1971,7 +1977,7 @@ internal static partial class Program
                             generation.Observe(eventName);
                             if (eventName == "stopped") ScheduleLegacyTrace(traceGeneration);
                         }, breakpointOptions, _legacyFunctionBreakpoints.ToArray(), restarting ? _legacyResolvedLaunch : null, value => resolvedLaunch = value,
-                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), progressTarget).ConfigureAwait(false);
+                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), progressTarget, buildReporter).ConfigureAwait(false);
                         startCompleted = true;
                     }
                     finally
@@ -5481,7 +5487,7 @@ internal static partial class Program
             CancellationToken cancellationToken, IDictionary<string, JsonElement>? argumentsOverride = null, Action<string>? resourceObserver = null, LegacyRequestedLine[]? breakpointOptions = null,
             LegacyFunctionBreakpoint[]? functionBreakpoints = null, LegacyResolvedLaunch? resolvedLaunch = null, Action<LegacyResolvedLaunch>? captureResolvedLaunch = null,
             Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default,
-            LegacyLaunchTarget? progress = null)
+            LegacyLaunchTarget? progress = null, McpServer? buildReporter = null)
         {
             var arguments = argumentsOverride ?? context.Params.Arguments;
             if (!TryReadProgram(arguments, out var program, out var hasProgram)
@@ -5650,6 +5656,7 @@ internal static partial class Program
                     DapBuildResult build;
                     string? buildStage = null;
                     var buildTimer = Stopwatch.StartNew();
+                    var buildLog = buildReporter is null ? null : new LegacyBuildLog(buildReporter);
                     void CaptureInterruptedBuild(string interruption)
                     {
                         if (argumentsOverride is null || buildStage is null) return;
@@ -5658,7 +5665,8 @@ internal static partial class Program
                     }
                     try
                     {
-                        build = await DapBuildCoordinator.BuildAsync(plan!, startupCancellation.Token, stage => { buildStage = stage; buildTimer.Restart(); }).ConfigureAwait(false);
+                        build = await DapBuildCoordinator.BuildAsync(plan!, startupCancellation.Token, stage => { buildStage = stage; buildTimer.Restart(); },
+                            buildLog is null ? null : (line, stderr) => buildLog.ObserveAsync(line, stderr, startupCancellation.Token)).ConfigureAwait(false);
                         if (argumentsOverride is not null)
                             lock (_lifetimeGate) _legacyBuildSnapshot = new LegacyBuildSnapshot(plan!, build, build.Stage, null, build.DurationMs);
                     }
