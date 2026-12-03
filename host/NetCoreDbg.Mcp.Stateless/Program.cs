@@ -1042,7 +1042,7 @@ internal static partial class Program
                     finally { Volatile.Write(ref scope.Busy, 0); }
                 }
                 if (_legacyAttachClosing && mutation && name != StopDebug)
-                    return LegacyError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
+                    return LegacyUncertainError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
                 if (name == StopDebug)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1290,7 +1290,7 @@ internal static partial class Program
                     var files = group.Breakpoints.Select(static point => point.File)
                         .Concat(group.Tracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer).ToArray();
                     if (files.Any(file => !IsLegacyGroupMutationSourceConfirmed(file)))
-                        return LegacyError("Breakpoint application is unconfirmed; stop the session before changing this group.", "unknown");
+                        return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this group.", "unknown");
                     if (_legacySessionId is not null)
                     {
                         if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
@@ -1354,7 +1354,7 @@ internal static partial class Program
                     if (name == AddTracepoint)
                     {
                         if (breakpointSourceValid && IsLegacyGroupSourceQuarantined(breakpointFile!))
-                            return LegacyError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
+                            return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
                         if (!breakpointSourceValid || !arguments.TryGetValue("line", out var traceLine)
                             || !TryReadOutputLineCount(traceLine, out var lineNumber) || lineNumber is < 1 or > int.MaxValue
                             || !arguments.TryGetValue("expression", out var expression) || expression.ValueKind != JsonValueKind.String
@@ -1378,7 +1378,7 @@ internal static partial class Program
                         point = existing;
                     }
                     if (IsLegacyGroupSourceQuarantined(point.File))
-                        return LegacyError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
+                        return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
                     if (_legacySessionId is not null)
                     {
                         if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
@@ -1487,7 +1487,7 @@ internal static partial class Program
                         });
                     }
                     if (breakpointFile is null ? _legacyGroupUnconfirmedFiles.Count != 0 : IsLegacyGroupSourceQuarantined(breakpointFile))
-                        return LegacyError("Breakpoint application is unconfirmed; stop the session before clearing this source.", "unknown");
+                        return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before clearing this source.", "unknown");
                     var files = new List<string>();
                     var clearLines = new Dictionary<string, LegacyRequestedLine[]>(_legacyBreakpointPathComparer);
                     var confirmedFiles = new List<string>();
@@ -1600,7 +1600,7 @@ internal static partial class Program
                     if (!breakpointSourceValid) return LegacyError("Breakpoint source unavailable.");
                     breakpointLine = (int)lineNumber;
                     if (IsLegacyGroupSourceQuarantined(breakpointFile!))
-                        return LegacyError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
+                        return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
                     if (name == AddBreakpoint && !LegacyOwnersCompatible(breakpointFile!, breakpointLine,
                         overrideDirect: true, directCondition: breakpointCondition, directHitCondition: breakpointHitCondition))
                         return LegacyError("Unsupported overlapping breakpoint predicates.");
@@ -1737,7 +1737,7 @@ internal static partial class Program
                     lock (_lifetimeGate)
                     {
                         if (_shutdownRequested || _buildActive || _buildCleanupUnconfirmed || HasUnconfirmedStartCleanup)
-                            return LegacyError("Debug session cleanup is unconfirmed.");
+                            return LegacyUncertainError("Debug session cleanup is unconfirmed.", LegacySnapshot().State);
                         _starts++;
                     }
                     _legacyHasOwner = true;
@@ -2386,7 +2386,7 @@ internal static partial class Program
                         lock (_lifetimeGate)
                         {
                             if (HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _starts != 0 || _ownedSlots.Count != 0)
-                                return LegacyError("Debug session cleanup is unconfirmed.");
+                                return LegacyUncertainError("Debug session cleanup is unconfirmed.", LegacySnapshot().State);
                         }
                     }
                     cancellationToken.ThrowIfCancellationRequested();
@@ -2536,7 +2536,7 @@ internal static partial class Program
                     {
                         if (_shutdownRequested || HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _buildActive
                             || _starts != 0 || _ownedSlots.Count != 0 || _outputs.Count != 0 || !_sessions.IsEmpty || !_slots.IsEmpty)
-                            return LegacyError("Debug session cleanup is unconfirmed.");
+                            return LegacyUncertainError("Debug session cleanup is unconfirmed.", LegacySnapshot().State);
                         cancellationToken.ThrowIfCancellationRequested();
                         _legacyOutputEvidence.Clear();
                     }
@@ -2551,7 +2551,7 @@ internal static partial class Program
                     lock (_lifetimeGate)
                     {
                         if (HasUnconfirmedStartCleanup)
-                            return LegacyError("Debug session cleanup is unconfirmed.", "unknown");
+                            return LegacyUncertainError("Debug session cleanup is unconfirmed.", "unknown");
                     }
                     return name == GetModules
                         ? LegacyResponse(new { modules = Array.Empty<object>(), count = 0 }, "idle")
@@ -2713,13 +2713,13 @@ internal static partial class Program
                         _legacyResources.Publish(idleGeneration);
                         return cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")
-                            : LegacyError("CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
+                            : LegacyUncertainError("CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
                     }
                     else if (close.IsFaulted) _ = close.Exception;
                     _legacyResources.Restore(retiredAttachResources);
                     return cleanupForce
                         ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; the attach owner is retained until safe cleanup." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")
-                        : LegacyError("CLR detach is unconfirmed; the attach owner is retained until safe cleanup." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
+                        : LegacyUncertainError("CLR detach is unconfirmed; the attach owner is retained until safe cleanup." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
                 }
                 var targetedStep = false;
                 if (name == StepInto && arguments.Remove("target_id", out var target) && target.ValueKind != JsonValueKind.Null)
@@ -5209,7 +5209,7 @@ internal static partial class Program
             var state = stateOverride ?? LegacySnapshot().State;
             return complete
                 ? LegacyResponseWithMessage(data, state, "Cleanup complete; the count includes only confirmed forced roots.")
-                : LegacyError(error, state, data);
+                : LegacyUncertainError(error, state, data);
         }
 
         private CallToolResult LegacyResponse(object data) => LegacyResponse(data, LegacySnapshot().State);
@@ -5286,10 +5286,10 @@ internal static partial class Program
         private static CallToolResult LegacyUncertainError(string error, string state, object data) =>
             Result(new { error, state, next_actions = LegacyActions(state), message = $"Error: {error}", data }, false);
 
-        private static CallToolResult LegacyInspectionChanged(string tool) => LegacyError(
+        private static CallToolResult LegacyInspectionChanged(string tool) =>
             tool is EvaluateExpression or SetVariable or WriteMemory
-                ? $"{(tool == WriteMemory ? "Memory write" : tool == SetVariable ? "Variable mutation" : "Evaluation")} outcome is unknown; it may have executed. Do not retry automatically."
-                : "Stopped inspection context changed before the operation completed.", "unknown");
+                ? LegacyUncertainError($"{(tool == WriteMemory ? "Memory write" : tool == SetVariable ? "Variable mutation" : "Evaluation")} outcome is unknown; it may have executed. Do not retry automatically.", "unknown")
+                : LegacyError("Stopped inspection context changed before the operation completed.", "unknown");
 
         private CallToolResult LegacyNativeError(CallToolResult result) => LegacyNativeError(result, LegacySnapshot().State);
 
@@ -5299,7 +5299,7 @@ internal static partial class Program
                 ? value.GetString() : "Native operation did not complete successfully.";
             if (error == "DEBUGGER_PROVISION_PUBLISHED_CLEANUP_UNCONFIRMED"
                 && result.StructuredContent is { } published && published.TryGetProperty("data", out var data))
-                return LegacyError(error ?? "Native operation did not complete successfully.", state, data);
+                return LegacyUncertainError(error, state, data);
             return LegacyError(error ?? "Native operation did not complete successfully.", state);
         }
 
