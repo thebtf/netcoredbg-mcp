@@ -24,6 +24,8 @@ import asyncio
 import json
 import os
 import shutil
+import stat
+import tempfile
 import subprocess
 import time
 from pathlib import Path
@@ -587,6 +589,7 @@ async def stop_on_connection(process, endpoint: Endpoint, *, grace: float = 10.0
         "connected": True,
         "connections": endpoint.connections,
         "signal": signal,
+        "pid": process.pid,
         "secondsFromConnect": round(time.monotonic() - observed, 3),
         "secondsFromStart": round(time.monotonic() - started, 3),
     }
@@ -598,10 +601,24 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
     rec = Recorder(output)
     files = client_files(store)
     before = snapshot(store)
-    async with Endpoint("hold") as endpoint:
-        result = await run(host, ["--legacy-compat", "setup"], cwd=store,
-                           env=dict(env, **endpoint.variables()), timeout=300,
-                           stop=lambda process: stop_on_connection(process, endpoint))
+    # A forced exit may leave the CLR's own socket/FIFOs in the OS temp directory.
+    # Give this one process a private temp, record those entries before cleanup,
+    # and still require the entire client store to be unchanged.
+    with tempfile.TemporaryDirectory(prefix="interrupt-runtime-", dir=root) as directory:
+        temp = Path(directory)
+        async with Endpoint("hold") as endpoint:
+            result = await run(host, ["--legacy-compat", "setup"], cwd=store,
+                               env={**env, **endpoint.variables(), 'TEMP': directory, 'TMP': directory, 'TMPDIR': directory}, timeout=300,
+                               stop=lambda process: stop_on_connection(process, endpoint))
+        pid = (result["stopped"] or {}).get("pid")
+        entries = []
+        for path in temp.iterdir():
+            mode = path.lstat().st_mode
+            require((stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)) and
+                    path.name.startswith((f"dotnet-diagnostic-{pid}-", f"clr-debug-pipe-{pid}-")),
+                    f"unexpected entry after interrupted setup: {path.name}")
+            entries.append({'name': path.name, 'kind': 'fifo' if stat.S_ISFIFO(mode) else 'socket'})
+    require(not temp.exists(), "the isolated runtime temp was not removed")
     stopped = result["stopped"] or {}
     require(stopped.get("connected") is True,
             f"interrupt: the child never contacted the held endpoint: {stopped}")
@@ -628,6 +645,7 @@ async def case_interrupt(root: Path, output: Path, platform: str, host: Path, st
         reference={"installedRules": "NativeSetup publishes only after a verified download",
                    "releasedWizard": "leaves the chosen path untouched on a failed download"},
         actual={"attempt": attempt, "stop": stopped, "storeDiff": difference,
+                "runtimeTempBeforeCleanup": entries, "runtimeTempRemoved": True,
                 "stagingDirectories": staging},
     )
 

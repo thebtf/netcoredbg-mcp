@@ -139,6 +139,36 @@ public sealed class NativeDebuggerProvisioningTests
     }
 
     [Fact]
+    public async Task ConnectingToTheArchiveDoesNotCreateAnyStagedFiles()
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            using var handler = new PendingHeaders();
+            using var client = new HttpClient(handler);
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var install = InstallerType().GetMethod("InstallAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var operation = (Task<string>)install.Invoke(null, [client, Path.Combine(scratch, "managed"), "linux-amd64", cancel.Token])!;
+            await handler.Connected.Task.WaitAsync(cancel.Token);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    private sealed class PendingHeaders : HttpMessageHandler
+    {
+        internal readonly TaskCompletionSource Connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Connected.SetResult();
+            return new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously).Task.WaitAsync(token);
+        }
+    }
+
+    [Fact]
     public async Task ClientDeadlineCancelsStalledResponseBody()
     {
         var install = VerifiedInstaller();
@@ -589,14 +619,23 @@ public sealed class NativeDebuggerProvisioningTests
                         ? "https://foreign.invalid/escape" : "https://release-assets.githubusercontent.com/fixture");
                     return Task.FromResult(redirect);
                 }
-                onDownload?.Invoke();
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(archive) });
+                HttpContent content = onDownload is null ? new ByteArrayContent(archive) : new StreamContent(new ObservedBody(archive, onDownload));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
             }
             if (url == "https://release-assets.githubusercontent.com/fixture" && fault == "approved-redirect")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(archive) });
             throw new InvalidOperationException("Unexpected network destination in controlled fixture.");
         }
     }
+    private sealed class ObservedBody(byte[] bytes, Action firstRead) : MemoryStream(bytes, writable: false)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position == 0) firstRead();
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
     private sealed class StalledStream : Stream
     {
         private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);

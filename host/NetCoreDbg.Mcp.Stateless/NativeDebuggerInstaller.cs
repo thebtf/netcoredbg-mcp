@@ -110,17 +110,17 @@ internal static class NativeDebuggerInstaller
         string? result = null;
         try
         {
-            // Parent must not be writable by an adversary who can swap staging paths.
-            CreateExclusiveDirectory(stage);
-            created = true;
             string content = Path.Combine(stage, "content");
-            Directory.CreateDirectory(content);
             string archivePath = Path.Combine(stage, "archive");
             string archiveHash;
             using (var response = await GetAsync(client, assetUri, cancellationToken))
             {
                 if (response.Content.Headers.ContentLength is long length && length != size)
                     throw new InvalidDataException("Archive content length differs from release metadata.");
+                // Do not leave a staging directory if the process stops while connecting.
+                CreateExclusiveDirectory(stage);
+                created = true;
+                Directory.CreateDirectory(content);
                 await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
                 await using var output = new FileStream(archivePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
