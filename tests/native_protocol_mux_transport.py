@@ -149,9 +149,10 @@ def shim_spec(row: dict, out_dir) -> dict:
 
 
 def text(path) -> str:
+    """A log a process may not have created yet reads as empty, never as absent."""
     try:
         return Path(path).read_text("utf-8", errors="replace")
-    except (FileNotFoundError, NotADirectoryError, PermissionError, OSError):
+    except OSError:
         return ""
 
 
