@@ -142,6 +142,26 @@ internal static class LegacyLaunchCompatibility
         return Path.GetFullPath(resolved);
     }
 
+    internal static int? TargetRuntimeMajor(string program)
+    {
+        try { return InspectTarget(program).Major; }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+
+    internal static int? ShimMajorForDirectory(string? shimDirectory)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(shimDirectory)) return null;
+        try
+        {
+            var path = Path.Combine(shimDirectory, "dbgshim.dll");
+            if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) return null;
+            var version = FileVersionInfo.GetVersionInfo(path);
+            return string.IsNullOrEmpty(version.FileVersion) || version.FileMajorPart == 0 ? null : version.FileMajorPart;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException or NotSupportedException) { return null; }
+    }
+
     private static TargetEvidence InspectTarget(string program)
     {
         var configPath = Path.ChangeExtension(program, ".runtimeconfig.json");

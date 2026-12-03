@@ -487,7 +487,7 @@ internal static partial class Program
         private bool _legacyAttachClosing;
         private Dictionary<string, JsonElement>? _legacyLaunchConfig;
         private LegacyResolvedLaunch? _legacyResolvedLaunch;
-        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile);
+        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile, string? Warning);
         private string? _legacyOwner;
         private long _legacyOwnerActivity;
         private string? _legacyInspectionSessionId;
@@ -2010,7 +2010,17 @@ internal static partial class Program
                     _legacyLaunchConfig = launchConfig;
                     _legacyResolvedLaunch = resolvedLaunch;
                     ScheduleLegacyTrace(traceGeneration);
-                    return LegacyResponse(new { success = true, program = resolvedLaunch!.Program });
+                    var appType = LegacyLaunchSummary.DetectAppType(resolvedLaunch!.Program);
+                    var launchState = LegacySnapshot().State;
+                    if (restarting)
+                        return LegacyResponseWithMessage(
+                            LegacyLaunchSummary.BuildRestartData(resolvedLaunch.Program, appType, resolvedLaunch.Warning),
+                            launchState, LegacyLaunchSummary.RestartMessage(appType));
+                    return LegacyResponseWithMessage(
+                        LegacyLaunchSummary.BuildLaunchData(resolvedLaunch.Program, appType, resolvedLaunch.Warning,
+                            resolvedLaunch.Profile.Metadata),
+                        launchState,
+                        LegacyLaunchSummary.StartMessage(appType) ?? LegacyStateMessage(launchState));
                 }
                 if (name == GetBuildDiagnostics)
                 {
@@ -5702,6 +5712,9 @@ internal static partial class Program
                         ReportProvisioningDiagnostic($"Debugger shim stage is owned at {JsonSerializer.Serialize(shimStage.RootPath)} until debugger cleanup is confirmed.");
                 }
                 var launchDebuggerPath = shimStage?.ExecutablePath ?? debuggerPath;
+                var launchWarning = LegacyLaunchSummary.DescribeShimMismatch(
+                    LegacyLaunchCompatibility.TargetRuntimeMajor(program!),
+                    LegacyLaunchCompatibility.ShimMajorForDirectory(Path.GetDirectoryName(launchDebuggerPath)));
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
                 adapterStartAttempted?.Invoke();
@@ -5756,7 +5769,7 @@ internal static partial class Program
                 {
                     OnRetirementRequested(token, session);
                 }
-                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile));
+                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile, launchWarning));
 
                 var metadata = profile.Metadata;
                 return Result(new StartDebugSuccessContent(
