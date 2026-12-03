@@ -1084,7 +1084,7 @@ internal static class NativeUiLegacyDiscoveryCommand
 
         var selector = NativeUiFocusObservation.Selector(arguments);
 
-        var rootFailure = ResolveSearchRoot(scope, RootIdOf(arguments), pid, windows, out var searchRoot, out var rootError);
+        var rootFailure = ResolveSearchRoot(scope, RootIdOf(arguments), pid, windows, out var searchRoot, out var rootError, releasedFocusError: true);
         if (rootFailure is not null)
             return ToolOutcome.Refused(rootFailure);
         if (rootError is not null)
@@ -1119,12 +1119,10 @@ internal static class NativeUiLegacyDiscoveryCommand
         }
         catch (InvalidOperationException ex) when (NativeUiFocusObservation.IsSelectorMiss(ex.Message))
         {
-            // The released backend reports a miss as a failed assert whose reason is the
-            // search text; the caller-facing selector envelope is applied by the host.
             return ToolOutcome.Success(new JsonObject
             {
                 ["status"] = "FAIL",
-                ["reason"] = ex.Message,
+                ["reason"] = $"FlaUI bridge error: Internal error: {ex.Message}",
             }, null, null) with
             { Window = scope };
         }
@@ -1282,7 +1280,7 @@ internal static class NativeUiLegacyDiscoveryCommand
 
     private static string? ResolveSearchRoot(
         WindowScope scope, string? rootId, int pid, List<AutomationElement> windows, out AutomationElement root,
-        out string? error)
+        out string? error, bool releasedFocusError = false)
     {
         root = scope.Root;
         error = null;
@@ -1317,7 +1315,8 @@ internal static class NativeUiLegacyDiscoveryCommand
                 root = resolution.Element!;
                 return null;
             case GuardedSelectorOutcome.Missing:
-                error = $"Root element not found: '{rootId}'.";
+                error = releasedFocusError ? $"FlaUI bridge error: Internal error: {ElementCommands.MissingRootMessage(rootId)}"
+                    : $"Root element not found: '{rootId}'.";
                 return null;
             case GuardedSelectorOutcome.Ambiguous:
                 error = $"Ambiguous root '{rootId}': more than one element matches in the selected window.";

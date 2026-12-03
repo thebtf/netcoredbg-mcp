@@ -354,7 +354,7 @@ def refusal_facts(call_: Call) -> dict:
         not {"focused", "actual", "expected"} & set(body),
         f"{call_.name} published focus evidence it could not have proved: {sorted(body)}",
     )
-    return {"status": body["status"], "reason": body.get("reason")}
+    return {"status": body["status"], "reason": body.get("reason"), "reply": call_.envelope}
 
 
 async def journey(
@@ -555,13 +555,7 @@ async def journey(
         recorder.record(
             "tool:ui_focus/miss",
             "a selector that matches no control answered the released blocked envelope",
-            {
-                "status": miss_facts["status"],
-                "reason": miss_facts["reason"],
-                "inner": inner["status"] if isinstance(inner, dict) else None,
-                "requested": miss_facts.get("requested"),
-                "acceptedKeys": (miss_facts.get("accepted") or {}).get("selector_keys"),
-            },
+            refusal_facts(miss),
             [miss],
         )
 
@@ -578,7 +572,7 @@ async def journey(
         recorder.record(
             "tool:ui_focus/other-window",
             f"{CONTROL_B!r} in the second owned window is not addressable through the selected window",
-            {"status": other_facts["status"], "reason": other_facts["reason"]},
+            refusal_facts(other),
             [other],
         )
     else:
@@ -662,6 +656,8 @@ async def journey(
         "assertError": assert_b.error, "assertStatus": assert_b.body.get("status"),
         "assertReason": assert_b.body.get("reason"), "assertFocused": assert_b.body.get("focused"),
     }
+    if assert_b.body.get("status") in ("BLOCKED", "UNSUPPORTED"):
+        observed_b["refusal"] = refusal_facts(assert_b)
     second_window_calls = [read_b, assert_b]
     if profile == "primary":
         switched = await call(wire, "ui_switch_window", {"automation_id": SECOND_WINDOW_ID})
@@ -697,7 +693,7 @@ async def journey(
                     f'{side}: {selector} did not resolve the focused control inside B: {answer.envelope}')
         else:
             facts = refusal_facts(answer)
-            require(facts == {'status': 'UNSUPPORTED', 'reason': UNSUPPORTED_REASON}, f'{side}: {selector} produced fallback focus evidence')
+            require(facts['status'] == 'UNSUPPORTED' and facts['reason'] == UNSUPPORTED_REASON, f'{side}: {selector} produced fallback focus evidence')
         recorder.record('tool:ui_focus/' + label, 'queried the focused control in the second owned window', facts, [answer])
     final = await oracle.moved(SAMPLE, next_request=wire.next_id)
     require(

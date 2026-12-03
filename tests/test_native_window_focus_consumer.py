@@ -298,6 +298,20 @@ def test_refusal_facts_reject_focus_evidence_a_backend_could_not_have_proved():
         refusal_facts(FakeCall("ui_focus", {"status": "PASS", "focused": True}))
 
 
+def test_comparison_rejects_a_changed_nested_selector_error():
+    from .native_window_discovery_consumer import compare_facts
+
+    def refused(reason):
+        return refusal_facts(FakeCall("ui_focus", {
+            "status": "BLOCKED", "reason": SELECTOR_MISS,
+            "result": {"status": "BLOCKED", "reason": reason},
+        }))
+
+    text = "Element not found. Search: automationId='missing'"
+    with pytest.raises(ObservationError, match="observed facts differ"):
+        compare_facts("tool:ui_focus/miss", refused("FlaUI bridge error: Internal error: " + text), refused(text))
+
+
 # ── one installed peer, without a desktop ────────────────────────────────────────
 
 
