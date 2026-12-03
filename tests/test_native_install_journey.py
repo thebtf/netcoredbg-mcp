@@ -1,0 +1,423 @@
+"""Offline checks of the journey observer: owned identities, sampling and startup timelines."""
+from __future__ import annotations
+
+import json
+
+import psutil
+import pytest
+
+from tests import native_install_journey as journey
+
+
+class Fake:
+    """One synthetic process identity, with no operating system behind it."""
+
+    def __init__(self, pid, birth, image=None, command=(), alive=True, zombie=False):
+        self.pid, self.birth, self.image = pid, birth, image
+        self.command, self.alive, self.zombie = list(command), alive, zombie
+        self.images, self.commands, self.births = 0, 0, 0
+
+    def create_time(self):
+        self.births += 1
+        return self.birth
+
+    def is_running(self):
+        return self.alive
+
+    def status(self):
+        if self.zombie:
+            raise psutil.ZombieProcess(self.pid)
+        return psutil.STATUS_RUNNING
+
+    def exe(self):
+        self.images += 1
+        if self.image is None:
+            raise psutil.AccessDenied(self.pid)
+        return self.image
+
+    def cmdline(self):
+        self.commands += 1
+        return list(self.command)
+
+
+class Tree:
+    """A fake parent tree and a fake libproc entry point that answers for one parent."""
+
+    def __init__(self, *roots):
+        self.parents, self.children = {}, {}
+        self.processes, self.calls = {}, {}
+        self.now, self.wall, self.cpu = 0.0, 0.0, 0.0
+        for parent, child in roots:
+            self.born(parent, child)
+
+    def born(self, parent, child):
+        self.children.setdefault(parent, []).append(child.pid)
+        self.processes.setdefault(child.pid, child)
+        self.parents[child.pid] = parent
+
+    def died(self, pid):
+        self.processes[pid].alive = False
+
+    def owner(self, pid):
+        return []
+
+    def lineage(self):
+        """The injected contract: every descendant pid of one parent, already walked."""
+        def descendants(pid):
+            found, frontier = [], list(self.children.get(pid, []))
+            while frontier:
+                current = frontier.pop(0)
+                if current in found:
+                    continue
+                found.append(current)
+                frontier.extend(self.children.get(current, []))
+            return found
+
+        return descendants
+
+    def listing(self):
+        """proc_listchildpids: pids written into a byte-sized buffer, or a negative error."""
+        def call(parent, buffer, size):
+            pids = self.children.get(parent)
+            if not pids:
+                return 0
+            self.calls[parent] = self.calls.get(parent, 0) + 1
+            capacity = size // 4
+            written = pids[:capacity]
+            for index, pid in enumerate(written):
+                buffer[index] = pid
+            return len(written)
+
+        return call
+
+    def tick(self, seconds=0.1):
+        """Advance the sighting clock, as wall time passes between two samples."""
+        self.now += seconds
+
+    def clock(self):
+        """A monotonic clock that advances on every reading, as a real one does."""
+        self.wall += 0.1
+        return self.wall
+
+    def cpu_clock(self):
+        self.cpu += 0.05
+        return self.cpu
+
+    def family(self, **extra):
+        options = dict(owner=0, lineage=self.lineage(), process=self.processes.__getitem__,
+                       now=lambda: self.now, clock=self.clock, cpu_clock=self.cpu_clock)
+        options.update(extra)
+        return journey.Family(**options)
+
+
+def fixture(tmp_path):
+    program = tmp_path / 'NativePauseApp.dll'
+    program.write_text('', encoding='utf-8')
+    return program
+
+
+def test_darwin_listing_counts_pids_and_takes_a_byte_size():
+    tree = Tree((0, Fake(11, 100)), (0, Fake(12, 100)))
+    direct = journey.darwin_lineage(tree.listing())
+    assert direct(0) == [11, 12]
+    assert tree.calls[0] == 1
+
+
+def test_darwin_grows_the_buffer_when_it_is_too_small():
+    children = [Fake(100 + index, 100) for index in range(20)]
+    tree = Tree(*((0, child) for child in children))
+    assert journey.darwin_lineage(tree.listing())(0) == [child.pid for child in children]
+
+
+def test_darwin_reports_nothing_for_a_parent_it_cannot_read():
+    assert journey.darwin_lineage(lambda *_args: -1)(4242) == []
+
+
+def test_a_new_child_is_owned_with_its_image_and_the_target_exact_path(tmp_path):
+    program = fixture(tmp_path)
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(10, 90, image='/usr/bin/apphost'))
+    family.sample(program)
+    tree.born(10, Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program), '--interpreter=vscode']))
+    family.sample(program)
+    assert family.identities() == {10: 90, 11: 100}
+    assert family.seen[(11, 100)]['target'] is True
+    assert family.seen[(10, 90)]['target'] is False
+
+
+def test_a_relative_argument_never_matches_the_target(tmp_path):
+    program = fixture(tmp_path)
+    child = Fake(11, 100, image='/usr/bin/netcoredbg', command=['NativePauseApp.dll'])
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, child)
+    family.sample(program)
+    assert child.commands == 1 and child.images == 1
+    assert family.seen[(11, 100)]['target'] is False
+
+
+def test_a_clean_empty_tree_owns_nothing():
+    tree = Tree()
+    family = tree.family()
+    family.sample()
+    assert family.seen == {} and family.seen is not None
+    assert family.identities() == {}
+
+
+def test_an_unknown_owner_has_no_identities():
+    family = journey.Family(owner=0, lineage=lambda pid: [], process=lambda pid: Fake(pid, 0))
+    family.sample()
+    assert family.identities() == {}
+
+
+def test_an_image_is_read_once_and_argv_is_never_polled_after_a_match(tmp_path):
+    program = fixture(tmp_path)
+    child = Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)])
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, child)
+    for _ in range(20):
+        family.sample(program)
+    assert (child.images, child.commands) == (1, 1)
+
+
+def test_a_process_observed_before_exec_is_recognised_once_it_execs(tmp_path):
+    program = fixture(tmp_path)
+    child = Fake(11, 100)  # spawned but not yet exec'd: no readable image
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, child)
+    family.sample(program)
+    assert family.seen[(11, 100)]['image'] is None
+    child.image, child.command = '/usr/bin/netcoredbg', [str(program)]
+    family.sample(program)
+    row = family.seen[(11, 100)]
+    assert (row['image'], row['target'], row['pid'], row['birth']) == ('/usr/bin/netcoredbg', True, 11, 100)
+
+
+def test_a_process_whose_path_is_supplied_later_is_classified_then(tmp_path):
+    program = fixture(tmp_path)
+    child = Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)])
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, child)
+    family.sample()
+    assert family.seen[(11, 100)]['target'] is False
+    family.sample(program)
+    assert family.seen[(11, 100)]['target'] is True
+
+
+def test_an_unreadable_identity_stops_being_probed():
+    child = Fake(11, 100)
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, child)
+    for _ in range(journey.UNCLASSIFIED + 5):
+        family.sample()
+    assert child.images == journey.UNCLASSIFIED
+    assert family.identities() == {11: 100}
+
+
+def test_a_zombie_is_not_owned():
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(11, 100, image='/usr/bin/netcoredbg', zombie=True))
+    family.sample()
+    assert family.identities() == {}
+
+
+def test_darwin_sampling_never_builds_a_parent_map(monkeypatch, tmp_path):
+    """The interference being removed: psutil's tree walk rebuilds the parent map per query."""
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError('a process-table query was issued while sampling')
+
+    monkeypatch.setattr(psutil.Process, 'children', forbidden)
+    monkeypatch.setattr(psutil, 'pids', forbidden)
+    monkeypatch.setattr(psutil, '_ppid_map', forbidden)
+
+    program = fixture(tmp_path)
+    tree = Tree()
+    family = journey.Family(owner=0, lineage=journey.darwin_lineage(tree.listing()),
+                            process=tree.processes.__getitem__, now=lambda: tree.now,
+                            clock=tree.clock, cpu_clock=tree.cpu_clock)
+    child = Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)])
+    tree.born(0, child)
+    family.sample(program)
+    family.sample(program)
+    # One parent-filtered listing per sample: the empty baseline is answered without one.
+    assert tree.calls[0] == 2
+    assert family.seen[(11, 100)]['target'] is True
+
+
+def test_the_owner_is_asked_once_and_children_are_walked_bounded():
+    asked = []
+
+    def lineage(pid):
+        asked.append(pid)
+        return []
+
+    journey.Family(owner=0, lineage=lineage, process=lambda pid: Fake(pid, 0))
+    assert asked == [0]
+
+
+def test_a_start_window_reports_cost_and_relative_first_births(tmp_path):
+    program = fixture(tmp_path)
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(10, 90, image='/usr/bin/apphost'))
+    family.sample()  # before the request: the pre-existing apphost
+    family.begin()
+    family.sample(program)
+    tree.born(10, Fake(11, 500, image='/usr/bin/netcoredbg'))
+    tree.tick(0.25)
+    family.sample(program)
+    tree.born(11, Fake(12, 600, image='/usr/bin/dotnet', command=[str(program)]))
+    tree.tick(0.5)
+    family.sample(program)
+    asked = family.asked
+    window = family.timeline(asked + 1.75, 1_700_000_000.25, 1_700_000_002.0,
+                             launch='from-tool', succeeded=True)
+    assert window['samples'] == 3
+    assert window['sampleSeconds'] == pytest.approx(0.3)
+    assert window['sampleCpuSeconds'] == pytest.approx(0.15)
+    assert window['seconds'] == pytest.approx(1.75)
+    assert (window['requestEpoch'], window['replyEpoch']) == (1_700_000_000.25, 1_700_000_002.0)
+    assert window['launch'] == 'from-tool' and window['succeeded'] is True
+    assert window['adapterSeenMs'] == pytest.approx(250.0)
+    assert window['targetSeenMs'] == pytest.approx(750.0)
+    assert window['adapterBirth'] == {'reported': 500, 'afterRequestMs': None}
+    assert window['targetBirth'] == {'reported': 600, 'afterRequestMs': None}
+
+
+def test_a_failed_start_still_reports_a_timeline(tmp_path):
+    program = fixture(tmp_path)
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(10, 90, image='/usr/bin/apphost'))
+    family.begin()
+    family.sample(program)
+    window = family.timeline(2.5, 1_700_000_000.0, 1_700_000_002.5, launch='from-profile', succeeded=False)
+    assert window['succeeded'] is False and window['samples'] == 1
+    assert (window['adapterSeenMs'], window['targetSeenMs']) == (None, None)
+    assert (window['adapterBirth'], window['targetBirth']) == (None, None)
+
+
+def test_an_epoch_birth_is_placed_relative_to_the_request():
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(11, 1_700_000_000.5, image='/usr/bin/netcoredbg'))
+    family.begin()
+    family.sample()
+    window = family.timeline(family.asked + 1.0, 1_700_000_000.0, 1_700_000_001.0,
+                             launch='from-tool', succeeded=True)
+    assert window['adapterBirth'] == {'reported': 1_700_000_000.5, 'afterRequestMs': 500.0}
+
+
+def test_a_window_excludes_identities_owned_before_the_request():
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(10, 90, image='/usr/bin/netcoredbg'))
+    family.sample()
+    family.sample()
+    family.begin()
+    window = family.timeline(1.0, 1_700_000_000.0, 1_700_000_001.0, launch='from-tool', succeeded=True)
+    assert window['adapterSeenMs'] is None
+
+
+def test_the_recorded_window_carries_the_reply_failure_and_receipt(tmp_path):
+    tree = Tree()
+    family = tree.family()
+    family.begin()
+    tree.born(0, Fake(11, 500, image='/usr/bin/netcoredbg'))
+    family.sample()
+    receipt = journey.entry_receipt(tmp_path)
+    receipt['asked'] = 1_700_000_000.0
+    fields = journey.start_window(family, receipt, 'from-tool', None, {'success': True},
+                                  1_700_000_000.0, family.asked + 2.0, 1_700_000_002.0)
+    assert fields['kind'] == 'startup-window' and fields['succeeded'] is True
+    assert fields['launch'] == 'from-tool' and fields['samples'] == 1
+    assert fields['entry'] == {'state': 'absent', 'token': receipt['token']}
+
+
+def test_a_failed_window_reports_no_success_and_no_entry_without_a_receipt():
+    tree = Tree()
+    family = tree.family()
+    family.begin()
+    fields = journey.start_window(family, None, 'from-profile', RuntimeError('refused'), {},
+                                  1_700_000_000.0, family.asked + 3.0, 1_700_000_003.0)
+    assert fields['succeeded'] is False and 'entry' not in fields
+    assert fields['samples'] == 0 and fields['seconds'] == pytest.approx(3.0)
+
+
+def test_a_present_receipt_names_the_owned_entry_process(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    receipt['token'], receipt['asked'] = 'abc123', 1_000.0
+    (tmp_path / '.ncd-entry-abc123.json').write_text(
+        '{"token": "abc123", "pid": 12, "utcUnixMs": 1000123}', encoding='utf-8')
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(12, 600, image='/usr/bin/dotnet'))
+    family.sample()
+    assert journey.entry_observed(receipt, family) == {
+        'state': 'created', 'token': 'abc123', 'pid': 12, 'birth': 600,
+        'pidRelation': 'owned', 'entryMsAfterRequest': pytest.approx(123.0)}
+
+
+def test_an_absent_receipt_is_not_invented(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    assert journey.entry_observed(receipt, journey.Family(owner=0, lineage=lambda pid: [],
+                                                          process=lambda pid: Fake(pid, 0))) == {
+        'state': 'absent', 'token': receipt['token']}
+
+
+def test_a_receipt_for_an_unobserved_pid_is_unconfirmed(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    receipt['token'], receipt['asked'] = 'abc123', 1_000.0
+    (tmp_path / '.ncd-entry-abc123.json').write_text(
+        '{"token": "abc123", "pid": 77, "utcUnixMs": 1000500}', encoding='utf-8')
+    family = journey.Family(owner=0, lineage=lambda pid: [], process=lambda pid: Fake(pid, 0))
+    observed = journey.entry_observed(receipt, family)
+    assert observed['state'] == 'created' and observed['pidRelation'] == 'unconfirmed'
+    assert observed['birth'] is None
+
+
+def test_a_retained_identity_is_not_asked_for_its_birth_again(tmp_path):
+    program = fixture(tmp_path)
+    child = Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)])
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, child)
+    for _ in range(5):
+        family.sample(program)
+    assert child.births == 1
+
+
+def test_a_receipt_read_before_the_request_has_no_position(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    (tmp_path / f".ncd-entry-{receipt['token']}.json").write_text(
+        json.dumps({'token': receipt['token'], 'pid': 12, 'utcUnixMs': 1000123}), encoding='utf-8')
+    family = journey.Family(owner=0, lineage=lambda pid: [], process=lambda pid: Fake(pid, 0))
+    assert journey.entry_observed(receipt, family)['entryMsAfterRequest'] is None
+
+
+def test_a_receipt_for_another_token_is_not_attributed(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    (tmp_path / f".ncd-entry-{receipt['token']}.json").write_text(
+        '{"token": "other", "pid": 12, "utcUnixMs": 1000123}', encoding='utf-8')
+    family = journey.Family(owner=0, lineage=lambda pid: [], process=lambda pid: Fake(pid, 0))
+    assert journey.entry_observed(receipt, family) == {'state': 'unconfirmed', 'token': receipt['token']}
+
+
+def test_a_malformed_receipt_is_unconfirmed_rather_than_a_guess(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    (tmp_path / f".ncd-entry-{receipt['token']}.json").write_text('{"pid": "x"}', encoding='utf-8')
+    family = journey.Family(owner=0, lineage=lambda pid: [], process=lambda pid: Fake(pid, 0))
+    assert journey.entry_observed(receipt, family) == {'state': 'unconfirmed', 'token': receipt['token']}
+
+
+def test_each_start_request_gets_a_distinct_receipt_name(tmp_path):
+    first = journey.entry_receipt(tmp_path)
+    second = journey.entry_receipt(tmp_path)
+    assert first['token'] != second['token']
+    assert len(first['token']) == 32 and first['token'].islower()

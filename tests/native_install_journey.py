@@ -6,8 +6,11 @@ import contextlib
 import importlib.metadata
 import json
 import os
+import platform
 import shutil
+import sys
 import time
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
@@ -18,6 +21,7 @@ from .native_install_runner import admit, require, save, sha256
 
 MARKER = 'InstallScopeMarker'
 PROFILE = 'NCD_INSTALL_PROFILE'
+ENTRY_RECEIPT = 'NCD_INSTALL_ENTRY_RECEIPT'
 VERSION = '12345.71.31'  # Never a candidate for the net8.0 console fixture.
 
 
@@ -59,35 +63,205 @@ def register(store, config, entry, env):
     return installed
 
 
+MAXIMUM_DEPTH = 8          # an SDK transport is two or three levels deep
+MAXIMUM_OWNED = 256        # a bounded tree walk, never the whole process table
+PROBES = 10                # re-reads of a non-target first seen in one start window (~1s at 100ms)
+UNCLASSIFIED = 40          # a process whose image never became readable keeps its identity only
+GONE = object()            # an identity that exited or became a zombie between two samples
+
+
+def darwin_lineage(listing=None):
+    """Children of one parent through libproc, never through a process-table scan."""
+    import ctypes
+
+    if listing is None:
+        listing = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_listchildpids
+        listing.restype = ctypes.c_int
+        listing.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+
+    def direct(pid):
+        capacity = 16
+        while True:
+            buffer = (ctypes.c_int * capacity)()
+            # The documented return is the number of pids copied; the buffer size is in bytes.
+            count = listing(pid, buffer, ctypes.sizeof(buffer))
+            if count <= 0:  # a negative return is libproc's error for an exited or unknown pid
+                return []
+            if count < capacity or capacity >= MAXIMUM_OWNED:
+                return [buffer[index] for index in range(min(count, capacity))]
+            capacity = min(capacity * 4, MAXIMUM_OWNED)
+
+    def descendants(pid):
+        found, frontier, depth = [], [pid], 0
+        while frontier and depth < MAXIMUM_DEPTH and len(found) < MAXIMUM_OWNED:
+            following = []
+            for parent in frontier:
+                following.extend(child for child in direct(parent)
+                                 if child not in found and child not in following)
+            found.extend(following)
+            frontier, depth = following, depth + 1
+        return found
+
+    return descendants
+
+
+def psutil_lineage(pid):
+    """One parent map per query, on the platforms whose tree walk psutil already provides."""
+    return [child.pid for child in psutil.Process(pid).children(recursive=True)]
+
+
+def platform_lineage():
+    return darwin_lineage() if sys.platform == 'darwin' else psutil_lineage
+
+
+def intel_mac():
+    """True only for a native x64 process on Intel macOS, not for an arm64 or translated one."""
+    if sys.platform != 'darwin' or platform.machine().lower() != 'x86_64':
+        return False
+    import ctypes
+
+    value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    # Absent on older systems, where a native x64 process is the only x64 process possible.
+    translated = ctypes.CDLL(None).sysctlbyname(
+        b'sysctl.proc_translated', ctypes.byref(value), ctypes.byref(size), None, 0)
+    if translated != 0:
+        return True
+    return value.value == 0
+
+
+INTEL_MAC = intel_mac()
+
+
 class Family:
     """Read-only observations of the single SDK transport this consumer opened."""
 
-    def __init__(self):
-        self.owner = psutil.Process()
-        self.existing = set(self.owner.children())
-        self.seen = {}
+    def __init__(self, *, owner=None, lineage=None, process=None, now=time.monotonic,
+                 clock=time.monotonic, cpu_clock=time.process_time):
+        self.owner = os.getpid() if owner is None else owner
+        self.lineage = platform_lineage() if lineage is None else lineage
+        self.process = psutil.Process if process is None else process
+        self.now, self.clock, self.cpu_clock = now, clock, cpu_clock
+        self.existing = set(self._descendants(self.owner))
+        self.known = {}  # pid -> birth, so a retained identity is not asked about itself again
+        self.seen, self.state = {}, {}
+        self.round = 0
+        self.begin()
+
+    def begin(self):
+        """Open the observer-cost window of one start request."""
+        self.cost = {'samples': 0, 'seconds': 0.0, 'cpuSeconds': 0.0}
+        self.opened, self.asked = self.round, self.now()
+
+    def _descendants(self, pid):
+        try:
+            return list(self.lineage(pid))
+        except (OSError, psutil.Error):
+            return []
 
     def sample(self, program=None):
-        for child in self.owner.children():
-            if child in self.existing:
-                continue
-            try:
-                relatives = [child, *child.children(recursive=True)]
-            except psutil.NoSuchProcess:
-                relatives = [child]
-            for proc in relatives:
-                try:
-                    if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
-                        continue
-                    image = proc.exe()
-                    is_target = program is not None and any(
-                        Path(arg).is_absolute() and os.path.normcase(os.path.abspath(arg)) == os.path.normcase(str(program))
-                        for arg in proc.cmdline())
-                    key = (proc.pid, proc.create_time())
-                    row = self.seen.setdefault(key, {'pid': key[0], 'birth': key[1], 'image': image, 'target': False})
-                    row['target'] |= is_target
-                except (psutil.NoSuchProcess, psutil.ZombieProcess):
-                    continue
+        started, cpu = self.clock(), self.cpu_clock()
+        self.round += 1
+        try:
+            for pid in self._descendants(self.owner):
+                if pid not in self.existing:
+                    self._observe(pid, program)
+        finally:
+            self.cost['samples'] += 1
+            self.cost['seconds'] += self.clock() - started
+            self.cost['cpuSeconds'] += self.cpu_clock() - cpu
+
+    def _observe(self, pid, program):
+        try:
+            process = self.process(pid)
+            birth = self.known.get(pid)
+            if birth is None:
+                birth = self.known[pid] = process.create_time()
+        except (OSError, psutil.Error):
+            return
+        key = (pid, birth)
+        if key not in self.seen:
+            self.seen[key] = {'pid': pid, 'birth': birth, 'image': None, 'target': False,
+                              'observed': self.now()}
+            self.state[key] = {'round': self.round, 'asked': None, 'probes': 0, 'unread': 0}
+        row, note = self.seen[key], self.state[key]
+        if row['target'] or not self._due(row, note, program):
+            return
+        note['asked'] = program
+        observed = self._probe(process, program)
+        if observed is GONE:
+            del self.seen[key], self.state[key]
+            self.known.pop(pid, None)
+            return
+        if observed is None:
+            note['unread'] += 1
+            return
+        row['image'], is_target = observed
+        row['target'] = row['target'] or is_target
+        note['probes'] += 1
+
+    def _due(self, row, note, program):
+        # A classified process keeps its image and argv for the rest of the run. Two things may
+        # still change its answer: the request learns which program it starts (``program``), and
+        # a process sighted between spawn and exec reads its parent's image until it execs.
+        if note['asked'] != program:
+            return True
+        if row['image'] is None:
+            return note['unread'] < UNCLASSIFIED
+        return note['round'] > self.opened and note['probes'] < PROBES
+
+    @staticmethod
+    def _probe(process, program):
+        # An exited or zombie identity is gone; a process that has not exec'd yet only has no
+        # readable image, and keeps its identity until the fixture's image can be seen.
+        try:
+            if process.status() == psutil.STATUS_ZOMBIE:
+                return GONE
+            image = process.exe()
+            if program is None:
+                return image, False
+            return image, any(
+                Path(arg).is_absolute() and os.path.normcase(os.path.abspath(arg)) == os.path.normcase(str(program))
+                for arg in process.cmdline())
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return GONE
+        except (OSError, psutil.Error):
+            return None
+
+    def identities(self):
+        """Retained pid to birth, including an identity whose image is not readable yet."""
+        return {row['pid']: row['birth'] for row in self.seen.values()}
+
+    def timeline(self, answered, wall_requested, wall_replied, *, launch, succeeded):
+        """Observer cost and this request's processes, relative to the request that started them.
+
+        Positions come from the sighting instant: psutil's create_time is an epoch instant and
+        the request clock is monotonic, so a birth cannot be subtracted from a request time.
+        """
+        rows = [row for key, row in self.seen.items() if self.state[key]['round'] > self.opened]
+        adapter = [row for row in rows if Path(row['image'] or '').stem.lower() == 'netcoredbg']
+        target = [row for row in rows if row['target']]
+        asked = self.asked
+
+        def seen(found):
+            return None if not found else round((min(row['observed'] for row in found) - asked) * 1000, 1)
+
+        def born(found):
+            if not found:
+                return None
+            reported = min(row['birth'] for row in found)
+            # psutil reports some platforms' creation times from boot; only an epoch instant can
+            # be compared with the request clock, so a boot-relative one is reported unplaced.
+            return {'reported': reported,
+                    'afterRequestMs': (round((reported - wall_requested) * 1000, 1)
+                                       if reported >= 1_000_000_000 else None)}
+
+        return {'kind': 'startup-window', 'launch': launch, 'succeeded': succeeded,
+                'seconds': round(answered - asked, 6),
+                'requestEpoch': round(wall_requested, 3), 'replyEpoch': round(wall_replied, 3),
+                'samples': self.cost['samples'], 'sampleSeconds': round(self.cost['seconds'], 6),
+                'sampleCpuSeconds': round(self.cost['cpuSeconds'], 6),
+                'adapterSeenMs': seen(adapter), 'targetSeenMs': seen(target),
+                'adapterBirth': born(adapter), 'targetBirth': born(target)}
 
     async def closed(self):
         deadline = time.monotonic() + 5
@@ -95,7 +269,7 @@ class Family:
             alive = []
             for pid, birth in self.seen:
                 try:
-                    p = psutil.Process(pid)
+                    p = self.process(pid)
                     if p.create_time() == birth and p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
                         alive.append(pid)
                 except psutil.NoSuchProcess:
@@ -120,6 +294,43 @@ def client_path(path):
 
 def same_file(left, right):
     return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
+
+
+def entry_receipt(directory):
+    """Name one fixture entry receipt per start; the fixture writes it at managed Main."""
+    return {'directory': Path(directory), 'token': uuid.uuid4().hex, 'asked': None}
+
+
+def entry_observed(receipt, family):
+    """Read the receipt the fixture wrote, if any, and relate it to an owned identity."""
+    def resolve():
+        # A relative name, so the read asks for exactly the file the fixture was told to create.
+        path = receipt['directory'] / f".ncd-entry-{receipt['token']}.json"
+        if not path.is_file():
+            return {'state': 'absent', 'token': receipt['token']}
+        body = json.loads(path.read_text(encoding='utf-8'))
+        if body.get('token') != receipt['token']:
+            return {'state': 'unconfirmed', 'token': receipt['token']}
+        pid = int(body['pid'])
+        birth = family.identities().get(pid)
+        return {'state': 'created', 'token': receipt['token'], 'pid': pid, 'birth': birth,
+                'pidRelation': 'unconfirmed' if birth is None else 'owned',
+                'entryMsAfterRequest': (None if receipt['asked'] is None else
+                                        round(float(body['utcUnixMs']) - receipt['asked'] * 1000, 1))}
+
+    try:
+        return resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'state': 'unconfirmed', 'token': receipt['token']}
+
+
+def start_window(family, receipt, launch, failure, start, wall_requested, replied, wall_replied):
+    """The JSONL fields of one start request, written after its exact reply or failure."""
+    succeeded = failure is None and isinstance(start, dict) and start.get('success') is True
+    fields = family.timeline(replied, wall_requested, wall_replied, launch=launch, succeeded=succeeded)
+    if receipt is not None:
+        fields['entry'] = entry_observed(receipt, family)
+    return fields
 
 
 async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *, native, launches=()):
@@ -170,20 +381,37 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                             for prebuild, marker in launches:
                                 args = {'program': str(target), 'cwd': str(project.parent), 'stop_at_entry': False,
                                         'pre_build': prebuild, 'launch_profile': 'install'}
+                                launch_env = {} if prebuild else {PROFILE: marker}
                                 if prebuild:
                                     args.update(build_project=str(project), build_configuration='Debug')
-                                else:
-                                    args['env'] = {PROFILE: marker}
+                                # Intel macOS only: one named entry receipt, fresh per start request.
+                                # Tool arguments still outrank the launch profile's own variables.
+                                receipt = entry_receipt(project.parent) if INTEL_MAC else None
+                                if receipt is not None:
+                                    launch_env[ENTRY_RECEIPT] = receipt['token']
+                                if launch_env:
+                                    args['env'] = launch_env
+                                family.begin()
+                                wall_requested = time.time()
+                                if receipt is not None:
+                                    receipt['asked'] = wall_requested
                                 pending = asyncio.create_task(call('start_debug', **args))
+                                failure = None
                                 try:
                                     while not pending.done():
                                         family.sample(target)
                                         await asyncio.wait((pending,), timeout=.1)
                                     start = await pending
+                                except BaseException as raised:  # a cancelled request still has a window
+                                    failure, start = raised, {}
                                 finally:
                                     if not pending.done():
                                         pending.cancel()
                                         await asyncio.gather(pending, return_exceptions=True)
+                                event(**start_window(family, receipt, marker, failure, start,
+                                                     wall_requested, time.monotonic(), time.time()))
+                                if failure is not None:
+                                    raise failure
                                 require(start.get('success') is True, f'{label}: launch failed: {start}')
                                 try:
                                     until = time.monotonic() + 20
@@ -208,10 +436,13 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
         rows = cleanup['observed']
         require(rows and not cleanup['remaining'], f'{label}: unconfirmed SDK process cleanup: {cleanup}')
         if native:
-            require(any(same_file(row['image'], entry) for row in rows), 'SDK did not start the installed native apphost')
-            require(not any(Path(row['image']).name.lower().startswith(('python', 'pypy')) for row in rows), 'native session invoked Python')
+            require(any(row['image'] and same_file(row['image'], entry) for row in rows),
+                    'SDK did not start the installed native apphost')
+            require(not any(Path(row['image'] or '').name.lower().startswith(('python', 'pypy')) for row in rows),
+                    'native session invoked Python')
         if launches:
-            require(any(r['target'] for r in rows) and any(Path(r['image']).stem.lower() == 'netcoredbg' for r in rows),
+            require(any(r['target'] for r in rows) and
+                    any(Path(r['image'] or '').stem.lower() == 'netcoredbg' for r in rows),
                     f'{label}: missing real target or debugger identity')
         if label.endswith('-emitted'):
             require(callbacks > 0, f'{label}: client root was not requested')
@@ -230,7 +461,8 @@ def failed_peer_drained(trace: Path, entry: Path) -> bool:
     if last is None:
         return False
     cleanup = json.loads(last).get('cleanup', {})
-    return cleanup.get('remaining') == [] and any(same_file(row['image'], entry) for row in cleanup.get('observed', []))
+    return (cleanup.get('remaining') == [] and
+            any(row.get('image') and same_file(row['image'], entry) for row in cleanup.get('observed', [])))
 
 
 def marker_file(directory):
