@@ -3,6 +3,7 @@
 import math
 
 from .native_window_discovery_consumer import call, require, require_fresh_pair, state, witness_log
+from .native_window_focus_consumer import FOCUS_A
 from .native_window_state_consumer import TITLES, sample_raw, snapshot, transition
 
 
@@ -75,10 +76,18 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         ('tool:ui_resize_window', 'ui_resize_window', {'width': 420, 'height': 230}),
         ('constrained', 'ui_resize_window', {'width': 180, 'height': 90}),
     ):
+        reordered = profile == 'primary' and label in ('tool:ui_move_window', 'tool:ui_resize_window')
+        if reordered:
+            await oracle.moved(FOCUS_A, next_request=wire.next_id)
+            seed = await sample_raw(oracle, wire.next_id)
+            require(seed['focus']['rankedWindowRole'] == seed['focus']['foregroundRole'] == 'A' and snapshot(seed) == before,
+                    'the transform must start with A ranked first and both original windows unchanged')
         answer = await call(wire, name, {**args, 'window_title': title})
         raw = await sample_raw(oracle, wire.next_id)
         after = snapshot(raw)
         old, rect = same_windows(before, after)
+        if reordered:
+            require(raw['focus']['rankedWindowRole'] == 'B', f'{name} did not exercise a reorder to B: {answer.envelope}')
         if label.startswith('invalid-'):
             field = label[8:]
             require(answer.error == f'{field} must be positive, got {args[field]}' and old == rect, 'invalid dimensions were not refused without a move')

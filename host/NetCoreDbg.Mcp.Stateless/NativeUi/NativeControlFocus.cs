@@ -80,13 +80,13 @@ internal static class NativeControlFocus
             using var retained = Process.GetProcessById(launch.ProcessId);
             _ = retained.SafeHandle;
             var anchor = new IntPtr(launch.RootHwnd);
-            Func<IntPtr, bool>? preparedRank = null;
+            FlaUIBridge.Commands.ActivationWindowPair? activation = null;
             bool SessionHolds()
             {
                 retained.Refresh();
                 return !retained.HasExited && retained.StartTime.ToUniversalTime().Ticks == NativeUiFallbackDiscovery.StartTicks(launch.ProcessIdentity, launch.ProcessId) &&
                     OwnedHandle(anchor, launch.ProcessId) &&
-                    (retained.MainWindowHandle == anchor || preparedRank?.Invoke(retained.MainWindowHandle) == true);
+                    (activation?.Matches(retained.MainWindowHandle) ?? (retained.MainWindowHandle == anchor));
             }
             var handle = launch.RootHwnd;
             int[]? required = null;
@@ -154,6 +154,29 @@ internal static class NativeControlFocus
                 }
                 return false;
             }
+            Func<bool>? PinRoot(IntPtr h)
+            {
+                var captured = automation.ElementFromHandle(h);
+                var idAtCapture = captured.GetRuntimeId();
+                if (!OwnedHandle(h, launch.ProcessId) || captured.CurrentProcessId != launch.ProcessId ||
+                    new IntPtr(captured.CurrentNativeWindowHandle) != h || idAtCapture is not { Length: > 0 and <= 64 } ||
+                    h == hwnd && !rootId.AsSpan().SequenceEqual(idAtCapture)) return null;
+                return () =>
+                {
+                    var fresh = automation.ElementFromHandle(h);
+                    return OwnedHandle(h, launch.ProcessId) && fresh.CurrentProcessId == launch.ProcessId &&
+                        new IntPtr(fresh.CurrentNativeWindowHandle) == h && idAtCapture.AsSpan().SequenceEqual(fresh.GetRuntimeId()) &&
+                        automation.CompareElements(captured, fresh) != 0;
+                };
+            }
+            bool PrepareActivation()
+            {
+                if (!SessionHolds()) return false;
+                var pair = FlaUIBridge.Commands.ActivationWindowPair.Capture(anchor, hwnd, PinRoot);
+                if (pair is null || !SessionHolds() || !pair.Matches(anchor)) return false;
+                activation = pair;
+                return true;
+            }
             var minimized = primary && IsIconic(hwnd);
             var element = minimized ? null : Resolve(root);
             var preparedWindow = primary && (minimized || element is null && missing && GetForegroundWindow() != hwnd);
@@ -164,23 +187,7 @@ internal static class NativeControlFocus
                     !JsonNode.DeepEquals(window, permission["window"])) return 1;
                 bool SameRoot() => SessionHolds() && HoldsRoot(root) && rootId.AsSpan().SequenceEqual(root.GetRuntimeId());
                 if (!SameRoot()) return Fail("The selected window changed before it could be restored.");
-                if (hwnd != anchor)
-                {
-                    // Restoring A can put it ahead of B in EnumWindows. Pin both original UIA roots;
-                    // a third main window or a replaced anchor still invalidates this operation.
-                    var anchorElement = automation.ElementFromHandle(anchor);
-                    var anchorId = anchorElement.GetRuntimeId();
-                    if (anchorId is not { Length: > 0 and <= 64 } || anchorElement.CurrentProcessId != launch.ProcessId ||
-                        new IntPtr(anchorElement.CurrentNativeWindowHandle) != anchor || !SameRoot())
-                        return Fail("The original window anchor changed before preparation.");
-                    preparedRank = ranked =>
-                    {
-                        if (ranked != hwnd || !OwnedHandle(hwnd, launch.ProcessId)) return false;
-                        var liveAnchor = automation.ElementFromHandle(anchor);
-                        return liveAnchor.CurrentProcessId == launch.ProcessId && new IntPtr(liveAnchor.CurrentNativeWindowHandle) == anchor &&
-                            anchorId.AsSpan().SequenceEqual(liveAnchor.GetRuntimeId()) && automation.CompareElements(anchorElement, liveAnchor) != 0;
-                    };
-                }
+                if (!PrepareActivation()) return Fail("The original window anchor changed before preparation.");
                 if (IsIconic(hwnd) && !ShowWindowAsync(hwnd, 9)) return Fail("Windows did not accept the restore request.");
                 var settle = Stopwatch.StartNew();
                 while (IsIconic(hwnd) && SameRoot() && settle.ElapsedMilliseconds < 750) Thread.Sleep(15);
@@ -219,6 +226,7 @@ internal static class NativeControlFocus
             if (primary && GetForegroundWindow() != hwnd)
             {
                 if (preparedWindow) return Fail("The prepared window lost foreground before focus dispatch.");
+                if (!PrepareActivation()) return Fail("The original window anchor changed before activation.");
                 // The FlaUI route requests ordinary activation once. Across input queues its visible effect may be asynchronous.
                 _ = SetForegroundWindow(hwnd);
                 var wait = Stopwatch.StartNew();

@@ -102,7 +102,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         fixture_env['NATIVE_DISCOVERY_FOREGROUND_GUARD'] = 'background-target'
     started = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
                          'env': fixture_env,
-                         'pre_build': False, 'stop_at_entry': False, **({'stealth_mode': False} if foreground or combined or control_focus else {})})
+                         'pre_build': False, 'stop_at_entry': False, **({'stealth_mode': False} if foreground or combined or control_focus or geometry_only else {})})
     require(started.error is None and started.body.get('success') is True, 'fixture launch refused')
     if delayed:
         unavailable = await before_first_window(oracle_dir)

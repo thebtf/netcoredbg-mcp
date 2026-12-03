@@ -198,6 +198,19 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         witness_log(oracle.directory, f'confirmed-focus:{lazy.request["id"]}', raw)
         recorder.record('realized-control-focus', 'actual window activation realized A2, which received focus once',
                         {'reply': lazy.envelope, 'keyboard': current}, [lazy])
+        await oracle.moved(FOCUS_B, next_request=wire.next_id)
+        background = await sample_raw(oracle, wire.next_id)
+        require(background['focus']['rankedWindowRole'] == background['focus']['foregroundRole'] == 'B' and
+                background['focus']['focusFieldDeferred'] is False and snapshot(background) == before,
+                'ordinary focus must start with B ranked first and the original A2 already realized')
+        ordinary = await call(wire, 'ui_set_focus', {'automation_id': CONTROL_A2})
+        raw = await sample_raw(oracle, wire.next_id)
+        require(ordinary.error is None and ordinary.body.get('focused') is True and raw['focus']['rankedWindowRole'] == 'A',
+                f"the ordinary focus call did not keep A when its rank changed: {ordinary.envelope}")
+        current = focus_transition(CONTROL_B, raw, CONTROL_A2, before)
+        witness_log(oracle.directory, f'confirmed-focus:{ordinary.request["id"]}', raw)
+        recorder.record('realized-background-focus', 'B ranked first before the call and the original A2 received focus',
+                        {'reply': ordinary.envelope, 'keyboard': current}, [ordinary])
     # Both peers must refuse this absent control. Supplying an empty XPath is not an XPath observation.
     selector = {'automation_id': 'MissingControlOutsideFocusScene', 'xpath': "//*[@AutomationId='MissingControlOutsideFocusScene']"}
     refused = await call(wire, 'ui_set_focus', selector)

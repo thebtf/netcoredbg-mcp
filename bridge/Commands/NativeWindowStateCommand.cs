@@ -195,14 +195,32 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             ["window_title"] = title,
         });
         if (!authorized()) return Changed();
-        bool StillOwned() => !process.HasExited && Owned(root, process.Id, handle) && NativeUiInvokeCommand.ReadRuntimeId(root).SequenceEqual(runtimeId);
+        Func<bool>? PinRoot(IntPtr h)
+        {
+            var captured = automation.FromHandle(h);
+            var idAtCapture = NativeUiInvokeCommand.ReadRuntimeId(captured);
+            if (!Owned(captured, process.Id, h) || h == handle && !idAtCapture.AsSpan().SequenceEqual(runtimeId)) return null;
+            return () =>
+            {
+                var fresh = automation.FromHandle(h);
+                return Owned(fresh, process.Id, h) && captured.Equals(fresh) &&
+                    idAtCapture.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(fresh));
+            };
+        }
         try
         {
             // The released transforms ordinarily foreground their own resolved window. Never select an input window or force activation.
+            var pair = ActivationWindowPair.Capture(anchor, handle, PinRoot);
+            if (pair is null || !authorized() || !pair.Matches(anchor)) return Changed();
+            bool StillOwned()
+            {
+                process.Refresh();
+                return !process.HasExited && pair.Matches(process.MainWindowHandle);
+            }
             WindowCommands.EnsureForeground(root);
-            if (!authorized()) return Failure("Window ownership changed after the foreground request; the transform was not dispatched.");
+            if (!StillOwned()) return Failure("Window ownership changed after the foreground request; the transform was not dispatched.");
             var previous = move ? default : ScreenshotCommands.ReadWindowGeometry(handle);
-            if (!authorized()) return Failure("Window ownership changed before the transform was dispatched.");
+            if (!StillOwned()) return Failure("Window ownership changed before the transform was dispatched.");
             if (move) pattern.Move(first, second); else pattern.Resize(first, second);
             var wait = Stopwatch.StartNew();
             while (StillOwned())

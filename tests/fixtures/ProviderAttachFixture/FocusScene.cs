@@ -195,9 +195,12 @@ internal sealed class FocusSceneState
         var keyboardWindow = keyboard is DependencyObject d ? Window.GetWindow(d) : null;
         var foreground = GetForegroundWindow();
         var foregroundText = foreground.ToInt64().ToString(CultureInfo.InvariantCulture);
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var ranked = process.MainWindowHandle.ToInt64().ToString(CultureInfo.InvariantCulture);
         return new JsonObject
         {
 
+            ["rankedWindowRole"] = ranked == _mainHandle ? "A" : ranked == _secondHandle ? "B" : null,
             ["focusFieldDeferred"] = _deferredParent is not null,
             ["observedForegroundHwnd"] = foreground == IntPtr.Zero ? null : foreground.ToInt64(),
             ["observedForegroundPid"] = foreground != IntPtr.Zero && GetWindowThreadProcessId(foreground, out var fgPid) != 0 ? fgPid : null,

@@ -38,6 +38,26 @@ public sealed class LegacyDiscoveryFocusTests
     private static readonly Lazy<Assembly> BridgeAssembly = new(() => BridgeCommandType.Value.Assembly);
 
     [Fact]
+    public void ActivationRetainsBothWindowsWhenTheirRanksSwapAndRejectsDisappearanceOrReplacement()
+    {
+        var kind = HostAssembly.GetType("FlaUIBridge.Commands.ActivationWindowPair", true)!;
+        var live = new Dictionary<nint, int> { [11] = 1, [22] = 2, [33] = 3 };
+        Func<bool>? Pin(nint window) => live.TryGetValue(window, out var birth)
+            ? () => live.TryGetValue(window, out var current) && birth == current : null;
+        var pair = kind.GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null,
+            new object[] { (nint)11, (nint)22, (Func<nint, Func<bool>?>)Pin });
+        var check = kind.GetMethod("Matches", BindingFlags.Instance | BindingFlags.NonPublic)!.CreateDelegate<Func<nint, bool>>(pair);
+        Assert.True(check(11));
+        Assert.True(check(22));
+        Assert.False(check(33));
+        live[11] = 4;
+        Assert.False(check(22));
+        live[11] = 1;
+        live.Remove(22);
+        Assert.False(check(11));
+    }
+
+    [Fact]
     public void BothNativeRoutesServeBothFocusReadsAndAdmitNoOtherAction()
     {
         // Behaviour, not a count: each route must admit the two focus reads (a route that
