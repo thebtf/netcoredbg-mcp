@@ -7,6 +7,19 @@ using FlaUI.UIA3;
 
 namespace FlaUIBridge.Commands;
 
+/// <summary>What one control read while walking a root is, relative to that root's boundary.</summary>
+internal enum RootOwnership
+{
+    /// <summary>Content of the root being walked.</summary>
+    Owned,
+
+    /// <summary>Another enumerated live top-level window of the bound process.</summary>
+    SeparateRoot,
+
+    /// <summary>No identifier could be read, so ownership cannot be established here.</summary>
+    Unknown,
+}
+
 /// <summary>
 /// The decisions of native window discovery, kept free of UIA and Win32 calls so
 /// they can be checked without a desktop: which live window is a discovery root,
@@ -30,23 +43,44 @@ internal static class NativeRootOwnership
         sized && width > 0 && height > 0;
 
     /// <summary>
-    /// True when an element is another enumerated live top-level window of the bound
-    /// process. Such a window owns its own discovery root even when UIA nests it
-    /// inside another window's control tree, so it is never content of that root.
+    /// Classifies one element against one root. A readable handle and a readable runtime
+    /// identity are independent witnesses, so the answer is the verdict they agree on.
+    /// Two witnesses that each positively name something different — one this root, the
+    /// other a distinct enumerated root — contradict each other and the identity is
+    /// unreadable for ownership purposes: <see cref="RootOwnership.Unknown"/>, never the
+    /// verdict of whichever was read first. An unreadable identity is likewise never
+    /// evidence of belonging: with no positive match, absence from the enumerated roots
+    /// proves ownership only when that enumeration recorded every root.
     /// </summary>
-    internal static bool IsSeparateRoot(
+    internal static RootOwnership Classify(
         long elementHandle,
         string? elementRuntimeKey,
         long rootHandle,
         string? rootRuntimeKey,
         IReadOnlySet<long> rootHandles,
-        IReadOnlySet<string> rootRuntimeKeys)
+        IReadOnlySet<string> rootRuntimeKeys,
+        bool rootHandlesComplete,
+        bool rootRuntimeKeysComplete)
     {
-        if (elementHandle != 0)
-            return elementHandle != rootHandle && rootHandles.Contains(elementHandle);
-        return elementRuntimeKey is not null &&
-               !string.Equals(elementRuntimeKey, rootRuntimeKey, StringComparison.Ordinal) &&
-               rootRuntimeKeys.Contains(elementRuntimeKey);
+        var handleOwned = elementHandle != 0 && elementHandle == rootHandle;
+        var handleSeparate = elementHandle != 0 && !handleOwned && rootHandles.Contains(elementHandle);
+        var keyOwned = elementRuntimeKey is not null &&
+                       string.Equals(elementRuntimeKey, rootRuntimeKey, StringComparison.Ordinal);
+        var keySeparate = elementRuntimeKey is not null && !keyOwned && rootRuntimeKeys.Contains(elementRuntimeKey);
+
+        if (handleOwned && keySeparate || handleSeparate && keyOwned)
+            return RootOwnership.Unknown;
+        if (handleSeparate || keySeparate)
+            return RootOwnership.SeparateRoot;
+        if (handleOwned || keyOwned)
+            return RootOwnership.Owned;
+
+        // Only a complete root enumeration proves the element is not one of the roots.
+        // With a missing identity anywhere, absence from the sets proves nothing.
+        return (elementHandle != 0 || elementRuntimeKey is not null) &&
+               rootHandlesComplete && rootRuntimeKeysComplete
+            ? RootOwnership.Owned
+            : RootOwnership.Unknown;
     }
 
     /// <summary>
@@ -109,15 +143,20 @@ internal static class NativeTopLevelWindowDiscovery
             var native = new IntPtr(handle);
             if (GetWindowThreadProcessId(native, out var pid) == 0 || pid != (uint)boundProcessId)
                 throw new NativeWindowReadException(WindowReadStage.NativeOwner);
-            AutomationElement element;
-            if (exposed is not null && exposed.TryGetValue(handle, out var providerRoot)) element = providerRoot;
-            else
-            {
-                try { element = automation.FromHandle(native); }
-                catch (Exception error) { throw new NativeWindowReadException(WindowReadStage.ElementFromHandle, error); }
-            }
-            VerifyRoot(element, boundProcessId, native);
 
+            // A provider that could not be reconciled through the UIA tree is read
+            // directly by its HWND. Only an unresolvable handle refuses the whole
+            // enumeration; a partially mapped provider never yields a partial list.
+            if (exposed is not null && exposed.TryGetValue(handle, out var providerRoot))
+            {
+                result.Add(providerRoot);
+                continue;
+            }
+
+            AutomationElement element;
+            try { element = automation.FromHandle(native); }
+            catch (Exception error) { throw new NativeWindowReadException(WindowReadStage.ElementFromHandle, error); }
+            VerifyRoot(element, boundProcessId, native);
             result.Add(element);
         }
 
@@ -127,6 +166,8 @@ internal static class NativeTopLevelWindowDiscovery
     // A provider can already expose an owned modal below its main window even when
     // obtaining the provider afresh via ElementFromHandle times out. Reconcile those
     // elements against the native snapshot; names, titles and tree position confer no authority.
+    // This mapping is an optimisation only: anything it cannot establish, or any
+    // failure of the provider tree it walks, leaves that HWND to the direct read.
     private static Dictionary<long, AutomationElement> MapProviderRoots(
         UIA3Automation automation, int pid, HashSet<long> handles)
     {
@@ -137,17 +178,33 @@ internal static class NativeTopLevelWindowDiscovery
         var pending = new Queue<AutomationElement>();
         void Admit(AutomationElement element)
         {
-            if (!element.Properties.ProcessId.TryGetValue(out var processId) || processId != pid ||
-                !element.Properties.NativeWindowHandle.TryGetValue(out var hwnd) || !handles.Contains(hwnd.ToInt64())) return;
-            var handle = hwnd.ToInt64();
-            if (mapped.ContainsKey(handle)) return;
-            VerifyRoot(element, pid, hwnd);
-            mapped.Add(handle, element);
-            pending.Enqueue(element);
+            try
+            {
+                if (!element.Properties.ProcessId.TryGetValue(out var processId) || processId != pid ||
+                    !element.Properties.NativeWindowHandle.TryGetValue(out var hwnd) ||
+                    !handles.Contains(hwnd.ToInt64())) return;
+                var handle = hwnd.ToInt64();
+                if (mapped.ContainsKey(handle)) return;
+                VerifyRoot(element, pid, hwnd);
+                mapped.Add(handle, element);
+                pending.Enqueue(element);
+            }
+            catch (Exception)
+            {
+                // An element that cannot be verified is not a mapped root; its HWND
+                // is still read directly below, where a real failure refuses.
+            }
         }
-        foreach (var item in automation.GetDesktop().FindAllChildren(owned)) Admit(item);
-        while (mapped.Count < handles.Count && pending.TryDequeue(out var root))
-            foreach (var child in root.FindAllChildren(window)) Admit(child);
+        try
+        {
+            foreach (var item in automation.GetDesktop().FindAllChildren(owned)) Admit(item);
+            while (mapped.Count < handles.Count && pending.TryDequeue(out var root))
+                foreach (var child in root.FindAllChildren(window)) Admit(child);
+        }
+        catch (Exception)
+        {
+            // The provider tree is unusable from here on; the native snapshot stands.
+        }
         return mapped;
     }
 
@@ -220,6 +277,11 @@ internal static class NativeTopLevelWindowDiscovery
 /// from one root. Tree position cannot decide which root owns a control: UIA may
 /// present a separate top-level window as a child of the window that owns it, so
 /// every root is identified by its native handle and by its runtime identity.
+///
+/// The boundary is authoritative only while its enumeration is complete: a window
+/// whose identity could not be read at enumeration time leaves the boundary unable
+/// to prove anything by absence, and <see cref="Classify"/> then reports
+/// <see cref="RootOwnership.Unknown"/> instead of admitting the element.
 /// </summary>
 internal sealed class NativeRootBoundary
 {
@@ -227,30 +289,55 @@ internal sealed class NativeRootBoundary
     private readonly HashSet<string> _runtimeKeys = new(StringComparer.Ordinal);
     private readonly long _rootHandle;
     private readonly string? _rootRuntimeKey;
+    private readonly bool _handlesComplete;
+    private readonly bool _runtimeKeysComplete;
 
     internal NativeRootBoundary(IEnumerable<AutomationElement> windows, AutomationElement root)
     {
+        var handlesComplete = true;
+        var runtimeKeysComplete = true;
         foreach (var window in windows)
         {
             var handle = ElementCommands.SafeHandle(window);
             if (handle != IntPtr.Zero)
                 _handles.Add(handle.ToInt64());
+            else
+                handlesComplete = false;
             if (KeyOf(window) is { } key)
                 _runtimeKeys.Add(key);
+            else
+                runtimeKeysComplete = false;
         }
 
         _rootHandle = ElementCommands.SafeHandle(root).ToInt64();
         _rootRuntimeKey = KeyOf(root);
+        _handlesComplete = handlesComplete && _rootHandle != 0;
+        _runtimeKeysComplete = runtimeKeysComplete && _rootRuntimeKey is not null;
     }
 
     /// <summary>
-    /// True when the element is another live top-level window of the bound process.
-    /// Such a window owns its own discovery root and is never content of this one,
-    /// even when UIA nests it inside this root's control tree.
+    /// True when the element may be published as content of this root, false when it is
+    /// another live top-level window of the bound process. An element whose identity
+    /// cannot be read is neither: it refuses the observation with
+    /// <see cref="WindowReadStage.TreeChildOwner"/> instead of being treated as content
+    /// or silently dropped. Callers skip on <c>false</c> and never on an unreadable element.
     /// </summary>
-    internal bool IsOtherRoot(AutomationElement element) =>
-        NativeRootOwnership.IsSeparateRoot(ElementCommands.SafeHandle(element).ToInt64(), KeyOf(element),
-            _rootHandle, _rootRuntimeKey, _handles, _runtimeKeys);
+    internal bool IsContentOfRoot(AutomationElement element) =>
+        Classify(element) switch
+        {
+            RootOwnership.Owned => true,
+            RootOwnership.SeparateRoot => false,
+            _ => throw new NativeWindowReadException(WindowReadStage.TreeChildOwner),
+        };
+
+    /// <summary>
+    /// Owned, another root, or unobservable. An element whose identity cannot be read
+    /// is never counted as this root's content: a caller that cannot tell the two
+    /// apart refuses the observation rather than publishing an unowned control.
+    /// </summary>
+    internal RootOwnership Classify(AutomationElement element) =>
+        NativeRootOwnership.Classify(ElementCommands.SafeHandle(element).ToInt64(), KeyOf(element), _rootHandle,
+            _rootRuntimeKey, _handles, _runtimeKeys, _handlesComplete, _runtimeKeysComplete);
 
     private static string? KeyOf(AutomationElement element)
     {

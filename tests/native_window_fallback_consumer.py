@@ -82,6 +82,8 @@ SWITCH_REASON = "switch_window requires the FlaUI bridge backend"
 SWITCH_ARGS_REASON = "requires at least one of"
 WAIT_CRITERION_REASON = "At least one search criterion must be provided."
 TIMEOUT_REASON = "Element not found within"
+#: The literal the released wait writes between its bound and the last error text.
+LAST_ERROR_DELIMITER = "Last error: "
 
 #: Rows the differential cell consumes; both peers must produce all of them.
 REQUIRED_KEYS = (
@@ -322,6 +324,11 @@ def require_timeout(reason: str | None, requested: float) -> str:
     The released wait catches ``ElementNotFoundError`` in its first ``except`` branch and
     leaves ``last_error`` untouched, so a plain miss reports an empty last error, while a
     backend refusal (``NotImplementedError`` for XPath) lands in ``last_error``.
+
+    The message is ``Element not found within {clamped}s. Last error: {last_error}``, so
+    the delimiter is part of the released shape. A message that omits it — or puts other
+    text after the bound — is not this wait's timeout and must not be read as an empty
+    last error: that would let any unrelated error pass as the expected one.
     """
     require(
         isinstance(reason, str) and bool(reason.strip()),
@@ -329,12 +336,17 @@ def require_timeout(reason: str | None, requested: float) -> str:
     )
     text = reason if isinstance(reason, str) else ""
     bound = clamped(requested)
+    marker = f"{TIMEOUT_REASON} {bound}s. "
     require(
-        f"{TIMEOUT_REASON} {bound}s" in text,
+        marker in text,
         f"a {requested}s wait did not report the {bound}s clamp: {reason!r}",
     )
-    head, _, tail = text.partition("Last error:")
-    return tail.strip() if head and tail is not None else ""
+    tail = text.partition(marker)[2]
+    require(
+        tail.startswith(LAST_ERROR_DELIMITER),
+        f"a {requested}s wait timeout carried no {LAST_ERROR_DELIMITER!r} delimiter: {reason!r}",
+    )
+    return tail[len(LAST_ERROR_DELIMITER) :].strip()
 
 
 # ── cross-backend comparison ─────────────────────────────────────────────────────
@@ -846,10 +858,10 @@ async def fallback_journey(
     )
 
     before_foreign = await decoy_observation(decoy_dir)
-    witness_log(decoy_dir, "before-foreign-refusal", before_foreign)
+    witness_log(decoy_dir, "before-foreign-refusal", before_foreign, next_request=wire.next_id)
     foreign = await call(wire, "ui_find_element", {"name": DECOY_MARKER})
     after_foreign = await decoy_observation(decoy_dir)
-    witness_log(decoy_dir, "after-foreign-refusal", after_foreign)
+    witness_log(decoy_dir, "after-foreign-refusal", after_foreign, next_request=wire.next_id)
     require(after_foreign == before_foreign, f"{side} delivered input or activation to the decoy")
     foreign_facts = find_facts(foreign)
     require(
@@ -931,15 +943,36 @@ async def fallback_journey(
     )
 
     oracle.send("close-child")
-    closed_state = await wait_for_phase(oracle, "main", required=("main",))
+    closed_state = await wait_for_phase(oracle, "main", required=("main",), next_request=wire.next_id)
     require(
         closed_state["pid"] == main_state["pid"],
         f"{side} lost the fixture across close-child: {closed_state['pid']}",
     )
-    stale = await call(wire, "ui_find_element", {"automation_id": ABSENT_ID})
     require(
-        find_facts(stale).get("refused") is True,
-        f"{side} resolved a marker the fixture no longer publishes",
+        "modal" not in closed_state["windows"],
+        f"{side} did not observe the modal closing: {sorted(closed_state['windows'])}",
+    )
+
+    # The stale read must name the closed window's own marker. A peer that keeps reading
+    # the closed modal passes an absent-id probe, because no window ever published that
+    # id; only the modal's real marker distinguishes a closed window from a dead one.
+    stale = await call(wire, "ui_find_element", {"name": MARKERS["modal"]})
+    stale_facts = find_facts(stale)
+    require(
+        stale_facts.get("refused") is True,
+        f"{side} still resolved the closed modal's marker {MARKERS['modal']!r}: {stale_facts}",
+    )
+    require(
+        FIND_MISSING_REASON in (stale_facts["detail"]["reason"] or ""),
+        f"{side} refused the closed modal's marker for an unexpected reason: {stale_facts['detail']}",
+    )
+
+    survivor = await call(wire, "ui_find_element", {"name": MARKERS["main"]})
+    survivor_facts = find_facts(survivor)
+    require(
+        survivor_facts.get("automationId") == MARKER_ID
+        and survivor_facts.get("name") == MARKERS["main"],
+        f"{side} lost the main window's marker after the modal closed: {survivor_facts}",
     )
 
     after = await decoy_observation(decoy_dir)
@@ -972,6 +1005,11 @@ async def fallback_journey(
             "switch": switch,
             "lowerClamp": {"requested": 0.01, "clamped": clamped(0.01)},
             "timeout": {"requested": 2.0, "clamped": clamped(2.0)},
+            "closedModal": {
+                "marker": MARKERS["modal"],
+                "refused": stale_facts.get("refused"),
+                "survivingMarker": survivor_facts.get("name"),
+            },
             "decoy": {
                 "marker": after["marker"]["text"],
                 "eventDeltas": {key: count - decoy_identity[3][key] for key, count in after["events"].items()},
@@ -992,6 +1030,7 @@ async def fallback_journey(
             grid,
             modal_tree_call,
             stale,
+            survivor,
         ],
     )
     return recorder

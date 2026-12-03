@@ -81,7 +81,8 @@ internal static partial class Program
         {
             var arguments = JsonSerializer.SerializeToNode(args)!.AsObject();
             foreach (var key in new[] { "max_depth", "max_children", "max_results" })
-                if (args.TryGetValue(key, out var raw) && TryReadOutputLineCount(raw, out var integer)) arguments[key] = integer;
+                if (args.TryGetValue(key, out var raw) && TryReadOutputLineCount(raw, out var integer))
+                    arguments[key] = integer;
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
             var waiting = name == "ui_wait_for";

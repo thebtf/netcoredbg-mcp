@@ -25,6 +25,13 @@ internal static class NativeUiLegacyDiscoveryCommand
     private const string RefusedTargetChanged = "UI_DISCOVERY_TARGET_CHANGED";
 
     private const int MaximumNodes = 4_096;
+
+    /// <summary>
+    /// Matches the cap of the live top-level window enumeration
+    /// (<c>NativeTopLevelWindowDiscovery.MaximumEnumeratedWindows</c>), so the excluded
+    /// allowance can never exceed the number of roots the caller could have enumerated.
+    /// </summary>
+    private const int MaximumEnumeratedRoots = 1_024;
     private const int MaximumSelectorScalars = 256;
     private const int MaximumRuntimeIdLength = 64;
 
@@ -61,6 +68,14 @@ internal static class NativeUiLegacyDiscoveryCommand
             if (main is null || !NativeUiInvokeCommand.IsRootBound(main, boundProcessId, mainHandle))
                 return Refused(RefusedTargetChanged);
 
+            var provenance = new (long Hwnd, int[] RuntimeId)[windows.Count];
+            for (int i = 0; i < windows.Count; i++)
+            {
+                var handle = ElementCommands.SafeHandle(windows[i]);
+                if (handle == IntPtr.Zero) return Refused(RefusedUnreadable);
+                provenance[i] = (handle.ToInt64(), NativeUiInvokeCommand.ReadRuntimeId(windows[i]));
+            }
+
             if (envelope.Tool == ToolSwitch)
             {
                 var mainScope = new WindowScope(main, envelope.Hwnd,
@@ -71,7 +86,7 @@ internal static class NativeUiLegacyDiscoveryCommand
                     return Refused(switchRefusal);
                 var resulting = switched.Window ?? mainScope;
                 var switchedRecheck = Recheck(automation, process, envelope.Identity, boundProcessId, mainHandle,
-                    resulting);
+                    resulting, provenance);
                 return switchedRecheck is not null
                     ? Refused(switchedRecheck)
                     : Respond(switched, resulting);
@@ -90,7 +105,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             var outcome = envelope.Tool switch
             {
                 ToolTree => ObserveTree(windows, scope, boundProcessId, envelope.Arguments),
-                ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments),
+                ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments, scope.Hwnd == envelope.Hwnd),
                 ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments),
                 _ => ToolOutcome.Refused(RefusedUnreadable),
             };
@@ -99,12 +114,10 @@ internal static class NativeUiLegacyDiscoveryCommand
 
             stage = WindowReadStage.Recheck;
             var recheck = Recheck(automation, process, envelope.Identity, boundProcessId, mainHandle,
-                outcome.Window ?? scope);
+                outcome.Window ?? scope, provenance);
             if (recheck is not null)
                 return Refused(recheck);
-            if (outcome.TreeProvenance is { } provenance &&
-                !TreeProvenanceHolds(automation, boundProcessId, provenance))
-                return Refused(RefusedTargetChanged);
+
             return Respond(outcome, outcome.Window ?? scope);
         }
         catch (Exception error)
@@ -275,13 +288,10 @@ internal static class NativeUiLegacyDiscoveryCommand
         if (arguments.TryGetPropertyValue("max_results", out var maxResultsNode) && maxResultsNode is not null)
         {
             // Released clamp: the bridge bounds the page instead of refusing it.
-            if (maxResultsNode is not JsonValue maxResultsValue ||
-                !maxResultsValue.TryGetValue<int>(out var requested))
-            {
-                return false;
-            }
-
-            maxResults = Math.Clamp(requested, 1, 20);
+            if (maxResultsNode is not JsonValue maxResultsValue) return false;
+            if (maxResultsValue.TryGetValue<int>(out var pageSize)) maxResults = Math.Clamp(pageSize, 1, 20);
+            else if (maxResultsValue.TryGetValue<long>(out var wide)) maxResults = (int)Math.Clamp(wide, 1, 20);
+            else return false;
         }
 
         if (automationId is not null)
@@ -318,31 +328,81 @@ internal static class NativeUiLegacyDiscoveryCommand
         return nameMatches.Length switch { 0 => -1, 1 => nameMatches[0], _ => -2 };
     }
 
+    /// <summary>
+    /// Accounting for one discovery read. Three counters, each an independent hard cap:
+    /// at most <see cref="MaximumNodes"/> elements are published as this root's content,
+    /// at most as many direct children as the caller has already enumerated live
+    /// top-level windows are stepped over as that window's own root, and every charge —
+    /// admitted node or stepped-over sibling — spends one inspection of one fixed
+    /// ceiling that admits the sum of both allowances and no more. A sibling another root
+    /// owns therefore spends the excluded allowance and never the result-node budget it
+    /// used to consume, while total provider work for the read stays one bounded number.
+    /// Exhaustion fails closed: the caller refuses instead of publishing a partial
+    /// observation, so a sibling that was skipped is never reported as a covered search.
+    /// </summary>
+    private sealed class DiscoveryWalk
+    {
+        private const int InspectionLimit = MaximumNodes + MaximumEnumeratedRoots;
+
+        private readonly int _excludedLimit;
+        private int _admissions;
+        private int _excluded;
+        private int _inspections;
+
+        private DiscoveryWalk(int excludedLimit) => _excludedLimit = excludedLimit;
+
+        /// <summary>
+        /// A read of one root. <paramref name="rootCount"/> is the already enumerated
+        /// live top-level window count of the bound process, itself capped by the
+        /// enumeration that produced it, and it is also the excluded-edge allowance: a
+        /// tree read walks every root in turn, so at most that many sibling edges can be
+        /// stepped over across the whole read.
+        /// </summary>
+        internal static DiscoveryWalk For(int rootCount) =>
+            new(Math.Clamp(rootCount, 0, MaximumEnumeratedRoots));
+
+        /// <summary>
+        /// True when <paramref name="count"/> more identities could still be read in
+        /// this walk. Used before a child enumeration is iterated, so a node whose
+        /// children exceed the remaining capacity refuses instead of being read.
+        /// </summary>
+        internal bool CanInspect(int count) => count >= 0 && _inspections + count <= InspectionLimit;
+
+        /// <summary>Charges one element published as this root's content.</summary>
+        internal bool TryAdmit()
+        {
+            if (_inspections >= InspectionLimit || _admissions >= MaximumNodes)
+                return false;
+            _inspections++;
+            _admissions++;
+            return true;
+        }
+
+        /// <summary>Charges one direct child admitted as another enumerated root.</summary>
+        internal bool TryExclude()
+        {
+            if (_inspections >= InspectionLimit || _excluded >= _excludedLimit)
+                return false;
+            _inspections++;
+            _excluded++;
+            return true;
+        }
+    }
+
     private static ToolOutcome ObserveTree(
         List<AutomationElement> windows, WindowScope scope, int pid, JsonObject arguments)
     {
         if (!TryReadTreeLimits(arguments, out var maxDepth, out var maxChildren))
             return ToolOutcome.Refused(RefusedUnreadable);
 
-        // Provenance is captured before the build so a window that appears or is
-        // replaced mid-walk cannot be published as part of this observation.
-        var provenance = new List<(long Hwnd, int[] RuntimeId)>(windows.Count);
-        foreach (var window in windows)
-        {
-            var handle = ElementCommands.SafeHandle(window);
-            if (handle == IntPtr.Zero)
-                return ToolOutcome.Refused(RefusedUnreadable);
-            provenance.Add((handle.ToInt64(), NativeUiInvokeCommand.ReadRuntimeId(window)));
-        }
-
         var array = new JsonArray();
         try
         {
-            var budget = MaximumNodes;
+            var walk = DiscoveryWalk.For(windows.Count);
             foreach (var window in windows)
             {
                 array.Add(BoundTree(window, maxDepth, maxChildren, 0, pid,
-                    new NativeRootBoundary(windows, window), ref budget));
+                    new NativeRootBoundary(windows, window), walk));
             }
         }
         catch (Exception error)
@@ -359,7 +419,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             ["count"] = array.Count,
             ["primary"] = primary,
         }, null, null) with
-        { TreeProvenance = provenance, Window = scope };
+        { Window = scope };
     }
 
     /// <summary>
@@ -368,13 +428,14 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// subtree that disappears mid-walk) refuses the observation rather than
     /// publishing foreign nodes. A child that is another live top-level window of
     /// the bound process is that window's own root: it is published in its own
-    /// <c>windows[]</c> entry and never inside this tree.
+    /// <c>windows[]</c> entry and never inside this tree, and it is charged to the
+    /// excluded-edge allowance rather than to this tree's node budget.
     /// </summary>
     private static JsonObject BoundTree(
         AutomationElement element, int maxDepth, int maxChildren, int depth, int pid, NativeRootBoundary boundary,
-        ref int budget)
+        DiscoveryWalk walk)
     {
-        if (budget-- <= 0)
+        if (!walk.TryAdmit())
             throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
         if (!element.Properties.ProcessId.TryGetValue(out var observedPid) || observedPid != pid)
             throw new InvalidOperationException("An element outside the bound process was observed.");
@@ -384,7 +445,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             return node;
 
         var children = element.FindAllChildren();
-        if (children.Length > budget)
+        if (!walk.CanInspect(children.Length))
             throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
 
         var childArray = new JsonArray();
@@ -393,9 +454,15 @@ internal static class NativeUiLegacyDiscoveryCommand
         {
             if (!child.Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
                 throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
-            if (boundary.IsOtherRoot(child)) continue;
+            if (!boundary.IsContentOfRoot(child))
+            {
+                if (!walk.TryExclude())
+                    throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
+                continue;
+            }
+
             if (++contentCount <= maxChildren)
-                childArray.Add(BoundTree(child, maxDepth, maxChildren, depth + 1, pid, boundary, ref budget));
+                childArray.Add(BoundTree(child, maxDepth, maxChildren, depth + 1, pid, boundary, walk));
         }
         if (contentCount > maxChildren)
             childArray.Add(new JsonObject { ["truncated"] = true, ["total"] = contentCount });
@@ -438,7 +505,7 @@ internal static class NativeUiLegacyDiscoveryCommand
     }
 
     private static ToolOutcome ObserveFind(
-        int pid, string identity, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
+        int pid, string identity, List<AutomationElement> windows, WindowScope scope, JsonObject arguments, bool originalWindow)
     {
         if (!TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath, out _, out _))
             return ToolOutcome.Refused(RefusedUnreadable);
@@ -451,7 +518,8 @@ internal static class NativeUiLegacyDiscoveryCommand
             return ToolOutcome.Failed(rootError);
 
         // Content of another enumerated top-level HWND is that window's own root.
-        var boundary = new NativeRootBoundary(windows, searchRoot);
+        var boundary = new NativeRootBoundary(windows, scope.Root);
+        var walk = DiscoveryWalk.For(windows.Count);
 
         // Released find_element: ordinary criteria are ANDed and searched as
         // descendants in document order; XPath is used only when no ordinary
@@ -464,11 +532,11 @@ internal static class NativeUiLegacyDiscoveryCommand
             if (selector.Count != 0)
             {
                 element = FirstBoundMatch(searchRoot, AutomationIdOf(selector), NameOf(selector),
-                    ControlTypeOf(selector), pid, boundary);
+                    ControlTypeOf(selector), pid, boundary, walk);
             }
             else
             {
-                var matches = ScopedDiscoveryXPath.Select(searchRoot, pid, xpath!, boundary.IsOtherRoot);
+                var matches = ScopedDiscoveryXPath.Select(searchRoot, pid, xpath!, node => !boundary.IsContentOfRoot(node));
                 matchCount = matches.Count;
                 element = matches.Count == 0 ? null : matches[0];
                 if (matches.Count > 1)
@@ -528,7 +596,7 @@ internal static class NativeUiLegacyDiscoveryCommand
 
         // Authority for an action is admitted only by an exact AutomationId-only
         // resolution that is unique across the entire selected root.
-        var target = TryBuildTarget(pid, identity, scope, windows, element, out var proven) ? proven : null;
+        var target = originalWindow && TryBuildTarget(pid, identity, scope, windows, element, out var proven) ? proven : null;
         return ToolOutcome.Success(info, target, null) with { Window = scope };
     }
 
@@ -541,7 +609,7 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static AutomationElement? FirstBoundMatch(
         AutomationElement root, string? automationId, string? name, ControlType? controlType, int pid,
-        NativeRootBoundary boundary)
+        NativeRootBoundary boundary, DiscoveryWalk walk)
     {
         // Released search is FindFirstDescendant, so the root itself is traversed
         // but never returned as its own match.
@@ -549,17 +617,16 @@ internal static class NativeUiLegacyDiscoveryCommand
             throw new InvalidOperationException("An element outside the bound process was observed.");
 
         var pending = new Stack<AutomationElement>();
-        var visited = 1;
-        PushBoundChildren(root, pending, pid, boundary, ref visited);
+        if (!walk.TryAdmit())
+            throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
+        PushBoundChildren(root, pending, pid, boundary, walk);
         while (pending.Count != 0)
         {
             var current = pending.Pop();
-            if (++visited > MaximumNodes)
-                throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
             if (MatchesBoundSelector(current, automationId, name, controlType))
                 return current;
 
-            PushBoundChildren(current, pending, pid, boundary, ref visited);
+            PushBoundChildren(current, pending, pid, boundary, walk);
         }
 
         return null;
@@ -569,21 +636,29 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// Pushes verified children in document order. Each child's process identity
     /// is read before it enters the walk, so a foreign subtree refuses the search
     /// instead of being read or silently skipped; a child that is another live
-    /// top-level window of the bound process is left out of this root's search.
+    /// top-level window of the bound process is left out of this root's search and
+    /// charged to the excluded-edge allowance instead of the walk's node budget.
     /// </summary>
     private static void PushBoundChildren(
         AutomationElement parent, Stack<AutomationElement> pending, int pid, NativeRootBoundary boundary,
-        ref int visited)
+        DiscoveryWalk walk)
     {
         var children = parent.FindAllChildren();
-        if (visited + pending.Count + children.Length > MaximumNodes)
+        if (!walk.CanInspect(children.Length))
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
         for (var index = children.Length - 1; index >= 0; index--)
         {
             if (!children[index].Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
                 throw new InvalidOperationException("An element outside the bound process was observed.");
-            if (boundary.IsOtherRoot(children[index]))
+            if (!boundary.IsContentOfRoot(children[index]))
+            {
+                if (!walk.TryExclude())
+                    throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
                 continue;
+            }
+
+            if (!walk.TryAdmit())
+                throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
             pending.Push(children[index]);
         }
     }
@@ -592,25 +667,12 @@ internal static class NativeUiLegacyDiscoveryCommand
         AutomationElement element, string? automationId, string? name, ControlType? controlType)
     {
         if (automationId is not null &&
-            !string.Equals(SafeText(() => element.Properties.AutomationId.ValueOrDefault), automationId,
+            !string.Equals(element.Properties.AutomationId.ValueOrDefault, automationId,
                 StringComparison.Ordinal))
             return false;
-        if (name is not null && !string.Equals(SafeText(() => element.Name), name, StringComparison.Ordinal))
+        if (name is not null && !string.Equals(element.Name, name, StringComparison.Ordinal))
             return false;
-        if (controlType is not null)
-        {
-            try
-            {
-                if (element.ControlType != controlType.Value)
-                    return false;
-            }
-            catch (Exception)
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return controlType is null || element.ControlType == controlType.Value;
     }
 
     private static string? AutomationIdOf(JsonObject selector) =>
@@ -634,30 +696,32 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// control type. Each stage returns the first match in document order and the
     /// walk refuses a foreign or unreadable descendant instead of skipping it,
     /// while another live top-level window of the bound process stays outside this
-    /// root's search.
+    /// root's search. All stages of one read share <paramref name="walk"/>, so the
+    /// cascade cannot multiply the provider work of a single observation.
     /// </summary>
     private static AutomationElement? CascadeMatch(
-        AutomationElement root, JsonObject selector, string? xpath, int pid, NativeRootBoundary boundary)
+        AutomationElement root, JsonObject selector, string? xpath, int pid, NativeRootBoundary boundary,
+        DiscoveryWalk walk)
     {
         var automationId = AutomationIdOf(selector);
         if (automationId is not null)
         {
-            var match = FirstBoundMatch(root, automationId, null, null, pid, boundary);
+            var match = FirstBoundMatch(root, automationId, null, null, pid, boundary, walk);
             if (match is not null)
                 return match;
         }
 
         if (xpath is not null)
         {
-            var matches = ScopedDiscoveryXPath.Select(root, pid, xpath, boundary.IsOtherRoot);
-            return matches.Count == 0 ? null : matches[0];
+            var matches = ScopedDiscoveryXPath.Select(root, pid, xpath, node => !boundary.IsContentOfRoot(node), firstOnly: true);
+            if (matches.Count != 0) return matches[0];
         }
 
         var name = NameOf(selector);
         var controlType = ControlTypeOf(selector);
         return name is null && controlType is null
             ? null
-            : FirstBoundMatch(root, null, name, controlType, pid, boundary);
+            : FirstBoundMatch(root, null, name, controlType, pid, boundary, walk);
     }
 
     /// <summary>
@@ -666,7 +730,7 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// top-level window of the bound process is not this node's content.
     /// </summary>
     private static List<AutomationElement> BoundChildren(
-        AutomationElement parent, int maximum, int pid, NativeRootBoundary boundary)
+        AutomationElement parent, int maximum, int pid, NativeRootBoundary boundary, DiscoveryWalk walk)
     {
         var children = parent.FindAllChildren();
         var result = new List<AutomationElement>(Math.Min(children.Length, Math.Max(0, maximum)));
@@ -674,8 +738,15 @@ internal static class NativeUiLegacyDiscoveryCommand
         {
             if (!children[index].Properties.ProcessId.TryGetValue(out var observedPid) || observedPid != pid)
                 throw new InvalidOperationException("An element outside the bound process was observed.");
-            if (boundary.IsOtherRoot(children[index]))
+            if (!boundary.IsContentOfRoot(children[index]))
+            {
+                if (!walk.TryExclude())
+                    throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
                 continue;
+            }
+
+            if (!walk.TryAdmit())
+                throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
             result.Add(children[index]);
         }
 
@@ -697,14 +768,31 @@ internal static class NativeUiLegacyDiscoveryCommand
         UIA3Automation automation, int pid, List<AutomationElement> windows, WindowScope scope,
         JsonObject arguments)
     {
-        if (!TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath, out var fields,
-                out var maxResults))
+        // The released grid-selection route never reads the page limit, so only the
+        // route that applies it parses it below.
+        var gridQuery = IsGridSelectionQuery(arguments);
+        if (!TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath,
+                out var fields, out var maxResults))
             return ToolOutcome.Refused(RefusedUnreadable);
         if (fields is null)
             return ToolOutcome.Refused(RefusedUnreadable);
         var invalid = LegacyQueryProjection.InvalidFields(arguments);
         if (invalid is not null)
             return ToolOutcome.Success(invalid, null, null) with { Window = scope };
+
+        if (!gridQuery)
+        {
+            // Released SnapshotCommands.UiQuery converts the supplied page limit to
+            // Int32 and then clamps it; a value outside that range is a bridge error.
+            try
+            {
+                maxResults = SnapshotCommands.QueryPageSize(arguments["max_results"]);
+            }
+            catch (FormatException ex)
+            {
+                return ToolOutcome.Failed($"FlaUI bridge error: Internal error: {ex.Message}");
+            }
+        }
 
         var rootFailure = ResolveSearchRoot(scope, rootId, pid, windows, out var searchRoot, out var rootError);
         if (rootFailure is not null)
@@ -713,7 +801,8 @@ internal static class NativeUiLegacyDiscoveryCommand
             return ToolOutcome.Failed(rootError);
 
         // Content of another enumerated top-level HWND is that window's own root.
-        var boundary = new NativeRootBoundary(windows, searchRoot);
+        var boundary = new NativeRootBoundary(windows, scope.Root);
+        var walk = DiscoveryWalk.For(windows.Count);
 
         // Released query mirrors the find cascade: AutomationId, then XPath, then
         // name/control type, first match wins; selector-free keeps root+children.
@@ -725,13 +814,23 @@ internal static class NativeUiLegacyDiscoveryCommand
             {
                 // Released ResolveElements collects the root plus up to maxResults
                 // children, so element_count can exceed the returned page by one.
-                var children = BoundChildren(searchRoot, maxResults, pid, boundary);
+                if (!walk.TryAdmit())
+                    throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
+                var children = BoundChildren(searchRoot, maxResults, pid, boundary, walk);
                 elements = new[] { searchRoot }.Concat(children).ToArray();
                 matchCount = elements.Count;
             }
             else
             {
-                var match = CascadeMatch(searchRoot, selector, xpath, pid, boundary);
+                AutomationElement? match;
+                if (gridQuery)
+                {
+                    var type = selector["controlType"]!.GetValue<string>();
+                    if (!Enum.TryParse<ControlType>(type, true, out var gridType))
+                        return ToolOutcome.Failed($"FlaUI bridge error: Internal error: Unknown DataGrid controlType: {type}");
+                    match = FirstBoundMatch(searchRoot, AutomationIdOf(selector), NameOf(selector), gridType, pid, boundary, walk);
+                }
+                else match = CascadeMatch(searchRoot, selector, xpath, pid, boundary, walk);
                 elements = match is null ? [] : new[] { match };
                 matchCount = match is null ? 0 : 1;
             }
@@ -750,7 +849,18 @@ internal static class NativeUiLegacyDiscoveryCommand
         }
 
         if (matchCount == 0)
-            return ToolOutcome.Failed("Element not found for the query selector.");
+        {
+            // Released grid_selected_rows resolves through ResolveGrid, whose miss is
+            // a "DataGrid target not found." error rather than the query miss text.
+            return ToolOutcome.Failed(gridQuery
+                ? GridTargetNotFound
+                : "Element not found for the query selector.");
+        }
+
+        if (gridQuery)
+            return QuerySelectedRows(automation, elements[0], selector, fields, pid, boundary, windows.Count)
+                with
+            { Window = scope };
 
         var windowMap = new Dictionary<IntPtr, AutomationElement>();
         foreach (var window in windows)
@@ -774,6 +884,152 @@ internal static class NativeUiLegacyDiscoveryCommand
         return ToolOutcome.Success(LegacyQueryProjection.Project(raw, arguments), null, null) with { Window = scope };
     }
 
+    private const string GridTargetNotFound = "FlaUI bridge error: Internal error: DataGrid target not found.";
+
+    /// <summary>
+    /// Released <c>ui_query</c> DataGrid selection route: <c>fields == ["selection"]</c>
+    /// with no XPath and a grid control type takes the special
+    /// <c>grid_selected_rows</c> producer instead of the generic element page, and the
+    /// page limit is never read on that route.
+    /// </summary>
+    private static bool IsGridSelectionQuery(JsonObject arguments)
+    {
+        if (arguments["xpath"] is not null)
+            return false;
+        if (arguments["fields"] is not JsonArray requested ||
+            requested.Count != 1 ||
+            requested[0] is not JsonValue field ||
+            !field.TryGetValue<string>(out var name) ||
+            !string.Equals(name, "selection", StringComparison.Ordinal))
+            return false;
+        if (arguments["control_type"] is not JsonValue selectorValue ||
+            !selectorValue.TryGetValue<string>(out var controlType))
+            return false;
+        return controlType.Trim().ToLowerInvariant() is "datagrid" or "data_grid" or "grid";
+    }
+
+
+
+    /// <summary>
+    /// Projects the selected rows of one already revalidated element in the released
+    /// <c>query_ui_fields</c> selection shape. The element is never re-resolved, no other
+    /// window of the bound process participates, and every row, header and cell the read
+    /// touches is checked against the bound process and the selected root first.
+    /// </summary>
+    private static ToolOutcome QuerySelectedRows(
+        UIA3Automation automation, AutomationElement element, JsonObject selector, JsonArray fields,
+        int pid, NativeRootBoundary boundary, int rootCount)
+    {
+        // The released ResolveGrid always adds a control type, so a selector that
+        // matched another control never reaches the row producer.
+        var requested = selector["controlType"] is JsonValue controlValue &&
+                        controlValue.TryGetValue<string>(out var text)
+            ? text
+            : "DataGrid";
+
+        JsonObject grid;
+        try
+        {
+            if (!Enum.TryParse<ControlType>(requested, true, out var expected) ||
+                element.ControlType != expected)
+                return ToolOutcome.Failed(GridTargetNotFound);
+
+            grid = GridCommands.SelectedRowsOf(element, automation,
+                new GridCommands.GridReadScope(pid, boundary, rootCount));
+        }
+        catch (NativeWindowReadException error)
+        {
+            return ToolOutcome.Refused(NativeWindowReadDiagnostic.Code(WindowReadStage.Observe, error));
+        }
+        catch (ArgumentException ex)
+        {
+            return ToolOutcome.Failed(ex.Message);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ToolOutcome.Failed(ex.Message);
+        }
+        catch (Exception)
+        {
+            return ToolOutcome.Refused(RefusedUnreadable);
+        }
+
+        if (grid["unsupported"]?.GetValue<bool>() == true ||
+            grid["status"]?.GetValue<string>() is "BLOCKED" or "UNSUPPORTED")
+        {
+            var blocked = grid.DeepClone().AsObject();
+            blocked["status"] = "BLOCKED";
+            blocked["elements"] = new JsonArray();
+            return ToolOutcome.Success(blocked, null, null);
+        }
+
+        var rows = new JsonArray();
+        if (grid["selected_rows"] is JsonArray selected)
+        {
+            foreach (var row in selected)
+            {
+                if (row is JsonObject record)
+                    rows.Add(StripUnboundedEvidence(record));
+            }
+        }
+
+        var subject = QuerySubject(selector);
+        var count = rows.Count;
+        var elementBody = new JsonObject
+        {
+            ["element_id"] = subject,
+            ["selection"] = new JsonObject
+            {
+                ["source"] = "grid_selected_rows",
+                ["selected_count"] = count,
+                ["selected_rows"] = rows,
+            },
+        };
+        return ToolOutcome.Success(new JsonObject
+        {
+            ["status"] = grid["status"]?.GetValue<string>() ?? "PASS",
+            ["fields"] = new JsonArray("selection"),
+            ["elements"] = new JsonArray(elementBody),
+            ["element_count"] = 1,
+            ["returned_count"] = 1,
+            ["omitted_count"] = 0,
+            ["evidence_refs"] = new JsonArray(new JsonObject
+            {
+                ["kind"] = "ui_query",
+                ["ref"] = "ui_query:" + subject,
+                ["summary"] = $"returned=1 omitted=0 fields={string.Join(',', fields.Select(item => item))} " +
+                              $"selected_rows={count}",
+            }),
+        }, null, null);
+    }
+
+    /// <summary>Released <c>selector_ref</c>: the first non-empty selector value, else the root.</summary>
+    private static string QuerySubject(JsonObject selector)
+    {
+        foreach (var key in new[] { "automationId", "name", "controlType" })
+        {
+            if (selector[key] is JsonValue value && value.TryGetValue<string>(out var text) &&
+                !string.IsNullOrEmpty(text))
+                return text;
+        }
+
+        return "root";
+    }
+
+    /// <summary>Released <c>_strip_unbounded_evidence</c>: keep the row, drop whole-tree keys.</summary>
+    private static JsonObject StripUnboundedEvidence(JsonObject row)
+    {
+        var copy = new JsonObject();
+        foreach (var property in row)
+        {
+            if (property.Key is "full_tree" or "raw_tree" or "ui_tree" or "window_tree")
+                continue;
+            copy[property.Key] = property.Value?.DeepClone();
+        }
+
+        return copy;
+    }
+
     private static string? ResolveSearchRoot(
         WindowScope scope, string? rootId, int pid, List<AutomationElement> windows, out AutomationElement root,
         out string? error)
@@ -794,9 +1050,11 @@ internal static class NativeUiLegacyDiscoveryCommand
         {
             // A root_id may only name a control of the selected window's own
             // subtree, never one that belongs to another enumerated top-level HWND.
+            var boundary = new NativeRootBoundary(windows, scope.Root);
             resolution = ElementCommands.ResolveUniqueBoundElement(scope.Root,
                 new JsonObject { ["automationId"] = rootId }, pid, MaximumNodes,
-                excluded: new NativeRootBoundary(windows, scope.Root).IsOtherRoot);
+                excluded: node => !boundary.IsContentOfRoot(node),
+                maximumExcludedRoots: windows.Count);
         }
         catch (Exception)
         {
@@ -841,10 +1099,12 @@ internal static class NativeUiLegacyDiscoveryCommand
 
             // Action authority under #501: one exact readable AutomationId, unique
             // across the whole selected root, and the same element observed now.
+            var boundary = new NativeRootBoundary(windows, scope.Root);
             var proof = ElementCommands.ResolveUniqueBoundElement(scope.Root,
                 new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes,
                 requireReadableAutomationId: true,
-                excluded: new NativeRootBoundary(windows, scope.Root).IsOtherRoot);
+                excluded: node => !boundary.IsContentOfRoot(node),
+                maximumExcludedRoots: windows.Count);
             if (proof.Outcome != GuardedSelectorOutcome.Unique ||
                 !NativeUiInvokeCommand.ReadRuntimeId(proof.Element!).AsSpan()
                     .SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(element)))
@@ -910,11 +1170,13 @@ internal static class NativeUiLegacyDiscoveryCommand
         string identity,
         int pid,
         IntPtr mainHandle,
-        WindowScope resulting)
+        WindowScope resulting,
+        IReadOnlyList<(long Hwnd, int[] RuntimeId)> provenance)
     {
         if (!NativeUiInvokeCommand.IsTargetCurrent(process, identity, mainHandle))
             return RefusedTargetChanged;
         var live = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+        if (!TopologyMatches(live, provenance)) return RefusedTargetChanged;
         var current = live.FirstOrDefault(window => ElementCommands.SafeHandle(window) == new IntPtr(resulting.Hwnd));
         if (current is null || !NativeUiInvokeCommand.IsRootBound(current, pid, new IntPtr(resulting.Hwnd)) ||
             !NativeUiInvokeCommand.ReadRuntimeId(current).AsSpan().SequenceEqual(resulting.RuntimeId))
@@ -930,12 +1192,11 @@ internal static class NativeUiLegacyDiscoveryCommand
     /// owned windows with the same runtime identities. Called after the build so a
     /// partial or replaced enumeration is refused instead of published.
     /// </summary>
-    internal static bool TreeProvenanceHolds(
-        UIA3Automation automation, int pid, IReadOnlyList<(long Hwnd, int[] RuntimeId)> provenance)
+    private static bool TopologyMatches(
+        IReadOnlyList<AutomationElement> live, IReadOnlyList<(long Hwnd, int[] RuntimeId)> provenance)
     {
         try
         {
-            var live = ElementCommands.GetProcessTopLevelWindows(automation, pid);
             if (live.Count != provenance.Count)
                 return false;
             for (var index = 0; index < live.Count; index++)
@@ -1025,8 +1286,7 @@ internal static class NativeUiLegacyDiscoveryCommand
         JsonObject? Target,
         string? Error,
         WindowScope? Window,
-        string? Refusal,
-        IReadOnlyList<(long Hwnd, int[] RuntimeId)>? TreeProvenance = null)
+        string? Refusal)
     {
         internal static ToolOutcome Success(JsonObject data, JsonObject? target, WindowScope? window) =>
             new(data, target, null, window, null);

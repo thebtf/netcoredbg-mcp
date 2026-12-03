@@ -137,7 +137,10 @@ public sealed record DiscoveryInputFact(
     int Count,
     long AtSeq,
     bool OpenedPopup,
-    bool AwaitingScopedEnter)
+    bool AwaitingScopedEnter,
+    int Generation = 0,
+    long? PostSeq = null,
+    int ExpectedPid = 0)
 {
     public const string TriggerNone = "none";
     public const string TriggerPostedKey = "posted-key";
@@ -152,8 +155,24 @@ public sealed record DiscoveryInputFact(
     public const int MessageCharId = 0x0102;
     public const int VirtualKeyReturn = 0x0D;
 
+    /// <summary>
+    /// True only for a key message the armed modal received in this process. The handle
+    /// must be the armed one, and the expectation must belong to a modal this process
+    /// itself owns: a handle recorded in another process is never a scoped target, so a
+    /// window that merely carries the same number cannot be credited for the Enter.
+    /// </summary>
     public bool Scoped
-        => RecipientHandle is not null && string.Equals(RecipientHandle, ExpectedHandle, StringComparison.Ordinal);
+        => RecipientHandle is not null &&
+           string.Equals(RecipientHandle, ExpectedHandle, StringComparison.Ordinal) &&
+           ExpectedPid != 0 && ExpectedPid == Environment.ProcessId;
+
+    /// <summary>
+    /// True only when this key answered the <c>post-enter</c> issued for this modal
+    /// generation at <see cref="PostSeq"/>. Input the fixture did not post — for example a
+    /// keystroke that reached the armed modal from outside — opens the popup but is never
+    /// post-enter evidence.
+    /// </summary>
+    public bool AnswersPost => OpenedPopup && PostSeq is not null;
 
     public static DiscoveryInputFact Waiting(string? expectedHandle)
         => new(TriggerNone, null, null, 0, null, 0, null, expectedHandle, 0, -1, false, true);
@@ -168,9 +187,13 @@ public sealed record DiscoveryInputFact(
         ["virtualKey"] = VirtualKey,
         ["recipientHandle"] = RecipientHandle,
         ["expectedHandle"] = ExpectedHandle,
+        ["expectedPid"] = ExpectedPid,
+        ["generation"] = Generation,
         ["scoped"] = Scoped,
         ["count"] = Count,
         ["atSeq"] = AtSeq,
+        ["postSeq"] = PostSeq,
+        ["answersPost"] = AnswersPost,
         ["openedPopup"] = OpenedPopup,
         ["awaitingScopedEnter"] = AwaitingScopedEnter,
     };
@@ -180,61 +203,128 @@ public sealed record DiscoveryInputFact(
 /// Shared recorder for the scoped-Enter stimulus of AC-028-2. The modal window arms the
 /// tracker with its own HWND; the framework-specific capture point then reports every key
 /// message that window really received. Only a <c>WM_KEYDOWN</c> carrying VK_RETURN
-/// addressed to the armed HWND counts as scoped, and only that one opens the owned popup.
+/// addressed to the armed HWND of the current generation counts as scoped, and only that
+/// one opens the owned popup.
+///
+/// The expectation belongs to one modal generation, not to the last recorded input: a new
+/// modal arms a new generation, which drops the previous modal's latch and its pending
+/// post, so a later Enter to the closed modal can never be read as this modal's. A scoped
+/// Enter observed without a post issued for this generation still opens the popup — it is
+/// real input — but it is not post-enter evidence and carries no <see cref="DiscoveryInputFact.PostSeq"/>.
 /// </summary>
 public sealed class DiscoveryInputTracker
 {
     private readonly object _gate = new();
     private DiscoveryInputFact _fact;
+    private int _generation;
+    private bool _earnedPopup;
+    private bool _popupOpen;
+    private long? _pendingPostSequence;
 
     public DiscoveryInputTracker() => _fact = DiscoveryInputFact.Waiting(null);
 
     /// <summary>
-    /// True once a real scoped Enter has opened the popup in this process and stays true:
-    /// it is the evidence that lets a later <c>open-popup</c> reopen the same popup instead
-    /// of substituting for the input path.
+    /// True once a real scoped Enter has opened the popup for the modal that is armed now.
+    /// It is the evidence that lets a later <c>open-popup</c> reopen that popup instead of
+    /// substituting for the input path, and starts false for every new modal generation.
     /// </summary>
-    public bool EverOpenedPopup { get; private set; }
+    public bool EverOpenedPopup => _earnedPopup;
 
-    /// <summary>Arms the expectation: from now on only this HWND can supply the scoped Enter.</summary>
-    public void Arm(string expectedHandle)
+    /// <summary>
+    /// Arms a new modal generation: from now on only this HWND, owned by
+    /// <paramref name="owningProcessId"/>, can supply the scoped Enter, and neither the
+    /// previous modal's earned popup nor its pending post survives.
+    /// </summary>
+    public void Arm(string expectedHandle, int owningProcessId)
     {
         lock (_gate)
         {
-            if (_fact.OpenedPopup)
-                return;
-            _fact = DiscoveryInputFact.Waiting(expectedHandle);
-        }
-    }
-
-    /// <summary>Drops the expectation when the modal that owned it closes.</summary>
-    public void Disarm()
-    {
-        lock (_gate)
-        {
-            if (_fact.OpenedPopup)
-                return;
-            _fact = DiscoveryInputFact.Waiting(null);
+            _generation++;
+            _earnedPopup = false;
+            _popupOpen = false;
+            _pendingPostSequence = null;
+            _fact = _fact with
+            {
+                ExpectedHandle = expectedHandle,
+                ExpectedPid = owningProcessId,
+                Generation = _generation,
+                OpenedPopup = false,
+                AwaitingScopedEnter = true,
+                PostSeq = null,
+            };
         }
     }
 
     /// <summary>
-    /// Clears the "already opened" latch once the popup it opened is gone, so the same
-    /// modal can supply a second scoped Enter. The recorded counts are kept: they are
-    /// evidence about what this fixture really received.
+    /// Drops the expectation when the modal that owned it closes: the generation advances
+    /// with no armed handle and no owning process, so nothing a closed modal still
+    /// receives can be scoped.
+    /// </summary>
+    public void Disarm()
+    {
+        lock (_gate)
+        {
+            _generation++;
+            _earnedPopup = false;
+            _popupOpen = false;
+            _pendingPostSequence = null;
+            _fact = _fact with
+            {
+                ExpectedHandle = null,
+                ExpectedPid = 0,
+                Generation = _generation,
+                OpenedPopup = false,
+                AwaitingScopedEnter = false,
+                PostSeq = null,
+            };
+        }
+    }
+
+    /// <summary>
+    /// Clears the "popup is open" state once the popup it opened is gone, so the same
+    /// modal generation can supply a second scoped Enter. The earned latch, the
+    /// generation and the recorded counts are kept: they are evidence about what this
+    /// fixture really received.
     /// </summary>
     public void Rearm()
     {
         lock (_gate)
         {
-            if (!_fact.OpenedPopup)
+            if (!_popupOpen)
                 return;
+            _popupOpen = false;
+            _pendingPostSequence = null;
             _fact = _fact with
             {
                 OpenedPopup = false,
                 AwaitingScopedEnter = _fact.ExpectedHandle is not null,
+                PostSeq = null,
             };
         }
+    }
+
+    /// <summary>
+    /// Records that a scoped Enter was just posted to the armed modal for this command
+    /// sequence. Only a key received afterwards, in this generation, can answer it.
+    /// </summary>
+    public void ExpectPosted(long sequence)
+    {
+        lock (_gate)
+        {
+            if (_fact.ExpectedHandle is null || _popupOpen)
+                return;
+            _pendingPostSequence = Math.Max(sequence, _fact.AtSeq + 1);
+        }
+    }
+
+    /// <summary>
+    /// Drops the expectation when the post it was set for never happened, so a later
+    /// Enter cannot be credited to a command that refused.
+    /// </summary>
+    public void ForgetPosted()
+    {
+        lock (_gate)
+            _pendingPostSequence = null;
     }
 
     public DiscoveryInputFact Snapshot()
@@ -258,7 +348,7 @@ public sealed class DiscoveryInputTracker
     {
         lock (_gate)
         {
-            if (_fact.OpenedPopup)
+            if (_popupOpen)
             {
                 recorded = _fact = _fact with { Count = _fact.Count + 1 };
                 return false;
@@ -280,20 +370,32 @@ public sealed class DiscoveryInputTracker
                 RecipientHandle = recipientHandle,
                 Count = _fact.Count + 1,
                 AtSeq = sequence,
+                Generation = _generation,
             };
             var scoped = candidate.Scoped;
             var opens = scoped
                 && virtualKey == DiscoveryInputFact.VirtualKeyReturn
-                && messageId == DiscoveryInputFact.MessageKeyDownId
-                && !_fact.OpenedPopup;
+                && messageId == DiscoveryInputFact.MessageKeyDownId;
+
+            if (opens)
+            {
+                _earnedPopup = true;
+                _popupOpen = true;
+            }
+            var answeredPost = opens && _pendingPostSequence is { } pending && sequence >= pending;
+            var postSeq = answeredPost ? _pendingPostSequence : null;
+
+            // Only the scoped Enter consumes the expectation: a follow-up key message or a
+            // message for another window must not cancel a post that is still unanswered.
+            if (opens)
+                _pendingPostSequence = null;
 
             _fact = candidate with
             {
-                AwaitingScopedEnter = !_fact.OpenedPopup && !opens,
-                OpenedPopup = _fact.OpenedPopup || opens,
+                AwaitingScopedEnter = _fact.ExpectedHandle is not null && !opens,
+                OpenedPopup = opens,
+                PostSeq = postSeq,
             };
-            if (opens)
-                EverOpenedPopup = true;
             recorded = _fact;
             return opens;
         }
@@ -323,7 +425,10 @@ public static class DiscoveryScopedInput
 
     /// <summary>
     /// Posts the scoped Enter. <paramref name="modalHandle"/> is the live modal the scene keeps,
-    /// <paramref name="expectedHandle"/> the identity the input tracker armed.
+    /// <paramref name="expectedHandle"/> the identity the input tracker armed. The two
+    /// argument checks below need no Win32 call and answer identically on every platform;
+    /// the handle is only then resolved through user32, which exists on Windows alone, so
+    /// elsewhere the call refuses instead of failing with a missing library.
     /// </summary>
     public static DiscoveryPostResult PostEnter(string? modalHandle, string? expectedHandle)
     {
@@ -333,6 +438,10 @@ public static class DiscoveryScopedInput
         if (!string.Equals(modalHandle, expectedHandle, StringComparison.Ordinal))
             return DiscoveryPostResult.Rejected(modalHandle, expectedHandle,
                 "the live modal is not the armed scoped target");
+
+        if (!OperatingSystem.IsWindows())
+            return DiscoveryPostResult.Rejected(modalHandle, expectedHandle,
+                "window identity is unavailable on this platform");
 
         var window = new IntPtr(raw);
         if (!IsWindow(window))
@@ -354,6 +463,26 @@ public static class DiscoveryScopedInput
             VkReturn,
             KeyDownLParam);
     }
+
+    /// <summary>
+    /// Posts the scoped Enter for one command sequence and records the expectation in the
+    /// same step, so a key can only answer a post that was issued for the modal generation
+    /// it reached and at a sequence at or after the command that issued it. A refused post
+    /// records no expectation at all.
+    /// </summary>
+    public static DiscoveryPostResult PostEnter(DiscoveryInputTracker tracker, string? modalHandle, long sequence)
+    {
+        var expected = tracker.Snapshot();
+        var result = PostEnter(modalHandle, expected.ExpectedHandle);
+        if (!result.Posted)
+        {
+            tracker.ForgetPosted();
+            return result;
+        }
+
+        tracker.ExpectPosted(sequence);
+        return result with { Sequence = sequence, Generation = expected.Generation };
+    }
 }
 
 /// <summary>What a <see cref="DiscoveryScopedInput.PostEnter"/> call really did, with raw identity.</summary>
@@ -365,7 +494,9 @@ public sealed record DiscoveryPostResult(
     int RecipientPid,
     int MessageId,
     int VirtualKey,
-    int LParam)
+    int LParam,
+    long Sequence = 0,
+    int Generation = 0)
 {
     public static DiscoveryPostResult Rejected(string? modalHandle, string? expectedHandle, string reason)
         => new(false, reason, modalHandle, expectedHandle, 0, 0, 0, 0);
@@ -382,6 +513,8 @@ public sealed record DiscoveryPostResult(
         ["messageId"] = MessageId,
         ["virtualKey"] = VirtualKey,
         ["lParam"] = LParam,
+        ["sequence"] = Sequence,
+        ["generation"] = Generation,
     };
 }
 
@@ -603,6 +736,17 @@ public sealed class DecoySceneState
     public int MouseCount;
     public int InvokeCount;
 
+    /// <summary>
+    /// Focus a child control of the decoy window really received. Kept apart from
+    /// <see cref="ActivatedCount"/> and <see cref="FocusCount"/>, which describe the window:
+    /// a caller that focuses a control must not be able to hide behind window-level counters,
+    /// and a framework that reports activation alone cannot answer for a child.
+    /// </summary>
+    public int ChildFocusCount;
+
+    /// <summary>Mouse-down a child control of the decoy window really received.</summary>
+    public int ChildMouseCount;
+
     public JsonObject Snapshot(string? handle, bool visible, bool exitRequested) => new()
     {
         ["schemaVersion"] = DiscoveryContract.SchemaVersion,
@@ -634,6 +778,11 @@ public sealed class DecoySceneState
             ["mouse"] = Volatile.Read(ref MouseCount),
             ["invoke"] = Volatile.Read(ref InvokeCount),
         },
+        ["childEvents"] = new JsonObject
+        {
+            ["focus"] = Volatile.Read(ref ChildFocusCount),
+            ["mouse"] = Volatile.Read(ref ChildMouseCount),
+        },
         ["exitRequested"] = exitRequested,
     };
 
@@ -659,14 +808,31 @@ public sealed class DiscoveryObservationWriter
     private string _last = string.Empty;
 
     public DiscoveryObservationWriter(string directory, string? fileName = null)
-        => _path = Path.Combine(directory, fileName ?? DiscoveryContract.ObservationFileName);
+        => _path = System.IO.Path.Combine(directory, fileName ?? DiscoveryContract.ObservationFileName);
 
-    public void Write(JsonObject observation, bool force = false)
+    /// <summary>The target this writer publishes to, so a caller can name it in a failure.</summary>
+    public string Path => _path;
+
+    /// <summary>
+    /// Last write problem that left the previous observation in place, or null when the
+    /// newest observation is on disk. A caller must not report a final state from the file
+    /// while this is set: the file still holds the older one.
+    /// </summary>
+    public string? LastFailure { get; private set; }
+
+    /// <summary>
+    /// Publishes one observation. Returns false when the rename never succeeded; the
+    /// failure is then reported through <see cref="LastFailure"/> and a sibling
+    /// <c>.failed.json</c> file, so a consumer sees an exhausted write instead of reading
+    /// a stale final state as if it were the outcome.
+    /// </summary>
+    public bool Write(JsonObject observation, bool force = false)
     {
         var text = observation.ToJsonString(Format);
-        if (!force && text == _last)
-            return;
+        if (!force && text == _last && LastFailure is null)
+            return true;
 
+        Exception? last = null;
         var temporary = _path + ".tmp";
         for (var attempt = 0; attempt < 10; attempt++)
         {
@@ -675,16 +841,52 @@ public sealed class DiscoveryObservationWriter
                 File.WriteAllText(temporary, text);
                 File.Move(temporary, _path, overwrite: true);
                 _last = text;
-                return;
+                LastFailure = null;
+                return true;
             }
-            catch (IOException)
+            catch (IOException error)
             {
+                last = error;
                 Thread.Sleep(20);
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException error)
             {
+                last = error;
                 Thread.Sleep(20);
             }
         }
+
+        LastFailure = $"{last?.GetType().Name}: {last?.Message}";
+        Report(text, last);
+        return false;
+    }
+
+    /// <summary>
+    /// Leaves the observation that could not be published beside the stale one. This is
+    /// best effort: if even that write fails the message still reaches stderr below.
+    /// </summary>
+    private void Report(string text, Exception? error)
+    {
+        var failure = new JsonObject
+        {
+            ["schemaVersion"] = DiscoveryContract.SchemaVersion,
+            ["failedObservation"] = true,
+            ["target"] = _path,
+            ["reason"] = LastFailure,
+            ["pendingObservation"] = System.Text.Json.Nodes.JsonNode.Parse(text),
+        };
+        try
+        {
+            File.WriteAllText(_path + ".failed.json", failure.ToJsonString(Format));
+        }
+        catch (Exception reportError)
+        {
+            Console.Error.WriteLine($"Discovery observation could not be published to {_path}: " +
+                                    $"{LastFailure} (failure record also failed: {reportError.GetType().Name}). " +
+                                    $"Pending observation: {text}");
+        }
+
+        if (error is not null)
+            Console.Error.WriteLine($"Discovery observation write to {_path} exhausted its retries: {LastFailure}");
     }
 }

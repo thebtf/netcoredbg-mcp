@@ -28,6 +28,11 @@ internal sealed class DiscoveryScene
 
     private string _rejectionReason = string.Empty;
 
+    // Kept here rather than in the shared protocol file: only the WPF opt-in scene
+    // owns grids, and the consumer repeats these two literals.
+    private const string SelectedGridAutomationId = "DiscoverySelectedGrid";
+    private const string EmptyGridAutomationId = "DiscoveryEmptyGrid";
+
     private DiscoveryPostResult? _post;
 
     private long _sequence;
@@ -84,10 +89,21 @@ internal sealed class DiscoveryScene
         AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
         AutomationProperties.SetName(marker, DiscoveryContract.MarkerName(role));
 
+        var content = new StackPanel();
+        content.Children.Add(marker);
+        if (role == "main")
+        {
+            // NCD-028: the released ui_query(fields=["selection"]) route reads a
+            // DataGrid's own selected rows, so the opt-in main window owns one grid
+            // whose row is selected when the scene is built and one that never is.
+            content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
+            content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+        }
+
         var root = new GroupBox
         {
             Header = role,
-            Content = marker,
+            Content = content,
             Padding = new Thickness(12),
             Margin = new Thickness(8),
         };
@@ -123,6 +139,53 @@ internal sealed class DiscoveryScene
             case "popup": _popupHandle = text; break;
         }
     }
+
+    /// <summary>
+    /// One ordinary WPF DataGrid for the NCD-028 grid-selection route: real rows of a
+    /// real item source, and a selection fixed when the scene is built. <paramref
+    /// name="selectedIndex"/> -1 leaves the grid with no selection at all, so the two
+    /// grids stay distinguishable without any input the fixture would have to send.
+    /// </summary>
+    private static DataGrid CreateDiscoveryGrid(string automationId, int selectedIndex)
+    {
+        var grid = new DataGrid
+        {
+            AutoGenerateColumns = false,
+            IsReadOnly = true,
+            EnableRowVirtualization = false,
+            SelectionMode = DataGridSelectionMode.Single,
+            SelectionUnit = DataGridSelectionUnit.FullRow,
+            Height = 88,
+            Margin = new Thickness(0, 8, 0, 0),
+            ItemsSource = new[]
+            {
+                new DiscoveryGridRow($"{automationId} Alpha", "alpha"),
+                new DiscoveryGridRow($"{automationId} Beta", "beta"),
+                new DiscoveryGridRow($"{automationId} Gamma", "gamma"),
+            },
+            Columns =
+            {
+                new DataGridTextColumn
+                {
+                    Header = "Label",
+                    Binding = new System.Windows.Data.Binding(nameof(DiscoveryGridRow.Label)),
+                },
+                new DataGridTextColumn
+                {
+                    Header = "Note",
+                    Binding = new System.Windows.Data.Binding(nameof(DiscoveryGridRow.Note)),
+                },
+            },
+        };
+        AutomationProperties.SetAutomationId(grid, automationId);
+        AutomationProperties.SetName(grid, automationId);
+        // No click and no key press ever reaches these grids: the one selection that
+        // exists is the one written here.
+        grid.SelectedIndex = selectedIndex;
+        return grid;
+    }
+
+    private sealed record DiscoveryGridRow(string Label, string Note);
 
     private Window CreateDecoyWindow()
     {
@@ -174,7 +237,15 @@ internal sealed class DiscoveryScene
         window.SourceInitialized += (_, _) => CaptureHandle("main", window);
         window.Activated += (_, _) => Interlocked.Increment(ref state.ActivatedCount);
         window.PreviewKeyDown += (_, _) => Interlocked.Increment(ref state.KeyCount);
-        window.PreviewMouseDown += (_, _) => Interlocked.Increment(ref state.MouseCount);
+        window.AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((_, e) =>
+        {
+            Interlocked.Increment(ref state.MouseCount);
+            if (!ReferenceEquals(e.OriginalSource, window)) Interlocked.Increment(ref state.ChildMouseCount);
+        }), handledEventsToo: true);
+        window.AddHandler(Keyboard.GotKeyboardFocusEvent, new KeyboardFocusChangedEventHandler((_, e) =>
+        {
+            if (!ReferenceEquals(e.NewFocus, window)) Interlocked.Increment(ref state.ChildFocusCount);
+        }), handledEventsToo: true);
         window.IsKeyboardFocusWithinChanged += (_, e) =>
         {
             if (e.NewValue is true)
@@ -238,15 +309,18 @@ internal sealed class DiscoveryScene
                 OpenPopup();
                 return true;
             case DiscoveryContract.PostEnter:
+                // A refusal never republishes an earlier post's evidence: the answer to
+                // this sequence is a fresh refusal naming why no Enter was posted.
+                _post = null;
                 if (_modal is null)
                     return Refuse("no live modal to receive the scoped Enter");
-                _post = DiscoveryScopedInput.PostEnter(_modalHandle, _input.Snapshot().ExpectedHandle);
-                if (!_post.Posted)
-                    return Refuse(_post.Reason ?? "the scoped Enter was not posted");
+                var posted = DiscoveryScopedInput.PostEnter(_input, _modalHandle, command.Sequence);
+                _post = posted;
+                if (!posted.Posted)
+                    return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
             case DiscoveryContract.CloseChild:
-                CloseChild();
-                return true;
+                return CloseChild();
             case DiscoveryContract.Exit:
                 Exit();
                 return true;
@@ -273,7 +347,7 @@ internal sealed class DiscoveryScene
         // The scoped expectation is the modal's own HWND: only a message that really
         // arrives at this window proc can satisfy AC-028-2.
         if (role == "modal")
-            _input.Arm(DiscoveryContract.HandleText(handle));
+            _input.Arm(DiscoveryContract.HandleText(handle), Environment.ProcessId);
 
         source.AddHook((IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
             => OnWindowMessage(hwnd, message, wParam));
@@ -357,19 +431,24 @@ internal sealed class DiscoveryScene
         popup.Show();
     }
 
-    private void CloseChild()
+    /// <summary>
+    /// Closes one owned child window. With no popup and no modal there is nothing this
+    /// command owns to close, so it refuses: the main window is never a child, and a
+    /// command that names a child must not close the window that owns the scene.
+    /// </summary>
+    private bool CloseChild()
     {
         if (_popup is not null)
         {
             _popup.Close();
-            return;
+            return true;
         }
         if (_modal is not null)
         {
             _modal.Close();
-            return;
+            return true;
         }
-        _main?.Close();
+        return Refuse("no owned child window to close");
     }
 
     private void Exit()

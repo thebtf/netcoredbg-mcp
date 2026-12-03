@@ -1274,6 +1274,15 @@ public static class ElementCommands
     /// elements that belong to another live top-level window of the bound process:
     /// UIA may nest such a window inside this root's control tree, and its contents
     /// are that window's, so they neither match nor widen an ambiguity here.
+    /// <para>
+    /// <paramref name="maximumNodes"/> bounds the elements admitted as this root's own
+    /// content. <paramref name="maximumExcludedRoots"/> bounds the sibling roots that
+    /// may be stepped over; an excluded child is charged there and never against the
+    /// root's own budget. Every element dequeued still charges a single hard
+    /// inspection ceiling, so total provider work stays bounded. Any exhaustion
+    /// reports <see cref="GuardedSelectorOutcome.Unobservable"/>; nothing is skipped
+    /// as a success.
+    /// </para>
     /// </summary>
     internal static GuardedSelectorResolution ResolveUniqueBoundElement(
         AutomationElement root,
@@ -1281,10 +1290,15 @@ public static class ElementCommands
         int boundProcessId,
         int maximumNodes,
         bool requireReadableAutomationId = false,
-        Func<AutomationElement, bool>? excluded = null)
+        Func<AutomationElement, bool>? excluded = null,
+        int maximumExcludedRoots = 0)
     {
         if (maximumNodes is < 1 or > 4_096)
             throw new ArgumentOutOfRangeException(nameof(maximumNodes));
+        if (maximumExcludedRoots is < 0 or > 4_096)
+            throw new ArgumentOutOfRangeException(nameof(maximumExcludedRoots));
+
+        var inspectionLimit = maximumNodes + maximumExcludedRoots;
 
         var automationId = ReadGuardedSelectorText(selector, "automationId");
         var name = ReadGuardedSelectorText(selector, "name");
@@ -1296,6 +1310,8 @@ public static class ElementCommands
         var queue = new Queue<AutomationElement>();
         queue.Enqueue(root);
         var visited = 0;
+        var inspections = 0;
+        var excludedRoots = 0;
         var matches = new List<AutomationElement>(2);
         var truncated = false;
 
@@ -1303,6 +1319,13 @@ public static class ElementCommands
         {
             var element = queue.Dequeue();
             visited++;
+            if (++inspections > inspectionLimit)
+            {
+                return new GuardedSelectorResolution(
+                    GuardedSelectorOutcome.Unobservable, null, matches.Count,
+                    "The bounded selector traversal exceeded its provider inspection limit.");
+            }
+
             var processId = TryReadProcessId(element);
             if (processId is null)
             {
@@ -1372,16 +1395,31 @@ public static class ElementCommands
 
                 foreach (var child in children)
                 {
+                    // Another live top-level window of the bound process owns its
+                    // own discovery root, so its controls are not this root's
+                    // matches. The sibling is charged to the excluded allowance
+                    // instead of this root's node budget: a window the caller
+                    // already enumerated cannot consume the result budget of the
+                    // root it is merely nested beside.
+                    if (excluded is not null && excluded(child))
+                    {
+                        if (excludedRoots >= maximumExcludedRoots || inspections >= inspectionLimit)
+                        {
+                            return new GuardedSelectorResolution(
+                                GuardedSelectorOutcome.Unobservable, null, matches.Count,
+                                "The bounded selector traversal could not step over every sibling root.");
+                        }
+
+                        excludedRoots++;
+                        inspections++;
+                        continue;
+                    }
+
                     if (visited + queue.Count >= maximumNodes)
                     {
                         truncated = true;
                         break;
                     }
-
-                    // Another live top-level window of the bound process owns its
-                    // own discovery root; its controls are not this root's matches.
-                    if (excluded is not null && excluded(child))
-                        continue;
 
                     queue.Enqueue(child);
                 }

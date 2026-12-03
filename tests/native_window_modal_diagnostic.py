@@ -37,6 +37,11 @@ async def diagnose(host, bridge, adapter, runtime, fixture, work, output):
                 await wire.send(method="notifications/initialized", params={})
                 started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent), "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(directory)}, "pre_build": False, "stop_at_entry": False})
                 require(started.body.get("success") is True, "fixture did not start")
+                async def stop_and_record():
+                    stop = await call(wire, "stop_debug")
+                    observation["stop"] = stop.envelope
+                    require(stop.error is None and stop.body.get("success") is True, "owned debug session did not stop")
+
                 try:
                     main = await wait_for_phase(oracle, "main", required=("main",))
                     state = await call(wire, "get_debug_state")
@@ -54,10 +59,15 @@ async def diagnose(host, bridge, adapter, runtime, fixture, work, output):
                     roots = tree_facts(seen.body)["roots"]
                     require(len(roots) == 2 and {r["title"]: [m["name"] for m in r["markers"]] for r in roots} ==
                             {TITLES[r]: [MARKERS[r]] for r in ("main", "modal")}, "wrong owned roots or markers")
-                finally:
-                    stop = await call(wire, "stop_debug")
-                    observation["stop"] = stop.envelope
-                    require(stop.error is None and stop.body.get("success") is True, "owned debug session did not stop")
+                except BaseException as primary:
+                    try:
+                        await stop_and_record()
+                    except Exception as cleanup:
+                        observation["stopError"] = repr(cleanup)
+                        primary.add_note(f"Additional stop failure: {cleanup!r}")
+                    raise
+                else:
+                    await stop_and_record()
     finally:
         save(output / "wire.json", frames)
         save(output / "observations.json", observation)

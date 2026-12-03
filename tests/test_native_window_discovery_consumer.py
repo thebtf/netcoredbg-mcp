@@ -111,6 +111,7 @@ def addressing():
         "roots": [TITLES["main"]],
         "markers": {},
         "reads": [],
+        "selectedReads": {},
         "switches": {"main": TITLES["main"]},
         "escalation": [1, 1, 1],
         "nestedDialogs": dict(DIALOGS),
@@ -125,6 +126,7 @@ def addressing():
             {"window": TITLES["popup"], "name": MARKERS["popup"]},
             {"window": TITLES["main"], "name": MARKERS["main"]},
         ],
+        "selectedReads": {role: {"query": MARKERS[role], "wait": MARKERS[role]} for role in ("modal", "popup")},
         "switches": dict(TITLES),
         "escalation": [1, 2, 3],
         "nestedDialogs": {},
@@ -253,6 +255,14 @@ def test_candidate_reproducing_the_nesting_is_rejected():
 def test_candidate_reading_another_windows_marker_is_rejected():
     reference, actual = addressing()
     actual["reads"][1] = {"window": TITLES["popup"], "name": MARKERS["main"]}
+    with pytest.raises(ObservationError, match="own marker"):
+        compare_facts("AC-028-1", reference, actual)
+
+
+@pytest.mark.parametrize("method", ["query", "wait"])
+def test_post_switch_read_from_main_does_not_qualify_the_popup(method):
+    reference, actual = addressing()
+    actual["selectedReads"]["popup"][method] = MARKERS["main"]
     with pytest.raises(ObservationError, match="own marker"):
         compare_facts("AC-028-1", reference, actual)
 

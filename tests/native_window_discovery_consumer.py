@@ -42,6 +42,15 @@ MARKER_TYPE = "Text"
 SUPPORTED_XPATH = f"//*[@AutomationId='{MARKER_ID}']"
 ABSENT_ID = "discoveryMarkerThatIsNotThere"
 ABSENT_WINDOW = "discoveryWindowThatIsNotThere"
+# The WPF opt-in scene's two grids (tests/fixtures/ProviderAttachFixture/DiscoveryScene.cs).
+# Nothing here clicks or types: the scene writes one grid's initial selection.
+SELECTED_GRID_ID = "DiscoverySelectedGrid"
+EMPTY_GRID_ID = "DiscoveryEmptyGrid"
+GRID_TYPE = "DataGrid"
+GRID_UNAVAILABLE = (
+    "FlaUI bridge required for DataGrid evidence. "
+    "The pywinauto backend cannot provide UIA Grid/Selection proof."
+)
 COMMANDS = ("open-modal", "post-enter", "open-popup", "close-child", "exit")
 #: The released wait reports its clamped deadline inside the timeout text.
 WAIT_BOUND = re.compile(r"within (\d+(?:\.\d+)?)s")
@@ -133,10 +142,10 @@ def read_observation(directory: Path) -> Any:
         return None
 
 
-def witness_log(directory: Path, label: str, observation: dict) -> None:
+def witness_log(directory: Path, label: str, observation: dict, *, next_request: int | None = None) -> None:
     with (directory / "witnesses.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(
-            json.dumps({"label": label, "observation": observation}, ensure_ascii=True) + "\n"
+            json.dumps({"label": label, "observation": observation, "nextRequest": next_request}, ensure_ascii=True) + "\n"
         )
 
 
@@ -268,7 +277,7 @@ class Oracle:
         return state(read_observation(self.directory), required=required)
 
     async def settled(
-        self, action: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES
+        self, action: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES, next_request: int | None = None
     ) -> dict:
         sent = self.send(action)
         async with asyncio.timeout(seconds):
@@ -284,9 +293,22 @@ class Oracle:
                         continue
                     current = state(raw, required=required)
                     if current["phase"] == expected_phase(action):
-                        witness_log(self.directory, action, raw)
+                        witness_log(self.directory, action, raw, next_request=next_request)
                         return current
                 await asyncio.sleep(0.08)
+
+
+def validate_scoped_post(snapshot):
+    post, key = snapshot["post"], snapshot["input"]
+    hwnd = snapshot["windows"]["modal"]["hwnd"]
+    require(post.get("posted") is True and key.get("scoped") is True and key.get("answersPost") is True
+            and key.get("openedPopup") is True and key.get("count", 0) > 0
+            and key.get("generation", 0) > 0 and key["generation"] == post.get("generation")
+            and post.get("sequence") == key.get("postSeq") == key.get("atSeq") == snapshot["seq"]
+            and key.get("expectedPid") == post.get("recipientPid") == snapshot["pid"]
+            and key.get("messageId") == post.get("messageId") == 256 and key.get("virtualKey") == post.get("virtualKey") == 13
+            and key.get("recipientHandle") == key.get("expectedHandle") == post.get("recipientHandle") == hwnd,
+            "the observed Enter did not answer the fixture post for the current modal generation")
 
 
 def expected_phase(action: str) -> str:
@@ -411,6 +433,74 @@ def query_facts(call_: Call) -> dict:
     }
 
 
+def grid_selection_facts(call_: Call, automation_id: str) -> dict:
+    """Project one ``ui_query(fields=["selection"])`` answer for a DataGrid.
+
+    Only what the peer really answered is kept: the released shape carries the
+    selected rows, and a backend without Grid/Selection proof answers BLOCKED.
+    """
+    if call_.error is not None:
+        return {"refused": True, "reason": call_.error}
+    body = call_.body
+    status = body.get("status")
+    if status != "PASS":
+        require(
+            status == "BLOCKED" and body.get("elements") == [],
+            f"{automation_id}: unexpected selection answer {sorted(body)}",
+        )
+        return {
+            "status": status,
+            "unsupported": body.get("unsupported"),
+            "reason": body.get("reason"),
+            "elements": body.get("elements"),
+        }
+    elements = body.get("elements")
+    require(
+        isinstance(elements, list) and len(elements) == 1,
+        f"{automation_id}: a selection answer must carry exactly one element: {body}",
+    )
+    element = elements[0]
+    require(
+        isinstance(element, dict) and element.get("element_id") == automation_id,
+        f"{automation_id}: the answer names another element: {element}",
+    )
+    require(body.get("fields") == ["selection"] and body.get("element_count") == body.get("returned_count") == 1
+            and body.get("omitted_count") == 0, f"{automation_id}: incorrect selected-grid page counts")
+    selection = element.get("selection")
+    require(
+        isinstance(selection, dict) and isinstance(selection.get("selected_rows"), list),
+        f"{automation_id}: the answer carries no selected rows: {element}",
+    )
+    rows = selection["selected_rows"]
+    require(
+        selection.get("selected_count") == len(rows),
+        f"{automation_id}: selected_count {selection.get('selected_count')} != {len(rows)} rows",
+    )
+    return {
+        "status": status,
+        "source": selection.get("source"),
+        "selected_count": selection.get("selected_count"),
+        "fields": body.get("fields"), "count": body.get("element_count"), "returned": body.get("returned_count"),
+        "omitted": body.get("omitted_count"), "evidence": body.get("evidence_refs"), "rows": rows,
+    }
+
+
+def selected_grid_pair(selected, empty):
+    require(selected.get("source") == "grid_selected_rows" and selected.get("selected_count") == 1
+            and selected["rows"][0].get("selected") is True and "DiscoverySelectedGrid Alpha" in selected["rows"][0]["cells"].values(),
+            f"the selected WPF grid did not return the fixture row: {selected}")
+    require(empty.get("source") == "grid_selected_rows" and empty.get("selected_count") == 0 and empty["rows"] == [],
+            f"the unselected WPF grid did not return an empty selection: {empty}")
+    return {"selector": {"control_type": GRID_TYPE}, "selected": selected, "empty": empty}
+
+
+async def observe_selected_grids(wire):
+    calls = [await call(wire, "ui_query", {"fields": ["selection"], "control_type": GRID_TYPE, "automation_id": key})
+             for key in (SELECTED_GRID_ID, EMPTY_GRID_ID)]
+    selected, empty = (grid_selection_facts(c, c.arguments["automation_id"]) for c in calls)
+    return {"grid": selected_grid_pair(selected, empty)}, calls
+
+
 def wait_facts(call_: Call) -> dict:
     if call_.error is not None:
         return {"wrapped": False, "reason": call_.error}
@@ -436,6 +526,7 @@ CASE_DELTA = {
         "roots",
         "markers",
         "reads",
+        "selectedReads",
         "switches",
         "escalation",
         "nestedDialogs",
@@ -695,6 +786,12 @@ def _nested_addressing(key: str, reference: dict, actual: dict) -> None:
         f"{key}: the candidate did not select every owned window: {actual['switches']}",
     )
     require(
+        reference["selectedReads"] == {} and actual["selectedReads"] == {
+            role: {"query": MARKERS[role], "wait": MARKERS[role]} for role in ("modal", "popup")
+        },
+        f"{key}: query or wait did not read the selected window's own marker",
+    )
+    require(
         reference["reads"] == [],
         f"{key}: the reference claimed marker reads it never made: {reference['reads']}",
     )
@@ -856,6 +953,7 @@ async def decoy_observation(directory: Path) -> dict:
                     set(raw["events"]) == {"activated", "focus", "key", "mouse", "invoke"},
                     "missing decoy input counters",
                 )
+                require(set(raw.get("childEvents", {})) == {"focus", "mouse"}, "missing decoy child-event counters")
                 return raw
             await asyncio.sleep(0.08)
 
@@ -908,9 +1006,16 @@ async def journey(
         [tree],
     )
 
-    limited = await call(wire, "ui_get_window_tree", {"max_depth": 1, "max_children": 2})
+    limited = await call(wire, "ui_get_window_tree", {"max_depth": 1, "max_children": 1})
     bounded = tree_facts(limited.body)
     measured = depth(limited.body["windows"][0])
+    page = limited.body["windows"][0]["children"]
+    original = tree.body["windows"][0]["children"]
+    require(len(original) > 1 and not any(c.get("truncated") for c in original), "full root children not observed")
+    require(len(page) == 2 and page[0].get("truncated") is not True
+            and page[0].get("automationId") == original[0].get("automationId")
+            and page[1] == {"truncated": True, "total": len(original)},
+            f"{side}: max_children=1 returned the wrong page or omission count")
     require(measured <= 2, f"{side} ignored max_depth=1: depth {measured}")
     require(bounded["roots"][0]["title"] == TITLES["main"], "max_depth=1 dropped the root window")
     recorder.record(
@@ -921,8 +1026,8 @@ async def journey(
     )
     recorder.record(
         "tool:ui_get_window_tree/max_children",
-        "max_children=2 kept the root and bounded its children",
-        {"explicit": 2, "omitted": 50, "roots": bounded["roots"]},
+        "max_children=1 returned one child and the correct total",
+        {"explicit": 1, "omitted": 50, "returnedChildren": len(page) - 1, "totalChildren": page[1]["total"], "roots": bounded["roots"]},
         [limited],
     )
 
@@ -995,6 +1100,8 @@ async def journey(
         [by_xpath],
     )
 
+    grid_fields, grid_calls = await observe_selected_grids(wire) if framework == "wpf" else ({}, [])
+
     queried = await call(
         wire, "ui_query", {"fields": ["text", "enabled", "visible"], "automation_id": MARKER_ID}
     )
@@ -1008,9 +1115,13 @@ async def journey(
     )
     recorder.record(
         "tool:ui_query/fields",
-        "fields limited the projection to the three requested names",
-        {"requested": ["text", "enabled", "visible"], **query},
-        [queried],
+        "fields limited the projection to the requested names" + ("; read selected and empty WPF grids" if grid_calls else ""),
+        {
+            "requested": ["text", "enabled", "visible"],
+            **query,
+            **grid_fields,
+        },
+        [queried, *grid_calls],
     )
     recorder.record(
         "tool:ui_query/automation_id",
@@ -1074,14 +1185,18 @@ async def journey(
     )
     limited_query = query_facts(query_limit)
     require(
-        limited_query.get("returned") == 1 and limited_query.get("omitted", 0) >= 0,
+        limited_query.get("returned") == len(limited_query.get("elements", [])) == 1 and limited_query.get("omitted", 0) >= 0,
         f"{side} ignored max_results=1: {limited_query}",
     )
+    wide_limit = await call(wire, "ui_query", {"fields": ["text"], "control_type": MARKER_TYPE, "max_results": 2**31})
+    wide_facts = query_facts(wide_limit)
+    require(wide_limit.error is not None and "FlaUI bridge error: Internal error:" in wide_limit.error,
+            f"{side}: the released Int32 bridge page limit did not return its conversion error: {wide_facts}")
     recorder.record(
         "tool:ui_query/max_results",
         "max_results=1 bounded the projection and reported what it omitted",
-        {"explicit": 1, "omitted": 20, **limited_query},
-        [query_limit],
+        {"explicit": 1, "omitted": 20, "outOfRange": wide_facts, **limited_query},
+        [query_limit, wide_limit],
     )
 
     waited = await call(wire, "ui_wait_for", {"automation_id": MARKER_ID})
@@ -1208,6 +1323,19 @@ async def journey(
     retained: list = []
     modal_marker: dict = {}
     modal_marker_call: Call | None = None
+    scoped_reads: list[Call] = []
+    selected_reads: dict = {}
+
+    async def observe_selected(role):
+        query = await call(wire, "ui_query", {"automation_id": MARKER_ID, "fields": ["text"]})
+        wait = await call(wire, "ui_wait_for", {"automation_id": MARKER_ID})
+        texts = query_facts(query).get("texts")
+        name = wait_facts(wait).get("elementName")
+        require(texts == [MARKERS[role]] and name == MARKERS[role],
+                f"{side}: selected {role} returned texts={texts!r}, wait={name!r}")
+        scoped_reads.extend((query, wait))
+        selected_reads[role] = {"query": texts[0], "wait": name}
+
     popup_marker_call: Call | None = None
     back: Call | None = None
     back_marker_call: Call | None = None
@@ -1239,27 +1367,14 @@ async def journey(
             modal_marker.get("name") == MARKERS["modal"],
             f"{side} read {modal_marker.get('name')!r} instead of {MARKERS['modal']!r}",
         )
+        await observe_selected("modal")
         address["switches"]["modal"] = TITLES["modal"]
         address["markers"]["modal"] = modal_marker.get("name")
         address["reads"].append({"window": TITLES["modal"], "name": modal_marker.get("name")})
 
-    popup_state = await oracle.settled("post-enter")
+    popup_state = await oracle.settled("post-enter", next_request=wire.next_id)
+    validate_scoped_post(popup_state)
     key = popup_state["input"]
-    post = popup_state["post"]
-    require(
-        post["posted"] is True
-        and post["recipientPid"] == popup_state["pid"]
-        and key["count"] > 0
-        and key["scoped"] is True
-        and key["openedPopup"] is True
-        and key["messageId"] == 256
-        and key["virtualKey"] == 13
-        and post["recipientHandle"]
-        == key["expectedHandle"]
-        == key["recipientHandle"]
-        == modal["hwnd"],
-        f"no Enter delivered to the owned modal: {post} / {key}",
-    )
     popup = popup_state["windows"]["popup"]
     three_tree = await call(wire, "ui_get_window_tree")
     three = tree_facts(three_tree.body)
@@ -1307,6 +1422,8 @@ async def journey(
             f"{side} read {popup_marker.get('name')!r} instead of {MARKERS['popup']!r}",
         )
 
+        await observe_selected("popup")
+
         back = await call(wire, "ui_switch_window", {"name": TITLES["main"]})
         require(switch_facts(back).get("title") == TITLES["main"], f"{side} did not return to main")
         back_marker_call = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
@@ -1342,6 +1459,7 @@ async def journey(
         into_popup,
         by_popup_id,
         *(item for item in (popup_marker_call, back, back_marker_call) if item is not None),
+        *scoped_reads,
     ]
     live = {
         "count": len(popup_state["windows"]),
@@ -1360,6 +1478,7 @@ async def journey(
             "roots": address["roots"],
             "markers": address["markers"],
             "reads": address["reads"],
+            "selectedReads": selected_reads,
             "switches": address["switches"],
             "escalation": address["escalation"],
             "nestedDialogs": {
@@ -1381,7 +1500,7 @@ async def journey(
             f"{side} could not reselect the popup",
         )
     oracle.send("close-child")
-    closed_state = await wait_for_phase(oracle, "modal", required=("main", "modal"))
+    closed_state = await wait_for_phase(oracle, "modal", required=("main", "modal"), next_request=wire.next_id)
     require(
         closed_state["closed"].get("popup") == popup["hwnd"],
         f"{side}: the fixture did not report the popup closure: {closed_state['closed']}",
@@ -1402,7 +1521,7 @@ async def journey(
     else:
         stale_record = {"observed": False, "reason": NESTED_REASON}
 
-    reopened_state = await oracle.settled("open-popup")
+    reopened_state = await oracle.settled("open-popup", next_request=wire.next_id)
     require(
         closed_state["closed"]["popup"] == popup["hwnd"],
         "reopen was not preceded by a witnessed close",
@@ -1457,14 +1576,14 @@ async def journey(
     )
 
     before = await decoy_observation(decoy_dir)
+    witness_log(decoy_dir, "before-foreign-refusal", before, next_request=wire.next_id)
     foreign = await call(
         wire, "ui_switch_window", {"name": before["title"], "automation_id": before["automationId"]}
     )
     require(foreign.error is not None, "another process's window was selected")
     await asyncio.sleep(0.35)
     after = await decoy_observation(decoy_dir)
-    witness_log(decoy_dir, "before-foreign-refusal", before)
-    witness_log(decoy_dir, "after-foreign-refusal", after)
+    witness_log(decoy_dir, "after-foreign-refusal", after, next_request=wire.next_id)
     require(after == before, "the decoy received input, activation or a state change")
     require(
         before["handle"] not in {w["hwnd"] for w in reopened_state["windows"].values()},
@@ -1514,7 +1633,7 @@ async def journey(
 
 
 async def wait_for_phase(
-    oracle: Oracle, phase: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES
+    oracle: Oracle, phase: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES, next_request: int | None = None
 ) -> dict:
     async with asyncio.timeout(seconds):
         while True:
@@ -1525,7 +1644,7 @@ async def wait_for_phase(
                 except ObservationError:
                     current = None
                 if current is not None and current["phase"] == phase:
-                    witness_log(oracle.directory, phase, raw)
+                    witness_log(oracle.directory, phase, raw, next_request=next_request)
                     return current
             await asyncio.sleep(0.08)
 

@@ -151,10 +151,32 @@ try
     Check("decoy publishes pristine counters",
         (int?)snapshot["events"]!["invoke"] == 0 && (int?)snapshot["events"]!["focus"] == 0,
         snapshot.ToJsonString());
+    Check("decoy publishes pristine child counters",
+        (int?)snapshot["childEvents"]!["focus"] == 0 && (int?)snapshot["childEvents"]!["mouse"] == 0,
+        snapshot.ToJsonString());
     Check("decoy keeps its own automation id and marker text",
         (string?)snapshot["automationId"] == DiscoveryContract.DecoyWindowAutomationId &&
         (string?)snapshot["marker"]!["text"] == DiscoveryContract.DecoyMarkerName,
         snapshot.ToJsonString());
+
+    // A child-scoped event must be visible on its own counter: the window counters
+    // stay put, so a caller cannot pass a child focus or click off as untouched.
+    state.ChildFocusCount++;
+    state.ChildMouseCount++;
+    var childEventful = state.Snapshot("333", true, false);
+    Check("a child focus or press is not hidden behind window activation",
+        (int?)childEventful["childEvents"]!["focus"] == 1 &&
+        (int?)childEventful["childEvents"]!["mouse"] == 1 &&
+        (int?)childEventful["events"]!["activated"] == 0 &&
+        (int?)childEventful["events"]!["focus"] == 0 &&
+        (int?)childEventful["events"]!["mouse"] == 0,
+        childEventful.ToJsonString());
+    Check("the decoy event vocabulary is stable for consumers",
+        childEventful["events"]!.AsObject().Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal)
+            .SetEquals(new[] { "activated", "focus", "key", "mouse", "invoke" }) &&
+        childEventful["childEvents"]!.AsObject().Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal)
+            .SetEquals(new[] { "focus", "mouse" }),
+        childEventful.ToJsonString());
 
     Check("no window automation id collides with another role",
         new[] { "main", "modal", "popup", DiscoveryContract.RoleDecoy }
@@ -176,7 +198,7 @@ try
         idle.ToJsonString());
 
     var tracker = new DiscoveryInputTracker();
-    tracker.Arm("222");
+    tracker.Arm("222", Environment.ProcessId);
     Check("nothing is scoped before any key arrives",
         !tracker.Snapshot().Scoped &&
         (string?)tracker.Snapshot().ExpectedHandle == "222", Show(tracker.Snapshot()));
@@ -223,6 +245,79 @@ try
         (string?)resecond.Capture == DiscoveryInputFact.CaptureAvaloniaHook,
         Show(resecond));
 
+    // An Enter the fixture did not post is real input but is not post-enter evidence.
+    Check("input that answered no post is not post-enter evidence",
+        resecond.OpenedPopup && !resecond.AnswersPost && resecond.PostSeq is null,
+        Show(resecond));
+
+    // post-enter evidence belongs to one modal generation and one command sequence.
+    var posted = new DiscoveryInputTracker();
+    posted.Arm("222", Environment.ProcessId);
+    posted.ExpectPosted(12);
+    var answered = posted.ReportKey(DiscoveryInputFact.CaptureWpfHook,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 12, out var answer);
+    Check("an Enter received after the issued command answers that post",
+        answered && answer.AnswersPost && answer.PostSeq == 12 &&
+        (string?)answer.ExpectedHandle == "222", Show(answer));
+
+    var early = new DiscoveryInputTracker();
+    early.Arm("222", Environment.ProcessId);
+    early.ExpectPosted(12);
+    var earlyKey = early.ReportKey(DiscoveryInputFact.CaptureWpfHook,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 11, out var earlyFact);
+    Check("an Enter that predates the issued command is not post-enter evidence",
+        earlyKey && earlyFact.OpenedPopup && !earlyFact.AnswersPost && earlyFact.PostSeq is null,
+        Show(earlyFact));
+
+    var unrelated = new DiscoveryInputTracker();
+    unrelated.Arm("222", Environment.ProcessId);
+    unrelated.ExpectPosted(12);
+    var foreignKey = unrelated.ReportKey(DiscoveryInputFact.CaptureWpfHook,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "999", 12, out var foreignFact);
+    Check("an Enter to another window never answers the post",
+        !foreignKey && !foreignFact.AnswersPost && !foreignFact.OpenedPopup, Show(foreignFact));
+
+    // A new modal is a new generation: the previous modal's latch and expectation die with it.
+    var generations = new DiscoveryInputTracker();
+    generations.Arm("222", Environment.ProcessId);
+    generations.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 4, out _);
+    Check("the first modal earned its popup", generations.EverOpenedPopup, "the latch never opened");
+    generations.Arm("333", Environment.ProcessId);
+    Check("a new modal generation starts without the previous latch",
+        !generations.EverOpenedPopup &&
+        (string?)generations.Snapshot().ExpectedHandle == "333" &&
+        !generations.Snapshot().OpenedPopup,
+        Show(generations.Snapshot()));
+    var staleModal = generations.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 5, out var staleFact);
+    Check("the closed modal can no longer supply a scoped Enter",
+        !staleModal && !staleFact.Scoped && !staleFact.OpenedPopup &&
+        staleFact.Generation == generations.Snapshot().Generation, Show(staleFact));
+    var newModal = generations.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "333", 6, out var newFact);
+    Check("the current modal supplies its own scoped Enter",
+        newModal && newFact.Scoped && newFact.OpenedPopup &&
+        (string?)newFact.ExpectedHandle == "333", Show(newFact));
+
+    var disarmed = new DiscoveryInputTracker();
+    disarmed.Arm("222", Environment.ProcessId);
+    disarmed.Disarm();
+    var afterDisarm = disarmed.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 7, out var disarmedFact);
+    Check("a disarmed modal is no scoped target even for its own HWND",
+        !afterDisarm && !disarmedFact.Scoped && !disarmedFact.OpenedPopup, Show(disarmedFact));
+
+    // A handle recorded in another process is not this fixture's modal, even when the
+    // number matches: ownership of the armed window is part of the scoped expectation.
+    var foreignOwner = new DiscoveryInputTracker();
+    foreignOwner.Arm("222", Environment.ProcessId + 1);
+    var foreignOwnerKey = foreignOwner.ReportKey(DiscoveryInputFact.CaptureWinFormsWndProc,
+        DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, "222", 8, out var foreignOwnerFact);
+    Check("a modal owned by another process is never scoped",
+        !foreignOwnerKey && !foreignOwnerFact.Scoped && !foreignOwnerFact.OpenedPopup &&
+        foreignOwnerFact.ExpectedPid != Environment.ProcessId, Show(foreignOwnerFact));
+
     var withInput = DiscoveryObservation.Create(11, new[] { main, modal, new DiscoveryWindowFact(
             "popup", DiscoveryContract.PopupTitle, "333", true, "111", null, DiscoveryContract.PopupMarkerName) },
         Array.Empty<DiscoveryWindowFact>(), new[] { DiscoveryContract.OpenModal },
@@ -256,10 +351,22 @@ try
         (string?)wrongModal.RecipientHandle == "333" && (string?)wrongModal.ExpectedHandle == "222",
         wrongModal.ToJson().ToJsonString());
 
-    var deadWindow = DiscoveryScopedInput.PostEnter("2147483632", "2147483632");
-    Check("post-enter refuses a handle that is not a window",
-        !deadWindow.Posted && deadWindow.Reason == "the modal handle is no longer a window",
-        deadWindow.ToJson().ToJsonString());
+    // The identity probe needs user32, which exists on Windows alone: elsewhere the
+    // call must refuse through the platform branch instead of failing to load it.
+    if (OperatingSystem.IsWindows())
+    {
+        var deadWindow = DiscoveryScopedInput.PostEnter("2147483632", "2147483632");
+        Check("post-enter refuses a handle that is not a window",
+            !deadWindow.Posted && deadWindow.Reason == "the modal handle is no longer a window",
+            deadWindow.ToJson().ToJsonString());
+    }
+    else
+    {
+        var foreignPlatform = DiscoveryScopedInput.PostEnter("333", "333");
+        Check("post-enter refuses a handle it cannot verify off Windows",
+            !foreignPlatform.Posted && foreignPlatform.Reason == "window identity is unavailable on this platform",
+            foreignPlatform.ToJson().ToJsonString());
+    }
 
     var refusedPost = DiscoveryObservation.Create(12, new[] { main, modal },
         Array.Empty<DiscoveryWindowFact>(), new[] { DiscoveryContract.PostEnter },
@@ -276,6 +383,42 @@ try
         refusedPost["input"]!["openedPopup"]?.GetValue<bool>() == false,
         refusedPost.ToJsonString());
 
+    // The refusal is the answer for its own sequence: a stale success cannot survive it.
+    var staleAfterRefusal = DiscoveryObservation.Create(13, new[] { main, modal },
+        Array.Empty<DiscoveryWindowFact>(), new[] { DiscoveryContract.PostEnter },
+        exitRequested: false, rejections: new[] { new DiscoveryRejection(13, DiscoveryContract.PostEnter,
+            "no live modal to receive the scoped Enter") }, post: null);
+    Check("a refusal publishes no earlier post as its own evidence",
+        staleAfterRefusal["post"] is null &&
+        (string?)staleAfterRefusal["rejections"]![0]!["reason"] == "no live modal to receive the scoped Enter",
+        staleAfterRefusal.ToJsonString());
+
+    // An exhausted write must be observable: the stale file must not read as the outcome.
+    // A directory at the target path cannot be replaced by a file, so every rename fails.
+    Directory.CreateDirectory(Path.Combine(directory, "blocked-observation.json"));
+    var blockedWriter = new DiscoveryObservationWriter(directory, "blocked-observation.json");
+    var blockedWrite = blockedWriter.Write(DiscoveryObservation.Create(14, new[] { main },
+        Array.Empty<DiscoveryWindowFact>(), Array.Empty<string>(), exitRequested: false), force: true);
+    Check("an exhausted observation write reports failure instead of a stale final state",
+        !blockedWrite && blockedWriter.LastFailure is { Length: > 0 } &&
+        Directory.Exists(blockedWriter.Path),
+        blockedWriter.LastFailure ?? "no failure was reported");
+    var failureRecord = blockedWriter.Path + ".failed.json";
+    Check("an exhausted write leaves the pending observation beside the target",
+        File.Exists(failureRecord) &&
+        (bool?)JsonNode.Parse(File.ReadAllText(failureRecord))!["failedObservation"] == true &&
+        (string?)JsonNode.Parse(File.ReadAllText(failureRecord))!["target"] == blockedWriter.Path &&
+        JsonNode.Parse(File.ReadAllText(failureRecord))!["pendingObservation"]!["seq"]?.GetValue<long>() == 14,
+        File.Exists(failureRecord) ? File.ReadAllText(failureRecord) : "no failure record");
+
+    var healthyWriter = new DiscoveryObservationWriter(directory);
+    var healthyWrite = healthyWriter.Write(DiscoveryObservation.Create(15, new[] { main },
+        Array.Empty<DiscoveryWindowFact>(), Array.Empty<string>(), exitRequested: false), force: true);
+    Check("a successful write clears the failure marker",
+        healthyWrite && healthyWriter.LastFailure is null &&
+        JsonNode.Parse(File.ReadAllText(healthyWriter.Path))!["seq"]?.GetValue<long>() == 15,
+        healthyWriter.LastFailure ?? "the write did not land");
+
     var postedShape = new DiscoveryPostResult(true, null, "222", "222", Environment.ProcessId,
         DiscoveryInputFact.MessageKeyDownId, DiscoveryInputFact.VirtualKeyReturn, 0x001C0001);
     Check("a posted Enter reports recipient pid and the exact message",
@@ -286,7 +429,7 @@ try
         postedShape.ToJson().ToJsonString());
 
     var fresh = new DiscoveryInputTracker();
-    fresh.Arm("222");
+    fresh.Arm("222", Environment.ProcessId);
     Check("a fresh fixture has not earned a reopen yet",
         !fresh.EverOpenedPopup, "the reopen latch started open");
     Check("open-popup is a reopen, so the latch is what gates it",

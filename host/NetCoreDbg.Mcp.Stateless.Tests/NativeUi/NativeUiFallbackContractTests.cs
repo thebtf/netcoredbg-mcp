@@ -301,4 +301,31 @@ public sealed class NativeUiFallbackContractTests
         Assert.False(TryResolveHelper(@"C:\tools\testhost.exe", @"C:\tools\testhost.dll"));
         Assert.False(TryResolveHelper(null, null));
     }
+
+    [Fact]
+    public void TheSelectorBoundCountsUnicodeScalarsNotUtf16Units()
+    {
+        // 256 supplementary scalars are 512 UTF-16 units: the bound is the scalar count,
+        // so a legal selector must not be refused for the width of its encoding.
+        var supplementary = string.Concat(Enumerable.Repeat("\U0001F600", 256));
+        Assert.Equal(512, supplementary.Length);
+        Assert.True((bool)Result("FitsText", supplementary)!);
+        Assert.False((bool)Result("FitsText", supplementary + "x")!);
+
+        Assert.True((bool)Result("FitsText", new string('x', 256))!);
+        Assert.False((bool)Result("FitsText", new string('x', 257))!);
+
+        // A control character is refused whatever its width.
+        Assert.False((bool)Result("FitsText", "selector\u0007")!);
+        Assert.True((bool)Result("FitsText", "ScopedMarker")!);
+    }
+
+    [Fact]
+    public void AnOverlongOrControlBearingSelectorIsRefusedAsAnArgument()
+    {
+        var supplementary = string.Concat(Enumerable.Repeat("\U0001F600", 256));
+        Assert.True(ElementArguments(new JsonObject { ["automation_id"] = supplementary }).Accepted);
+        Assert.False(ElementArguments(new JsonObject { ["automation_id"] = new string('x', 257) }).Accepted);
+        Assert.False(ElementArguments(new JsonObject { ["name"] = "main\u0000" }).Accepted);
+    }
 }

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json.Nodes;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
@@ -461,8 +462,23 @@ internal static class NativeUiFallbackDiscovery
     internal static string AmbiguousReason(string criteria, int matches) =>
         $"There are {matches} elements that match the criteria {criteria}";
 
-    internal static bool FitsText(string value) =>
-        value.Length <= MaximumSelectorScalars && value.All(character => !char.IsControl(character));
+    /// <summary>
+    /// The released selector bound. A selector is capped at
+    /// <see cref="MaximumSelectorScalars"/> Unicode scalars, not UTF-16 units: a
+    /// surrogate pair is one character, so counting <see cref="string.Length"/> would
+    /// refuse a long-but-legal selector, or admit a lone surrogate as a character.
+    /// </summary>
+    internal static bool FitsText(string value)
+    {
+        var scalars = 0;
+        foreach (var rune in value.EnumerateRunes())
+        {
+            if (++scalars > MaximumSelectorScalars || Rune.IsControl(rune))
+                return false;
+        }
+
+        return true;
+    }
 
     private static bool Whitelist(JsonObject arguments, params string[] names) =>
         arguments.All(property => names.Contains(property.Key, StringComparer.Ordinal));

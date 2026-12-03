@@ -17,7 +17,7 @@ internal static class ScopedDiscoveryXPath
     /// nor anything under it is part of this root.
     /// </summary>
     internal static IReadOnlyList<AutomationElement> Select(
-        AutomationElement root, int pid, string xpath, Func<AutomationElement, bool>? otherRoot)
+        AutomationElement root, int pid, string xpath, Func<AutomationElement, bool>? otherRoot, bool firstOnly = false)
     {
         bool Owned(XPathNavigator node)
         {
@@ -48,6 +48,7 @@ internal static class ScopedDiscoveryXPath
                 if (Separated(matches.Current))
                     throw new InvalidOperationException("XPath selected another owned top-level window.");
                 result.Add(element);
+                if (firstOnly) break;
             }
             return result;
         }

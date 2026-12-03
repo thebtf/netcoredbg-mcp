@@ -33,11 +33,21 @@ public sealed class NativeRootBoundaryTests
         (bool)Static("FlaUIBridge.Commands.NativeRootOwnership", "IsRootCandidate").Invoke(null,
             [visible, owner, 4242, handle, rootAncestor, sized, width, height])!;
 
-    private static bool SeparateRoot(
+    private static object Classify(
         long elementHandle, string? elementKey, long rootHandle, string? rootKey,
-        HashSet<long> handles, HashSet<string> keys) =>
-        (bool)Static("FlaUIBridge.Commands.NativeRootOwnership", "IsSeparateRoot").Invoke(null,
-            [elementHandle, elementKey, rootHandle, rootKey, handles, keys])!;
+        HashSet<long> handles, HashSet<string> keys, bool handlesComplete = true, bool keysComplete = true) =>
+        Static("FlaUIBridge.Commands.NativeRootOwnership", "Classify").Invoke(null,
+            [elementHandle, elementKey, rootHandle, rootKey, handles, keys, handlesComplete, keysComplete])!;
+
+    private const long Main = 100;
+    private const long Modal = 101;
+    private const long Third = 150;
+    private const string MainKey = "42,100";
+    private const string ModalKey = "42,101";
+
+    private static HashSet<long> Handles => [Main, Modal];
+
+    private static HashSet<string> Keys => [MainKey, ModalKey];
 
     [Fact]
     public void OnlyVisibleOwnedSizedWindowsBecomeDiscoveryRoots()
@@ -63,20 +73,50 @@ public sealed class NativeRootBoundaryTests
     [Fact]
     public void ANestedOwnedWindowIsItsOwnRootEvenInsideTheOwnersControlTree()
     {
-        HashSet<long> handles = [100, 101];
-        HashSet<string> keys = ["42,100", "42,101"];
-
         // The modal keeps its own handle: the owner's walk stops before it, the
         // modal's own walk admits it, and a control of a third window is admitted.
-        Assert.True(SeparateRoot(101, null, 100, "42,100", handles, keys));
-        Assert.False(SeparateRoot(100, null, 100, "42,100", handles, keys));
-        Assert.False(SeparateRoot(150, null, 100, "42,100", handles, keys));
+        Assert.Equal("SeparateRoot", Classify(Modal, null, Main, MainKey, Handles, Keys)!.ToString());
+        Assert.Equal("Owned", Classify(Main, null, Main, MainKey, Handles, Keys)!.ToString());
+        Assert.Equal("Owned", Classify(Third, null, Main, MainKey, Handles, Keys)!.ToString());
 
         // A window whose own handle UIA hides is still separated by its identity,
         // so the modal's marker can never be read as the main window's.
-        Assert.True(SeparateRoot(0, "42,101", 100, "42,100", handles, keys));
-        Assert.False(SeparateRoot(0, "42,100", 100, "42,100", handles, keys));
-        Assert.False(SeparateRoot(0, null, 100, "42,100", handles, keys));
+        Assert.Equal("SeparateRoot", Classify(0, ModalKey, Main, MainKey, Handles, Keys)!.ToString());
+        Assert.Equal("Owned", Classify(0, MainKey, Main, MainKey, Handles, Keys)!.ToString());
+    }
+
+    [Fact]
+    public void AnUnreadableIdentityIsNeverOwnership()
+    {
+        // Neither identity readable: nothing establishes the element as this root's
+        // content, so the decision is Unknown and the caller refuses the observation.
+        Assert.Equal("Unknown", Classify(0, null, Main, MainKey, Handles, Keys)!.ToString());
+
+        // Absence from the enumerated roots proves ownership only when that
+        // enumeration recorded every root. A root whose identity was unreadable at
+        // enumeration time leaves an unidentified element unprovable, not owned.
+        Assert.Equal("Unknown", Classify(Third, null, Main, MainKey, Handles, Keys, handlesComplete: false)!
+            .ToString());
+        Assert.Equal("Unknown", Classify(0, "42,150", Main, MainKey, Handles, Keys, keysComplete: false)!.ToString());
+
+        // A readable element with a complete enumeration and no positive match is
+        // ordinary content of the root being walked.
+        Assert.Equal("Owned", Classify(Third, "42,150", Main, MainKey, Handles, Keys)!.ToString());
+    }
+
+    [Fact]
+    public void ContradictingIdentitiesAreUnreadableRatherThanOwned()
+    {
+        // The handle says "this root", the runtime identity says "that enumerated
+        // root". Neither witness wins: the identity is contradictory, so ownership
+        // cannot be established and the observation is refused.
+        Assert.Equal("Unknown", Classify(Main, ModalKey, Main, MainKey, Handles, Keys)!.ToString());
+        Assert.Equal("Unknown", Classify(Modal, MainKey, Main, MainKey, Handles, Keys)!.ToString());
+
+        // Agreement keeps the verdict, including when only one witness can speak.
+        Assert.Equal("SeparateRoot", Classify(Modal, ModalKey, Main, MainKey, Handles, Keys)!.ToString());
+        Assert.Equal("SeparateRoot", Classify(Modal, null, Main, null, Handles, Keys)!.ToString());
+        Assert.Equal("Owned", Classify(Third, "42,150", Main, null, Handles, Keys)!.ToString());
     }
 
     private const string NestedModalDocument =

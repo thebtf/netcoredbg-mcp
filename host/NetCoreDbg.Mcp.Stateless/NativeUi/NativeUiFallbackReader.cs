@@ -6,6 +6,51 @@ using Interop.UIAutomationClient;
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
 /// <summary>
+/// The containment decisions of the bridge-less reader, kept free of UIA and Win32
+/// calls so the boundary can be checked without a desktop: which observed window of
+/// the bound process is still content of the selected root, and which is another live
+/// window that merely sits below it in the UIA tree.
+/// </summary>
+internal static class NativeUiFallbackContainment
+{
+    /// <summary>
+    /// True when one element's native window belongs to the selected root's own window.
+    ///
+    /// Three facts admit an element, and each covers a case the others miss:
+    /// <list type="bullet">
+    /// <item>the element's handle is the root handle — the root row itself;</item>
+    /// <item>its top-level ancestor (<c>GA_ROOT</c>) is the root — an ordinary control,
+    /// which WinForms gives its own HWND, sits inside the window that contains it;</item>
+    /// <item>the root appears in its owner chain (<c>GW_OWNER</c>) — the modal dialog a
+    /// window owns, which UIA can present as a child row of its owner and which the
+    /// reference trace reads as real content of the selected fallback root.</item>
+    /// </list>
+    ///
+    /// An element with no native window is content: it is a provider node inside the
+    /// root and has no window of its own to be foreign with.
+    ///
+    /// A resolved top-level window that is neither inside the root nor owned by it is
+    /// another live window of the same process. Reading it would report a control the
+    /// selected root does not contain, and revalidating the root would not notice.
+    /// </summary>
+    internal static bool IsContent(long handle, long topLevelAncestor, long rootHandle,
+        IReadOnlyList<long> ownerChain)
+    {
+        if (handle == 0 || handle == rootHandle)
+            return true;
+        if (topLevelAncestor == rootHandle)
+            return true;
+        foreach (var owner in ownerChain)
+        {
+            if (owner == rootHandle)
+                return true;
+        }
+
+        return false;
+    }
+}
+
+/// <summary>
 /// The read-only Windows UI Automation reader behind the bridge-less discovery
 /// fallback. It observes exactly one bound live process and never issues an action:
 /// there is no Invoke/SetValue/SetFocus/WindowPattern call anywhere on this path,
@@ -24,6 +69,10 @@ internal static class NativeUiFallbackReader
     private const int UiaHasKeyboardFocus = 30008;
     private const int UiaNativeWindowHandle = 30020;
     private const int UiaIsOffscreen = 30022;
+
+    private const int MaximumOwnerHops = 16;
+    private const uint GetAncestorRoot = 2;
+    private const uint GetWindowOwner = 4;
 
     internal static bool IsSupported => OperatingSystem.IsWindows();
 
@@ -68,7 +117,7 @@ internal static class NativeUiFallbackReader
             {
                 response = envelope.Tool switch
                 {
-                    NativeUiFallbackDiscovery.ToolTree => ObserveTree(automation, top, envelope, window),
+                    NativeUiFallbackDiscovery.ToolTree => ObserveTree(automation, top, launch, envelope, window),
                     NativeUiFallbackDiscovery.ToolFind => FindWithinDeadline(automation, process, launch, top, envelope, window),
                     NativeUiFallbackDiscovery.ToolQuery => ObserveQuery(envelope, window),
                     NativeUiFallbackDiscovery.ToolSwitch => RefuseSwitch(envelope, window),
@@ -107,11 +156,11 @@ internal static class NativeUiFallbackReader
     /// ElementInfo shape, with no windows/count/primary wrapper.
     /// </summary>
     private static JsonObject ObserveTree(CUIAutomation8Class automation, IUIAutomationElement top,
-        NativeUiFallbackEnvelope envelope, JsonObject window)
+        NativeUiFallbackLaunch launch, NativeUiFallbackEnvelope envelope, JsonObject window)
     {
         if (!NativeUiFallbackDiscovery.TryReadTreeLimits(envelope.Arguments, out var maxDepth, out var maxChildren))
             return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
-        var context = new ReadContext(automation, envelope.ProcessId);
+        var context = new ReadContext(automation, envelope.ProcessId, new IntPtr(launch.RootHwnd));
         var tree = BuildTree(context, top, maxDepth, maxChildren, 0);
         return tree is null
             ? NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedLimitExceeded)
@@ -126,7 +175,7 @@ internal static class NativeUiFallbackReader
         {
             if (!Revalidate(automation, process, launch, window))
                 return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedTargetChanged);
-            var result = ObserveFind(automation, top, envelope, window);
+            var result = ObserveFind(automation, top, new IntPtr(launch.RootHwnd), envelope, window);
             if (NativeUiDiscoveryContract.Text(result, "errorType") != "element_not_found") return result;
             var remaining = TimeSpan.FromSeconds(5) - Stopwatch.GetElapsedTime(start);
             if (remaining <= TimeSpan.Zero) return result;
@@ -139,8 +188,8 @@ internal static class NativeUiFallbackReader
     /// combined-criteria descendant search; the root alone returns the root.
     /// A nonempty XPath is refused with the released FlaUI-requirement text.
     /// </summary>
-    private static JsonObject ObserveFind(CUIAutomation8Class automation, IUIAutomationElement top, NativeUiFallbackEnvelope envelope,
-        JsonObject window)
+    private static JsonObject ObserveFind(CUIAutomation8Class automation, IUIAutomationElement top, IntPtr rootHwnd,
+        NativeUiFallbackEnvelope envelope, JsonObject window)
     {
         if (!NativeUiFallbackDiscovery.TryReadElementArguments(envelope.Arguments, out var selector, out var rootId,
                 out var xpath, out _, out _))
@@ -164,7 +213,7 @@ internal static class NativeUiFallbackReader
             // The released scoped lookup resolves the scope root by AutomationId and
             // returns it unchanged when no further criterion follows.
             var rootCriteria = NativeUiFallbackDiscovery.CriteriaText(rootId, null, null);
-            var root = Search(automation, top, rootId, null, null, envelope.ProcessId);
+            var root = Search(automation, top, rootId, null, null, envelope.ProcessId, rootHwnd);
             if (root.Outcome != SearchOutcome.Unique)
                 return NativeUiFallbackDiscovery.Missing(window, rootCriteria);
             scope = root.Element!;
@@ -172,7 +221,7 @@ internal static class NativeUiFallbackReader
                 return NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(scope), null);
         }
 
-        var found = Search(automation, scope, automationId, name, controlType, envelope.ProcessId);
+        var found = Search(automation, scope, automationId, name, controlType, envelope.ProcessId, rootHwnd);
         return found.Outcome switch
         {
             SearchOutcome.Unique => NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(found.Element!), null),
@@ -268,23 +317,21 @@ internal static class NativeUiFallbackReader
     }
 
     /// <summary>
-    /// One bounded, release-shaped tree node. Every property read is individually
-    /// guarded: a provider that does not implement a property must not abort the walk.
+    /// One bounded, release-shaped tree node. A property the provider does not implement
+    /// publishes its released default and never aborts the walk; an enumeration or a
+    /// boundary read that fails is a refusal of the whole observation instead of a
+    /// silently shorter tree.
     /// </summary>
     private static JsonObject? BuildTree(ReadContext context, IUIAutomationElement element, int maxDepth,
         int maxChildren, int currentDepth)
     {
         if (!context.Budget.TryTake())
             return null;
-        context.RequireOwned(element);
         var node = BuildElementInfo(element);
         if (currentDepth >= maxDepth)
             return node;
 
         var children = context.Children(element);
-        if (children is null)
-            return node;
-
         var count = children.Length;
         node["childCount"] = count;
         var array = new JsonArray();
@@ -292,7 +339,7 @@ internal static class NativeUiFallbackReader
         for (var index = 0; index < taken; index++)
         {
             var child = context.ElementAt(children, index);
-            if (child is null)
+            if (context.Classify(child) != ElementScope.Content)
                 continue;
             var built = BuildTree(context, child, maxDepth, maxChildren, currentDepth + 1);
             if (built is null)
@@ -312,12 +359,29 @@ internal static class NativeUiFallbackReader
         ["name"] = ReadString(element, UiaName),
         ["className"] = ReadString(element, UiaClassName),
         ["rectangle"] = ReadRectangle(element),
-        ["isEnabled"] = ReadInt(element, UiaIsEnabled) != 0,
-        ["isVisible"] = ReadInt(element, UiaIsOffscreen) == 0,
-        ["hasKeyboardFocus"] = ReadInt(element, UiaHasKeyboardFocus) != 0,
+        ["isEnabled"] = ReadFlag(element, UiaIsEnabled),
+        ["isVisible"] = ReadVisible(element),
+        ["hasKeyboardFocus"] = ReadFlag(element, UiaHasKeyboardFocus),
         ["childCount"] = 0,
         ["children"] = new JsonArray(),
     };
+
+    /// <summary>
+    /// A published boolean row. The release starts every field at <c>False</c> and keeps
+    /// that value when the property cannot be read, so an unread flag is <c>False</c> and
+    /// never the <c>True</c> a defaulted integer would produce.
+    /// </summary>
+    private static bool ReadFlag(IUIAutomationElement element, int property) =>
+        TryReadInt(element, property, out var value) && value != 0;
+
+    /// <summary>
+    /// The released <c>is_visible</c> source. The release starts the field at
+    /// <c>False</c> and keeps it when the read throws, so an offscreen flag that could
+    /// not be read publishes <c>false</c> — never the <c>true</c> that "not offscreen"
+    /// would give a defaulted value.
+    /// </summary>
+    private static bool ReadVisible(IUIAutomationElement element) =>
+        TryReadInt(element, UiaIsOffscreen, out var offscreen) && offscreen == 0;
 
     private static JsonObject ReadRectangle(IUIAutomationElement element)
     {
@@ -340,30 +404,54 @@ internal static class NativeUiFallbackReader
         return new JsonObject { ["left"] = 0, ["top"] = 0, ["right"] = 0, ["bottom"] = 0 };
     }
 
+    /// <summary>
+    /// A tolerant row read: a provider that does not implement the property publishes
+    /// the released default, exactly as the release's own serializer does.
+    /// </summary>
+    private static string ReadString(IUIAutomationElement element, int property) =>
+        TryReadString(element, property, out var value) ? value : string.Empty;
 
-    private static string ReadString(IUIAutomationElement element, int property)
+    /// <summary>The tolerant integer row read, for the released ElementInfo defaults.</summary>
+    private static int ReadInt(IUIAutomationElement element, int property) =>
+        TryReadInt(element, property, out var value) ? value : 0;
+
+    /// <summary>
+    /// The strict string read. A property that decides a boundary, a visibility or a
+    /// match is never replaced by its default: an unread value is not an observation.
+    /// </summary>
+    private static bool TryReadString(IUIAutomationElement element, int property, out string value)
     {
         try
         {
-            return element.GetCurrentPropertyValue(property) as string ?? string.Empty;
+            value = element.GetCurrentPropertyValue(property) as string ?? string.Empty;
+            return true;
         }
         catch (COMException)
         {
-            return string.Empty;
+            value = string.Empty;
+            return false;
         }
     }
 
-    private static int ReadInt(IUIAutomationElement element, int property)
+    /// <summary>The strict integer read; <c>true</c> and <c>false</c> properties read as 1 and 0.</summary>
+    private static bool TryReadInt(IUIAutomationElement element, int property, out int value)
     {
         try
         {
-            return element.GetCurrentPropertyValue(property) switch { int value => value, true => 1, _ => 0 };
+            value = element.GetCurrentPropertyValue(property) switch { int observed => observed, true => 1, _ => 0 };
+            return true;
         }
         catch (COMException)
         {
-            return 0;
+            value = 0;
+            return false;
         }
     }
+
+    private static int RequireReadInt(IUIAutomationElement element, int property, string what) =>
+        TryReadInt(element, property, out var value)
+            ? value
+            : throw new InvalidOperationException($"The {what} of an element could not be read.");
 
     private static int[]? ReadRuntimeId(IUIAutomationElement element)
     {
@@ -380,16 +468,23 @@ internal static class NativeUiFallbackReader
         }
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+
     /// <summary>
     /// The released cascade is a single combined-criteria descendant search: every
     /// supplied criterion must hold, and the first match in document order wins while
-    /// a second match is an ambiguity rather than a silent choice. Every visited
-    /// element must expose the bound process, so a foreign subtree is refused.
+    /// a second match is an ambiguity rather than a silent choice. Only elements that
+    /// belong to the bound root's own window are read; a foreign process's subtree and
+    /// another live top-level window are skipped without being an error.
     /// </summary>
     private static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, int processId, bool includeSelf = false)
+        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false)
     {
-        var context = new ReadContext(automation, processId);
+        var context = new ReadContext(automation, processId, rootHwnd);
         var pending = new Queue<IUIAutomationElement>();
         if (includeSelf)
             pending.Enqueue(scope);
@@ -405,19 +500,24 @@ internal static class NativeUiFallbackReader
             if (++visited > NativeUiFallbackDiscovery.MaximumNodes)
                 throw new InvalidOperationException("The search exceeded the observation limit.");
 
-            // A subtree owned by another process is outside the bound window's own
-            // process: it is never read and never descended, and it is not an error.
-            if (ReadInt(current, UiaProcessId) != processId)
-                continue;
-
-            // Released find_elements runs with visible_only=True, so an offscreen
-            // element is not a candidate even when its properties match.
-            if (ReadInt(current, UiaIsOffscreen) == 0 &&
-                Matches(current, automationId, name, controlType))
+            switch (context.Classify(current))
             {
-                match ??= current;
-                if (++matches > 1)
-                    return new SearchResult(SearchOutcome.Ambiguous, match, matches);
+                // A subtree owned by another process, or another live top-level window of
+                // the bound process, is outside this root: it is never read and never
+                // descended, and it is not an error. UIA can present an owned dialog as a
+                // child of the window that owns it, so tree position cannot decide this.
+                case ElementScope.Foreign:
+                    continue;
+
+                // Released find_elements runs with visible_only=True, so an offscreen
+                // element is not a candidate even when its properties match. An
+                // unreadable visibility is not a visible element: a failed read must not
+                // become the released default 0 and select an unconfirmed element.
+                case ElementScope.Content when IsCandidate(current) && Matches(current, automationId, name, controlType):
+                    match ??= current;
+                    if (++matches > 1)
+                        return new SearchResult(SearchOutcome.Ambiguous, match, matches);
+                    break;
             }
 
             context.EnqueueChildren(current, pending);
@@ -428,16 +528,27 @@ internal static class NativeUiFallbackReader
             : new SearchResult(SearchOutcome.Unique, match, 1);
     }
 
+    private static bool IsCandidate(IUIAutomationElement element) =>
+        TryReadInt(element, UiaIsOffscreen, out var offscreen) && offscreen == 0;
+
+    /// <summary>
+    /// The released combined-criteria match. A criterion whose value cannot be read is
+    /// not a match either: an unread property is an unconfirmed element, so it can never
+    /// satisfy a criterion by coincidence of a defaulted value.
+    /// </summary>
     private static bool Matches(IUIAutomationElement element, string? automationId, string? name, string? controlType)
     {
         if (automationId is not null &&
-            !string.Equals(ReadString(element, UiaAutomationId), automationId, StringComparison.Ordinal))
+            (!TryReadString(element, UiaAutomationId, out var actualId) ||
+             !string.Equals(actualId, automationId, StringComparison.Ordinal)))
             return false;
-        if (name is not null && !string.Equals(ReadString(element, UiaName), name, StringComparison.Ordinal))
+        if (name is not null &&
+            (!TryReadString(element, UiaName, out var actualName) ||
+             !string.Equals(actualName, name, StringComparison.Ordinal)))
             return false;
         if (controlType is not null &&
-            !string.Equals(ControlTypeName(ReadInt(element, UiaControlType)), controlType,
-                StringComparison.OrdinalIgnoreCase))
+            (!TryReadInt(element, UiaControlType, out var actualType) ||
+             !string.Equals(ControlTypeName(actualType), controlType, StringComparison.OrdinalIgnoreCase)))
             return false;
         return true;
     }
@@ -505,57 +616,116 @@ internal static class NativeUiFallbackReader
         internal bool TryTake() => _taken++ < maximum;
     }
 
-    private sealed class ReadContext(CUIAutomation8Class automation, int processId)
+    /// <summary>
+    /// Where one visited element stands relative to the bound root.
+    /// </summary>
+    private enum ElementScope
+    {
+        /// <summary>Inside this root: readable, matchable and descendable.</summary>
+        Content,
+
+        /// <summary>
+        /// Another process's subtree, or another live window that is not this root's
+        /// own. It is never read, never matched and never descended — and it is not an
+        /// error, because the released enumeration tolerates foreign neighbours.
+        /// </summary>
+        Foreign,
+    }
+
+    private sealed class ReadContext(CUIAutomation8Class automation, int processId, IntPtr rootHwnd)
     {
         private IUIAutomationCondition? _true;
 
         internal NodeBudget Budget { get; } = new(NativeUiFallbackDiscovery.MaximumNodes);
 
-        internal void RequireOwned(IUIAutomationElement element)
+        /// <summary>
+        /// Decides the boundary of the bound root for one element.
+        ///
+        /// The released bridge-less backend is not the released bridge: it keeps one
+        /// selected root and serializes that root's own tree, and the reference trace
+        /// shows a Win32-owned dialog of the selected root appearing as a child row with
+        /// its own content. So an owned window whose owner chain reaches this root stays
+        /// content. What must not be read is another live window that this root merely
+        /// happens to sit above in the UIA tree.
+        ///
+        /// A property that decides the boundary is never defaulted: an unreadable owner
+        /// process, window handle or owner chain is an unconfirmed element, and the whole
+        /// observation is refused instead of guessed.
+        /// </summary>
+        internal ElementScope Classify(IUIAutomationElement element)
         {
-            if (ReadInt(element, UiaProcessId) != processId)
-                throw new InvalidOperationException("Unverified element in the owned subtree.");
+            if (RequireReadInt(element, UiaProcessId, "owning process") != processId)
+                return ElementScope.Foreign;
+
+            var handle = RequireReadInt(element, UiaNativeWindowHandle, "native window handle");
+            if (handle == 0)
+                return ElementScope.Content;
+
+            var native = new IntPtr(handle);
+            var top = GetAncestor(native, GetAncestorRoot);
+            var chain = OwnerChain(top == IntPtr.Zero ? native : top);
+            return NativeUiFallbackContainment.IsContent(handle, top.ToInt64(), rootHwnd.ToInt64(), chain)
+                ? ElementScope.Content
+                : ElementScope.Foreign;
         }
 
-        internal IUIAutomationElementArray? Children(IUIAutomationElement element)
+        /// <summary>
+        /// The owner chain of a live window, ending at the first window with no owner.
+        /// A chain still unowned at the hop bound is not a decision about containment,
+        /// so it refuses the observation instead of guessing.
+        /// </summary>
+        private static long[] OwnerChain(IntPtr start)
         {
-            RequireOwned(element);
+            var chain = new List<long>(2);
+            var current = start;
+            for (var hop = 0; hop < MaximumOwnerHops; hop++)
+            {
+                current = GetWindow(current, GetWindowOwner);
+                if (current == IntPtr.Zero)
+                    return [.. chain];
+                chain.Add(current.ToInt64());
+            }
+
+            throw new InvalidOperationException("The owner chain of an element did not terminate.");
+        }
+
+        /// <summary>
+        /// The children of one element. An enumeration the provider could not answer is a
+        /// refusal, never an empty branch: an unread branch cannot be reported as a tree
+        /// without children, nor can it leave another branch looking unique.
+        /// </summary>
+        internal IUIAutomationElementArray Children(IUIAutomationElement element)
+        {
             try
             {
                 _true ??= automation.CreateTrueCondition();
                 return element.FindAll(TreeScope.TreeScope_Children, _true);
             }
-            catch (COMException)
+            catch (COMException exception)
             {
-                return null;
+                throw new InvalidOperationException("The children of an element could not be enumerated.", exception);
             }
         }
 
-        internal IUIAutomationElement? ElementAt(IUIAutomationElementArray children, int index)
+        internal IUIAutomationElement ElementAt(IUIAutomationElementArray children, int index)
         {
             try
             {
                 return children.GetElement(index);
             }
-            catch (COMException)
+            catch (COMException exception)
             {
-                return null;
+                throw new InvalidOperationException("A child element could not be read.", exception);
             }
         }
 
         internal void EnqueueChildren(IUIAutomationElement element, Queue<IUIAutomationElement> pending)
         {
             var children = Children(element);
-            if (children is null)
-                return;
             if (children.Length > NativeUiFallbackDiscovery.MaximumNodes - pending.Count)
                 throw new InvalidOperationException("The search exceeded the observation limit.");
             for (var index = 0; index < children.Length; index++)
-            {
-                var child = ElementAt(children, index);
-                if (child is not null)
-                    pending.Enqueue(child);
-            }
+                pending.Enqueue(ElementAt(children, index));
         }
     }
 }

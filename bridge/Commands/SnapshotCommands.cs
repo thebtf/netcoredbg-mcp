@@ -22,6 +22,8 @@ public static class SnapshotCommands
         "window",
     };
 
+    internal static int QueryPageSize(JsonNode? supplied) => Math.Clamp(supplied?.GetValue<int>() ?? 20, 1, 20);
+
     public static JsonNode UiQuery(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
     {
         if (mainWindow is null)
@@ -29,7 +31,7 @@ public static class SnapshotCommands
 
         var selector = @params?["selector"] as JsonObject ?? new JsonObject();
         var fields = ReadFields(@params);
-        var maxResults = Math.Max(1, Math.Min(@params?["maxResults"]?.GetValue<int>() ?? 20, 20));
+        var maxResults = QueryPageSize(@params?["maxResults"]);
         var elements = ResolveElements(selector, automation, mainWindow, maxResults + 1);
         Dictionary<IntPtr, AutomationElement>? windows = null;
         if (fields.Contains("window"))

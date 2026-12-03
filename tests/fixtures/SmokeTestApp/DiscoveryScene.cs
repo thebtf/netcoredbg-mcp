@@ -175,6 +175,15 @@ internal sealed class DiscoveryScene
         window.KeyDown += (_, _) => Interlocked.Increment(ref state.KeyCount);
         window.MouseDown += (_, _) => Interlocked.Increment(ref state.MouseCount);
         window.GotFocus += (_, _) => Interlocked.Increment(ref state.FocusCount);
+
+        // The window counters cannot answer for a control: a caller that focuses or
+        // clicks the decoy's child must move a child counter, so it cannot hide behind
+        // an activation the window reports for any reason.
+        foreach (var child in new Control[] { marker, action })
+        {
+            child.GotFocus += (_, _) => Interlocked.Increment(ref state.ChildFocusCount);
+            child.MouseDown += (_, _) => Interlocked.Increment(ref state.ChildMouseCount);
+        }
         return window;
     }
 
@@ -212,7 +221,7 @@ internal sealed class DiscoveryScene
             case "main": _mainHandle = text; break;
             case "modal":
                 _modalHandle = text;
-                _input.Arm(text);
+                _input.Arm(text, Environment.ProcessId);
                 break;
             case "popup": _popupHandle = text; break;
         }
@@ -273,15 +282,18 @@ internal sealed class DiscoveryScene
                 OpenPopup();
                 return true;
             case DiscoveryContract.PostEnter:
+                // A refusal never republishes an earlier post's evidence: the answer to
+                // this sequence is a fresh refusal naming why no Enter was posted.
+                _post = null;
                 if (_modal is null)
                     return Refuse("no live modal to receive the scoped Enter");
-                _post = DiscoveryScopedInput.PostEnter(_modalHandle, _input.Snapshot().ExpectedHandle);
-                if (!_post.Posted)
-                    return Refuse(_post.Reason ?? "the scoped Enter was not posted");
+                var posted = DiscoveryScopedInput.PostEnter(_input, _modalHandle, command.Sequence);
+                _post = posted;
+                if (!posted.Posted)
+                    return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
             case DiscoveryContract.CloseChild:
-                CloseChild();
-                return true;
+                return CloseChild();
             case DiscoveryContract.Exit:
                 Exit();
                 return true;
@@ -341,19 +353,24 @@ internal sealed class DiscoveryScene
         popup.Show(_main);
     }
 
-    private void CloseChild()
+    /// <summary>
+    /// Closes one owned child window. With no popup and no modal there is nothing this
+    /// command owns to close, so it refuses: the main window is never a child, and a
+    /// command that names a child must not close the window that owns the scene.
+    /// </summary>
+    private bool CloseChild()
     {
         if (_popup is not null)
         {
             _popup.Close();
-            return;
+            return true;
         }
         if (_modal is not null)
         {
             _modal.Close();
-            return;
+            return true;
         }
-        _main?.Close();
+        return Refuse("no owned child window to close");
     }
 
     private void Exit()

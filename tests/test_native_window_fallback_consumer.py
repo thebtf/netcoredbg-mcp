@@ -16,6 +16,7 @@ import pytest
 
 from .native_window_discovery_consumer import (
     MARKER_ID,
+    MARKER_TYPE,
     MARKERS,
     ROOT_ID,
     TITLES,
@@ -120,6 +121,7 @@ def _decoy(*, seq: int = 3, events: dict | None = None) -> dict:
             "text": DECOY_MARKER,
         },
         "events": events or {"activated": 0, "focus": 0, "key": 0, "mouse": 0, "invoke": 0},
+        "childEvents": {"focus": 0, "mouse": 0},
         "exitRequested": False,
     }
 
@@ -212,19 +214,38 @@ class FakeWire:
                 f"{FIND_XPATH_REASON}. Install FlaUIBridge.exe or use "
                 f"automationId/name/controlType search instead."
             )
-        wanted = arguments.get("automation_id") or arguments.get("name")
         if not any(
             arguments.get(key) for key in ("automation_id", "name", "control_type", "root_id")
         ):
             # UIAutomation.find_element raises ValueError for empty criteria.
             return self._error(WAIT_CRITERION_REASON)
-        if wanted in (ABSENT, DECOY_MARKER):
-            return self._error(f"{FIND_MISSING_REASON} {{'auto_id': '{wanted}'}}: no element")
-        if wanted == ROOT_ID:
+        role = self._role()
+        wanted_id = arguments.get("automation_id")
+        wanted_name = arguments.get("name")
+        wanted_type = arguments.get("control_type")
+        criteria = {
+            key: value
+            for key, value in (
+                ("auto_id", wanted_id),
+                ("title", wanted_name),
+                ("control_type", wanted_type),
+            )
+            if value is not None
+        }
+        if wanted_id == ROOT_ID:
             return self._ok(_element(ROOT_ID, marker=False))
-        if wanted is None and arguments.get("root_id") == ROOT_ID:
+        if wanted_name is None and wanted_id is None and arguments.get("root_id") == ROOT_ID:
             return self._ok(_element(ROOT_ID, marker=False))
-        return self._ok(_element(MARKERS[self._role()]))
+        # The live window publishes its own marker and nothing else, so a name or a
+        # control type that the live window does not carry is a miss. This is what makes a
+        # read of a closed window distinguishable from a read of the surviving one.
+        if wanted_name is not None and wanted_name != MARKERS[role]:
+            return self._error(f"{FIND_MISSING_REASON} {criteria}: no element")
+        if wanted_type is not None and wanted_type != MARKER_TYPE:
+            return self._error(f"{FIND_MISSING_REASON} {criteria}: no element")
+        if wanted_id is not None and wanted_id != MARKER_ID:
+            return self._error(f"{FIND_MISSING_REASON} {criteria}: no element")
+        return self._ok(_element(MARKERS[role]))
 
     def _query(self, arguments: dict) -> dict:
         fields = arguments.get("fields") or []
@@ -293,9 +314,16 @@ def make_peer(root, monkeypatch):
     async def decoy_now(directory):
         return json.loads((directory / "decoy.json").read_text(encoding="utf-8"))
 
-    async def wait_phase(oracle_arg, phase, *, seconds=40, required=("main", "modal", "popup")):
+    async def wait_phase(
+        oracle_arg, phase, *, seconds=40, required=("main", "modal", "popup"), next_request=None
+    ):
         assert phase == "main" and oracle_arg.directory == oracle
-        return state(_observation(), required=("main",))
+        # The fixture closed its child and settled back to the main window, so the fake
+        # peer's live window is the main one from here on.
+        wire.modal = False
+        raw = _observation()
+        (oracle / "observation.json").write_text(json.dumps(raw), encoding="utf-8")
+        return state(raw, required=("main",))
 
     async def settled(self, action, *, seconds=40, required=("main", "modal", "popup")):
         assert self.directory == oracle and action == "open-modal"
@@ -443,6 +471,19 @@ def test_timeout_bound_comes_from_the_requested_value():
         require_timeout(None, 2.0)
 
 
+def test_timeout_message_must_carry_the_released_last_error_delimiter():
+    """A message without the released delimiter is not this wait's timeout."""
+    # The released message is exactly
+    # ``Element not found within {clamped}s. Last error: {last_error}``.
+    with pytest.raises(ValueError, match="clamp"):
+        require_timeout("Element not found within 2.0s", 2.0)
+    with pytest.raises(ValueError, match="delimiter"):
+        require_timeout("Element not found within 2.0s. something else", 2.0)
+    # A different bound is still a different timeout, delimiter or not.
+    with pytest.raises(ValueError, match="clamp"):
+        require_timeout("Element not found within 3.0s. Last error: boom", 2.0)
+
+
 # ── the journey and the differential ────────────────────────────────────────────
 
 
@@ -466,7 +507,7 @@ def test_fallback_journey_records_the_required_rows(peer, tmp_path):
     assert recorder.rows["AC-028-1"]["facts"]["secondRoot"] == TITLES["modal"]
     assert recorder.rows["AC-028-2"]["facts"]["foreignMarker"]["refused"] is True
     # The fixture is left alive: the caller issues stop_debug, not this journey.
-    assert wire.requests[-1]["method"] != "stop_debug"
+    assert wire.requests[-1]["params"]["name"] != "stop_debug"
     assert wire.requests[0]["params"]["name"] == "start_debug"
 
 
