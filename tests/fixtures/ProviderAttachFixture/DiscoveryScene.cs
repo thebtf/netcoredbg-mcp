@@ -26,6 +26,7 @@ internal sealed class DiscoveryScene
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
     private int _decoyStateChanges;
+    private HostedForegroundGuard? _foregroundGuard;
 
     private string _rejectionReason = string.Empty;
 
@@ -73,10 +74,13 @@ internal sealed class DiscoveryScene
             _main = CreateDecoyWindow();
             _main.StateChanged += (_, _) => _decoyStateChanges++;
             _main.Show();
+            if (HostedForegroundGuard.Enabled("owner"))
+                _foregroundGuard = new HostedForegroundGuard(_main, _directory);
         }
         else
         {
             _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, 320);
+            if (HostedForegroundGuard.Enabled("background-target")) _main.ShowActivated = false;
             _main.Show();
             _main.UpdateLayout();
             _focus?.Start(_main);
@@ -349,10 +353,7 @@ internal sealed class DiscoveryScene
             case DiscoveryContract.FocusControlA2:
             case DiscoveryContract.FocusControlB:
                 return ApplyFocus(command.Action);
-            case DiscoveryContract.ForegroundGuardBegin:
-                return _focus?.BeginForegroundGuard() == true || Refuse("hosted fixture did not acquire the foreground guard");
-            case DiscoveryContract.ForegroundGuardEnd:
-                return _focus?.EndForegroundGuard("released") == true || Refuse("fixture did not release its foreground guard");
+
             case DiscoveryContract.FocusSample:
                 return _focus is not null || Refuse("the focus scene is not enabled");
             case DiscoveryContract.Exit:
@@ -509,7 +510,7 @@ internal sealed class DiscoveryScene
     private void Exit()
     {
         _exitRequested = true;
-        _focus?.EndForegroundGuard("exit");
+        _foregroundGuard?.End("exit");
         _timer.Stop();
 
         _popup?.Close();
@@ -535,6 +536,7 @@ internal sealed class DiscoveryScene
             var snapshot = _decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested);
             snapshot["visualState"] = _main?.WindowState.ToString();
             snapshot["stateChanges"] = _decoyStateChanges;
+            if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
             _writer.Write(snapshot, force);
             return;
         }

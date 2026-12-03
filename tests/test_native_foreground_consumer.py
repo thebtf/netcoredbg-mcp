@@ -73,25 +73,26 @@ def test_guarded_refusal_requires_an_actual_os_denial_unchanged_focus_and_releas
     from .native_window_state_consumer import snapshot
     from .test_native_control_focus_consumer import raw
 
-    start, end, released = [raw('A') for _ in range(3)]
+    start, end = raw('A'), raw('A')
     before = snapshot(start)
-    pid = before['pid']
-    a, b = (int(before['windows'][role]['hwnd']) for role in ('A', 'B'))
-    for seq, (record, guard) in enumerate(zip((start, end, released), ('locked', 'locked', 'released')), 1):
+    pid = before['pid']; target = int(before['windows']['B']['hwnd'])
+    for seq, record in enumerate((start, end), 1):
         record['seq'] = seq
-        record['focus'].update(foregroundRole='A', keyboardWindowRole='A', observedForegroundPid=pid, observedForegroundHwnd=a, foregroundGuard=guard)
-    report = {'target': {'hwnd': b, 'expected_pid': pid, 'observed_pid': pid}, 'foreground': {'hwnd': a, 'pid': pid},
+        record['focus'].update(foregroundRole=None, keyboardWindowRole=None, keyboard=None, observedForegroundPid=101, observedForegroundHwnd=909)
+    owners = [{'seq': n, 'handle': '909', 'pid': 101, 'foregroundGuard': {'state': guard, 'foregroundHwnd': 909, 'keyboardHwnd': 909}}
+              for n, guard in enumerate(('locked', 'locked', 'released'), 1)]
+    report = {'hwnd': target, 'target': {'hwnd': target, 'expected_pid': pid, 'observed_pid': pid}, 'foreground': {'hwnd': 909, 'pid': 101},
               'activation_attempted': True, 'activation_api_result': False, 'activated': False, 'foreground_matches_target': False}
-    confirmed_guarded_refusal(report, start, end, released, before)
+    confirmed_guarded_refusal(report, start, end, owners)
     for changed in ({'activation_api_result': True}, {'activation_attempted': False}, {'activated': True}):
         with pytest.raises(ObservationError):
-            confirmed_guarded_refusal({**report, **changed}, start, end, released, before)
-    for record, field, value in ((released, 'foregroundGuard', 'expired'), (end, 'keyboard', 'FocusControlB'), (end, 'observedForegroundHwnd', b)):
-        old = record['focus'][field]
-        record['focus'][field] = value
+            confirmed_guarded_refusal({**report, **changed}, start, end, owners)
+    for record, field, value in ((owners[-1]['foregroundGuard'], 'state', 'expired'), (end['focus'], 'keyboard', 'FocusControlB'), (end['focus'], 'observedForegroundHwnd', target)):
+        old = record[field]
+        record[field] = value
         with pytest.raises(ObservationError):
-            confirmed_guarded_refusal(report, start, end, released, before)
-        record['focus'][field] = old
+            confirmed_guarded_refusal(report, start, end, owners)
+        record[field] = old
 
 
 def test_private_receipt_must_name_the_public_request_and_the_same_owned_window():

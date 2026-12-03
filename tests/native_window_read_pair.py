@@ -52,12 +52,15 @@ def diagnostic_profiles(selection):
     raise ValueError(f"unknown installed backend: {selection!r}")
 
 
-def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_foreground=False):
+def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
+    allowed_stages = {'reads': 'owned-reads', 'controls': 'owned-window-states', 'foreground': 'owned-window-states', 'foreground-denial': 'owned-window-states'}
+    mode_ok = (env['PARITY_MODE'] == 'qualification' and card == 'NCD-029' and allowed_stages.get(qualification_stage) == scope
+               if qualification_stage is not None else env['PARITY_MODE'] == scope)
     require(
-        env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and env["PARITY_MODE"] == scope,
+        env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and mode_ok,
         "wrong hosted diagnostic scope",
     )
     profiles = diagnostic_profiles(env.get("PARITY_READ_PROFILE", "both"))
@@ -96,13 +99,20 @@ def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_
     root = scratch / ("installed-foreground" if maintained_foreground else "installed-read")
     output = scratch / "read-diagnostic"
     if maintained_foreground: output /= "foreground"
-    root.mkdir(); output.mkdir(parents=True)
     cached = scratch / "installed-read"
-    if maintained_foreground and (cached / "released/captured").is_dir():
+    if qualification_stage:
+        require(profiles == ('primary', 'fallback'), 'qualification requires both installed backends')
+        root = scratch / ('qualification-' + qualification_stage)
+        output = scratch / 'evidence' / 'raw' / qualification_stage
+        cached = scratch / 'qualification-reads'
+    root.mkdir(); output.mkdir(parents=True)
+    reference_root = root
+    if (maintained_foreground or qualification_stage) and (cached / "released/captured").is_dir():
         from .installed_python_reference import WHEEL
         require(sha256(cached / WHEEL) == DIGEST, "wrong immutable published wheel in this run")
         compare(REFERENCE, cached / "released/captured")
-        dependencies = release_dependencies(root)
+        dependencies = cached / 'lock/dependencies.txt'
+        reference_root = cached
     else:
         wheel = fetch_wheel(root)
         dependencies = release_dependencies(root)
@@ -114,7 +124,7 @@ def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_
         stamp["activeReference"] = active_reference
         if maintained_bridge is not None: reference_bridge = maintained_bridge
     else:
-        reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
+        reference = (reference_root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
     candidate = unpack(package, root / "candidate")
     bridge = (candidate.parent / "bridge/FlaUIBridge.exe").resolve(strict=True)
     require(

@@ -113,6 +113,12 @@ async def observe_optional(wire, recorder, oracle, decoy, before):
     require(empty.error == 'At least one search criterion must be provided' and snapshot(raw) == before and
             raw['focus']['keyboard'] == current, 'empty fallback selector changed focus or reported success')
     recorder.record('no-selector', 'empty selector left the previous receiver unchanged', empty.envelope, [empty])
+    # The wheel does not pass XPath into its pywinauto lookup. Do not use its primary's implicit whole-window focus to simulate an XPath lookup.
+    xpath = await call(wire, 'ui_set_focus', {'xpath': "//*[@AutomationId='FocusControlB']"})
+    raw = await sample_raw(oracle, wire.next_id)
+    require(xpath.error == empty.error and snapshot(raw) == before and raw['focus']['keyboard'] == current,
+            'a bridge-less XPath-only request changed focus or claimed a selection')
+    recorder.record('tool:ui_set_focus/xpath', 'XPath alone selected no control on the released optional backend', xpath.envelope, [xpath])
     if recorder.side == 'candidate':
         target = CONTROL_B if current == CONTROL_B else CONTROL_A2
         wrong_root = MAIN_ROOT_ID if target == CONTROL_B else SECOND_ROOT_ID
@@ -136,7 +142,7 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
     if profile == 'fallback':
         return await observe_optional(wire, recorder, oracle, decoy, before)
     current = CONTROL_A
-    cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2}, CONTROL_A2),
+    cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2, 'xpath':None}, CONTROL_A2),
                                 ('focus-by-name', {'name':NAME_A}, CONTROL_A),
                                 ('focus-inside-root', {'root_id':MAIN_ROOT_ID, 'automation_id':CONTROL_A2, 'control_type':'Edit'}, CONTROL_A2)]
     for key, args, expected in cases:

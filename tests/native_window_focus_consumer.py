@@ -239,7 +239,7 @@ class FocusOracle(Oracle):
     """The fixture's command channel plus the focus commands this slice needs."""
 
     def focus(self, action: str) -> int:
-        require(action in (*COMMANDS, "foreground-guard-begin", "foreground-guard-end"), f"refusing to send unknown focus action {action!r}")
+        require(action in COMMANDS, f"refusing to send unknown focus action {action!r}")
         require(self.writable, f"{self.directory} is not this journey's oracle")
         self.sequence += 1
         staging = self.directory / "command.tmp"

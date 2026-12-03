@@ -95,47 +95,56 @@ def classify(data, pid, handles, before, after):
             'attempted':attempted,'apiResult':api,'matches':match,'activated':data['activated']}
 
 
-def confirmed_guarded_refusal(report, start, end, released, snapshot_before):
-    from .native_window_focus_consumer import CONTROL_A
-    require(snapshot(start) == snapshot(end) == snapshot(released) == snapshot_before, 'a guarded window was moved, replaced, resized, closed or changed state')
-    pid = snapshot_before['pid']
-    a, b = (int(snapshot_before['windows'][r]['hwnd']) for r in ('A', 'B'))
-    for raw, guard in ((start, 'locked'), (end, 'locked'), (released, 'released')):
+def confirmed_guarded_refusal(report, start, end, owner_samples):
+    before = snapshot(start)
+    require(before == snapshot(end) and start['seq'] < end['seq'], 'a target window changed state, identity or geometry during denial')
+    first, last, released = owner_samples
+    owner, hwnd = first['pid'], int(first['handle'])
+    require(owner != before['pid'] and all(int(w['hwnd']) != hwnd for w in before['windows'].values()), 'foreground owner must be independent of the target')
+    keyboard = first['foregroundGuard']['keyboardHwnd']
+    for row, state in ((first, 'locked'), (last, 'locked'), (released, 'released')):
+        guard = row['foregroundGuard']
+        require(row['pid'] == owner and int(row['handle']) == hwnd and guard['state'] == state and
+                guard['foregroundHwnd'] == hwnd and keyboard > 0 and guard['keyboardHwnd'] == keyboard,
+                'independent foreground owner did not retain both foreground and keyboard focus through unlock')
+    require(first['seq'] + 1 == last['seq'] == released['seq'] - 1, 'stale foreground owner samples')
+    for raw in (start, end):
         focus = raw['focus']
-        require(focus['foregroundGuard'] == guard and focus['observedForegroundHwnd'] == a and focus['observedForegroundPid'] == pid and
-                focus['foregroundRole'] == focus['keyboardWindowRole'] == 'A' and focus['keyboard'] == CONTROL_A,
-                'the guarded owner did not retain foreground and keyboard focus through unlock')
-    require(start['seq'] < end['seq'] < released['seq'] and report['target'] == {'hwnd': b, 'expected_pid': pid, 'observed_pid': pid} and
-            report['activation_attempted'] is True and report['activation_api_result'] is False and
-            report['activated'] is False and report['foreground_matches_target'] is False and report['foreground'] == {'hwnd': a, 'pid': pid},
-            'one Windows call did not return a witnessed refusal against the other owned window')
+        require(focus['observedForegroundHwnd'] == hwnd and focus['observedForegroundPid'] == owner and
+                focus['foregroundRole'] is None and focus['keyboardWindowRole'] is None and focus['keyboard'] is None,
+                'the target acquired foreground or keyboard focus')
+    target = report['target']; pid = before['pid']
+    require(target['expected_pid'] == target['observed_pid'] == pid and target['hwnd'] == report['hwnd'] and
+            str(target['hwnd']) in {w['hwnd'] for w in before['windows'].values()} and report['activation_attempted'] is True and
+            report['activation_api_result'] is False and report['activated'] is False and report['foreground_matches_target'] is False and
+            report['foreground'] == {'hwnd': hwnd, 'pid': owner}, 'Windows did not return a witnessed denial against the actual owned target')
 
 
 async def observe(wire, recorder, oracle, decoy, before, profile, *, denial=False):
-    guard = await decoy.bracket()
-    prior = await sample_raw(oracle, wire.next_id)
-    require(snapshot(prior) == before, 'fixture windows changed before the foreground request')
     if denial:
-        require(prior['focus']['foregroundRole'] == 'A', 'the fixture does not already own the foreground; will not request it')
+        (decoy.directory / 'foreground-guard.begin').touch(exist_ok=False)
     try:
+        guard = await decoy.bracket()
         if denial:
-            prior = await sample_raw(oracle, wire.next_id, 'foreground-guard-begin')
-            require(prior['focus']['foregroundGuard'] == 'locked', 'fixture did not confirm the OS guard')
-        result = await call(wire,'ui_bring_to_front',{})
+            require(guard[1].get('foregroundGuard', {}).get('state') == 'locked', 'independent owner did not acquire the OS lock; will not request activation')
+        prior = await sample_raw(oracle, wire.next_id)
+        require(snapshot(prior) == before, 'fixture windows changed before the foreground request')
+        result = await call(wire, 'ui_bring_to_front', {})
         raw = await sample_raw(oracle, wire.next_id)
+        end = await decoy.bracket()
+        require_fresh_pair(guard, end, before)
+        witness_log(decoy.directory, 'before-foreground', guard[1]); witness_log(decoy.directory, 'after-foreground', end[1])
     finally:
         if denial:
-            released = await sample_raw(oracle, wire.next_id, 'foreground-guard-end')
-    after = snapshot(raw)
-    require(result.error is None and after == before, f'foreground request failed or changed the original geometry: {result.envelope}')
+            (decoy.directory / 'foreground-guard.end').touch(exist_ok=False)
+            released = await decoy.bracket()
+            witness_log(decoy.directory, 'released-foreground', released[1])
+    require(result.error is None and snapshot(raw) == before, f'foreground request failed or changed geometry: {result.envelope}')
     handles = {w['hwnd']:role for role,w in before['windows'].items()}
     facts = classify(result.body, before['pid'], handles, prior['focus'], raw['focus'])
     if denial:
-        confirmed_guarded_refusal(result.body, prior, raw, released, before)
+        confirmed_guarded_refusal(result.body, prior, raw, [guard[1], end[1], released[1]])
         facts['guardedRefusal'] = True
-    end = await decoy.bracket()
-    require_fresh_pair(guard, end, before)
-    witness_log(decoy.directory, 'before-foreground',guard[1]); witness_log(decoy.directory,'after-foreground',end[1])
     calls = [result]
     if profile == 'primary':
         tree = await call(wire, 'ui_get_window_tree', {'max_depth': 1, 'max_children': 2})

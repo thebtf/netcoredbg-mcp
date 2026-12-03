@@ -33,14 +33,14 @@ def snapshot(raw):
     return {'pid': header['pid'], 'windows': windows}
 
 
-async def sample_raw(oracle, next_request, action=SAMPLE):
-    seq = oracle.focus(action)
+async def sample_raw(oracle, next_request):
+    seq = oracle.focus(SAMPLE)
     async with asyncio.timeout(15):
         while True:
             raw = read_observation(oracle.directory)
             if raw is not None and raw.get('seq') == seq:
                 require(not any(r['seq'] == seq for r in raw.get('rejections', [])), 'fixture rejected the sample')
-                witness_log(oracle.directory, action, raw, next_request=next_request)
+                witness_log(oracle.directory, SAMPLE, raw, next_request=next_request)
                 return raw
             await asyncio.sleep(0.06)
 
@@ -62,11 +62,11 @@ def transition(before, after, role=None, wanted=None):
     return {key: val['state'] for key, val in after['windows'].items()}
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False, control_focus=False, foreground=False):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False, control_focus=False, foreground=False, combined=False):
     require(not initial_only or profile == 'primary', 'initial binding requires the primary bridge')
     require(framework == 'wpf' and profile in ('primary', 'fallback') and oracle_dir != decoy_dir, 'wrong window-state scene')
     recorder, oracle, decoy = Recorder(framework, side), FocusOracle(oracle_dir), DecoyOracle(decoy_dir)
-    if control_focus:
+    if control_focus or combined:
         idle = await call(wire, 'ui_set_focus', {'automation_id': 'FocusControlA'})
         require(idle.error == 'No debug session is active. Start debugging first.', 'incorrect idle control-focus result')
         recorder.record('control-focus/idle', 'the client had no active window or debug session', idle.envelope, [idle])
@@ -74,7 +74,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         idle = await call(wire, name, {})
         require(idle.error == 'No debug session is active. Start debugging first.' and idle.envelope.get('state') == 'idle', 'incorrect no-session reply')
         recorder.record(name + '/idle', 'no window or session was available', idle.envelope, [idle])
-    if geometry_only:
+    if geometry_only or combined:
         for name, args, reason in [('ui_move_window', {'x': -8, 'y': 0}, 'No debug session is active. Start debugging first.'),
                                    ('ui_resize_window', {'width': 0, 'height': 1}, 'width must be positive, got 0'),
                                    ('ui_close_window', {}, 'No debug session is active. Start debugging first.')]:
@@ -86,7 +86,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     denial = foreground and os.environ.get('PARITY_STATE_CASE') == 'foreground-denial'
     if denial:
         fixture_env.update({k: os.environ[k] for k in ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'GITHUB_REPOSITORY')})
-        fixture_env['NATIVE_DISCOVERY_FOREGROUND_GUARD'] = '1'
+        fixture_env['NATIVE_DISCOVERY_FOREGROUND_GUARD'] = 'background-target'
     started = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
                          'env': fixture_env,
                          'pre_build': False, 'stop_at_entry': False, **({'stealth_mode': False} if foreground else {})})
@@ -115,7 +115,10 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     recorder.record('default-before-selection', 'observed the untouched default and both initially normal windows',
                     {'reply': first.envelope, 'states': states}, [first])
     before = first_sample
-    if initial_only:
+    if combined:
+        from .native_control_focus_consumer import observe as observe_control
+        await observe_control(wire, recorder, oracle, decoy, before, profile)
+    if initial_only or combined and profile == 'primary':
         require(first.error is None and first.body == {'restored': True, 'window_title': TITLES['A']},
                 f'the first title-less request did not restore the released primary A: {first.envelope}')
         guard = await decoy.bracket()
@@ -141,7 +144,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             after = await sample(oracle, wire.next_id)
             require(answer.error is None and answer.body == {FLAGS[name]: True, 'window_title': TITLES[role]}, f'{key}: {answer.envelope}')
             states = transition(before, after, role, wanted)
-            recorder.record(key, 'both window identities, states and change counters were sampled',
+            recorder.record(('initial/' + key) if combined else key, 'both window identities, states and change counters were sampled',
                             {'states': states, 'reply': answer.envelope}, [answer])
             before = after
         end = await decoy.bracket()
@@ -150,7 +153,8 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
                 'the foreign window changed')
         witness_log(decoy_dir, 'before-default-sequence', guard[1])
         witness_log(decoy_dir, 'after-default-sequence', end[1])
-        return recorder
+        if initial_only:
+            return recorder
     cases = [('ui_maximize_window', {'window_title': 'oVeRy MaIn'}, 'A', 'Maximized', ''),
              ('ui_restore_window', {'window_title': TITLES['A']}, 'A', 'Normal', ''),
              ('ui_minimize_window', {'window_title': 'fOcUs SeCoNd'}, 'B', 'Minimized', ''),
@@ -207,6 +211,9 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         recorder.record('refused:' + fragment, 'both owned windows and the separately sampled decoy remained unchanged',
                         {'reply': reply, 'states': states}, [answer])
         before = after
+    if combined:
+        from .native_window_geometry_consumer import observe as observe_geometry
+        await observe_geometry(wire, recorder, oracle, decoy, before, profile)
     return recorder
 
 
