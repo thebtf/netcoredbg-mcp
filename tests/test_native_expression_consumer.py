@@ -723,6 +723,39 @@ def test_a_lookalike_is_refused_but_never_signalled(monkeypatch) -> None:
     })
 
 
+def test_replacement_sessions_never_reuse_a_request_id_on_one_side() -> None:
+    # The receipt reconciles a row that claims a reply against ``lateReplies`` by id.
+    # ``Wire.next_id`` restarts at 1 for every session, so without a stride the second
+    # session's reply 2 is indistinguishable from the first session's reply 2 and a
+    # forged in-time reply is accepted. Ids must stay unique per side.
+    stride = consumer.SESSION_ID_STRIDE
+    assert stride > 0
+    seen: set[int] = set()
+    for restarts in range(3):
+        first_id = 1 + stride * restarts
+        session_ids = {first_id + step for step in range(stride)}
+        assert not (session_ids & seen)
+        seen |= session_ids
+    # A realistic per-session call count stays well inside one stride.
+    assert consumer.CALL_TIMEOUT > 0
+    assert stride > 200
+
+
+def test_the_jsonpath_route_also_exports_its_late_replies(monkeypatch, tmp_path):
+    # The receipt reconciles a row that claims a reply against the replies the live
+    # client recorded as late. Frames alone cannot separate an in-time reply from a
+    # late one, so each route must export its own witness; the jsonpath route used to
+    # drop it, leaving a claimed-in-time reply unrefusable.
+    plan = [{"id": f"case{index}", "pattern_sent": "x", "text": ""} for index in range(2)]
+    (tmp_path / "project").mkdir()
+    rows = _capture_with_fakes(monkeypatch, tmp_path, plan)
+    assert rows["case0"]["norm"]["outcome"] == "transport_error"
+    assert rows["case0"]["late"] == [{"jsonrpc": "2.0", "id": 1, "result": {"late": True}}]
+    assert rows["_late_replies"] == rows["case0"]["late"]
+    # The witness is per side, so one side's late reply cannot excuse the other's.
+    assert {reply["id"] for reply in rows["_late_replies"]} == {1}
+
+
 def test_a_replaced_source_session_must_also_prove_its_shutdown() -> None:
     def closed(roles):
         return {"exit_code": 0, "stderr_closed": True, "forced_terminations": 0, "remaining": 0,

@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from .installed_python_reference import DIGEST, RELEASE, TESTS
+from .native_expression_consumer import SCHEMA as CONSUMER_SCHEMA, timeout_probe_arguments
 
 CARD = "NCD-008"
 SCHEMA = "netcoredbg.native_expression_receipt.v1"
-CONSUMER_SCHEMA = "netcoredbg.native_expression_consumer.v1"
 REPOSITORY = "thebtf/netcoredbg-mcp"
 
 PLATFORMS = {
@@ -32,14 +32,6 @@ VERSIONS = {
 }
 CASE_IDS = ("AC-008-1", "AC-008-2")
 JOURNEY_ID = "output-journey"
-
-# A positive budget far below one scheduling tick, over ordinary fixture source: the
-# search must classify it as its own expired deadline, not as the rejected zero budget
-# and not as a bare refusal. The pattern is absent from the fixture, so a route that
-# ignores the budget answers no_match and is graded on that difference.
-TINY_TIMEOUT_PATTERN = "PARITY_ABSENT_TIMEOUT"
-TINY_TIMEOUT_SECONDS = 0.000001
-TINY_TIMEOUT_GLOB = "timeout-probe.cs"
 
 # The card covers no catalog tool, prompt or resource; its two cases are the whole set.
 COVERAGE = {"tools": [], "prompts": [], "resources": []}
@@ -568,6 +560,10 @@ def correlate(row, wire):
     reply through the same reader that records frames. Neither side is relaxed: a row
     that claims a reply the wire never carried is refused, and so is a row that drops a
     reply the wire did carry.
+
+    This cannot decide *when* the reply arrived: an answer and a drained late reply look
+    identical in the frames. ``reconcile_late_replies`` settles that against the session
+    record, which is the only place the timing is written down.
     """
     require(row["request"] == wire["request"],
             "per-case request or reply differs from the actual wire exchange")
@@ -577,7 +573,10 @@ def correlate(row, wire):
         require(encoded(row["response"]) == encoded(wire["response"]) and not late,
                 "per-case request or reply differs from the actual wire exchange")
         return
-    require(wire["response"] is None or any(encoded(wire["response"]) == encoded(reply) for reply in late),
+    if not late:
+        require(wire["response"] is None, "per-case request or reply differs from the actual wire exchange")
+        return
+    require(wire["response"] is not None and any(encoded(wire["response"]) == encoded(reply) for reply in late),
             "per-case request or reply differs from the actual wire exchange")
 
 
@@ -632,8 +631,7 @@ def journey_facts(exchanges, measured):
     expect("output_checkpoint", "output_checkpoint", name="parity")
     expect("stop", "stop_debug")
     expect("search_source_zero_timeout", "search_source", pattern="x", timeout_seconds=0)
-    expect("search_source_expired_budget", "search_source", pattern=TINY_TIMEOUT_PATTERN,
-           file_glob=TINY_TIMEOUT_GLOB, timeout_seconds=TINY_TIMEOUT_SECONDS, max_results=8)
+    expect("search_source_expired_budget", "search_source", **timeout_probe_arguments())
     for key, p, context in (("search_output", "token", 1), ("search_output_invalid", "(", 0),
                             ("expression_search", pattern, 0), ("search_output_oversized", "x" * (CANDIDATE_OUTPUT_SEARCH_LIMIT + 1), 0)):
         expect(key, "search_output", pattern=p, context_lines=context)
@@ -716,6 +714,37 @@ def route_restarts(measured, route, interrupted):
                 f"{side}/{route}: restarted sessions {replaced} do not match the interrupted calls {sorted(interrupted[side])}")
 
 
+def reconcile_late_replies(measured, route, sides, cases):
+    """A drained late reply is not a timely answer, even if its contents match."""
+    require(measured.cleanup.get("schema") == CONSUMER_SCHEMA, "missing current cleanup schema")
+    group = {"search_source": "source", "run_runtime_smoke/file.json": "jsonpath"}[route]
+    for side in SIDES:
+        session = measured.cleanup["sides"][f"{side}/{group}"]
+        require("lateReplies" in session,
+                f"{side}/{route}: the session does not record the replies it drained late")
+        late = session["lateReplies"]
+        require(isinstance(late, list), f"{side}/{route}: late replies are not recorded as a list")
+        require(all(isinstance(reply, dict) and "id" in reply for reply in late),
+                f"{side}/{route}: a drained late reply is not a recorded reply message")
+        late_ids = [reply["id"] for reply in late]
+        require(all(type(reply_id) is int for reply_id in late_ids),
+                f"{side}/{route}: a drained late reply has no integer request id")
+        require(len(late_ids) == len(set(late_ids)), f"{side}/{route}: the same late reply is recorded twice")
+        indexed, _, frames = sides[side]
+        exchanges = frames[route]
+        require(len(exchanges) == len(cases), f"{side}/{route}: wrong wire call count for late reply correlation")
+        known = [exchange["request"]["id"] for exchange in exchanges]
+        require(len(known) == len(set(known)),
+                f"{side}/{route}: request ids are reused across sessions, so a late reply names no single call")
+        require(set(late_ids) <= set(known), f"{side}/{route}: a late reply answers no call this route made")
+        for case, exchange in zip(cases, exchanges, strict=True):
+            item = indexed[case["id"]]
+            if exchange["request"]["id"] not in late_ids:
+                continue
+            require(item.get("response") is None,
+                    f"{case['id']}: a reply drained after its wait expired is reported as the answer")
+
+
 def verify_cleanup(measured, interrupted):
     from .native_expression_consumer import complete_cleanup
     report = measured.cleanup
@@ -756,6 +785,7 @@ def grade(measured, expected, pinned):
     for family, route in (("regex", "search_source"), ("jsonpath", "run_runtime_smoke/file.json")):
         cases = measured.corpus[family]
         require(all(len(data[2][route]) == len(cases) for data in sides.values()), f"wrong wire call count for {route}")
+        reconcile_late_replies(measured, route, sides, cases)
         for i, case in enumerate(cases):
             case_id = case["id"]
             gold = measured.golden[family][case_id]

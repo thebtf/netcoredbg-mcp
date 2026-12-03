@@ -41,7 +41,7 @@ import psutil
 from .installed_reference_consumer import PROTOCOL, require
 from .native_replacement_probe import RecordingWire
 
-SCHEMA = "netcoredbg.native_expression_consumer.v1"
+SCHEMA = "netcoredbg.native_expression_consumer.v2"
 CLIENT = {"name": "native-expression-consumer", "version": "1"}
 CALL_TIMEOUT = 90.0
 BOOT_TIMEOUT = 45.0
@@ -1012,11 +1012,24 @@ async def close(process: asyncio.subprocess.Process, owned: Owned) -> dict:
     return cleanup
 
 
+# Replacement sessions on one side start their ids far apart, so a reply id stays
+# unique across the whole side. ``Wire.next_id`` restarts at 1 for every session, and
+# an id-keyed reconciliation of late replies would otherwise confuse the second
+# session's reply 2 with the first session's reply 2 and accept a forged in-time reply.
+SESSION_ID_STRIDE = 1000
+
+
 async def open_session(
-    executable: Path, arguments: list[str], scratch: Path, debugger: Path, fixture: Path
+    executable: Path,
+    arguments: list[str],
+    scratch: Path,
+    debugger: Path,
+    fixture: Path,
+    first_id: int = 1,
 ) -> tuple[asyncio.subprocess.Process, Owned, Peer, dict]:
     process, owned = await spawn(executable, arguments, scratch, debugger, fixture)
     peer = Peer(process, scratch / "project")
+    peer.next_id = first_id
     try:
         initialized = await asyncio.wait_for(peer.initialize(), BOOT_TIMEOUT)
     except BaseException:
@@ -1121,7 +1134,8 @@ async def capture_regex_sources(
                             }
                         break
                     process, owned, peer, initialized = await open_session(
-                        side.executable, side.arguments, scratch, debugger, fixture
+                        side.executable, side.arguments, scratch, debugger, fixture,
+                        first_id=1 + SESSION_ID_STRIDE * len(restarts),
                     )
                     await peer.load_tools()
                     continue
@@ -1229,7 +1243,8 @@ async def capture_jsonpath_cases(
                         }
                     break
                 process, owned, peer, initialized = await open_session(
-                    side.executable, side.arguments, scratch, debugger, fixture
+                    side.executable, side.arguments, scratch, debugger, fixture,
+                    first_id=1 + SESSION_ID_STRIDE * len(restarts),
                 )
                 await peer.load_tools()
                 continue

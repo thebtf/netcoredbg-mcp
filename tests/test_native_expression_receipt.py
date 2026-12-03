@@ -18,7 +18,10 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from .native_expression_consumer import SCHEMA
 from .native_expression_receipt import (
+    JOURNEY_ID,
+    SIDES,
     Measured,
     correlate,
     expired_budget,
@@ -27,6 +30,7 @@ from .native_expression_receipt import (
     main,
     package_members,
     pin_paths,
+    reconcile_late_replies,
     require_bounded_search,
     sha256,
     sha256_bytes,
@@ -153,6 +157,7 @@ def cleanup_evidence(candidate_executable=HOST):
         host = HOST if side == "reference" else candidate_executable
         sides[f"{side}/source"] = clean_row(["server"], [process("server", 11, host)])
         sides[f"{side}/source"]["restarts"] = []
+        sides[f"{side}/source"]["lateReplies"] = []
         output = [
             process("server", 12, host),
             process("debugger", 13, ADAPTER),
@@ -162,9 +167,10 @@ def cleanup_evidence(candidate_executable=HOST):
         sides[f"{side}/jsonpath"] = {
             "cleanup": clean_row(["server"], [process("server", 15, host)]),
             "restarts": [],
+            "lateReplies": [],
         }
     return {
-        "schema": "netcoredbg.native_expression_consumer.v1",
+        "schema": SCHEMA,
         "scratch": "C:/scratch/journeys",
         "scratchRemoved": True,
         "scratchError": None,
@@ -367,6 +373,112 @@ class WireTests(unittest.TestCase):
         row = {"side": "candidate", "route": "search_source", "case": "plain", "request": {}, "response": {}}
         with self.assertRaisesRegex(ValueError, "wrong peer in wire file"):
             grouped_side([row], "reference")
+
+
+class LateReplyTests(unittest.TestCase):
+    """A reply drained after its wait expired is not the answer, however it reads on the wire.
+
+    The raw frames cannot settle this: an answer and a drained late reply are both a
+    ``sent`` call followed by a ``received`` line. The session record is the witness.
+    """
+
+    CASES = [{"id": "plain"}]
+
+    def build(self, late_ids, response_for_row=None):
+        """One route over both sides, with the given ids recorded as drained late."""
+        frames = {
+            "search_source": [{"request": CALL, "response": REPLY, "frames": []}],
+            "run_runtime_smoke/file.json": [],
+            JOURNEY_ID: [],
+        }
+        row = {"side": "reference", "route": "search_source", "case": "plain",
+               "request": clone(CALL), "response": response_for_row}
+        sides = {}
+        for side in SIDES:
+            sides[side] = ({"plain": clone(row)}, [], frames)
+        cleanup = {"schema": SCHEMA, "sides": {}}
+        for side in SIDES:
+            cleanup["sides"][f"{side}/source"] = {
+                "lateReplies": [{**clone(REPLY), "id": reply_id} for reply_id in late_ids]
+            }
+        return measured(cleanup=cleanup), sides
+
+    def test_a_case_that_records_the_drained_reply_as_its_answer_is_refused(self):
+        evidence, sides = self.build([CALL["id"]], response_for_row=clone(REPLY))
+        with self.assertRaisesRegex(ValueError, "drained after its wait expired"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_a_case_that_records_no_answer_is_accepted_even_when_the_reply_arrived_late(self):
+        evidence, sides = self.build([CALL["id"]], response_for_row=None)
+        reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_a_case_whose_reply_was_in_time_is_accepted(self):
+        evidence, sides = self.build([], response_for_row=clone(REPLY))
+        reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_a_late_reply_answering_no_call_of_this_route_is_refused(self):
+        evidence, sides = self.build([999], response_for_row=clone(REPLY))
+        with self.assertRaisesRegex(ValueError, "answers no call this route made"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_the_same_late_reply_recorded_twice_is_refused(self):
+        evidence, sides = self.build([CALL["id"], CALL["id"]], response_for_row=None)
+        with self.assertRaisesRegex(ValueError, "recorded twice"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_a_late_reply_without_an_integer_id_is_refused(self):
+        evidence, sides = self.build(["7"], response_for_row=None)
+        with self.assertRaisesRegex(ValueError, "no integer request id"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_a_side_that_does_not_record_its_late_replies_is_refused(self):
+        evidence, sides = self.build([], response_for_row=clone(REPLY))
+        del evidence.cleanup["sides"]["reference/source"]["lateReplies"]
+        with self.assertRaisesRegex(ValueError, "does not record the replies it drained late"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_late_replies_that_are_not_a_list_are_refused(self):
+        evidence, sides = self.build([], response_for_row=clone(REPLY))
+        evidence.cleanup["sides"]["reference/source"]["lateReplies"] = None
+        with self.assertRaisesRegex(ValueError, "not recorded as a list"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_an_older_run_cannot_certify_the_new_timing_witness(self):
+        evidence, sides = self.build([], response_for_row=clone(REPLY))
+        evidence.cleanup["schema"] = "netcoredbg.native_expression_consumer.v1"
+        for side in SIDES:
+            del evidence.cleanup["sides"][f"{side}/source"]["lateReplies"]
+        with self.assertRaisesRegex(ValueError, "missing current cleanup schema"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_a_run_declaring_the_current_schema_must_record_the_witness(self):
+        evidence, sides = self.build([], response_for_row=clone(REPLY))
+        self.assertEqual(evidence.cleanup["schema"], SCHEMA)
+        del evidence.cleanup["sides"]["candidate/source"]["lateReplies"]
+        with self.assertRaisesRegex(ValueError, "does not record the replies it drained late"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+
+    def test_a_side_that_reuses_a_request_id_across_sessions_is_refused(self):
+        # Retained archives do this: reference run_runtime_smoke/file.json sends 15
+        # calls over two sessions with only 13 distinct ids, restarting at 3 and 4.
+        # The id then names two calls, so a late reply cannot be attributed to one.
+        evidence, sides = self.build([], response_for_row=clone(REPLY))
+        second = {"request": clone(CALL), "response": clone(REPLY), "frames": []}
+        sides["reference"][2]["search_source"].append(second)
+        with self.assertRaisesRegex(ValueError, "reused across sessions"):
+            reconcile_late_replies(evidence, "search_source", sides, [{"id": "plain"}, {"id": "again"}])
+
+    def test_a_forged_row_in_a_second_session_cannot_borrow_the_first_sessions_late_reply(self):
+        # The exact case the peer raised: session 1's reply id 2 is late; session 2
+        # reuses id 2 and claims its own answer. With ids unique this shape is refused
+        # before any row is read, so the forgery cannot be confirmed by the wrong reply.
+        evidence, sides = self.build([CALL["id"]], response_for_row=None)
+        forged = {"request": clone(CALL), "response": clone(REPLY), "frames": []}
+        sides["reference"][2]["search_source"].append(forged)
+        sides["reference"][0]["plain"]["response"] = None
+        sides["reference"][0]["again"] = {"request": clone(CALL), "response": clone(REPLY)}
+        with self.assertRaisesRegex(ValueError, "reused across sessions"):
+            reconcile_late_replies(evidence, "search_source", sides, [{"id": "plain"}, {"id": "again"}])
 
 
 class CleanupTests(unittest.TestCase):
