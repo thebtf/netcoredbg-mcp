@@ -13,7 +13,7 @@ namespace FlaUIBridge.Commands;
 /// a caller-supplied handle is echoed only after it matches a live owned top-level
 /// window, so this route cannot retarget, activate or focus another process's UI.
 /// </summary>
-internal static class NativeUiLegacyDiscoveryCommand
+internal static partial class NativeUiLegacyDiscoveryCommand
 {
     private const string ToolTree = "ui_get_window_tree";
     private const string ToolSwitch = "ui_switch_window";
@@ -35,7 +35,8 @@ internal static class NativeUiLegacyDiscoveryCommand
     private const int MaximumSelectorScalars = 256;
     private const int MaximumRuntimeIdLength = 64;
 
-    private static readonly string[] Tools = [ToolTree, ToolSwitch, ToolFind, ToolQuery];
+    private static readonly string[] Tools =
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText];
 
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
@@ -107,6 +108,8 @@ internal static class NativeUiLegacyDiscoveryCommand
                 ToolTree => ObserveTree(windows, scope, boundProcessId, envelope.Arguments),
                 ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments, scope.Hwnd == envelope.Hwnd),
                 ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiPropertyContract.ToolText => ObserveText(automation, boundProcessId, windows, scope, envelope.Arguments),
                 _ => ToolOutcome.Refused(RefusedUnreadable),
             };
             if (outcome.Refusal is { } refusal)

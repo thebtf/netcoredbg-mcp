@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
@@ -63,7 +64,8 @@ internal static class NativeUiFallbackDiscovery
 
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
 
-    internal static readonly string[] Tools = [ToolTree, ToolSwitch, ToolFind, ToolQuery];
+    internal static readonly string[] Tools =
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText];
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
     private static readonly string[] ElementArgumentProperties =

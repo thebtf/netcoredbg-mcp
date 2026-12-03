@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using Interop.UIAutomationClient;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
@@ -58,7 +59,7 @@ internal static class NativeUiFallbackContainment
 /// invoke. Identity is revalidated after every read: same birth identity, same
 /// retained root handle, same runtime identity.
 /// </summary>
-internal static class NativeUiFallbackReader
+internal static partial class NativeUiFallbackReader
 {
     private const int UiaProcessId = 30002;
     private const int UiaControlType = 30003;
@@ -121,6 +122,8 @@ internal static class NativeUiFallbackReader
                     NativeUiFallbackDiscovery.ToolFind => FindWithinDeadline(automation, process, launch, top, envelope, window),
                     NativeUiFallbackDiscovery.ToolQuery => ObserveQuery(envelope, window),
                     NativeUiFallbackDiscovery.ToolSwitch => RefuseSwitch(envelope, window),
+                    NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, top, launch, envelope, window),
+                    NativeUiPropertyContract.ToolText => ObserveText(automation, top, launch, envelope, window),
                     _ => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
                 };
             }

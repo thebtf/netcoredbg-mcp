@@ -27,7 +27,9 @@ internal static partial class Program
         private sealed record LegacyWpfSelection(string AutomationId, JsonObject Target, JsonObject Element);
 
         private static bool IsLegacyDiscoveryTool(string name) => name is
-            "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for";
+            "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for" or
+            FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty or
+            FlaUIBridge.Commands.NativeUiPropertyContract.ToolText;
 
         private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || name is "ui_invoke" or "ui_take_screenshot";
 
@@ -40,6 +42,9 @@ internal static partial class Program
                 return args.Keys.All(key => key is "format" or "max_width") && args.TryGetValue("format", out var format) &&
                     format.ValueKind == JsonValueKind.String && format.GetString() == "png" && TryReadLegacyWpfWidth(args, out _);
             if (name == "ui_query" && !args.ContainsKey("fields")) return false;
+            if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty or
+                FlaUIBridge.Commands.NativeUiPropertyContract.ToolText)
+                return ValidReadArguments(name, args);
             return args.All(pair => pair.Key switch
             {
                 "name" or "automation_id" => name != "ui_get_window_tree" && pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
@@ -53,6 +58,25 @@ internal static partial class Program
                     pair.Value.TryGetDouble(out var timeout) && double.IsFinite(timeout),
                 _ => false,
             });
+        }
+
+        /// <summary>
+        /// The released argument surface of the two read tools. <c>ui_property</c> takes
+        /// the read action and a property name; <c>ui_read_text</c> takes only the
+        /// selector, so a <c>control_type</c> it does not publish is refused here rather
+        /// than silently dropped.
+        /// </summary>
+        private static bool ValidReadArguments(string name, Dictionary<string, JsonElement> args)
+        {
+            foreach (var (key, value) in args)
+            {
+                if (!FlaUIBridge.Commands.NativeUiPropertyContract.Publishes(name, key) ||
+                    value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                    return false;
+            }
+
+            return name != FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty ||
+                args.TryGetValue("action", out var action) && action.ValueKind == JsonValueKind.String;
         }
 
         private static bool TryReadLegacyWpfWidth(Dictionary<string, JsonElement> args, out int width)
@@ -73,6 +97,14 @@ internal static partial class Program
                 return LegacyError("At least one search criterion must be provided.", state);
             if (name == "ui_query" && FlaUIBridge.Commands.LegacyQueryProjection.InvalidFields(JsonSerializer.SerializeToNode(args)!.AsObject()) is { } invalid)
                 return LegacyResponse(invalid, state);
+            // The released property read refuses these three inputs before it touches a
+            // backend, so they are data payloads for both routes and never clear a
+            // selection. The text read has no such refusal: its backend raises, and the
+            // raised text is the profile's own.
+            if (name == FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty &&
+                FlaUIBridge.Commands.NativeUiPropertyContract.PropertyInputPayload(
+                    JsonSerializer.SerializeToNode(args)!.AsObject()) is { } invalidProperty)
+                return LegacyResponse(invalidProperty, state);
             return null;
         }
 
