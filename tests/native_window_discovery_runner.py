@@ -244,11 +244,12 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 )
 
 
-async def capture_side(side, framework, paths, workspace, output, proof, cell="primary"):
-    from .native_window_discovery_consumer import journey
-
-    if cell == "fallback":
-        from .native_window_fallback_consumer import fallback_journey as journey
+async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *, journey=None, tools=TOOLS):
+    if journey is None:
+        if cell == "fallback":
+            from .native_window_fallback_consumer import fallback_journey as journey
+        else:
+            from .native_window_discovery_consumer import journey
 
     fixture, host, bridge, debugger, dotnet = paths
     oracle, decoy = workspace / "fixture", workspace / "decoy"
@@ -299,7 +300,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     require(hello.get("protocolVersion") == PROTOCOL, "wrong negotiated protocol")
                     await wire.send(method="notifications/initialized", params={})
                     catalog, _, _ = await wire.catalog("tools/list", "tools", "name")
-                    require(set(TOOLS) <= catalog.keys(), "incomplete installed discovery surface")
+                    require(set(tools) <= catalog.keys(), f"missing installed read tools: {sorted(set(tools) - catalog.keys())}")
                     async with asyncio.timeout(240):
                         observations = await journey(wire, fixture, oracle, decoy, framework, side)
                     target = published_observation(oracle / "observation.json")
