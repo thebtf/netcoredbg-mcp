@@ -1091,6 +1091,34 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             || error.StartsWith("Configuration failed:", StringComparison.Ordinal))
         && !error.Contains("unconfirmed", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The legacy route writes one redacted startup diagnostic to stderr when a start fails.
+    /// Stderr is observed asynchronously, so this polls a bounded window rather than
+    /// assuming the line arrived with the tool reply. It returns the emitting line so a
+    /// caller can assert on the whole text, never just that something was written.
+    /// </summary>
+    internal async Task<string> WaitForHostDiagnosticAsync(string phase, string category,
+        TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        var deadline = Stopwatch.StartNew();
+        var limit = timeout ?? TimeSpan.FromSeconds(10);
+        string marker = $"Debugger startup failed (phase: {phase}; category: {category};";
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var lines = StandardErrorLines();
+            var match = lines.FirstOrDefault(line => line.Contains(marker, StringComparison.Ordinal));
+            if (match is not null) return match;
+            if (deadline.Elapsed >= limit)
+            {
+                throw new Xunit.Sdk.XunitException(
+                    $"No startup diagnostic for phase '{phase}' and category '{category}'. Bounded host stderr:\n"
+                    + string.Join("\n", lines.TakeLast(8)));
+            }
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private void AddStandardErrorLine(string line)
     {
         lock (_gate)

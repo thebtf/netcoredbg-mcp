@@ -685,19 +685,34 @@ def attribute_stop(attempts: list, observed_exit: int | None) -> dict:
 
 
 async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
-                             grace: float = 10.0) -> dict:
+                             grace: float = 10.0, windows: bool | None = None,
+                             force=None) -> dict:
     """Stop the exact child once the endpoint sees its connection.
 
     Every request is timestamped against the endpoint's first observed connection and
-    recorded whether or not it ran against a live child. The credited mechanism is
-    decided by :func:`attribute_stop` from the recorded attempts and the observed exit,
-    so a request that raced an exit is never reported as having ended the child.
+    recorded whether or not it ran against a live child. A child the retained handle
+    already reports as exited is never signalled again, and an exit that lands between
+    the liveness check and the request is tolerated rather than credited. The credited
+    mechanism is decided by :func:`attribute_stop` from the recorded attempts and the
+    observed exit, so a request that raced an exit is never reported as having ended
+    the child.
+
+    ``windows`` and ``force`` exist so the two platform paths can be exercised with
+    inert fakes; production callers pass neither.
     """
+    windows = os.name == "nt" if windows is None else windows
+    force = _windows_force if force is None else force
     started = time.monotonic()
     try:
         await asyncio.wait_for(endpoint.connected.wait(), 180)
     except (TimeoutError, asyncio.TimeoutError):
-        process.kill()
+        # The retained child may already have exited; a refused request is not a failure
+        # of this observation, so the exit is awaited instead of signalled again.
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         await process.wait()
         return {"connected": False, "reason": "no connection within 180s"}
     observed = endpoint.connected_at if endpoint.connected_at is not None else time.monotonic()
@@ -705,49 +720,82 @@ async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
               "secondsFromConnect": round(time.monotonic() - observed, 3),
               "secondsFromStart": round(time.monotonic() - started, 3),
               "attempts": []}
-    if os.name == "nt":
+
+    def record(signal_name: str | None, running: bool, at: float) -> None:
+        detail["attempts"].append({"signal": signal_name, "wasRunning": running,
+                                   "secondsFromConnect": round(at - observed, 3)})
+
+    async def reaped_within(seconds: float) -> bool:
+        try:
+            await asyncio.wait_for(process.wait(), seconds)
+            return True
+        except (TimeoutError, asyncio.TimeoutError):
+            return False
+
+    if windows:
         # An ordinary exit is also 1 on Windows, so the observer forces a private code
         # through the retained handle of this exact child; the returned evidence proves
-        # the handle was running (259) and named the expected image.
+        # the handle was running (259) and named the expected image. A handle that already
+        # reports an exit is never forced, and a race is reaped instead of retried.
         attempt_at = time.monotonic()
-        detail["attempts"].append({"signal": "terminate", "wasRunning": process.returncode is None,
-                                   "secondsFromConnect": round(attempt_at - observed, 3)})
-        detail.update(_windows_force(process, executable), signal="terminate", forced=True)
+        forced = False
+        if process.returncode is not None:
+            record("terminate", False, attempt_at)
+            await process.wait()
+        else:
+            try:
+                detail.update(force(process, executable), forced=True)
+            except ProcessLookupError:
+                record("terminate", False, attempt_at)
+                await process.wait()
+            else:
+                forced = True
+                record("terminate", True, attempt_at)
+                if not await reaped_within(grace) and process.returncode is None:
+                    killed_at = time.monotonic()
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        record("kill", False, killed_at)
+                    else:
+                        record("kill", True, killed_at)
+                    await reaped_within(grace)
+        detail["forced"] = forced
         detail["secondsFromConnect"] = round(attempt_at - observed, 3)
-        try:
-            await asyncio.wait_for(process.wait(), grace)
-        except (TimeoutError, asyncio.TimeoutError):
-            killed_at = time.monotonic()
-            detail["attempts"].append({"signal": "kill", "wasRunning": process.returncode is None,
-                                       "secondsFromConnect": round(killed_at - observed, 3)})
-            process.kill()
-            await asyncio.wait_for(process.wait(), grace)
         detail["observedExit"] = process.returncode
-        # The retained-handle force is only credited when the private code is what was
-        # observed; otherwise the result is ambiguous and no mechanism is claimed.
+        # Only the private code proves the force ended this child; any other exit is an
+        # ambiguity and no mechanism is claimed.
         credited = detail["observedExit"] == PRIVATE_EXIT_CODE
         detail["attributed"] = credited
-        if not credited:
-            detail["signal"] = None
+        detail["signal"] = "terminate" if credited else None
         return detail
 
     terminated_at = time.monotonic()
-    was_running = process.returncode is None
-    process.terminate()
-    detail["attempts"].append({"signal": "terminate", "wasRunning": was_running,
-                               "secondsFromConnect": round(terminated_at - observed, 3)})
-    try:
-        await asyncio.wait_for(process.wait(), grace)
-    except (TimeoutError, asyncio.TimeoutError):
-        # The child survived SIGTERM. A kill request can still race an exit that landed
-        # between the grace timeout and this call, so the attempt is recorded either way
-        # and attribution is left to the observed exit.
-        killed_at = time.monotonic()
-        was_running = process.returncode is None
-        process.kill()
-        detail["attempts"].append({"signal": "kill", "wasRunning": was_running,
-                                   "secondsFromConnect": round(killed_at - observed, 3)})
-        await asyncio.wait_for(process.wait(), grace)
+    if process.returncode is not None:
+        # Known exit before the request: nothing is signalled and nothing is credited.
+        record("terminate", False, terminated_at)
+    else:
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            # An ordinary exit won the race between the liveness check and the request.
+            # The request reached no live child, so it cannot explain the exit.
+            record("terminate", False, terminated_at)
+        else:
+            record("terminate", True, terminated_at)
+            if not await reaped_within(grace) and process.returncode is None:
+                killed_at = time.monotonic()
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    record("kill", False, killed_at)
+                else:
+                    record("kill", True, killed_at)
+                await reaped_within(grace)
+    if process.returncode is None:
+        # Bounded: a child that survives everything is reported unattributed instead of
+        # blocking the observation forever.
+        await reaped_within(grace)
     credited = attribute_stop(detail["attempts"], process.returncode)
     detail.update(signal=credited["credit"], forced=True,
                   secondsFromConnect=credited["secondsFromConnect"],

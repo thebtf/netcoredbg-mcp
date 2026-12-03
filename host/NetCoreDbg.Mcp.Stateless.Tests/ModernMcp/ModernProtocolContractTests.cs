@@ -2712,6 +2712,13 @@ public sealed class ModernProtocolContractTests
             ["pre_build"] = false,
         }, owner, TimeSpan.FromSeconds(45));
         Assert.Equal("DAP_BREAKPOINTS_PROTOCOL_ERROR", result["error"]?.GetValue<string>());
+        // The returned code alone cannot show why the start failed, so the diagnostic the
+        // legacy route actually emitted is read too. A timeout must not be reported as a
+        // malformed result, and the reverse.
+        await driver.WaitForHostDiagnosticAsync(
+            phase: "set-function-breakpoints",
+            category: failure == "timeout" ? "timeout-or-cancellation" : "dap-protocol-shape",
+            timeout: TimeSpan.FromSeconds(30));
         var actions = await driver.ReadNativeActionsAsync();
         Assert.Single(actions, static action => action.Command == "setFunctionBreakpoints");
         Assert.DoesNotContain(actions, static action => action.Command == "launch");
@@ -4038,7 +4045,9 @@ public sealed class ModernProtocolContractTests
         {
             Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
             {
-                ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true
             }, owner))["data"]?["success"]?.GetValue<bool>());
             active = true;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -4083,7 +4092,9 @@ public sealed class ModernProtocolContractTests
             new JsonObject { ["file"] = source, ["line"] = 6 }, owner))["data"]);
         Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
         {
-            ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7"
+            ["file"] = source,
+            ["line"] = 2,
+            ["expression"] = "6 * 7"
         }, owner))["data"]?["id"]);
         var active = false;
         try
@@ -6448,10 +6459,18 @@ public sealed class ModernProtocolContractTests
     {
         var events = oversized
             ? new JsonArray(
-                new JsonObject { ["event"] = "module", ["generatedTextLength"] = 160 * 1024,
-                    ["body"] = new JsonObject { ["reason"] = "new", ["module"] = new JsonObject { ["id"] = 1, ["name"] = "module" } } },
-                new JsonObject { ["event"] = "loadedSource", ["generatedTextLength"] = 110 * 1024,
-                    ["body"] = new JsonObject { ["reason"] = "new", ["source"] = new JsonObject { ["name"] = "source" } } })
+                new JsonObject
+                {
+                    ["event"] = "module",
+                    ["generatedTextLength"] = 160 * 1024,
+                    ["body"] = new JsonObject { ["reason"] = "new", ["module"] = new JsonObject { ["id"] = 1, ["name"] = "module" } }
+                },
+                new JsonObject
+                {
+                    ["event"] = "loadedSource",
+                    ["generatedTextLength"] = 110 * 1024,
+                    ["body"] = new JsonObject { ["reason"] = "new", ["source"] = new JsonObject { ["name"] = "source" } }
+                })
             : new JsonArray(new JsonObject { ["event"] = "loadedSource", ["body"] = new JsonObject { ["reason"] = "broken" } });
         var script = new JsonObject { ["launch"] = events };
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(

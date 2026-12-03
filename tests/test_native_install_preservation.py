@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import signal
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import pytest
 from tests.native_install_preservation import (
     CANCELLATION_FAILURES,
     ENC_CONFIG_KEYS,
+    PRIVATE_EXIT_CODE,
     PROBE_SCENARIOS,
     PROBE_STAGE,
     RUNTIME_ASSEMBLY,
@@ -31,6 +33,7 @@ from tests.native_install_preservation import (
     require,
     sha256,
     snapshot,
+    stop_on_connection,
     supplied_entries,
 )
 
@@ -601,6 +604,147 @@ def test_attribute_stop_reports_an_already_exited_child_as_unattributed() -> Non
         [{"signal": "kill", "wasRunning": False, "secondsFromConnect": 10.2}], -9)
 
     assert killed["credit"] is None and killed["attributed"] is False
+
+
+class InertChild:
+    """A child stand-in: an exit is already known, and no signal may reach it."""
+
+    def __init__(self, exit_code: int | None, *, kill_raises: bool = False,
+                 terminate_raises: bool = False) -> None:
+        self._exit = exit_code
+        self.kill_raises = kill_raises
+        self.terminate_raises = terminate_raises
+        self.calls: list[str] = []
+        self.pid = 4242
+
+    @property
+    def returncode(self) -> int | None:
+        return self._exit
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+        if self.terminate_raises:
+            raise ProcessLookupError("no such process")
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        if self.kill_raises:
+            raise ProcessLookupError("no such process")
+
+    async def wait(self) -> int:
+        if self._exit is None:
+            self._exit = 1
+        return self._exit
+
+
+class ReadyEndpoint(Endpoint):
+    """An endpoint already holding one connection, without a socket or a real child."""
+
+    def __init__(self, at: float | None = None) -> None:
+        super().__init__("refuse")
+        self.connected_at = at
+        self.connections = 1
+
+    def ready(self) -> "ReadyEndpoint":
+        self.connected.set()
+        return self
+
+
+def test_stop_on_connection_never_signals_a_known_exited_child() -> None:
+    async def scenario() -> tuple[dict, InertChild]:
+        child = InertChild(0)
+        endpoint = ReadyEndpoint(at=time.monotonic() - 0.5).ready()
+        detail = await stop_on_connection(child, Path("netcoredbg"), endpoint,
+                                          windows=False, grace=0.2)
+        return detail, child
+
+    detail, child = asyncio.run(scenario())
+
+    assert child.calls == []
+    assert detail["attempts"] == [{"signal": "terminate", "wasRunning": False,
+                                   "secondsFromConnect": detail["secondsFromConnect"]}]
+    assert detail["attributed"] is False and detail["signal"] is None
+    assert detail["observedExit"] == 0
+
+
+def test_stop_on_connection_tolerates_an_exit_that_raced_the_request() -> None:
+    class Raced(InertChild):
+        # The liveness check still saw a running child; the request then found it gone.
+        def terminate(self) -> None:
+            self.calls.append("terminate")
+            self._exit = 0
+            raise ProcessLookupError("no such process")
+
+    async def scenario() -> tuple[dict, InertChild]:
+        child = Raced(None)
+        endpoint = ReadyEndpoint(at=time.monotonic() - 0.5).ready()
+        detail = await stop_on_connection(child, Path("netcoredbg"), endpoint,
+                                          windows=False, grace=0.2)
+        return detail, child
+
+    detail, child = asyncio.run(scenario())
+
+    assert child.calls == ["terminate"]
+    assert detail["attributed"] is False and detail["signal"] is None
+    assert detail["observedExit"] == 0
+
+
+def test_stop_on_connection_credits_a_live_sigterm_exit() -> None:
+    class Terminated(InertChild):
+        def terminate(self) -> None:
+            self.calls.append("terminate")
+            self._exit = -signal.SIGTERM
+
+    async def scenario() -> tuple[dict, InertChild]:
+        child = Terminated(None)
+        endpoint = ReadyEndpoint(at=time.monotonic() - 0.25).ready()
+        detail = await stop_on_connection(child, Path("netcoredbg"), endpoint,
+                                          windows=False, grace=0.2)
+        return detail, child
+
+    detail, child = asyncio.run(scenario())
+
+    assert child.calls == ["terminate"]
+    assert detail["attributed"] is True and detail["signal"] == "terminate"
+    assert detail["observedExit"] == -signal.SIGTERM
+
+
+def test_stop_on_connection_windows_path_never_forces_a_known_exited_child() -> None:
+    forced: list[str] = []
+
+    async def scenario() -> tuple[dict, InertChild]:
+        child = InertChild(0)
+        endpoint = ReadyEndpoint(at=time.monotonic() - 0.4).ready()
+        detail = await stop_on_connection(child, Path("netcoredbg"), endpoint, windows=True,
+                                          grace=0.2,
+                                          force=lambda process, executable: forced.append("force"))
+        return detail, child
+
+    detail, child = asyncio.run(scenario())
+
+    assert forced == [] and child.calls == []
+    assert detail["forced"] is False and detail["attributed"] is False
+    assert detail["observedExit"] == 0
+
+
+def test_stop_on_connection_windows_path_credits_only_its_private_exit_code() -> None:
+    async def scenario(exit_code: int) -> dict:
+        child = InertChild(None)
+
+        def force(process, executable):
+            process._exit = exit_code  # type: ignore[attr-defined]
+            return {"wasRunning": 259, "image": "netcoredbg"}
+
+        endpoint = ReadyEndpoint(at=time.monotonic() - 0.3).ready()
+        return await stop_on_connection(child, Path("netcoredbg"), endpoint, windows=True,
+                                        grace=0.2, force=force)
+
+    credited = asyncio.run(scenario(PRIVATE_EXIT_CODE))
+    ambiguous = asyncio.run(scenario(1))
+
+    assert credited["attributed"] is True and credited["signal"] == "terminate"
+    assert credited["forced"] is True
+    assert ambiguous["attributed"] is False and ambiguous["signal"] is None
 
 
 def test_endpoint_records_its_first_connection_instant() -> None:

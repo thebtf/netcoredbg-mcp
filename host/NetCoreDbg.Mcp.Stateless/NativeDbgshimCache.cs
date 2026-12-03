@@ -101,7 +101,7 @@ internal static class NativeDbgshimCache
                                 break;
                             }
                             scannedBytes += sourceLength;
-                            var bytes = ReadBounded(sourceStream, maxShimBytes);
+                            var bytes = ReadBounded(sourceStream, sourceLength, maxShimBytes);
                             EnsureDirectory(managed);
                             EnsureDirectory(cache);
                             var destinationDirectory = Path.Combine(cache, version);
@@ -240,11 +240,16 @@ internal static class NativeDbgshimCache
         }
     }
 
-    private static byte[] ReadBounded(FileStream stream, int maxShimBytes)
+    // The caller already charged this exact length against the scan budget, so the read is
+    // sized from it. A length that moved in between is a changed file, not a bigger read:
+    // it fails before any allocation or extra byte is consumed.
+    private static byte[] ReadBounded(FileStream stream, long chargedLength, int maxShimBytes)
     {
-        var length = stream.Length;
-        if (length > maxShimBytes) throw new IOException($"dbgshim exceeds the {maxShimBytes}-byte size limit.");
-        var bytes = new byte[(int)length];
+        if (chargedLength < 0 || chargedLength > maxShimBytes)
+            throw new IOException($"dbgshim exceeds the {maxShimBytes}-byte size limit.");
+        if (stream.Length != chargedLength)
+            throw new IOException("dbgshim changed while being read.");
+        var bytes = new byte[(int)chargedLength];
         stream.ReadExactly(bytes);
         if (stream.ReadByte() != -1) throw new IOException("dbgshim changed while being read.");
         return bytes;

@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Net;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -79,6 +80,10 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
     var stageObserved = false;
     if (scenario == "cancel-after-write")
     {
+        // The missing-stage observation is the primary result. Cancellation is still
+        // issued and joined, but a cleanup failure is reported beside it instead of
+        // replacing either one.
+        Exception? observation = null;
         try
         {
             var first = await Task.WhenAny(body.ReadingAgain.Task, installing).WaitAsync(stop.Token);
@@ -90,15 +95,20 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
             stageObserved = Directory.EnumerateDirectories(work, ".netcoredbg-stage-*").Any();
             if (!stageObserved) throw new InvalidDataException("Cancellation did not reach staged acquisition.");
         }
-        finally
+        catch (Exception error) { observation = error; }
+        Exception? cleanupFailure = null;
+        try { await stop.CancelAsync(); }
+        catch (Exception error) { cleanupFailure = error; }
+        try { await installing; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception error) { cleanupFailure = error; }
+        if (cleanupFailure is not null)
         {
-            try { await stop.CancelAsync(); }
-            finally
-            {
-                try { await installing; }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-            }
+            if (observation is null) throw cleanupFailure;
+            throw new AggregateException(
+                $"{scenario}: cancellation cleanup also failed.", observation, cleanupFailure);
         }
+        if (observation is not null) ExceptionDispatchInfo.Capture(observation).Throw();
     }
     Exception failure;
     try { await installing; throw new InvalidOperationException("Installer accepted an invalid acquisition."); }

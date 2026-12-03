@@ -220,6 +220,50 @@ public sealed class NativeDebuggerProvisioningTests
         Assert.True((bool)predicate!.Invoke(null, [new InvalidDataException("invalid release")])!);
     }
 
+    [Fact]
+    public async Task ShimReadIsSizedFromTheChargedLengthAndRejectsAChangedFile()
+    {
+        var type = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(
+            RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"))
+            .GetType("NetCoreDbg.Mcp.Stateless.NativeDbgshimCache", throwOnError: true)!;
+        var read = type.GetMethod("ReadBounded", BindingFlags.Static | BindingFlags.NonPublic, null,
+            [typeof(FileStream), typeof(long), typeof(int)], null);
+        Assert.NotNull(read);
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var path = Path.Combine(scratch, "shim.bin");
+            byte[] content = [7, 8, 9, 10];
+            await File.WriteAllBytesAsync(path, content);
+            using (var stream = File.OpenRead(path))
+            {
+                // The charged length is what the scan budget already accounted for, so the
+                // same value reads exactly those bytes and nothing more.
+                var bytes = Assert.IsType<byte[]>(read!.Invoke(null, [stream, (long)content.Length, 1024]));
+                Assert.Equal(content, bytes);
+            }
+
+            using (var stream = File.OpenRead(path))
+            {
+                // A length that no longer matches the charged one is a changed file: it
+                // fails instead of allocating for whatever size is observed now.
+                var failure = Assert.Throws<System.Reflection.TargetInvocationException>(
+                    () => read!.Invoke(null, [stream, (long)content.Length + 1, 1024]));
+                Assert.IsType<IOException>(failure.InnerException);
+                Assert.Contains("changed", failure.InnerException!.Message, StringComparison.OrdinalIgnoreCase);
+            }
+
+            using (var stream = File.OpenRead(path))
+            {
+                var failure = Assert.Throws<System.Reflection.TargetInvocationException>(
+                    () => read!.Invoke(null, [stream, (long)content.Length, 2]));
+                Assert.IsType<IOException>(failure.InnerException);
+                Assert.Contains("size limit", failure.InnerException!.Message, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
     [Theory]
     [InlineData("digest")]
     [InlineData("missing-digest")]
