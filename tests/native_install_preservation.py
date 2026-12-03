@@ -11,10 +11,10 @@ event, then waits while the exact child is stopped under an observed timeout. No
 relayed in either mode, so the held case interrupts the first network exchange and not an
 archive body.
 
-Corrupt release metadata, wrong archive bytes, mid-body cancellation and an occupied
-destination cannot be produced through the published CLI without a man-in-the-middle.
-They are observed once per platform by ``tests/fixtures/NativeInstallProbe``, which loads
-the received server DLL and drives ``InstallAsync`` with in-memory HTTP responses. This
+For the changed-metadata check, ``tests/fixtures/NativeInstallProbe`` loads the official
+record embedded in the received server DLL and changes one digest before validation.
+Wrong archive bytes, mid-body cancellation, and an occupied destination exercise the
+received installer with in-memory archive responses. No live metadata API is used. This
 module validates that artifact and reports it under ``reference`` and ``actual['stage']``.
 """
 
@@ -760,6 +760,7 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
     require(tuple(sorted(rows)) == tuple(sorted(PROBE_SCENARIOS)),
             f"stage scenarios {sorted(rows)} != {list(PROBE_SCENARIOS)}")
     for scenario, row in rows.items():
+        require(row["metadataRequests"] == 0, f"stage {scenario}: cold setup queried release metadata")
         require(row["clientBefore"] == row["clientAfter"],
                 f"stage {scenario}: the unrelated client file changed")
         require(not [name for name in row["remaining"] if ".netcoredbg-stage-" in name],
@@ -767,7 +768,9 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
         require(bool(row["failure"]), f"stage {scenario}: no failure was observed")
         require(row["Message"].strip(), f"stage {scenario}: empty failure message")
     changed = rows["changed-manifest"]
-    require(changed["metadataRequests"] == 1 and changed["archiveRequests"] == 0
+    require(changed["originalDigest"] == "sha256:" + evidence["pinnedSha256"]
+            and changed["suppliedDigest"] == "sha256:" + "0" * 64
+            and changed["originalDigest"] != changed["suppliedDigest"] and changed["archiveRequests"] == 0
             and changed["remaining"] == [], f"stage changed-manifest: {changed}")
     wrong = rows["wrong-content"]
     require(wrong["archiveRequests"] == 1 and wrong["bytesRead"] == evidence["pinnedSize"]

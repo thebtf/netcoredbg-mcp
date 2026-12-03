@@ -108,7 +108,9 @@ def stage_artifact(tmp_path: Path, platform: str = "linux-x64") -> tuple[Path, P
             "scenario": scenario,
             "failure": "IOException" if scenario == "occupied-target" else "InvalidDataException",
             "Message": f"{scenario} refused",
-            "metadataRequests": 0 if scenario == "occupied-target" else 1,
+            "metadataRequests": 0,
+            "originalDigest": "sha256:" + "c" * 64 if scenario == "changed-manifest" else None,
+            "suppliedDigest": "sha256:" + "0" * 64 if scenario == "changed-manifest" else None,
             "archiveRequests": 1 if scenario in mid_body else 0,
             "bytesRead": size if scenario == "wrong-content" else (
                 4096 if scenario == "cancel-after-write" else 0),

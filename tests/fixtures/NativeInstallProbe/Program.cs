@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 // Component-level observations on the received server DLL. Only the HTTP responses
 // are supplied by the observer. No debugger, server, shell or external endpoint is run.
@@ -35,7 +36,7 @@ var tag = Property<string>("Tag");
 var asset = Property<string>("AssetName");
 var size = Property<long>("Size");
 var digest = Property<string>("Sha256");
-var metadata = new Uri($"https://api.github.com/repos/Samsung/netcoredbg/releases/tags/{tag}");
+var verified = type.GetMethod("InstallVerifiedAsync", members)!;
 var download = new Uri($"https://github.com/Samsung/netcoredbg/releases/download/{tag}/{asset}");
 if (size is < 1 or > 32 * 1024 * 1024) throw new InvalidDataException("Unexpected pinned archive size.");
 Directory.CreateDirectory(root);
@@ -58,9 +59,23 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
     var occupiedBefore = occupied is null ? null : Hash(occupied);
     using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
     var body = new StagedContent(size, scenario == "cancel-after-write");
-    using var handler = new Responses(metadata, download, asset, size, scenario == "changed-manifest" ? new string('0', 64) : digest, body);
+    using var handler = new Responses(download, size, body);
     using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
-    var installing = (Task)install.Invoke(null, [client, metadata, destination, key, stop.Token])!;
+    string? originalDigest = null, suppliedDigest = null;
+    Task installing;
+    if (scenario == "changed-manifest")
+    {
+        using var source = assembly.GetManifestResourceStream($"Samsung.netcoredbg.{tag}.json")
+            ?? throw new InvalidDataException("Missing official metadata in the received server.");
+        var modified = JsonNode.Parse(source)!.AsObject();
+        var entry = modified["assets"]!.AsArray().Single(a => (string?)a?["name"] == asset)!;
+        originalDigest = (string?)entry["digest"];
+        suppliedDigest = "sha256:" + new string('0', 64);
+        if (originalDigest != "sha256:" + digest || originalDigest == suppliedDigest) throw new InvalidDataException("Cannot establish original digest.");
+        entry["digest"] = suppliedDigest;
+        installing = (Task)verified.Invoke(null, [client, pin, JsonSerializer.SerializeToElement(modified), destination, stop.Token])!;
+    }
+    else installing = (Task)install.Invoke(null, [client, destination, key, stop.Token])!;
     var stageObserved = false;
     if (scenario == "cancel-after-write")
     {
@@ -75,7 +90,7 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
     catch (Exception error) when (error is IOException or InvalidDataException or OperationCanceledException) { failure = error; }
     bool expected = scenario switch
     {
-        "changed-manifest" => failure is InvalidDataException && failure.Message.Contains("metadata differs", StringComparison.Ordinal) && handler.Metadata == 1 && handler.Downloads == 0,
+        "changed-manifest" => failure is InvalidDataException && failure.Message.Contains("metadata differs", StringComparison.Ordinal) && handler.Metadata == 0 && handler.Downloads == 0,
         "wrong-content" => failure is InvalidDataException && failure.Message.Contains("digest mismatch", StringComparison.Ordinal) && handler.Downloads == 1 && body.Bytes == size,
         "cancel-after-write" => failure is OperationCanceledException && handler.Downloads == 1 && body.Bytes > 0 && body.Bytes < size,
         _ => failure is IOException && failure.Message.Contains("already exists", StringComparison.Ordinal) && handler.Metadata == 0 && handler.Downloads == 0,
@@ -90,6 +105,8 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
         scenario,
         failure = failure.GetType().Name,
         failure.Message,
+        originalDigest,
+        suppliedDigest,
         metadataRequests = handler.Metadata,
         archiveRequests = handler.Downloads,
         bytesRead = body.Bytes,
@@ -116,27 +133,16 @@ var evidence = new
 await using var artifact = new FileStream(output, FileMode.CreateNew);
 await JsonSerializer.SerializeAsync(artifact, evidence);
 
-sealed class Responses(Uri metadata, Uri download, string name, long size, string digest, StagedContent body) : HttpMessageHandler
+sealed class Responses(Uri download, long size, StagedContent body) : HttpMessageHandler
 {
     internal int Metadata, Downloads;
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        HttpContent content;
-        if (request.RequestUri == metadata && ++Metadata == 1)
-        {
-            content = new StringContent(JsonSerializer.Serialize(new
-            {
-                assets = new[] { new { name, size,
-                digest = "sha256:" + digest, browser_download_url = download.AbsoluteUri } }
-            }));
-        }
-        else if (request.RequestUri == download && ++Downloads == 1)
-        {
-            content = new StreamContent(body);
-            content.Headers.ContentLength = size;
-        }
-        else throw new InvalidOperationException("Unexpected request in isolated installer observer.");
+        if (request.RequestUri?.Host == "api.github.com") Metadata++;
+        if (request.RequestUri != download || ++Downloads != 1) throw new InvalidOperationException("Unexpected network request during cold setup.");
+        var content = new StreamContent(body);
+        content.Headers.ContentLength = size;
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
     }
 }

@@ -19,7 +19,22 @@ permissions:
   contents: read
 
 jobs:
+  verify-stock-metadata:
+    name: Verify publisher metadata
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compare both frozen release records to Samsung's published metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tests.native_install_metadata
+
   install:
+    needs: verify-stock-metadata
     name: NCD-046 / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'
     runs-on: ${{ matrix.image }}

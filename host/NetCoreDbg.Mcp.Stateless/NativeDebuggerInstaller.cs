@@ -19,13 +19,11 @@ internal sealed class NativeDebuggerInstalledCleanupException(string executableP
 internal static class NativeDebuggerInstaller
 {
     // Limits deliberately exceed current releases but bound hostile metadata and archives.
-    private const long MaxManifest = 2 * 1024 * 1024;
     private const long MaxArchive = 256L * 1024 * 1024;
     private const long MaxEntry = 256L * 1024 * 1024;
     private const long MaxTotal = 1024L * 1024 * 1024;
     private const int MaxEntries = 4096;
     private const int MaxRedirects = 5;
-    private const string ApiPrefix = "/repos/Samsung/netcoredbg/releases/tags/";
     private const string DownloadPrefix = "https://github.com/Samsung/netcoredbg/releases/download/";
     private const string ReceiptName = ".native-debugger-manifest.json";
     private static readonly SemaphoreSlim ProvisionGate = new(1, 1);
@@ -62,31 +60,29 @@ internal static class NativeDebuggerInstaller
             if (existing is not null) return existing;
             var home = LegacyDebuggerDiscovery.GetHomeDirectory();
             var asset = NativeSetup.CurrentAsset();
-            if (string.IsNullOrWhiteSpace(home) || asset is null || !Pinned.TryGetValue(asset, out var release)) return null;
+            if (string.IsNullOrWhiteSpace(home) || asset is null || !Pinned.ContainsKey(asset)) return null;
             var managedRoot = Path.Combine(Path.GetFullPath(home), ".netcoredbg-mcp");
             Directory.CreateDirectory(managedRoot);
             using var client = CreateHttpClient();
             client.Timeout = TimeSpan.FromSeconds(120);
-            return await InstallAsync(client, TagApi(release.Tag),
-                Path.Combine(managedRoot, "netcoredbg"), asset, cancellationToken).ConfigureAwait(false);
+            return await InstallAsync(client, Path.Combine(managedRoot, "netcoredbg"), asset, cancellationToken).ConfigureAwait(false);
         }
         finally { ProvisionGate.Release(); }
     }
 
-    internal static async Task<string> InstallAsync(HttpClient client, Uri releaseApi, string installDirectory, string assetKey, CancellationToken cancellationToken)
+    internal static async Task<string> InstallAsync(HttpClient client, string installDirectory, string assetKey, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(client);
-        ArgumentNullException.ThrowIfNull(releaseApi);
-        ArgumentException.ThrowIfNullOrWhiteSpace(installDirectory);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!Pinned.TryGetValue(assetKey, out var release)) throw new ArgumentException("Unsupported debugger asset.", nameof(assetKey));
-        if (!IsHttpsHost(releaseApi, "api.github.com") || releaseApi.AbsolutePath != ApiPrefix + release.Tag || releaseApi.Query.Length != 0 || releaseApi.Fragment.Length != 0)
-            throw new InvalidOperationException("Release API must be the pinned official Samsung GitHub tag endpoint.");
-        return await InstallVerifiedAsync(client, release, installDirectory, cancellationToken).ConfigureAwait(false);
+        using var source = typeof(NativeDebuggerInstaller).Assembly.GetManifestResourceStream($"Samsung.netcoredbg.{release.Tag}.json")
+            ?? throw new InvalidDataException("The official debugger release metadata is missing from the installation.");
+        using var metadata = JsonDocument.Parse(source);
+        return await InstallVerifiedAsync(client, release, metadata.RootElement, installDirectory, cancellationToken).ConfigureAwait(false);
     }
 
-    // PinnedRelease carries the exact bytes this build accepts; production obtains it only
-    // from Pinned after the tag endpoint check above.
-    internal static async Task<string> InstallVerifiedAsync(HttpClient client, PinnedRelease release, string installDirectory, CancellationToken cancellationToken)
+    // The package carries the official tag metadata. Cold setup needs the distribution URL,
+    // not an anonymous GitHub REST quota; the independently reviewed size/digest pins still apply.
+    internal static async Task<string> InstallVerifiedAsync(HttpClient client, PinnedRelease release, JsonElement metadata, string installDirectory, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(release);
@@ -102,9 +98,8 @@ internal static class NativeDebuggerInstaller
         var parent = Path.GetDirectoryName(target) ?? throw new ArgumentException("Destination needs a parent directory.");
         if (!Directory.Exists(parent)) throw new DirectoryNotFoundException("Installation parent does not exist.");
 
-        using var manifestResponse = await GetAsync(client, TagApi(release.Tag), cancellationToken);
-        var manifestBytes = await ReadBoundedAsync(manifestResponse.Content, MaxManifest, cancellationToken);
-        var (size, expectedHash, assetUri) = ParseManifest(manifestBytes, assetName);
+        cancellationToken.ThrowIfCancellationRequested();
+        var (size, expectedHash, assetUri) = ParseManifest(metadata, assetName, release.Tag);
         if (size != release.Size || !CryptographicOperations.FixedTimeEquals(expectedHash, Convert.FromHexString(release.Sha256)) ||
             !string.Equals(assetUri.AbsoluteUri, DownloadPrefix + release.Tag + "/" + assetName, StringComparison.Ordinal))
             throw new InvalidDataException("Release metadata differs from the pinned official asset.");
@@ -240,14 +235,15 @@ internal static class NativeDebuggerInstaller
         return result!;
     }
 
-    internal static (long Size, byte[] Hash, Uri AssetUri) ParseManifest(byte[] bytes, string assetName)
+    internal static (long Size, byte[] Hash, Uri AssetUri) ParseManifest(JsonElement metadata, string assetName, string expectedTag)
     {
         try
         {
-            using var document = JsonDocument.Parse(bytes);
+            if (!string.Equals(metadata.GetProperty("tag_name").GetString(), expectedTag, StringComparison.Ordinal))
+                throw new InvalidDataException("Release metadata differs from the pinned official tag.");
             JsonElement selected = default;
             var matches = 0;
-            foreach (var asset in document.RootElement.GetProperty("assets").EnumerateArray())
+            foreach (var asset in metadata.GetProperty("assets").EnumerateArray())
             {
                 if (asset.GetProperty("name").GetString() == assetName) { selected = asset; matches++; }
             }
@@ -311,7 +307,6 @@ internal static class NativeDebuggerInstaller
 
     private static bool IsHttpsHost(Uri uri, string host) => uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps && uri.Host.Equals(host, StringComparison.OrdinalIgnoreCase) && uri.IsDefaultPort && uri.UserInfo.Length == 0;
 
-    internal static Uri TagApi(string tag) => new("https://api.github.com/repos/Samsung/netcoredbg/releases/tags/" + tag);
 
     internal static async Task<HttpResponseMessage> GetAsync(HttpClient client, Uri uri, CancellationToken cancellationToken)
     {

@@ -25,6 +25,7 @@
     <ProjectReference Include="../../tools/enc_compiler/EncCompiler.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="DebuggerReleases/*.json" LogicalName="Samsung.netcoredbg.%(Filename).json" />
     <EmbeddedResource Include="../../LICENSE" LogicalName="NetCoreDbg.Mcp.Stateless.LICENSE" />
     <None Include="../../scripts/build-netcoredbg-enc.ps1" Link="scripts/build-netcoredbg-enc.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

@@ -53,7 +53,7 @@ internal static class NativeSetup
                 var homeDirectory = LegacyDebuggerDiscovery.GetHomeDirectory();
                 var asset = CurrentAsset();
                 if (string.IsNullOrWhiteSpace(homeDirectory) || asset is null
-                    || !NativeDebuggerInstaller.Pinned.TryGetValue(asset, out var release))
+                    || !NativeDebuggerInstaller.Pinned.ContainsKey(asset))
                     return await ErrorAsync("No managed home or supported debugger release is available for this platform.").ConfigureAwait(false);
                 var managedRoot = Path.Combine(Path.GetFullPath(homeDirectory), ".netcoredbg-mcp");
                 Directory.CreateDirectory(managedRoot);
@@ -62,7 +62,6 @@ internal static class NativeSetup
                 try
                 {
                     debugger = await NativeDebuggerInstaller.InstallAsync(client,
-                        NativeDebuggerInstaller.TagApi(release.Tag),
                         Path.Combine(managedRoot, "netcoredbg"), asset, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (NativeDebuggerInstalledCleanupException exception)

@@ -33,7 +33,7 @@ public sealed class NativeDebuggerProvisioningTests
             using var handler = new ReleaseHandler(archive);
             using var client = new HttpClient(handler);
 
-            var executable = await install(client, WindowsPin(archive), target, CancellationToken.None);
+            var executable = await install(client, handler, WindowsPin(archive), target, CancellationToken.None);
 
             Assert.Equal(Path.Combine(target, "netcoredbg", "netcoredbg.exe"), executable);
             Assert.Equal("fixture-debugger", await File.ReadAllTextAsync(executable));
@@ -56,7 +56,7 @@ public sealed class NativeDebuggerProvisioningTests
             using var handler = new ReleaseHandler(archive);
             using var client = new HttpClient(handler);
 
-            await install(client, WindowsPin(archive), target, CancellationToken.None);
+            await install(client, handler, WindowsPin(archive), target, CancellationToken.None);
 
             using var receipt = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(target, ".native-debugger-manifest.json")));
             var root = receipt.RootElement;
@@ -88,7 +88,7 @@ public sealed class NativeDebuggerProvisioningTests
                 Directory.GetFiles(target, "*", SearchOption.AllDirectories)
                     .Select(path => Path.GetRelativePath(target, path).Replace('\\', '/'))
                     .OrderBy(path => path, StringComparer.Ordinal).ToArray());
-            Assert.Equal(2, handler.RequestCount);
+            Assert.Equal(1, handler.RequestCount);
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
@@ -111,7 +111,7 @@ public sealed class NativeDebuggerProvisioningTests
             using var handler = new ReleaseHandler(archive);
             using var client = new HttpClient(handler);
 
-            await Assert.ThrowsAsync<InvalidDataException>(() => install(client, WindowsPin(archive), target, CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidDataException>(() => install(client, handler, WindowsPin(archive), target, CancellationToken.None));
 
             Assert.Equal(1, handler.DownloadCount);
             Assert.False(Directory.Exists(target));
@@ -131,27 +131,25 @@ public sealed class NativeDebuggerProvisioningTests
             var archive = CreateArchive();
             using var handler = new ReleaseHandler(archive, "approved-redirect");
             using var client = new HttpClient(handler);
-            var executable = await install(client, WindowsPin(archive), Path.Combine(scratch, "managed"), CancellationToken.None);
+            var executable = await install(client, handler, WindowsPin(archive), Path.Combine(scratch, "managed"), CancellationToken.None);
             Assert.Equal("fixture-debugger", await File.ReadAllTextAsync(executable));
-            Assert.Equal(3, handler.RequestCount);
+            Assert.Equal(2, handler.RequestCount);
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
 
-    [Theory]
-    [InlineData("manifest-stall")]
-    [InlineData("archive-stall")]
-    public async Task ClientDeadlineCancelsStalledResponseBody(string fault)
+    [Fact]
+    public async Task ClientDeadlineCancelsStalledResponseBody()
     {
         var install = VerifiedInstaller();
         var scratch = ModernMcpScratchDirectory.Create();
         var archive = CreateArchive();
-        using var handler = new ReleaseHandler(archive, fault);
+        using var handler = new ReleaseHandler(archive, "archive-stall");
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(1) };
         var target = Path.Combine(scratch, "managed");
         try
         {
-            var operation = install(client, WindowsPin(archive), target, CancellationToken.None);
+            var operation = install(client, handler, WindowsPin(archive), target, CancellationToken.None);
             var entered = await Task.WhenAny(handler.BodyReadStarted, operation, Task.Delay(TimeSpan.FromSeconds(10)));
             if (!ReferenceEquals(entered, handler.BodyReadStarted))
             {
@@ -167,7 +165,7 @@ public sealed class NativeDebuggerProvisioningTests
                 Assert.Fail("The response body exceeded the configured setup deadline.");
             }
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
-            Assert.Equal(fault == "manifest-stall" ? 1 : 2, handler.RequestCount);
+            Assert.Equal(1, handler.RequestCount);
             Assert.False(Directory.Exists(target));
             Assert.False(File.Exists(Path.Combine(target, ".native-debugger-manifest.json")));
             Assert.Empty(Directory.GetDirectories(scratch, ".netcoredbg-stage-*"));
@@ -198,6 +196,7 @@ public sealed class NativeDebuggerProvisioningTests
     [InlineData("missing-assets")]
     [InlineData("wrong-assets")]
     [InlineData("missing-digest-property")]
+    [InlineData("wrong-tag")]
     [InlineData("wrong-size-type")]
     [InlineData("traversal")]
     [InlineData("symlink")]
@@ -217,13 +216,13 @@ public sealed class NativeDebuggerProvisioningTests
             using var handler = new ReleaseHandler(archive, fault);
             using var client = new HttpClient(handler);
 
-            await Assert.ThrowsAsync<InvalidDataException>(() => install(client, WindowsPin(archive), target, CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidDataException>(() => install(client, handler, WindowsPin(archive), target, CancellationToken.None));
 
             Assert.False(Directory.Exists(target));
             Assert.False(File.Exists(Path.Combine(target, ".native-debugger-manifest.json")));
             Assert.False(File.Exists(Path.Combine(scratch, "managed", "escape.txt")));
             if (fault == "foreign-url") Assert.Equal(0, handler.DownloadCount);
-            if (fault == "foreign-redirect") Assert.Equal(2, handler.RequestCount);
+            if (fault == "foreign-redirect") Assert.Equal(1, handler.RequestCount);
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
@@ -243,7 +242,7 @@ public sealed class NativeDebuggerProvisioningTests
             using var handler = new ReleaseHandler(archive);
             using var client = new HttpClient(handler);
 
-            await Assert.ThrowsAsync<IOException>(() => install(client, WindowsPin(archive), target, CancellationToken.None));
+            await Assert.ThrowsAsync<IOException>(() => install(client, handler, WindowsPin(archive), target, CancellationToken.None));
 
             Assert.Equal("preserve", await File.ReadAllTextAsync(sentinel));
             Assert.Equal(0, handler.RequestCount);
@@ -252,41 +251,24 @@ public sealed class NativeDebuggerProvisioningTests
     }
 
     [Theory]
-    [InlineData("http://api.github.com/repos/Samsung/netcoredbg/releases/tags/3.2.0-1092")]
-    [InlineData("https://foreign.invalid/repos/Samsung/netcoredbg/releases/tags/3.2.0-1092")]
-    [InlineData("https://api.github.com/repos/Samsung/netcoredbg/releases/latest")]
-    [InlineData("https://api.github.com/repos/Samsung/netcoredbg/releases/tags/3.1.3-1062")]
-    public async Task UntrustedOrUnpinnedReleaseEndpointIsRejectedBeforeRequest(string api)
+    [InlineData("win64", "3.2.0-1092", "netcoredbg-win64.zip")]
+    [InlineData("linux-amd64", "3.2.0-1092", "netcoredbg-linux-amd64.tar.gz")]
+    [InlineData("linux-arm64", "3.2.0-1092", "netcoredbg-linux-arm64.tar.gz")]
+    [InlineData("osx-arm64", "3.2.0-1092", "netcoredbg-osx-arm64.zip")]
+    [InlineData("osx-amd64", "3.1.3-1062", "netcoredbg-osx-amd64.tar.gz")]
+    public async Task ColdSetupUsesOnlyThePinnedArchiveAndRefusesUnverifiedBytes(string platform, string tag, string asset)
     {
-        var install = Installer();
         var scratch = ModernMcpScratchDirectory.Create();
         try
         {
-            using var handler = new ReleaseHandler(CreateArchive());
+            using var handler = new ReleaseHandler(CreateArchive(), assetKey: asset, tag: tag);
             using var client = new HttpClient(handler);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => install(client, new Uri(api), Path.Combine(scratch, "managed"), "win64", CancellationToken.None));
-            Assert.Equal(0, handler.RequestCount);
-        }
-        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
-    }
-
-    [Fact]
-    public async Task MetadataNotMatchingThePinnedDigestIsRejectedBeforeDownload()
-    {
-        var install = Installer();
-        var scratch = ModernMcpScratchDirectory.Create();
-        try
-        {
-            using var handler = new ReleaseHandler(CreateArchive(), tag: "3.2.0-1092");
-            using var client = new HttpClient(handler);
-
-            await Assert.ThrowsAsync<InvalidDataException>(
-                () => install(client, new Uri("https://api.github.com/repos/Samsung/netcoredbg/releases/tags/3.2.0-1092"),
-                    Path.Combine(scratch, "managed"), "win64", CancellationToken.None));
-
+            var target = Path.Combine(scratch, "managed");
+            var method = InstallerType().GetMethod("InstallAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+            await Assert.ThrowsAsync<InvalidDataException>(() => (Task<string>)method.Invoke(null, [client, target, platform, CancellationToken.None])!);
             Assert.Equal(1, handler.RequestCount);
-            Assert.Equal(0, handler.DownloadCount);
-            Assert.False(Directory.Exists(Path.Combine(scratch, "managed")));
+            Assert.Equal(1, handler.DownloadCount);
+            Assert.False(Directory.Exists(target));
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
@@ -364,12 +346,12 @@ public sealed class NativeDebuggerProvisioningTests
             using var client = new HttpClient(handler);
             if (fault is not null)
             {
-                await Assert.ThrowsAsync<InvalidDataException>(() => install(client, LinuxPin(archive), target, CancellationToken.None));
+                await Assert.ThrowsAsync<InvalidDataException>(() => install(client, handler, LinuxPin(archive), target, CancellationToken.None));
                 Assert.False(Directory.Exists(target));
             }
             else
             {
-                var executable = await install(client, LinuxPin(archive), target, CancellationToken.None);
+                var executable = await install(client, handler, LinuxPin(archive), target, CancellationToken.None);
                 Assert.Equal("fixture-debugger", await File.ReadAllTextAsync(executable));
                 if (!OperatingSystem.IsWindows()) Assert.NotEqual(0, (int)(File.GetUnixFileMode(executable) & UnixFileMode.UserExecute));
             }
@@ -390,7 +372,7 @@ public sealed class NativeDebuggerProvisioningTests
             using var client = new HttpClient(handler);
             using var cancellation = new CancellationTokenSource();
             cancellation.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => install(client, WindowsPin(archive), target, cancellation.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => install(client, handler, WindowsPin(archive), target, cancellation.Token));
             Assert.False(Path.Exists(target));
             Assert.False(File.Exists(Path.Combine(target, ".native-debugger-manifest.json")));
         }
@@ -412,7 +394,7 @@ public sealed class NativeDebuggerProvisioningTests
                 File.WriteAllText(Path.Combine(target, "sentinel"), "preserve");
             });
             using var client = new HttpClient(handler);
-            await Assert.ThrowsAsync<IOException>(() => install(client, WindowsPin(archive), target, CancellationToken.None));
+            await Assert.ThrowsAsync<IOException>(() => install(client, handler, WindowsPin(archive), target, CancellationToken.None));
             Assert.Equal("preserve", await File.ReadAllTextAsync(Path.Combine(target, "sentinel")));
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
@@ -437,7 +419,7 @@ public sealed class NativeDebuggerProvisioningTests
             });
             using var client = new HttpClient(handler);
 
-            var error = await Assert.ThrowsAnyAsync<IOException>(() => install(client, WindowsPin(archive), target, CancellationToken.None));
+            var error = await Assert.ThrowsAnyAsync<IOException>(() => install(client, handler, WindowsPin(archive), target, CancellationToken.None));
 
             var executable = Path.Combine(target, "netcoredbg", "netcoredbg.exe");
             Assert.True(File.Exists(executable));
@@ -472,7 +454,7 @@ public sealed class NativeDebuggerProvisioningTests
             });
             using var client = new HttpClient(handler);
 
-            var error = await Assert.ThrowsAsync<AggregateException>(() => install(client, WindowsPin(archive), target, CancellationToken.None));
+            var error = await Assert.ThrowsAsync<AggregateException>(() => install(client, handler, WindowsPin(archive), target, CancellationToken.None));
 
             Assert.NotNull(staging);
             Assert.Equal(staging, error.Data["StagingPath"]);
@@ -528,20 +510,11 @@ public sealed class NativeDebuggerProvisioningTests
         return type!;
     }
 
-    private static Func<HttpClient, Uri, string, string, CancellationToken, Task<string>> Installer()
+    private static Func<HttpClient, ReleaseHandler, object, string, CancellationToken, Task<string>> VerifiedInstaller()
     {
-        var method = InstallerType().GetMethod("InstallAsync", BindingFlags.Static | BindingFlags.NonPublic);
-        Assert.NotNull(method);
-        return (client, api, target, platform, cancellation) =>
-            (Task<string>)method!.Invoke(null, [client, api, target, platform, cancellation])!;
-    }
-
-    private static Func<HttpClient, object, string, CancellationToken, Task<string>> VerifiedInstaller()
-    {
-        var method = InstallerType().GetMethod("InstallVerifiedAsync", BindingFlags.Static | BindingFlags.NonPublic);
-        Assert.NotNull(method);
-        return (client, release, target, cancellation) =>
-            (Task<string>)method!.Invoke(null, [client, release, target, cancellation])!;
+        var method = InstallerType().GetMethod("InstallVerifiedAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+        return (client, handler, release, target, cancellation) =>
+            (Task<string>)method.Invoke(null, [client, release, handler.Metadata(), target, cancellation])!;
     }
 
     private static byte[] CreateArchive(string? fault = null)
@@ -582,46 +555,28 @@ public sealed class NativeDebuggerProvisioningTests
         internal Task BodyReadStarted => _stall.Started;
         internal void ReleaseStall() => _stall.Release();
 
+        private string AssetUrl => "https://github.com/Samsung/netcoredbg/releases/download/" + tag + "/" + assetKey;
+
+        internal JsonElement Metadata()
+        {
+            if (fault is "missing-assets" or "wrong-assets")
+                return JsonSerializer.SerializeToElement(fault == "missing-assets" ? new { } : (object)new { assets = new { } });
+            var asset = new Dictionary<string, object?>
+            {
+                ["name"] = assetKey,
+                ["browser_download_url"] = fault == "foreign-url" ? "https://foreign.invalid/archive.zip" : AssetUrl,
+                ["size"] = fault == "wrong-size-type" ? "invalid" : fault == "oversize" ? 300L * 1024 * 1024 : archive.Length,
+                ["digest"] = fault == "missing-digest" ? null : "sha256:" + (fault == "digest" ? new string('0', 64) : Convert.ToHexString(SHA256.HashData(archive)).ToLowerInvariant()),
+            };
+            if (fault == "missing-digest-property") asset.Remove("digest");
+            return JsonSerializer.SerializeToElement(new { tag_name = fault == "wrong-tag" ? "unexpected" : tag, assets = new[] { asset } });
+        }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             RequestCount++;
-            var apiUrl = "https://api.github.com/repos/Samsung/netcoredbg/releases/tags/" + tag;
-            var assetUrl = "https://github.com/Samsung/netcoredbg/releases/download/" + tag + "/" + assetKey;
+            var assetUrl = AssetUrl;
             var url = request.RequestUri!.AbsoluteUri;
-            if (url == apiUrl)
-            {
-                if (fault == "manifest-stall")
-                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(_stall) });
-                if (fault is "missing-assets" or "wrong-assets" or "missing-digest-property" or "wrong-size-type")
-                {
-                    var malformed = fault switch
-                    {
-                        "missing-assets" => "{}",
-                        "wrong-assets" => "{\"assets\":{}}",
-                        "missing-digest-property" => JsonSerializer.Serialize(new { assets = new[] { new { name = assetKey, browser_download_url = assetUrl, size = archive.Length } } }),
-                        _ => JsonSerializer.Serialize(new { assets = new[] { new { name = assetKey, browser_download_url = assetUrl, size = "invalid", digest = "sha256:" + new string('0', 64) } } }),
-                    };
-                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                    {
-                        Content = new StringContent(malformed, Encoding.UTF8, "application/json"),
-                    });
-                }
-                var digest = fault == "digest" ? new string('0', 64) : Convert.ToHexString(SHA256.HashData(archive)).ToLowerInvariant();
-                var manifest = JsonSerializer.Serialize(new
-                {
-                    tag_name = tag,
-                    assets = new[] { new {
-                        name = assetKey,
-                        browser_download_url = fault == "foreign-url" ? "https://foreign.invalid/archive.zip" : assetUrl,
-                        size = fault == "oversize" ? 300L * 1024 * 1024 : archive.Length,
-                        digest = fault == "missing-digest" ? null : "sha256:" + digest,
-                    } },
-                });
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(manifest, Encoding.UTF8, "application/json"),
-                });
-            }
             if (url == assetUrl)
             {
                 DownloadCount++;

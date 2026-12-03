@@ -101,8 +101,11 @@ stock Samsung archive pinned for the server architecture into the managed
 directory. Windows x64, Linux x64/arm64 and macOS arm64 use
 [3.2.0-1092](https://github.com/Samsung/netcoredbg/releases/tag/3.2.0-1092).
 Intel macOS uses [3.1.3-1062](https://github.com/Samsung/netcoredbg/releases/tag/3.1.3-1062),
-which includes the x64 adapter. Setup checks the archive's name, size and SHA-256
-against the pin. A mismatch or an occupied destination without a usable debugger
+which includes the x64 adapter. The package contains the official asset metadata
+for those exact tags, checked against Samsung's release records before qualification.
+Cold setup fetches only the pinned archive; it needs neither a GitHub token nor a
+GitHub API quota. It verifies the release tag, asset URL, size and SHA-256 before
+publishing the installation. A mismatch or an occupied destination without a usable debugger
 fails without replacing an existing installation. Acquisition has a 120-second
 cancellation deadline, including response-body reads; blocked local filesystem
 operations may take longer. Linux and macOS require an available exclusive
