@@ -40,9 +40,19 @@ internal static partial class NativeUiFallbackReader
                 : NativeUiFallbackDiscovery.NotFoundReason(criteria));
         }
 
-        var selected = SelectedChild(automation, resolved.Element!, envelope.ProcessId, launch);
-        return NativeUiFallbackDiscovery.Respond(window,
-            selected ?? NativeUiSelectionContract.FallbackEmptyPayload(), null);
+        try
+        {
+            var selected = SelectedChild(automation, resolved.Element!, envelope.ProcessId, launch);
+            return NativeUiFallbackDiscovery.Respond(window,
+                selected ?? NativeUiSelectionContract.FallbackEmptyPayload(), null);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // A container whose children cannot be walked has no readable selection, which
+            // the released profile answers with the -1 row rather than an error.
+            return NativeUiFallbackDiscovery.Respond(window, NativeUiSelectionContract.FallbackEmptyPayload(),
+                null);
+        }
     }
 
     /// <summary>
