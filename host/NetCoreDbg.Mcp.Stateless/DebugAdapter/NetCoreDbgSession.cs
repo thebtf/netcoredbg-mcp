@@ -2301,6 +2301,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 throw new DapLaunchRefusedException();
             }
+            _providerLaunchAccepted = true;
         }
         finally
         {
@@ -3889,6 +3890,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         switch (eventName)
         {
             case "process":
+                if (_attachTarget is not null && TryGetInt32(body, "systemProcessId") != _attachProcessId)
+                    _providerAttachTargetChanged = true;
                 CaptureNativeSceneTargetIdentity(body);
                 if (_resourceEventObserver is not null)
                 {
@@ -4497,6 +4500,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         public static bool IsExited(SafeProcessHandle process) =>
             !process.IsInvalid && !process.IsClosed && WaitForSingleObject(process, 0) == 0;
 
+        internal static bool TryReadCreationFileTime(SafeProcessHandle process, out long fileTime)
+        {
+            fileTime = 0;
+            if (!GetProcessTimes(process, out var creation, out _, out _, out _)) return false;
+            fileTime = ((long)(uint)creation.dwHighDateTime << 32) | (uint)creation.dwLowDateTime;
+            return fileTime > 0;
+        }
+
         public static bool TryReadIdentity(SafeProcessHandle process, out string executablePath, out long creationUtcTicks)
         {
             executablePath = string.Empty;
@@ -4521,13 +4532,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 var length = checked((int)characters);
                 ReadOnlySpan<char> imagePath = image.AsSpan(0, length);
                 if (image[length] != '\0' || imagePath.IndexOf('\0') >= 0 || imagePath.IsWhiteSpace()
-                    || !GetProcessTimes(process, out var creation, out _, out _, out _))
-                {
-                    return false;
-                }
-
-                var fileTime = ((long)(uint)creation.dwHighDateTime << 32) | (uint)creation.dwLowDateTime;
-                if (fileTime <= 0)
+                    || !TryReadCreationFileTime(process, out var fileTime))
                 {
                     return false;
                 }

@@ -1,0 +1,79 @@
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
+
+internal sealed partial class NetCoreDbgSession
+{
+    private volatile bool _providerLaunchAccepted;
+    private volatile bool _providerAttachTargetChanged;
+
+    // This lease observes the exact kernel object. It grants no UI, debugger or cleanup authority.
+    internal sealed class ProviderTextTargetLease : IDisposable
+    {
+        private readonly NetCoreDbgSession _session;
+        private readonly SafeProcessHandle _source, _held;
+        internal int ProcessId { get; }
+        internal long CreationFileTime { get; }
+
+        private ProviderTextTargetLease(NetCoreDbgSession session, SafeProcessHandle source, SafeProcessHandle held,
+            int pid, long birth) => (_session, _source, _held, ProcessId, CreationFileTime) = (session, source, held, pid, birth);
+
+        internal static ProviderTextTargetLease? Acquire(NetCoreDbgSession session)
+        {
+            var source = session.ProviderTextSource(out var pid);
+            if (source is null) return null;
+            SafeProcessHandle? held = null;
+            try
+            {
+                // Noninheritable duplicate of our query/synchronize handle; never reopen a PID.
+                const uint sameAccess = 2;
+                if (!DuplicateProviderHandle(-1, source, -1, out held, 0, false, sameAccess) ||
+                    !WindowsNativeSceneProcess.TryReadCreationFileTime(held, out var birth)) return null;
+                var lease = new ProviderTextTargetLease(session, source, held, pid, birth);
+                if (!lease.IsCurrent) return null;
+                held = null;
+                return lease;
+            }
+            catch (ObjectDisposedException) { return null; } // Retirement closed the source before duplication.
+            finally { held?.Dispose(); }
+        }
+
+        internal bool IsCurrent => !_held.IsClosed && ReferenceEquals(_source, _session.ProviderTextSource(out var pid)) &&
+            pid == ProcessId && WindowsNativeSceneProcess.IsAlive(_held);
+
+        // A revoked session and a failed wait are not proof that an uncertain write's target exited.
+        internal bool HasExited => WindowsNativeSceneProcess.IsExited(_held);
+        public void Dispose() => _held.Dispose();
+    }
+
+    private SafeProcessHandle? ProviderTextSource(out int pid)
+    {
+        pid = 0;
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _nativeUiInvokeAuthorityInvalidated) != 0 || !IsUsable) return null;
+        lock (_cleanupGate)
+        {
+            if (_cleanupTask is not null || _attachClosing) return null;
+            if (_attachTarget is { } attached)
+            {
+                if (_providerAttachTargetChanged || _attachHandshake?.IsCompletedSuccessfully != true) return null;
+                pid = _attachProcessId;
+                return attached;
+            }
+        }
+        lock (_nativeSceneTargetIdentityGate)
+        {
+            if (!_providerLaunchAccepted || _nativeSceneCaptureAuthorityInvalidated != 0 ||
+                _nativeSceneTargetIdentity is not { } identity || _nativeSceneLaunchTarget is not { } launched) return null;
+            pid = identity.ProcessId;
+            return launched;
+        }
+    }
+
+    internal ProviderTextTargetLease? AcquireProviderTextTarget() => ProviderTextTargetLease.Acquire(this);
+
+    [DllImport("kernel32.dll", EntryPoint = "DuplicateHandle", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DuplicateProviderHandle(nint sourceProcess, SafeProcessHandle source, nint destinationProcess,
+        out SafeProcessHandle copy, uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint flags);
+}
