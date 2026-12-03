@@ -23,6 +23,11 @@ on:
         options: [qualification, preflight, winforms-modal]
         default: qualification
         required: true
+      lifecycle_journey:
+        description: Run just one target lifetime for compatibility, freshness and activity
+        type: choice
+        options: [full, observations]
+        default: full
       lifecycle_platform:
         description: Limit a lifecycle diagnostic to the affected system
         type: choice
@@ -329,11 +334,13 @@ jobs:
           python -m pip install uv==0.13.5 psutil==7.2.2
 
       - name: Run the two-sided launch diagnostic
+        env:
+          LIFECYCLE_JOURNEY: ${{ inputs.lifecycle_journey || 'full' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m tests.native_lifecycle_driver --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+          python -m tests.native_lifecycle_driver --journey $env:LIFECYCLE_JOURNEY --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
 
       - name: Retain the diagnostic archive, including whatever one side reached
         if: always()

@@ -522,6 +522,7 @@ def namespace(tmp_path: Path, **overrides: object) -> argparse.Namespace:
         "debugger": debugger,
         "program": program,
         "sha": "cafe",
+        "journey": "full",
         "root": root,
         "output": output,
         "peer_arguments": ["--legacy-compat"],

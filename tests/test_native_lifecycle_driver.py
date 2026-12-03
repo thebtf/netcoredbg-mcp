@@ -51,6 +51,19 @@ def passed(label: str) -> dict:
     }
 
 
+def test_observation_only_summary_cannot_credit_unrequested_restarts():
+    sides = {name: passed(name) for name in ("candidate", "reference")}
+    for side in sides.values():
+        side["restarts"] = {"launches": 1, "restarts": [], "complete": True}
+    summary = driver.summarize(STAMP, {**HASHES, "journey": "observations"}, sides)
+    assert summary["slice"].startswith("one owned lifetime")
+    for name in sides:
+        assert summary["sides"][name]["launches"] == 1
+        assert summary["restart"]["covered"][name] == {
+            "rebuild=false": False, "rebuild=true": False,
+        }
+
+
 def test_the_diagnostic_has_no_receipt_and_no_product_claim():
     summary = driver.summarize(
         STAMP, HASHES, {"candidate": passed("candidate"), "reference": passed("reference")}
@@ -187,6 +200,7 @@ def test_observe_side_refuses_a_directory_it_does_not_own(monkeypatch, tmp_path)
         "entry": tmp_path / "host",
         "root": tmp_path / "root",
         "output": tmp_path / "output",
+        "journey": "full",
     }
     plan["root"].mkdir()
     (plan["root"] / "prior").write_bytes(b"another run")
@@ -219,6 +233,7 @@ def test_observe_side_keeps_the_evidence_of_a_failed_observer(monkeypatch, tmp_p
         "entry": tmp_path / "host",
         "root": tmp_path / "root",
         "output": tmp_path / "output",
+        "journey": "full",
     }
 
     def fake_run(argv, cwd, stdout, stderr, timeout, check):
@@ -260,6 +275,7 @@ def test_a_timed_out_observer_is_recorded_as_a_failure(monkeypatch, tmp_path):
         "entry": tmp_path / "server",
         "root": tmp_path / "root",
         "output": tmp_path / "output",
+        "journey": "full",
     }
 
     def fake_run(*argv, **kwargs):
@@ -443,6 +459,7 @@ def test_partial_stages_survive_a_failed_observer(monkeypatch, tmp_path):
         "entry": tmp_path / "host",
         "root": tmp_path / "root",
         "output": tmp_path / "output",
+        "journey": "full",
     }
 
     def fake_run(argv, cwd, stdout, stderr, timeout, check):

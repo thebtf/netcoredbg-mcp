@@ -112,7 +112,7 @@ LIMITS = (
 # ── the two installed peers ──────────────────────────────────────────────
 
 
-def plans(entries: dict[str, Path], work: Path) -> dict[str, dict]:
+def plans(entries: dict[str, Path], work: Path, journey: str = "full") -> dict[str, dict]:
     """One plan per installed peer, each with its own fresh root and output directory."""
     require(
         set(entries) == {label for label, _, _ in SIDES},
@@ -122,6 +122,7 @@ def plans(entries: dict[str, Path], work: Path) -> dict[str, dict]:
         label: {
             "peer": peer,
             "arguments": list(arguments),
+            "journey": journey,
             "entry": entries[label],
             "root": work / "run" / label / "root",
             "output": work / "run" / label / "output",
@@ -153,6 +154,8 @@ def observer_command(
         str(plan["root"]),
         "--output",
         str(plan["output"]),
+        "--journey",
+        plan["journey"],
     ]
     if plan["arguments"]:
         argv += ["--", *plan["arguments"]]
@@ -528,7 +531,8 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
     )
     return {
         "card": CARD,
-        "slice": SLICE,
+        "slice": "one owned lifetime: compatibility, freshness, activity and stop"
+        if hashes.get("journey") == "observations" else SLICE,
         "diagnostic": True,
         "platform": stamp["platform"],
         "sourceSha": stamp["sourceSha"],
@@ -608,7 +612,8 @@ def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
     """A run that stopped before observing still records what it reached and why."""
     return {
         "card": CARD,
-        "slice": SLICE,
+        "slice": "one owned lifetime: compatibility, freshness, activity and stop"
+        if hashes.get("journey") == "observations" else SLICE,
         "diagnostic": True,
         "platform": stamp["platform"],
         "sourceSha": stamp["sourceSha"],
@@ -660,7 +665,7 @@ def run_owned(
     archive.mkdir()
     logs = archive / "logs"
     logs.mkdir()
-    hashes: dict = {"sourceSha": args.source_sha}
+    hashes: dict = {"sourceSha": args.source_sha, "journey": args.journey}
     try:
         package = pair.build(args.platform, checkout, work)
         hashes["package"] = package.name
@@ -710,7 +715,7 @@ def run_owned(
         )
         pair.save(archive / "identity.json", {**stamp, **hashes})
         records = run_sides(
-            plans({"candidate": executable, "reference": reference}, work),
+            plans({"candidate": executable, "reference": reference}, work, args.journey),
             platform_key=args.platform,
             adapter=adapter,
             program=program,
@@ -735,6 +740,7 @@ def run_owned(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--journey", choices=("full", "observations"), default="full")
     parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)

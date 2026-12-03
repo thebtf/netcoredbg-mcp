@@ -1562,6 +1562,7 @@ class Inputs:
     root: Path
     output: Path
     sha: str
+    journey: str = "full"
 
 
 def prepare(arguments: argparse.Namespace) -> Inputs:
@@ -1606,6 +1607,7 @@ def prepare(arguments: argparse.Namespace) -> Inputs:
         root=root,
         output=output,
         sha=arguments.sha,
+        journey=arguments.journey,
     )
 
 
@@ -1653,16 +1655,17 @@ async def journey(
 ) -> dict[str, Any]:
     initialized = await peer.initialize()
     tools = await peer.catalog()
-    missing = [name for name in REQUIRED_TOOLS if name not in tools]
+    required = (name for name in REQUIRED_TOOLS if inputs.journey == "full"
+                or name not in ("restart_debug", "get_build_diagnostics"))
+    missing = [name for name in required if name not in tools]
     require(not missing, f"The installed peer does not advertise {missing}")
     owned.sample()
 
-    refusals = [
-        await refusal_case(peer, owned, program, cwd, MISSING_PROFILE, "unknown-profile")
-    ]
-    stages["refusals"] = list(refusals)
-    refusals.append(await corrupt_profile_case(peer, owned, profile, program, cwd))
-    stages["refusals"] = refusals
+    if inputs.journey == "full":
+        stages["refusals"].append(
+            await refusal_case(peer, owned, program, cwd, MISSING_PROFILE, "unknown-profile")
+        )
+        stages["refusals"].append(await corrupt_profile_case(peer, owned, profile, program, cwd))
 
     # Read before this side starts anything: the verdict is about the assembly the launch
     # will run, taken from an idle session, and it may not report a mutation.
@@ -1678,47 +1681,48 @@ async def journey(
     stages["stops"].append(stopped)
     # The same two tools against the idle session that stop already produced.
     stages["stopped"] = await observe_stopped(peer)
-    # The second launch is also the restartable one: it saves the staged build project
-    # without building it, so the two restarts below reuse this exact console.
-    second = await launch_and_observe(
-        peer, owned, program, cwd, f"{nonce}-g2", project=cwd
-    )
-    require(
-        (second["pid"], second["birth"]) != (first["pid"], first["birth"]),
-        "The second generation reused the first process identity",
-    )
-    stages["launches"].append(second)
+    if inputs.journey == "full":
+        # The second launch is also the restartable one: it saves the staged build project
+        # without building it, so the two restarts below reuse this exact console.
+        second = await launch_and_observe(
+            peer, owned, program, cwd, f"{nonce}-g2", project=cwd
+        )
+        require(
+            (second["pid"], second["birth"]) != (first["pid"], first["birth"]),
+            "The second generation reused the first process identity",
+        )
+        stages["launches"].append(second)
 
-    project_file = cwd / PROJECT_FILE
-    require(
-        same_path(second["program"], build_output(cwd)),
-        f"The restartable launch did not start the staged build output {build_output(cwd)}",
-    )
-    kept = await restart_and_observe(
-        peer,
-        owned,
-        second,
-        project_file,
-        rebuild=False,
-        label=f"{nonce}-g2-kept",
-        stages=stages,
-    )
-    stages["restarts"].append(kept)
-    # A rebuild that reproduced identical bytes would prove nothing, so the staged project
-    # carries a new assembly version before the rebuilding restart.
-    mark_project_revision(cwd, PROJECT_VERSION)
-    rebuilt = await restart_and_observe(
-        peer,
-        owned,
-        kept,
-        project_file,
-        rebuild=True,
-        label=f"{nonce}-g2-built",
-        stages=stages,
-    )
-    stages["restarts"].append(rebuilt)
-    stopped_again = await stop_and_confirm(peer, owned, rebuilt["label"])
-    stages["stops"].append(stopped_again)
+        project_file = cwd / PROJECT_FILE
+        require(
+            same_path(second["program"], build_output(cwd)),
+            f"The restartable launch did not start the staged build output {build_output(cwd)}",
+        )
+        kept = await restart_and_observe(
+            peer,
+            owned,
+            second,
+            project_file,
+            rebuild=False,
+            label=f"{nonce}-g2-kept",
+            stages=stages,
+        )
+        stages["restarts"].append(kept)
+        # A rebuild that reproduced identical bytes would prove nothing, so the staged project
+        # carries a new assembly version before the rebuilding restart.
+        mark_project_revision(cwd, PROJECT_VERSION)
+        rebuilt = await restart_and_observe(
+            peer,
+            owned,
+            kept,
+            project_file,
+            rebuild=True,
+            label=f"{nonce}-g2-built",
+            stages=stages,
+        )
+        stages["restarts"].append(rebuilt)
+        stopped_again = await stop_and_confirm(peer, owned, rebuilt["label"])
+        stages["stops"].append(stopped_again)
 
     return {
         "peer": inputs.peer,
@@ -1726,13 +1730,14 @@ async def journey(
         "protocol": initialized.get("protocolVersion"),
         "server": initialized.get("serverInfo"),
         "tools": tools,
-        "refusals": refusals,
+        "refusals": stages["refusals"],
         "inspection": stages["inspection"],
         "observations": stages["observations"],
         "stopped": stages["stopped"],
-        "launches": [first, second],
-        "restarts": [kept, rebuilt],
-        "stops": [stopped, stopped_again],
+        "launches": stages["launches"],
+        "restarts": stages["restarts"],
+        "stops": stages["stops"],
+        "journey": inputs.journey,
         "provenance": {
             "entry": str(inputs.entry),
             "entrySha256": sha256(inputs.entry),
@@ -1832,6 +1837,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entry", required=True, type=Path)
     parser.add_argument("--debugger", required=True, type=Path)
     parser.add_argument("--program", required=True, type=Path)
+    parser.add_argument("--journey", choices=("full", "observations"), default="full")
     parser.add_argument("--sha", required=True)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
