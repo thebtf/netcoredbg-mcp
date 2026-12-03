@@ -158,6 +158,25 @@ def test_progress_silence_is_not_absence_of_a_launch_request():
     assert active.launch_feedback(frames, None) is None
 
 
+def test_launch_feedback_requires_a_complete_delivered_sequence_on_both_peers():
+    def record(values):
+        return {"launchProgress": {"received": [
+            {"progressToken": "owned-console-start", "progress": value, "total": 100,
+             "message": message} for value, message in values
+        ], "violations": []}}
+
+    phases = [(0, "Starting"), (60, "Initializing"), (70, "Setting breakpoints"),
+              (80, "Launching"), (100, "Started")]
+    full = record(phases)
+    assert active.compare_launch_feedback(full, record(phases))["matchesReference"]
+    assert not active.compare_launch_feedback(record([]), record([]))["matchesReference"]
+    assert not active.compare_launch_feedback(full, record(phases[:-1]))["candidateComplete"]
+    assert not active.compare_launch_feedback(full, record([*phases[:-1], (100, "Stopping")]))["matchesReference"]
+    late = record(phases)
+    late["launchProgress"]["violations"].append(20)
+    assert not active.compare_launch_feedback(full, late)["matchesReference"]
+
+
 def test_a_delivery_is_credited_only_inside_the_change_that_caused_it():
     frames, _, table = wire(
         CALLS,

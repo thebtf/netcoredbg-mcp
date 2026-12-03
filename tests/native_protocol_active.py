@@ -314,6 +314,24 @@ def launch_feedback(frames: list[dict], exchange: dict | None) -> dict | None:
     return {'received': received, 'violations': violations}
 
 
+def compare_launch_feedback(reference: dict, candidate: dict) -> dict:
+    """Compare only progress for the owned, non-building start, not active resources."""
+    def complete(feedback: dict | None) -> bool:
+        if not feedback or feedback.get("violations") != []:
+            return False
+        rows = feedback.get("received", [])
+        return (
+            [row.get("progress") for row in rows] == [0, 60, 70, 80, 100]
+            and all(row.get("total") == 100 and isinstance(row.get("message"), str)
+                    and row["message"] for row in rows)
+        )
+
+    left, right = reference.get("launchProgress"), candidate.get("launchProgress")
+    left_ok, right_ok = complete(left), complete(right)
+    return {"referenceComplete": left_ok, "candidateComplete": right_ok,
+            "matchesReference": left_ok and right_ok and left["received"] == right["received"]}
+
+
 def mutation_points(frames: list[dict], calls: dict, labels=WINDOWS) -> list[tuple[int, str]]:
     """Frame index of every change request, in wire order."""
     points = []
@@ -1082,6 +1100,7 @@ def compare(reference: dict, candidate: dict) -> dict:
         "deliveryDifferences": delivery_differences,
         "deliveryOrderDifferences": order_differences,
         "deliveryCountDifferences": count_differences,
+        "launchFeedback": compare_launch_feedback(reference, candidate),
         "requirements": observed,
         "unmet": {name: sorted(key for key, held in held.items() if not held)
                   for name, held in observed.items()},

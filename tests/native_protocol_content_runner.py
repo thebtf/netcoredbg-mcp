@@ -638,6 +638,7 @@ def main() -> None:
                 "hostSha256": summary["hashes"]["hostSha256"],
                 "wheelSha256": summary["hashes"]["wheelSha256"],
                 "contentComplete": summary["contentComplete"],
+                "launchFeedback": summary["active"]["launchFeedback"],
                 "productStatus": summary["productStatus"],
                 "receipt": summary["receipt"],
                 "counts": summary["counts"],
