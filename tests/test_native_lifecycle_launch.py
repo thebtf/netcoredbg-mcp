@@ -321,28 +321,98 @@ def test_launch_request_uses_the_released_snake_case_surface(tmp_path: Path) -> 
     assert request["env"][observer.GENERATION_VARIABLE] == "gen"
 
 
+def test_launch_request_saves_the_staged_project_without_building_it(tmp_path: Path) -> None:
+    request = observer.launch_request(tmp_path / "p.dll", tmp_path, "gen", project=tmp_path)
+    assert request["pre_build"] is False
+    assert request["build_project"] == str(tmp_path / observer.PROJECT_FILE)
+    assert request["build_configuration"] == observer.BUILD_CONFIGURATION
+    assert observer.restart_request(False) == {"rebuild": False}
+    assert observer.restart_request(True) == {"rebuild": True}
+
+
 # -------------------------------------------------------------------- staging
 
 
-def test_stage_program_places_the_fixture_inside_the_peer_project(tmp_path: Path) -> None:
+def fixture(tmp_path: Path) -> Path:
+    directory = tmp_path / "fixture"
+    directory.mkdir()
+    (directory / observer.PROJECT_FILE).write_text(
+        '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n'
+        "    <TargetFramework>net8.0</TargetFramework>\n"
+        "  </PropertyGroup>\n</Project>\n",
+        encoding="utf-8",
+    )
+    (directory / observer.PROJECT_SOURCE).write_text("// owned fixture\n", encoding="utf-8")
+    return directory
+
+
+def built(tmp_path: Path) -> Path:
     source = tmp_path / "build"
     source.mkdir()
     (source / "NativePauseApp.dll").write_bytes(b"assembly")
     (source / "NativePauseApp.runtimeconfig.json").write_text("{}", encoding="utf-8")
+    return source / "NativePauseApp.dll"
+
+
+def test_stage_project_places_the_buildable_fixture_inside_the_peer_project(
+    tmp_path: Path,
+) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    staged = observer.stage_program(source / "NativePauseApp.dll", project)
-    assert staged == project / "NativePauseApp.dll"
-    assert (project / "NativePauseApp.runtimeconfig.json").is_file()
+    staged, project_file = observer.stage_project(built(tmp_path), project, fixture(tmp_path))
+    assert project_file == project / observer.PROJECT_FILE
+    assert project_file.is_file()
+    assert (project / observer.PROJECT_SOURCE).is_file()
+    assert staged == observer.build_output(project)
+    assert staged.is_file()
+    assert (staged.parent / "NativePauseApp.runtimeconfig.json").is_file()
 
 
-def test_stage_program_refuses_a_missing_runtime_config(tmp_path: Path) -> None:
+def test_stage_project_refuses_a_missing_runtime_config(tmp_path: Path) -> None:
     program = tmp_path / "NativePauseApp.dll"
     program.write_bytes(b"assembly")
     project = tmp_path / "project"
     project.mkdir()
     with pytest.raises(ValueError, match="Missing owned prerequisite"):
-        observer.stage_program(program, project)
+        observer.stage_project(program, project, fixture(tmp_path))
+
+
+def test_stage_project_refuses_a_fixture_without_its_project_or_source(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="Missing owned prerequisite"):
+        observer.stage_project(built(tmp_path), project, empty)
+
+
+def test_mark_project_revision_changes_the_staged_version_only(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    source = fixture(tmp_path)
+    observer.stage_project(built(tmp_path), project, source)
+    original = (source / observer.PROJECT_FILE).read_text(encoding="utf-8")
+    staged = observer.mark_project_revision(project, "1.0.4242")
+    text = staged.read_text(encoding="utf-8")
+    assert "<Version>1.0.4242</Version>" in text
+    assert "<Version>" not in original
+    observer.mark_project_revision(project, "1.0.4343")
+    assert (project / observer.PROJECT_FILE).read_text(encoding="utf-8").count("<Version>") == 1
+
+
+def test_artifact_reports_the_bytes_the_launch_runs(tmp_path: Path) -> None:
+    path = tmp_path / "NativePauseApp.dll"
+    path.write_bytes(b"assembly")
+    first = observer.artifact(path)
+    assert first["sha256"] == observer.sha256(path)
+    assert first["size"] == len(b"assembly")
+    path.write_bytes(b"assembly-v2")
+    assert observer.artifact(path)["sha256"] != first["sha256"]
+
+
+def test_artifact_refuses_a_missing_assembly(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="staged assembly is missing"):
+        observer.artifact(tmp_path / "absent.dll")
 
 
 # ------------------------------------------------------------------ preparing
@@ -674,7 +744,9 @@ class StubPeer:
         self.states = states
         self.index = 0
 
-    async def call(self, name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    async def call(
+        self, name: str, arguments: dict[str, Any], timeout: float | None = None
+    ) -> tuple[bool, dict[str, Any]]:
         state = self.states[min(self.index, len(self.states) - 1)]
         self.index += 1
         return False, ({} if state is None else {"state": state})
@@ -689,3 +761,165 @@ def test_live_state_requires_an_explicit_running_state(state: str | None) -> Non
 def test_live_state_accepts_an_explicit_running_state() -> None:
     peer = StubPeer(["unknown", "running"])
     assert asyncio.run(observer.await_running(peer, "g1", timeout=0.5)) == "running"
+
+
+# ------------------------------------------------------------ restart contract
+
+
+def build_body(**data: Any) -> dict[str, Any]:
+    return {"state": "running", "message": "Build: 0 errors, 0 warnings", "data": data}
+
+
+def test_build_report_reads_the_python_peers_success(tmp_path: Path) -> None:
+    project = tmp_path / "NativePauseApp.csproj"
+    report = observer.build_report(
+        build_body(
+            success=True,
+            state="ready",
+            command="build",
+            projectPath=str(project),
+            configuration="Debug",
+            errorCount=0,
+            warningCount=0,
+            durationMs=812.5,
+            exitCode=0,
+        )
+    )
+    assert report["available"] is True
+    assert report["success"] is True
+    assert report["command"] == "build"
+    assert report["configuration"] == "Debug"
+    assert report["exitCode"] == 0
+    assert report["durationMs"] == 812.5
+    assert observer.names_project(report, project)
+
+
+def test_build_report_reads_the_native_hosts_success(tmp_path: Path) -> None:
+    project = tmp_path / "NativePauseApp.csproj"
+    report = observer.build_report(
+        build_body(
+            success=True,
+            state="ready",
+            command="build",
+            projectPath=str(project),
+            configuration="Debug",
+            durationMs=1904.0,
+            exitCode=0,
+            errorCount=0,
+            warningCount=0,
+        )
+    )
+    assert report["available"] is True
+    assert observer.names_project(report, project)
+
+
+def test_build_report_of_no_build_is_an_explicit_gap_not_a_success() -> None:
+    report = observer.build_report(
+        {"state": "running", "data": {"message": "No build has been performed yet."}}
+    )
+    assert report == {"available": False, "message": "No build has been performed yet."}
+    assert report.get("success") is not True
+
+
+def test_build_report_refuses_to_name_another_project(tmp_path: Path) -> None:
+    report = observer.build_report(
+        build_body(success=True, projectPath=str(tmp_path / "Other.csproj"))
+    )
+    assert not observer.names_project(report, tmp_path / "NativePauseApp.csproj")
+
+
+def test_restart_of_a_different_project_cannot_count_as_this_build(tmp_path: Path) -> None:
+    report = observer.build_report(
+        build_body(success=True, projectPath=str(tmp_path / "NativePauseApp.csproj"))
+    )
+    assert observer.names_project(report, tmp_path / "NativePauseApp.csproj")
+    assert not observer.names_project(report, tmp_path / "other" / "NativePauseApp.csproj")
+
+
+def test_restart_request_names_only_the_rebuild_flag() -> None:
+    assert observer.restart_request(False) == {"rebuild": False}
+    assert observer.restart_request(True) == {"rebuild": True}
+
+
+class FactsPeer:
+    """A peer whose ``get_output`` serves a fixed text, to test facts selection."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def call(
+        self, name: str, arguments: dict[str, Any], timeout: float | None = None
+    ) -> tuple[bool, dict[str, Any]]:
+        return False, {"state": "running", "data": {"output": self.text}}
+
+
+def test_restart_facts_exclude_the_replaced_lifetime() -> None:
+    # A restart replays the saved environment, so both lifetimes share one generation.
+    text = "\n".join(
+        [
+            line(facts(pid=4242, startedUnixMs=1_700_000_000_000)),
+            line(facts(pid=5252, startedUnixMs=1_700_000_060_000)),
+        ]
+    )
+    found, _ = asyncio.run(
+        observer.await_facts(
+            FactsPeer(text),
+            "gen-1",
+            timeout=1.0,
+            replaced=(4242, 1_700_000_000_000),
+        )
+    )
+    assert (found["pid"], found["startedUnixMs"]) == (5252, 1_700_000_060_000)
+    assert found["generation"] == "gen-1"
+
+
+def test_restart_facts_accept_a_recycled_pid_from_a_new_lifetime() -> None:
+    text = "\n".join(
+        [
+            line(facts(pid=4242, startedUnixMs=1_700_000_000_000)),
+            line(facts(pid=4242, startedUnixMs=1_700_000_060_000)),
+        ]
+    )
+    found, _ = asyncio.run(
+        observer.await_facts(
+            FactsPeer(text),
+            "gen-1",
+            timeout=1.0,
+            replaced=(4242, 1_700_000_000_000),
+        )
+    )
+    assert found["startedUnixMs"] == 1_700_000_060_000
+
+
+def test_restart_facts_wait_for_a_second_lifetime_instead_of_reusing_the_first() -> None:
+    text = line(facts(pid=4242, startedUnixMs=1_700_000_000_000))
+    with pytest.raises(ValueError, match="never reported its facts"):
+        asyncio.run(
+            observer.await_facts(
+                FactsPeer(text),
+                "gen-1",
+                timeout=0.05,
+                replaced=(4242, 1_700_000_000_000),
+            )
+        )
+
+
+def test_fresh_launch_still_requires_exactly_one_facts_line() -> None:
+    text = "\n".join([line(facts(pid=4242)), line(facts(pid=5252))])
+    with pytest.raises(ValueError, match="reported 2 facts lines"):
+        asyncio.run(observer.await_facts(FactsPeer(text), "gen-1", timeout=1.0))
+
+
+def test_facts_line_returns_the_wire_bytes_of_that_lifetime() -> None:
+    older = facts(pid=4242, startedUnixMs=1_700_000_000_000)
+    newer = facts(pid=5252, startedUnixMs=1_700_000_060_000)
+    text = "\n".join(["NATIVE_PAUSE_READY", line(older), line(newer)])
+    assert observer.facts_line(text, newer) == line(newer)
+    assert observer.facts_line(text, older) == line(older)
+
+
+def test_facts_line_refuses_a_lifetime_the_wire_never_carried() -> None:
+    with pytest.raises(ValueError, match="No facts line on the wire"):
+        observer.facts_line(
+            line(facts(pid=4242)), facts(pid=4242, startedUnixMs=1_700_000_999_000)
+        )

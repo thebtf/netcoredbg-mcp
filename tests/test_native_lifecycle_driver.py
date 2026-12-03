@@ -326,3 +326,152 @@ def test_the_archive_path_is_outside_the_checkout(tmp_path, monkeypatch):
     archive = driver.pair.owned_evidence(driver.LABEL, "windows-x64", 5, 1)
     assert not archive.is_relative_to(checkout)
     assert archive.name == "ncd-037-lifecycle-evidence-windows-x64-5-1"
+
+
+# ── restart evidence ─────────────────────────────────────────────────────
+
+
+def restart(rebuild: bool, *, pid: int, replaced: int, build: bool, changed: bool) -> dict:
+    return {
+        "label": f"g2-{'built' if rebuild else 'kept'}",
+        "rebuild": rebuild,
+        "pid": pid,
+        "birth": float(pid),
+        "startedUnixMs": pid * 1000,
+        "replacedPid": replaced,
+        "build": {
+            "before": {"available": False},
+            "after": {"available": build, "projectPath": "/p/NativePauseApp.csproj"},
+        },
+        "artifact": {
+            "before": {"sha256": "a" * 64},
+            "after": {"sha256": ("b" if changed else "a") * 64},
+        },
+        "metadata": {"available": False, "reason": "no launch metadata on a restart reply"},
+    }
+
+
+def test_restart_evidence_reads_both_routes_from_one_observation():
+    observation = {
+        "launches": [{"pid": 1}, {"pid": 2}],
+        "restarts": [
+            restart(False, pid=3, replaced=2, build=False, changed=False),
+            restart(True, pid=4, replaced=3, build=True, changed=True),
+        ],
+        "stops": [{"generation": "g2-built"}],
+    }
+    evidence = driver.restart_evidence(observation)
+    assert evidence["launches"] == 2
+    assert evidence["complete"] is True
+    assert [item["rebuild"] for item in evidence["restarts"]] == [False, True]
+    assert [item["assemblyChanged"] for item in evidence["restarts"]] == [False, True]
+    assert driver.restart_coverage(evidence) == {"rebuild=false": True, "rebuild=true": True}
+
+
+def test_a_rebuild_that_reports_no_build_is_not_coverage():
+    evidence = driver.restart_evidence(
+        {"restarts": [restart(True, pid=4, replaced=3, build=False, changed=False)]}
+    )
+    assert driver.restart_coverage(evidence) == {"rebuild=false": False, "rebuild=true": False}
+
+
+def test_a_rebuild_that_left_identical_bytes_is_not_coverage():
+    evidence = driver.restart_evidence(
+        {"restarts": [restart(True, pid=4, replaced=3, build=True, changed=False)]}
+    )
+    coverage = driver.restart_coverage(evidence)
+    assert coverage["rebuild=true"] is False
+
+
+def test_a_no_rebuild_restart_that_built_is_not_coverage():
+    evidence = driver.restart_evidence(
+        {"restarts": [restart(False, pid=3, replaced=2, build=True, changed=True)]}
+    )
+    coverage = driver.restart_coverage(evidence)
+    assert coverage["rebuild=false"] is False
+
+
+def test_a_restart_that_reused_the_replaced_identity_is_not_coverage():
+    evidence = driver.restart_evidence(
+        {"restarts": [restart(False, pid=2, replaced=2, build=False, changed=False)]}
+    )
+    assert driver.restart_coverage(evidence)["rebuild=false"] is False
+
+
+def test_a_side_with_no_observation_claims_no_restart_coverage():
+    assert driver.restart_coverage(None) == {"rebuild=false": False, "rebuild=true": False}
+    assert driver.restart_coverage({}) == {"rebuild=false": False, "rebuild=true": False}
+
+
+def test_partial_stages_survive_a_failed_observer(monkeypatch, tmp_path):
+    """The starts a side proved before its failure stay in that side's record."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    plan = {
+        "peer": "native",
+        "arguments": ["--legacy-compat"],
+        "entry": tmp_path / "host",
+        "root": tmp_path / "root",
+        "output": tmp_path / "output",
+    }
+
+    def fake_run(argv, cwd, stdout, stderr, timeout, check):
+        (plan["output"] / "observation.json").write_text(
+            json.dumps(
+                {
+                    "complete": False,
+                    "stages": {"launches": [{"pid": 1}], "restarts": [], "stops": []},
+                    "failure": "ValueError: the restart was refused",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return type("Done", (), {"returncode": 1})()
+
+    monkeypatch.setattr(driver.subprocess, "run", fake_run)
+    record = driver.observe_side(
+        "candidate",
+        plan,
+        platform_key="linux-x64",
+        adapter=tmp_path / "netcoredbg",
+        program=tmp_path / "a.dll",
+        source_sha=SHA,
+        identity=HASHES,
+        checkout=tmp_path,
+        logs=logs,
+        archive=tmp_path / "archive",
+    )
+    assert record["outcome"]["passed"] is False
+    assert record["restarts"] == {"launches": 1, "restarts": [], "complete": False}
+    assert driver.restart_coverage(record["restarts"]) == {
+        "rebuild=false": False,
+        "rebuild=true": False,
+    }
+
+
+def test_the_summary_carries_restart_evidence_and_still_no_receipt():
+    candidate = {**passed("candidate"), "restarts": driver.restart_evidence(
+        {
+            "launches": [{"pid": 1}, {"pid": 2}],
+            "restarts": [
+                restart(False, pid=3, replaced=2, build=False, changed=False),
+                restart(True, pid=4, replaced=3, build=True, changed=True),
+            ],
+        }
+    )}
+    summary = driver.summarize(
+        STAMP, HASHES, {"candidate": candidate, "reference": passed("reference")}
+    )
+    assert summary["receipt"] is None
+    assert summary["productStatus"] == "NOT_QUALIFIED"
+    assert summary["restart"]["covered"]["candidate"] == {
+        "rebuild=false": True,
+        "rebuild=true": True,
+    }
+    assert summary["restart"]["covered"]["reference"] == {
+        "rebuild=false": False,
+        "rebuild=true": False,
+    }
+    assert summary["sides"]["candidate"]["restartCovered"]["rebuild=true"] is True
+    assert len(summary["sides"]["candidate"]["restarts"]) == 2
+    assert "PRODUCT_WORKS" not in json.dumps(summary)

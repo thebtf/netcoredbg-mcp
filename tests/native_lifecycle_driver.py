@@ -43,7 +43,10 @@ from .installed_reference_consumer import require
 
 CARD = "NCD-037"
 LABEL = "037-lifecycle"
-SLICE = "owned fixture launch, refusal, stop and second generation through each installed peer"
+SLICE = (
+    "owned fixture launch, refusal, stop and second generation, plus restart with and "
+    "without rebuild on the same owned console, through each installed peer"
+)
 OBSERVER = "tests.native_lifecycle_launch"
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "tests/fixtures/NativePauseApp"
@@ -56,14 +59,16 @@ SIDES = (
     ("candidate", "native", ["--legacy-compat"]),
     ("reference", "python", []),
 )
-OBSERVER_TIMEOUT = 1800
+# The observer's own journey budget is below this, so a hung side is the observer's
+# timeout and not this runner's.
+OBSERVER_TIMEOUT = 2400
 BUILD_TIMEOUT = 1800
 
 LIMITS = (
     "This is a diagnostic over one owned console fixture, not card acceptance. It records "
     "what each installed peer did with one launch, an invalid launch profile, a corrupt "
-    "profile, a stop and a second generation; it does not qualify the product and issues "
-    "no receipt.",
+    "profile, a stop, a second generation, and a restart with and without rebuild; it does "
+    "not qualify the product and issues no receipt.",
     "A side that fails keeps its own raw frames, streams and identity and does not borrow "
     "the other side's outcome. A run with one missing consumer reports the gap and ends "
     "NOT_QUALIFIED instead of a passing outcome.",
@@ -71,11 +76,18 @@ LIMITS = (
     "against. The native host is additionally started with --legacy-compat; no modern "
     "protocol slice is exercised here.",
     "The debuggee is the repository NativePauseApp fixture, built once in this run's "
-    "scratch. It proves launch observation against one owned ordinary console program, not "
-    "against a GUI, an attached target or a foreign process.",
+    "scratch. It proves launch and restart observation against one owned ordinary console "
+    "program, not against a GUI, an attached target or a foreign process.",
     "The stock adapter is the pinned 3.2.0-1092 release, verified by archive digest before "
     "extraction. Each peer receives it through NETCOREDBG_PATH in a private environment it "
     "does not share with the other side.",
+    "Restart coverage is bounded to the two restart routes: the process identity, cwd, argv "
+    "and saved environment are proven per side, and a rebuild is proven by a public build "
+    "result from that restart plus changed assembly bytes. A peer that reports neither is "
+    "recorded as a gap for that side, never filled in from the other side.",
+    "The restart provenance is the side's own observation.json: its starts travel with it "
+    "even when a later stage fails, so a partial run keeps the launches it proved instead "
+    "of only the error text.",
 )
 
 
@@ -158,9 +170,77 @@ def failure_record(label: str, plan: dict, error: BaseException, identity: dict)
             "timedOut": False,
             "error": f"{type(error).__name__}: {error}",
         },
+        "restarts": {"launches": 0, "restarts": [], "complete": False},
         "evidence": {},
         "streams": {},
     }
+
+
+def restart_evidence(observation: dict) -> dict:
+    """The restarts a side actually proved, read from its own observation only."""
+    stages = observation.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+    restarts = observation.get("restarts")
+    if not isinstance(restarts, list):
+        restarts = stages.get("restarts")
+    launches = observation.get("launches")
+    if not isinstance(launches, list):
+        launches = stages.get("launches")
+    kept: list[dict] = []
+    for restart in restarts if isinstance(restarts, list) else []:
+        if not isinstance(restart, dict):
+            continue
+        build = restart.get("build")
+        after = build.get("after") if isinstance(build, dict) else None
+        artifact = restart.get("artifact")
+        artifact = artifact if isinstance(artifact, dict) else {}
+        before_bytes = artifact.get("before")
+        after_bytes = artifact.get("after")
+        kept.append(
+            {
+                "label": restart.get("label"),
+                "rebuild": restart.get("rebuild"),
+                "replacedPid": restart.get("replacedPid"),
+                "pid": restart.get("pid"),
+                "birth": restart.get("birth"),
+                "startedUnixMs": restart.get("startedUnixMs"),
+                "buildReported": after.get("available") if isinstance(after, dict) else None,
+                "buildProject": after.get("projectPath") if isinstance(after, dict) else None,
+                "assemblyChanged": isinstance(before_bytes, dict)
+                and isinstance(after_bytes, dict)
+                and before_bytes.get("sha256") != after_bytes.get("sha256"),
+                "metadata": restart.get("metadata"),
+            }
+        )
+    return {
+        "launches": len(launches) if isinstance(launches, list) else 0,
+        "restarts": kept,
+        "complete": bool(observation.get("complete", True)),
+    }
+
+
+def restart_coverage(evidence: dict | None) -> dict:
+    """Which restart route one side proved, from that side's own recorded restart list."""
+    restarts = (evidence or {}).get("restarts") or []
+    routes = {"rebuild=false": False, "rebuild=true": False}
+    for restart in restarts:
+        if not isinstance(restart, dict):
+            continue
+        rebuild = restart.get("rebuild")
+        if type(rebuild) is not bool or restart.get("pid") is None:
+            continue
+        if restart.get("pid") == restart.get("replacedPid"):
+            continue
+        if rebuild:
+            proven = (
+                restart.get("buildReported") is True
+                and restart.get("assemblyChanged") is True
+            )
+        else:
+            proven = restart.get("buildReported") is False
+        routes[f"rebuild={'true' if rebuild else 'false'}"] = bool(proven)
+    return routes
 
 
 def observe_side(
@@ -211,6 +291,13 @@ def observe_side(
         failure = f"the observer exited with {code}"
     elif not observation.is_file():
         failure = "the observer exited without an observation"
+    proven = {"launches": 0, "restarts": [], "complete": False}
+    if observation.is_file():
+        try:
+            proven = restart_evidence(json.loads(observation.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, OSError):
+            # A side whose observation is unreadable keeps its gap, never a borrowed pass.
+            proven = {"launches": 0, "restarts": [], "complete": False}
     return {
         "label": label,
         "peer": plan["peer"],
@@ -226,6 +313,7 @@ def observe_side(
             "timedOut": timed_out,
             "error": failure,
         },
+        "restarts": proven,
         "evidence": evidence,
         "streams": {
             "stdout": pair.tail_text(stdout),
@@ -311,8 +399,23 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "exitCode": record["outcome"]["exitCode"],
                 "timedOut": record["outcome"]["timedOut"],
                 "error": record["outcome"]["error"],
+                "launches": (record.get("restarts") or {}).get("launches", 0),
+                "restartCovered": restart_coverage(record.get("restarts")),
+                "restarts": (record.get("restarts") or {}).get("restarts", []),
             }
             for label, record in records.items()
+        },
+        "restart": {
+            "routes": ["rebuild=false", "rebuild=true"],
+            "covered": {
+                label: restart_coverage(record.get("restarts"))
+                for label, record in records.items()
+            },
+            "note": (
+                "A restart route counts as covered only where that side proved the replaced "
+                "identity gone, a new identity, the saved launch and either the public build "
+                "result or its absence for that restart."
+            ),
         },
         "hashes": hashes,
         "protocol": "implicit route (2025-11-25); native host started with --legacy-compat",
