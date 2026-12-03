@@ -571,7 +571,8 @@ public static class DiscoveryCommands
                 return null;
             // Only the decoy may sample at all, and never at the reserved exit sequence: the
             // runner writes that sequence to stop the decoy, so it stays the exit's alone.
-            if (!decoy && string.Equals(action, DiscoveryContract.Sample, StringComparison.Ordinal))
+            if (decoy ? action is not (DiscoveryContract.Sample or DiscoveryContract.Exit)
+                      : action == DiscoveryContract.Sample)
                 return null;
             if (sequence == DiscoveryContract.ExitSequence &&
                 !string.Equals(action, DiscoveryContract.Exit, StringComparison.Ordinal))

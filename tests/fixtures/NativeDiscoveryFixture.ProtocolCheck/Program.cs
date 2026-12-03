@@ -179,7 +179,7 @@ try
         JsonNode.DeepEquals(resampled["childEvents"], sampled["childEvents"]) &&
         JsonNode.DeepEquals(resampled["marker"], sampled["marker"]) &&
         (string?)resampled["handle"] == (string?)sampled["handle"] &&
-        (int?)resampled["exitRequested"] == 0,
+        (bool?)resampled["exitRequested"] == false,
         sampledOnce + " / " + resampled.ToJsonString());
 
     // sample is the decoy's own probe: the owned fixture never honours it, and neither host
@@ -189,6 +189,7 @@ try
     Check("the decoy reads its own sample probe",
         DiscoveryCommands.TryRead(directory, 40, decoy: true) is { Action: DiscoveryContract.Sample, Sequence: 41 },
         "decoy refused to sample");
+    File.WriteAllText(commandPath, """{"seq": 41, "action": "sample"}""");
     Check("the owned fixture never honours a sample",
         DiscoveryCommands.TryRead(directory, 40) is null, "the fixture accepted a sample");
     File.WriteAllText(decoyProbePath, """{"seq": 42, "action": "open-modal"}""");
