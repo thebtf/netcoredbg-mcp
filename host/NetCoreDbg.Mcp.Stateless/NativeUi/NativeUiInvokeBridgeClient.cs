@@ -107,7 +107,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
             if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
-                IsWindowStateReply((string)request["tool"]!, body)) return reply;
+                IsCommittedWindowReply(request, window, body)) return reply;
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
@@ -115,9 +115,28 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             : "The window state provider was unavailable before dispatch.");
     }
 
+    internal static bool IsCommittedWindowReply(JsonObject request, JsonObject prepared, JsonObject body)
+    {
+        var tool = (string?)request["tool"];
+        if (tool is not ("ui_move_window" or "ui_resize_window")) return IsWindowStateReply(tool ?? "", body);
+        var move = tool == "ui_move_window";
+        if (body[move ? "moved" : "resized"] is not JsonValue flag || !flag.TryGetValue<bool>(out var applied) ||
+            body["window_title"] is not JsonValue title || !title.TryGetValue<string>(out _)) return false;
+        if (!applied) return body.Count == 3 && (string?)body["reason"] == (move ? "window is not movable" : "window is not resizable");
+        var x = move ? "x" : "width";
+        var y = move ? "y" : "height";
+        if (request["first"] is null || request["second"] is null || !JsonNode.DeepEquals(body[x], request["first"]) ||
+            !JsonNode.DeepEquals(body[y], request["second"])) return false;
+        if (move) return body.Count == 4;
+        return body.Count == 7 && body["request"] is JsonObject dimensions && JsonNode.DeepEquals(dimensions[x], body[x]) &&
+            JsonNode.DeepEquals(dimensions[y], body[y]) && body["geometry"] is JsonObject geometry && (string?)geometry["status"] == "available" &&
+            geometry["hwnd"] is JsonValue id && id.TryGetValue<long>(out var hwnd) && hwnd.ToString(System.Globalization.CultureInfo.InvariantCulture) == (string?)prepared["hwnd"] &&
+            (string?)body["target_comparability"]?["status"] is "MATCHED" or "MISMATCH";
+    }
+
     internal static bool IsWindowStateReply(string tool, JsonObject body)
     {
-        var key = tool switch { "ui_maximize_window" => "maximized", "ui_minimize_window" => "minimized", "ui_restore_window" => "restored", _ => null };
+        var key = tool switch { "ui_maximize_window" => "maximized", "ui_minimize_window" => "minimized", "ui_restore_window" => "restored", "ui_close_window" => "closed", _ => null };
         if (key is null || body[key] is not JsonValue flag || !flag.TryGetValue<bool>(out var changed) ||
             body["window_title"] is not JsonValue title || !title.TryGetValue<string>(out _)) return false;
         if (changed) return body.Count == 2;

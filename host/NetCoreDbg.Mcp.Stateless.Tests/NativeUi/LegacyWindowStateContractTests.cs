@@ -23,6 +23,20 @@ public sealed class LegacyWindowStateContractTests
     public void OnlyTheRequestedOutcomeCanBeReturned(string name, string body, bool expected) =>
         Assert.Equal(expected, (bool)Client.GetMethod("IsWindowStateReply", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [name, JsonNode.Parse(body)])!);
 
+    [Theory]
+    [InlineData("ui_move_window", "{\"moved\":true,\"x\":-70,\"y\":23,\"window_title\":\"B\"}", true)]
+    [InlineData("ui_move_window", "{\"moved\":true,\"x\":70,\"y\":23,\"window_title\":\"B\"}", false)]
+    [InlineData("ui_move_window", "{\"moved\":false,\"reason\":\"window is not movable\",\"window_title\":\"B\"}", true)]
+    [InlineData("ui_close_window", "{\"closed\":true,\"window_title\":\"B\"}", true)]
+    [InlineData("ui_close_window", "{\"closed\":false,\"window_title\":\"B\"}", false)]
+    [InlineData("ui_resize_window", "{\"resized\":true,\"width\":-70,\"height\":23,\"window_title\":\"B\"}", false)]
+    public void ConfirmationMustDescribeTheRequestedOperationAndCoordinates(string name, string body, bool expected)
+    {
+        var req = new JsonObject { ["tool"] = name, ["first"] = -70, ["second"] = 23 };
+        Assert.Equal(expected, (bool)Client.GetMethod("IsCommittedWindowReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [req, Window(7), JsonNode.Parse(body)])!);
+    }
+
     private sealed class WindowsPipeTheoryAttribute : TheoryAttribute
     {
         public WindowsPipeTheoryAttribute() { if (!OperatingSystem.IsWindows()) Skip = "Requires Windows named-pipe peer identity."; }

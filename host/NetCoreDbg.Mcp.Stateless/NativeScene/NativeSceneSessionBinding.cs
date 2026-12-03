@@ -151,11 +151,11 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected,
-        InitialStateRoot? initial, Func<bool> current, CancellationToken token)
+        InitialStateRoot? initial, (int First, int Second)? transform, Func<bool> current, CancellationToken token)
     {
         static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current()) return Deny("The debug session is unavailable or retired.");
-        if (!TryGetBridgePath(out var bridge)) return Deny(_bridgePath is null ? "FlaUI bridge required for WindowPattern" : "The configured window provider is unavailable.");
+        if (!TryGetBridgePath(out var bridge)) return Deny(_bridgePath is null ? transform.HasValue ? "FlaUI bridge required for TransformPattern" : "FlaUI bridge required for WindowPattern" : "The configured window provider is unavailable.");
         if (_session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
             return Deny("The bound debuggee process or window cannot be established.");
         if (string.IsNullOrEmpty(title) && selected is null)
@@ -164,7 +164,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return Deny("The connection's original window could not be verified. Supply a unique window title or explicitly select an owned window.");
             selected = initial.Window;
         }
-        return _uiInvoke.WindowStateAsync(bridge, target, hwnd, tool, title, selected,
+        return _uiInvoke.WindowStateAsync(bridge, target, hwnd, tool, title, selected, transform,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
                 TryGetBoundWindowHandle(out var bound) && bound == hwnd, token);
     }

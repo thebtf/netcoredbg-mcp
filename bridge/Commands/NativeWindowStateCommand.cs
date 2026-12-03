@@ -10,7 +10,7 @@ namespace FlaUIBridge.Commands;
 
 // Preparation resolves a title once inside the debuggee. A commit cannot supply a selector or replace the prepared root.
 internal sealed class NativeWindowStateCommand(Process process, string identity, IntPtr anchor, UIA3Automation automation,
-    string tool, string? fragment, IntPtr handle, int[] runtimeId) : IDisposable
+    string tool, string? fragment, IntPtr handle, int[] runtimeId, int first, int second) : IDisposable
 {
     private int _used;
 
@@ -24,6 +24,9 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
         "ui_restore_window" => WindowVisualState.Normal,
         _ => throw new ArgumentOutOfRangeException(nameof(name)),
     };
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hwnd);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
@@ -56,12 +59,17 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
     internal static JsonObject Prepare(JsonObject request, int boundPid, UIA3Automation automation, out NativeWindowStateCommand? command)
     {
         command = null;
-        if (request.Count != 7 || !request.ContainsKey("windowTitle") || !request.ContainsKey("selectedWindow") ||
+        var tool = (string?)request["tool"];
+        var transform = tool is "ui_move_window" or "ui_resize_window";
+        int first = 0, second = 0;
+        if (transform && (request["first"] is not JsonValue a || !a.TryGetValue<int>(out first) ||
+            request["second"] is not JsonValue b || !b.TryGetValue<int>(out second) || tool == "ui_resize_window" && (first <= 0 || second <= 0)))
+            return Failure("Invalid window transform dimensions or coordinates.");
+        if (request.Count != (transform ? 9 : 7) || !request.ContainsKey("windowTitle") || !request.ContainsKey("selectedWindow") ||
             (string?)request["operation"] != "prepare_window_state" || (int?)request["processId"] != boundPid ||
-            (string?)request["tool"] is not ("ui_maximize_window" or "ui_minimize_window" or "ui_restore_window") ||
+            tool is not ("ui_maximize_window" or "ui_minimize_window" or "ui_restore_window" or "ui_move_window" or "ui_resize_window" or "ui_close_window") ||
             (string?)request["processIdentity"] is not { Length: > 0 } identity || (long?)request["hwnd"] is not > 0)
             return Failure("Invalid window-state request.");
-        var tool = (string)request["tool"]!;
         var fragment = (string?)request["windowTitle"];
         var selectedHandle = 0L;
         int[] selectedId = [];
@@ -94,7 +102,7 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             if (!Owned(root, boundPid, hwnd) || (selectedHandle != 0 && hwnd.ToInt64() != selectedHandle)) return Changed();
             var id = NativeUiInvokeCommand.ReadRuntimeId(root);
             if (selectedId.Length != 0 && !selectedId.SequenceEqual(id)) return Changed();
-            command = new(process, identity, anchor, automation, tool, fragment, hwnd, id);
+            command = new(process, identity, anchor, automation, tool, fragment, hwnd, id, first, second);
             process = null;
             return new JsonObject { ["status"] = "ready", ["window"] = NativeUiLegacyDiscoveryCommand.WindowIdentity(hwnd.ToInt64().ToString(CultureInfo.InvariantCulture), id) };
         }
@@ -127,7 +135,22 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             if (matches.Count != 1 || ElementCommands.SafeHandle(matches[0].Root) != handle ||
                 !NativeUiInvokeCommand.ReadRuntimeId(matches[0].Root).SequenceEqual(runtimeId) || !title.Contains(fragment, StringComparison.OrdinalIgnoreCase)) return Changed();
         }
+        bool Authorized() => Current() && NativeUiInvokeCommand.IsTargetCurrent(process, identity, anchor);
+        if (tool is "ui_move_window" or "ui_resize_window") return Transform(root, title, Authorized);
         if (!root.Patterns.Window.TryGetPattern(out var pattern)) return Failure("FlaUI bridge error: Internal error: Element does not support WindowPattern");
+        if (tool == "ui_close_window")
+        {
+            if (!Authorized()) return Changed();
+            try
+            {
+                pattern.Close();
+                // A window can cancel a close. Do not confuse a provider acknowledgement with actual destruction.
+                var wait = Stopwatch.StartNew();
+                while (IsWindow(handle) && wait.ElapsedMilliseconds < 1000) Thread.Sleep(20);
+                return !IsWindow(handle) ? Complete(new JsonObject { ["closed"] = true, ["window_title"] = title }) : Unknown();
+            }
+            catch (Exception) { return Unknown(); }
+        }
         var requested = State(tool);
         var flag = requested switch { WindowVisualState.Maximized => "maximized", WindowVisualState.Minimized => "minimized", _ => "restored" };
         JsonObject Result(bool ok, string? reason = null)
@@ -157,6 +180,50 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             return Unknown();
         }
         catch (Exception) { return Unknown(); } // The provider may already have applied the change. Never retry.
+    }
+
+    private static JsonObject Complete(JsonObject body) => new() { ["status"] = "complete", ["data"] = body };
+
+    private JsonObject Transform(AutomationElement root, string title, Func<bool> authorized)
+    {
+        var move = tool == "ui_move_window";
+        if (!root.Patterns.Transform.TryGetPattern(out var pattern)) return Failure("FlaUI bridge error: Internal error: Element does not support TransformPattern");
+        if (!(move ? pattern.CanMove.Value : pattern.CanResize.Value)) return Complete(new JsonObject
+        {
+            [move ? "moved" : "resized"] = false,
+            ["reason"] = move ? "window is not movable" : "window is not resizable",
+            ["window_title"] = title,
+        });
+        if (!authorized()) return Changed();
+        bool StillOwned() => !process.HasExited && Owned(root, process.Id, handle) && NativeUiInvokeCommand.ReadRuntimeId(root).SequenceEqual(runtimeId);
+        try
+        {
+            // The released transforms ordinarily foreground their own resolved window. Never select an input window or force activation.
+            WindowCommands.EnsureForeground(root);
+            if (!authorized()) return Failure("Window ownership changed after the foreground request; the transform was not dispatched.");
+            var previous = move ? default : ScreenshotCommands.ReadWindowGeometry(handle);
+            if (!authorized()) return Failure("Window ownership changed before the transform was dispatched.");
+            if (move) pattern.Move(first, second); else pattern.Resize(first, second);
+            var wait = Stopwatch.StartNew();
+            while (StillOwned())
+            {
+                var observed = ScreenshotCommands.ReadWindowGeometry(handle);
+                var width = observed.WindowRight - observed.WindowLeft;
+                var height = observed.WindowBottom - observed.WindowTop;
+                if (!move && (width == first && height == second || width != previous.WindowRight - previous.WindowLeft ||
+                    height != previous.WindowBottom - previous.WindowTop))
+                {
+                    var report = TransformCommands.DescribeResize(root, title, first, second, observed);
+                    return (string?)report["geometry"]?["status"] == "available" && StillOwned() ? Complete(report) : Unknown();
+                }
+                if (move && observed.WindowLeft == first && observed.WindowTop == second && StillOwned())
+                    return Complete(new JsonObject { ["moved"] = true, ["x"] = first, ["y"] = second, ["window_title"] = title });
+                if (wait.ElapsedMilliseconds >= 750) break;
+                Thread.Sleep(20);
+            }
+        }
+        catch (Exception) { /* The single provider call may have taken effect. */ }
+        return Unknown();
     }
 
     public void Dispose() => process.Dispose();

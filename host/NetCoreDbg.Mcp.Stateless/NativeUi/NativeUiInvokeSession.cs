@@ -75,11 +75,16 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             TargetRequest("bind_window_state_primary", target, anchor), true, current, token, packagedObserver: packaged);
 
     internal Task<JsonObject> WindowStateAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, string tool,
-        string? title, JsonObject? selected, Func<bool> authorize, CancellationToken token)
+        string? title, JsonObject? selected, (int First, int Second)? transform, Func<bool> authorize, CancellationToken token)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
         request["windowTitle"] = title;
+        if (transform is { } dimensions)
+        {
+            request["first"] = dimensions.First;
+            request["second"] = dimensions.Second;
+        }
         request["selectedWindow"] = selected?.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(new JsonObject { ["message"] = "The window request exceeds the private frame limit." });

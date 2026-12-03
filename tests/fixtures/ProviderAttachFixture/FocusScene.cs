@@ -28,7 +28,7 @@ internal sealed class FocusSceneState
     private TextBox? _controlA;
     private TextBox? _controlA2;
     private TextBox? _controlB;
-    private int _mainStateChanges, _secondStateChanges;
+    private int _mainStateChanges, _secondStateChanges, _secondClosed;
     private string? _mainHandle;
     private string? _secondHandle;
 
@@ -55,6 +55,7 @@ internal sealed class FocusSceneState
         _second.SourceInitialized += (_, _) => _secondHandle = Handle(_second);
         main.StateChanged += (_, _) => _mainStateChanges++;
         _second.StateChanged += (_, _) => _secondStateChanges++;
+        _second.Closed += (_, _) => _secondClosed++;
         _second.Show();
         _second.UpdateLayout();
         _secondHandle ??= Handle(_second);
@@ -96,6 +97,8 @@ internal sealed class FocusSceneState
             Title = DiscoveryContract.FocusWindowTitleB,
             Width = 360,
             Height = 200,
+            MinWidth = 240,
+            MinHeight = 130,
             WindowStartupLocation = WindowStartupLocation.Manual,
             Left = 760,
             Top = 220,
@@ -220,8 +223,12 @@ internal sealed class FocusSceneState
         var windowAutomationId = role == "A"
             ? DiscoveryContract.MainWindowAutomationId
             : DiscoveryContract.FocusWindowAutomationIdB;
+        var closed = role == "B" && _secondClosed != 0;
         return new JsonObject
         {
+            ["closedEvents"] = role == "B" ? _secondClosed : 0,
+            ["minWidthDip"] = window?.MinWidth,
+            ["minHeightDip"] = window?.MinHeight,
             ["role"] = role,
             ["automationId"] = windowAutomationId,
             ["handle"] = handle,
@@ -230,9 +237,9 @@ internal sealed class FocusSceneState
             ["title"] = window?.Title,
             ["visualState"] = window?.WindowState.ToString(),
             ["stateChanges"] = role == "A" ? _mainStateChanges : _secondStateChanges,
-            ["rect"] = window is null ? null : WindowRectOf(window),
-            ["dpi"] = window is null ? null : DpiOf(window),
-            ["controls"] = Controls(controls),
+            ["rect"] = window is null || closed ? null : WindowRectOf(window),
+            ["dpi"] = window is null || closed ? null : DpiOf(window),
+            ["controls"] = closed ? new JsonArray() : Controls(controls),
         };
     }
 

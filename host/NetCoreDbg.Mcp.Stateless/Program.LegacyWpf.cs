@@ -40,14 +40,36 @@ internal static partial class Program
                 Result(new { error, state, next_actions = actions, message = $"Error: {error}. Try one of the suggested next_actions." }, false);
         }
 
-        private static bool IsWindowStateTool(string name) => name is "ui_maximize_window" or "ui_minimize_window" or "ui_restore_window";
+        private static bool IsWindowStateTool(string name) => name is "ui_maximize_window" or "ui_minimize_window" or "ui_restore_window" or
+            "ui_move_window" or "ui_resize_window" or "ui_close_window";
+
+        private static bool ReadWindowTransform(string name, Dictionary<string, JsonElement> args, out (int First, int Second) geometry)
+        {
+            geometry = default;
+            var move = name == "ui_move_window";
+            if (!args.TryGetValue(move ? "x" : "width", out var a) || !JsonIntegerInput.TryRead(a, out var first) || first is < int.MinValue or > int.MaxValue ||
+                !args.TryGetValue(move ? "y" : "height", out var b) || !JsonIntegerInput.TryRead(b, out var second) || second is < int.MinValue or > int.MaxValue) return false;
+            geometry = ((int)first, (int)second);
+            return true;
+        }
+
+        private static CallToolResult? InvalidResize(string name, Dictionary<string, JsonElement> args, string state)
+        {
+            if (name != "ui_resize_window" || !ReadWindowTransform(name, args, out var g)) return null;
+            if (g.First <= 0) return WindowStateReply(state, null, $"width must be positive, got {g.First}");
+            return g.Second <= 0 ? WindowStateReply(state, null, $"height must be positive, got {g.Second}") : null;
+        }
 
         private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
-            if (IsWindowStateTool(name)) return args.Count == 0 || args.Count == 1 && args.TryGetValue("window_title", out var title) &&
-                title.ValueKind is JsonValueKind.String or JsonValueKind.Null;
+            if (IsWindowStateTool(name))
+            {
+                var titled = args.TryGetValue("window_title", out var title);
+                if (titled && title.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return false;
+                return name is "ui_move_window" or "ui_resize_window" ? args.Count == (titled ? 3 : 2) && ReadWindowTransform(name, args, out _) : args.Count == (titled ? 1 : 0);
+            }
             if (name == "ui_invoke")
                 return args.Count == 1 && args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                     IsValidUiInvokeAutomationId(id.GetString()!);
@@ -211,7 +233,8 @@ internal static partial class Program
                     var title = args.TryGetValue("window_title", out var raw) ? raw.GetString() : null;
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
-                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                    (int First, int Second)? transform = name is "ui_resize_window" or "ui_move_window" && ReadWindowTransform(name, args, out var size) ? size : null;
+                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, transform, Current, cancellation.Token).ConfigureAwait(false);
                     return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }

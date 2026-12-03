@@ -33,17 +33,20 @@ def snapshot(raw):
     return {'pid': header['pid'], 'windows': windows}
 
 
-async def sample(oracle, next_request):
+async def sample_raw(oracle, next_request):
     seq = oracle.focus(SAMPLE)
     async with asyncio.timeout(15):
         while True:
             raw = read_observation(oracle.directory)
             if raw is not None and raw.get('seq') == seq:
                 require(not any(r['seq'] == seq for r in raw.get('rejections', [])), 'fixture rejected the sample')
-                observed = snapshot(raw)
                 witness_log(oracle.directory, SAMPLE, raw, next_request=next_request)
-                return observed
+                return raw
             await asyncio.sleep(0.06)
+
+
+async def sample(oracle, next_request):
+    return snapshot(await sample_raw(oracle, next_request))
 
 
 def transition(before, after, role=None, wanted=None):
@@ -59,14 +62,21 @@ def transition(before, after, role=None, wanted=None):
     return {key: val['state'] for key, val in after['windows'].items()}
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False):
     require(not initial_only or profile == 'primary', 'initial binding requires the primary bridge')
     require(framework == 'wpf' and profile in ('primary', 'fallback') and oracle_dir != decoy_dir, 'wrong window-state scene')
     recorder, oracle, decoy = Recorder(framework, side), FocusOracle(oracle_dir), DecoyOracle(decoy_dir)
-    for name in (() if initial_only else TOOLS):
+    for name in (() if initial_only or geometry_only else TOOLS):
         idle = await call(wire, name, {})
         require(idle.error == 'No debug session is active. Start debugging first.' and idle.envelope.get('state') == 'idle', 'incorrect no-session reply')
         recorder.record(name + '/idle', 'no window or session was available', idle.envelope, [idle])
+    if geometry_only:
+        for name, args, reason in [('ui_move_window', {'x': -8, 'y': 0}, 'No debug session is active. Start debugging first.'),
+                                   ('ui_resize_window', {'width': 0, 'height': 1}, 'width must be positive, got 0'),
+                                   ('ui_close_window', {}, 'No debug session is active. Start debugging first.')]:
+            idle = await call(wire, name, args)
+            require(idle.error == reason and idle.envelope.get('state') == 'idle', f'incorrect idle refusal: {idle.envelope}')
+            recorder.record(name + '/idle', 'checked validation order before the fixture was launched', idle.envelope, [idle])
     foreign = await decoy_observation(decoy_dir)
     started = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
                          'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), FOCUS_FLAG: '1'},
@@ -78,6 +88,9 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     before = await sample(oracle, wire.next_id)
     require(foreign['pid'] != before['pid'] and all(w['hwnd'] != foreign['handle'] and w['state'] == 'Normal'
             for w in before['windows'].values()), 'expected two normal owned windows distinct from the decoy')
+    if geometry_only:
+        from .native_window_geometry_consumer import observe
+        return await observe(wire, recorder, oracle, decoy, before, profile)
     # The title on the second window is a unique case-insensitive fragment, not a request to change the default.
     first = await call(wire, 'ui_restore_window', {})
     first_sample = await sample(oracle, wire.next_id)
@@ -186,6 +199,8 @@ if __name__ == '__main__':
     from .native_window_read_pair import run
     initial_only = os.environ.get('PARITY_STATE_CASE') == 'initial-default'
     require(not initial_only or os.environ.get('PARITY_READ_PROFILE') == 'primary', 'do not replay the fallback backend for primary binding')
-    run('NCD-029', ('ui_maximize_window', 'ui_restore_window') if initial_only else TOOLS,
-        partial(journey, profile='primary', initial_only=initial_only), fallback=partial(journey, profile='fallback'),
+    geometry_only = os.environ.get('PARITY_STATE_CASE') == 'geometry-close'
+    tools = ('ui_move_window', 'ui_resize_window', 'ui_close_window') if geometry_only else ('ui_maximize_window', 'ui_restore_window') if initial_only else TOOLS
+    run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only),
+        fallback=partial(journey, profile='fallback', geometry_only=geometry_only),
         scope='owned-window-states')
