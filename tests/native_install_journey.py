@@ -163,9 +163,10 @@ def running_translated():
     import ctypes
 
     value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
-    if ctypes.CDLL(None).sysctlbyname(b'sysctl.proc_translated', ctypes.byref(value),
-                                      ctypes.byref(size), None, 0) != 0:
-        return None
+    if ctypes.CDLL(None, use_errno=True).sysctlbyname(b'sysctl.proc_translated', ctypes.byref(value),
+                                                      ctypes.byref(size), None, 0) != 0:
+        # Apple's processIsTranslated example defines ENOENT as a native process.
+        return False if ctypes.get_errno() == errno.ENOENT else None
     return value.value != 0
 
 
@@ -192,8 +193,8 @@ class Family:
         self.process = psutil.Process if process is None else process
         self.now, self.clock, self.cpu_clock = now, clock, cpu_clock
         self.seen, self.state, self.round = {}, {}, 0
-        self.cost = {'samples': 0, 'complete': True, 'seconds': 0.0, 'cpuSeconds': 0.0}
-        self.baseline = self.sample()  # round 1: identities that predate this request
+        require(self._descendants(self.owner) == [], 'SDK observation requires an initially empty child tree')
+        self.complete = True
         self.begin()
 
     def begin(self):
@@ -221,6 +222,7 @@ class Family:
         finally:
             self.cost['samples'] += 1
             self.cost['complete'] = self.cost['complete'] and pids is not None
+            self.complete = self.complete and pids is not None
             self.cost['seconds'] += self.clock() - started
             self.cost['cpuSeconds'] += self.cpu_clock() - cpu
         return pids is not None
@@ -323,7 +325,7 @@ class Family:
     def entry_identity(self, pid, birth):
         """Whether this request itself observed that exact (pid, birth), not a historical row."""
         key = (pid, birth)
-        return key in self.seen and self.state[key]['round'] > self.opened
+        return key in self.seen and self.seen[key]['target'] and self.state[key]['round'] > self.opened
 
     async def closed(self):
         """Retained rows and the pids still alive under their own birth, or incomplete.
@@ -346,7 +348,7 @@ class Family:
                     # An identity we can no longer read cannot be called either way.
                     confirmed = False
             if not alive or time.monotonic() >= deadline:
-                complete = bool(self.cost['complete']) and self.baseline and confirmed
+                complete = self.complete and confirmed
                 return {'observed': list(self.seen.values()), 'remaining': alive,
                         'complete': complete, 'windowComplete': bool(self.cost['complete'])}
             await asyncio.sleep(.1)

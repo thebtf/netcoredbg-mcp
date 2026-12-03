@@ -182,6 +182,13 @@ def test_a_relative_argument_never_matches_the_target(tmp_path):
     assert family.seen[(11, 100)]['target'] is False
 
 
+def test_a_preexisting_child_is_not_probed_or_adopted():
+    child = Fake(21, 100, image='/previous/helper')
+    with pytest.raises(ValueError, match='empty child tree'):
+        Tree((0, child)).family()
+    assert (child.births, child.images, child.commands) == (0, 0, 0)
+
+
 def test_a_clean_empty_tree_owns_nothing():
     tree = Tree()
     family = tree.family()
@@ -252,6 +259,17 @@ def test_a_zombie_is_not_owned():
     assert family.identities() == {}
 
 
+@pytest.mark.parametrize(('code', 'expected'), [(errno.ENOENT, False), (errno.EPERM, None)])
+def test_missing_rosetta_sysctl_means_native_but_permission_failure_is_unknown(monkeypatch, code, expected):
+    class Query:
+        def sysctlbyname(self, *_):
+            ctypes.set_errno(code)
+            return -1
+
+    monkeypatch.setattr(ctypes, 'CDLL', lambda _, *, use_errno: Query() if use_errno else None)
+    assert journey.running_translated() is expected
+
+
 def test_intel_macos_is_false_on_this_platform():
     # Runs only on the reviewer's machine: an unproven translation state is never Intel.
     assert journey.intel_mac(system='darwin', machine='x86_64', translated=None) is False
@@ -269,14 +287,13 @@ def test_an_incomplete_enumeration_is_not_clean(tmp_path):
     program = fixture(tmp_path)
     tree = Tree()
     tree.born(0, Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)]))
-    calls = {'left': 2}
+    samples = iter(([], [11], None))
 
     def lineage(pid):
-        # One unreadable parent is enough to make "nothing left" unprovable.
-        if calls['left']:
-            calls['left'] -= 1
-            return [11]
-        raise journey.LineageIncompleteError('errno 1')
+        seen = next(samples)
+        if seen is None:
+            raise journey.LineageIncompleteError('errno 1')
+        return seen
 
     family = journey.Family(owner=0, lineage=lineage, process=tree.processes.__getitem__,
                             now=lambda: tree.now, clock=tree.clock, cpu_clock=tree.cpu_clock)
@@ -462,8 +479,11 @@ def test_a_present_receipt_names_the_owned_entry_process(tmp_path):
         '{"token": "abc123", "pid": 12, "utcUnixMs": 1000123}', encoding='utf-8')
     tree = Tree()
     family = tree.family()
-    tree.born(0, Fake(12, 600, image='/usr/bin/dotnet'))
+    program = fixture(tmp_path)
+    tree.born(0, Fake(12, 600, image='/usr/bin/dotnet', command=[str(program)]))
     family.sample()
+    assert journey.entry_observed(receipt, family)['pidRelation'] == 'unconfirmed'
+    family.sample(program)
     assert journey.entry_observed(receipt, family) == {
         'state': 'created', 'token': 'abc123', 'pid': 12, 'birth': 600,
         'pidRelation': 'owned', 'entryMsAfterRequest': pytest.approx(123.0)}
