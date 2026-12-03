@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -231,13 +232,13 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         cancellationToken.ThrowIfCancellationRequested();
         if (evaluationFailure is not null && fileCleanupFailure is null && LinuxFileObservationOwnership.Shared.UnresolvedReason is null)
-            throw evaluationFailure;
+            return LegacyRuntimeSmokeRuns.SelectionFailure(evaluationFailure, admission, started.ElapsedMilliseconds, Cleanup());
         if (timedOut) observed.Clear();
         var fileBudget = observed.Any(node => Text(node?["kind"]) == "file.json") ? new FileEvidenceBudget(observed, probes) : null;
         while (true)
         {
             var result = ProjectResult();
-            var fits = fileBudget?.HasValues != true || JsonBytes(result) <= MaxEvidenceBytes;
+            var fits = fileBudget?.HasValues != true || BoundedBytes(result, MaxEvidenceBytes) is not null;
             cancellationToken.ThrowIfCancellationRequested();
             if (budgeted && !timedOut && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5)))
             {
@@ -363,13 +364,99 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
-    private static long JsonBytes(JsonNode? node)
+    /// <summary>
+    /// Exact report bytes for a node, or null as soon as the running total passes <paramref name="limit"/>.
+    /// No value is serialised to measure it: a string is measured with the same
+    /// <see cref="JavaScriptEncoder"/> <see cref="Utf8JsonWriter"/> uses, and a number is measured
+    /// from the spelling it was parsed with, so the walk stops before an oversized measurement
+    /// can materialise it.
+    /// </summary>
+    private static long? BoundedBytes(JsonNode? node, long limit)
     {
-        if (node is null) return 4;
-        using var writer = new Utf8JsonWriter(Stream.Null);
-        node.WriteTo(writer);
-        writer.Flush();
-        return writer.BytesCommitted;
+        long total = 0;
+        return Walk(node) is long bytes && total <= limit ? bytes : null;
+
+        // Charges bytes already counted; false means the limit was passed at this point.
+        bool Charge(long bytes)
+        {
+            total += bytes;
+            return total <= limit;
+        }
+
+        // Each node charges exactly its own bytes, children included through their own calls, and
+        // returns its exact size so a parent can add only the punctuation between children.
+        long? Walk(JsonNode? value)
+        {
+            switch (value)
+            {
+                case null:
+                    return Charge(4) ? 4 : null;
+                case JsonObject obj:
+                    {
+                        if (obj.Count == 0) return Charge(2) ? 2 : null;
+                        if (!Charge(1)) return null; // '{'
+                        long size = 1;
+                        bool first = true;
+                        foreach (var pair in obj)
+                        {
+                            if (!first) { if (!Charge(1)) return null; size++; } // ','
+                            first = false;
+                            // A key can only be shorter than its UTF-8 form, so this refuses an
+                            // impossible key before the encoder allocates for it.
+                            if (total + pair.Key.Length > limit) return null;
+                            long key = StringBytes(pair.Key) + 3; // "key":
+                            if (!Charge(key)) return null;
+                            size += key;
+                            if (Walk(pair.Value) is not long child) return null;
+                            size += child;
+                        }
+                        if (!Charge(1)) return null; // '}'
+                        return size + 1;
+                    }
+                case JsonArray array:
+                    {
+                        if (array.Count == 0) return Charge(2) ? 2 : null;
+                        if (!Charge(1)) return null; // '['
+                        long size = 1;
+                        for (int i = 0; i < array.Count; i++)
+                        {
+                            if (i != 0) { if (!Charge(1)) return null; size++; } // ','
+                            if (Walk(array[i]) is not long child) return null;
+                            size += child;
+                        }
+                        if (!Charge(1)) return null; // ']'
+                        return size + 1;
+                    }
+                case JsonValue scalar:
+                    {
+                        long length;
+                        if (scalar.TryGetValue<string>(out var text))
+                        {
+                            if (total + text.Length > limit) return null;
+                            length = StringBytes(text) + 2;
+                        }
+                        // A number or literal keeps the spelling it was parsed with.
+                        else if (scalar.TryGetValue<JsonElement>(out var element)) length = element.GetRawText().Length;
+                        else length = Encoding.UTF8.GetByteCount(scalar.ToJsonString());
+                        return Charge(length) ? length : null;
+                    }
+                default:
+                    return null;
+            }
+        }
+    }
+
+    private static readonly JavaScriptEncoder WireEncoder = JavaScriptEncoder.Default;
+
+    // The bytes one JSON string takes on the wire, without its quotes. Plain printable ASCII that
+    // the default encoder never escapes is one byte per character, so it costs no encode buffer;
+    // anything else is measured with the same encoder Utf8JsonWriter uses.
+    private static long StringBytes(string text)
+    {
+        foreach (char c in text)
+            if (c is < ' ' or > '~' || c is '"' or '\\' or '<' or '>' or '&' or '\'' or '+' or '`')
+                return Encoding.UTF8.GetByteCount(WireEncoder.Encode(text));
+        return text.Length;
     }
 
     private static string ProbeKey(JsonObject probe) => Text(probe["name"]) is { Length: > 0 } name
@@ -395,8 +482,15 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 var row = observed[i]!.AsObject();
                 if (Text(row["kind"]) != "file.json" || (row["value"] is null && row["expected"] is null)) continue;
-                var cost = JsonBytes(row);
-                if (row["value"] is { } value && !duplicates.Contains(ProbeKey(probes[i]!.AsObject()))) cost += 4 * JsonBytes(value);
+                // A row at or over the whole budget is charged one byte above it: it is blocked
+                // first, and the closure stops measuring before that row can be materialised.
+                long? rowBytes = BoundedBytes(row, MaxEvidenceBytes);
+                long cost = rowBytes ?? MaxEvidenceBytes + 1;
+                if (row["value"] is { } value && !duplicates.Contains(ProbeKey(probes[i]!.AsObject())))
+                {
+                    long? valueBytes = BoundedBytes(value, MaxEvidenceBytes);
+                    cost = rowBytes is null || valueBytes is null ? MaxEvidenceBytes + 1 : cost + 4 * valueBytes.Value;
+                }
                 bytes += cost;
                 _files.Add((cost, i));
             }
@@ -574,7 +668,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             : (null, double.Parse(text, CultureInfo.InvariantCulture));
     }
 
-    private static JsonNode? Compact(JsonNode? value)
+    internal static JsonNode? Compact(JsonNode? value)
     {
         if (value is JsonObject obj)
         {

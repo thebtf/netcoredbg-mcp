@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
@@ -397,11 +398,30 @@ internal static class LegacyJsonPath
             if (value is JsonArray array) foreach (var child in array) ReserveOutput(child);
             else if (value is JsonObject obj) foreach (var pair in obj)
             {
-                _remainingOutput -= pair.Key.Length;
+                if ((_remainingOutput -= pair.Key.Length) < 0) throw new LegacyJsonPathBoundException("output size", OutputUnits);
                 ReserveOutput(pair.Value);
             }
-            else if (value is JsonValue scalar && scalar.TryGetValue<string>(out var text) &&
-                (_remainingOutput -= text.Length) < 0) throw new LegacyJsonPathBoundException("output size", OutputUnits);
+            else if (value is JsonValue scalar) ChargeScalar(scalar);
+        }
+
+        // A scalar is charged its text or the length of the number token it was parsed with, so a
+        // long number cannot be unrolled for one unit per repeat. Charge first, then fail, so the
+        // bound is reached before any part of the output is cloned.
+        private void ChargeScalar(JsonValue scalar)
+        {
+            if (scalar.TryGetValue<string>(out var text))
+            {
+                if ((_remainingOutput -= text.Length) < 0) throw new LegacyJsonPathBoundException("output size", OutputUnits);
+                return;
+            }
+            // A number keeps the JsonElement it was read as: its raw text is already in the
+            // document, so its length is known without building a second copy.
+            if (scalar.TryGetValue<JsonElement>(out var element))
+            {
+                if ((_remainingOutput -= element.GetRawText().Length) < 0) throw new LegacyJsonPathBoundException("output size", OutputUnits);
+                return;
+            }
+            if ((_remainingOutput -= scalar.ToJsonString().Length) < 0) throw new LegacyJsonPathBoundException("output size", OutputUnits);
         }
 
         internal void Step()
