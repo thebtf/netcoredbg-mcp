@@ -33,6 +33,14 @@ VERSIONS = {
 CASE_IDS = ("AC-008-1", "AC-008-2")
 JOURNEY_ID = "output-journey"
 
+# A positive budget far below one scheduling tick, over ordinary fixture source: the
+# search must classify it as its own expired deadline, not as the rejected zero budget
+# and not as a bare refusal. The pattern is absent from the fixture, so a route that
+# ignores the budget answers no_match and is graded on that difference.
+TINY_TIMEOUT_PATTERN = "PARITY_ABSENT_TIMEOUT"
+TINY_TIMEOUT_SECONDS = 0.000001
+TINY_TIMEOUT_GLOB = "timeout-probe.cs"
+
 # The card covers no catalog tool, prompt or resource; its two cases are the whole set.
 COVERAGE = {"tools": [], "prompts": [], "resources": []}
 
@@ -83,9 +91,17 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def stream_digest(stream) -> str:
+    """Hash a binary stream in chunks; hashlib.file_digest needs Python 3.11."""
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return stream_digest(stream)
 
 
 def _no_constant(token: str) -> Any:
@@ -168,7 +184,7 @@ def package_members(path: Path) -> dict[str, str]:
         if name in wanted:
             require(name not in members, f"duplicate product member: {name}")
             with opened() as stream:
-                members[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                members[name] = stream_digest(stream)
     if path.suffix.lower() == ".zip":
         with zipfile.ZipFile(path) as archive:
             for row in archive.infolist():
@@ -436,10 +452,12 @@ def verify_semantics(measured: Measured) -> dict:
 
 
 def pin_paths(arguments: dict) -> dict:
-    """Replace the runner's absolute probe paths by the pinned relative names."""
+    """Replace the runner's absolute probe paths by the pinned relative names.
+
+    ``file_glob`` is left exactly as sent: the consumer passes a bare file name, so a
+    directory-qualified value is a different search argument, not the same one.
+    """
     pinned = dict(arguments)
-    if isinstance(pinned.get("file_glob"), str):
-        pinned["file_glob"] = basename(pinned["file_glob"])
     plan = pinned.get("plan")
     if isinstance(plan, dict):
         plan = json.loads(json.dumps(plan))
@@ -492,16 +510,19 @@ def pinned_arguments(family: str, case: dict) -> dict:
     }
 
 
-def transactions(frames):
+def transactions(frames, single_session=False):
     """Replay client requests in session order; request IDs restart after a peer reconnects."""
     active = None
     result = []
+    opened = 0
     for entry in frames:
         msg = json.loads(entry["text"], object_pairs_hook=lambda p: _unique(p, "stdio frame"))
         require(msg.get("jsonrpc") == "2.0", "non-protocol stdout")
         sent = entry["direction"] == "sent"
         require(sent or entry["direction"] == "received", "invalid frame direction")
         if sent and msg.get("method") == "initialize":
+            opened += 1
+            require(not single_session or opened == 1, "the console journey block spans more than one session")
             active = None
         elif sent and msg.get("method") == "tools/call":
             require(active is None and type(msg.get("id")) is int, "overlapping or invalid tool call")
@@ -509,10 +530,14 @@ def transactions(frames):
             result.append(active)
         elif active is not None and not sent:
             active["frames"].append(entry)
-            if "method" not in msg and msg.get("id") == active["request"]["id"]:
-                require(("result" in msg) != ("error" in msg), "invalid tool reply")
-                active["response"] = msg
-                active = None
+            if "method" not in msg:
+                # Peer.response rejects a reply whose id is not exactly an int, so 7.0
+                # answering request 7 is not a reply the client would have accepted.
+                require(type(msg.get("id")) is int, "tool reply id is not an integer")
+                if msg["id"] == active["request"]["id"]:
+                    require(("result" in msg) != ("error" in msg), "invalid tool reply")
+                    active["response"] = msg
+                    active = None
     return result
 
 
@@ -523,7 +548,9 @@ def grouped_side(rows, side):
         require(row["side"] == side, "wrong peer in wire file")
         if "frames" in row:
             require(route not in frames, "duplicate raw frame block")
-            frames[route] = transactions(row["frames"])
+            # The console journey is one session on both peers; the source and file.json
+            # routes may legitimately reopen a peer after an interrupted case.
+            frames[route] = transactions(row["frames"], single_session=route == JOURNEY_ID)
         elif route == JOURNEY_ID:
             journey.append(row)
         else:
@@ -534,7 +561,23 @@ def grouped_side(rows, side):
 
 
 def correlate(row, wire):
-    require(row["request"] == wire["request"] and encoded(row["response"]) == encoded(wire["response"]),
+    """Bind a case row to its raw exchange, including a reply that arrived late.
+
+    A call whose wait expired records ``response: None`` and keeps the reply it did
+    receive under ``late``; the frames still carry both, because the peer drains a late
+    reply through the same reader that records frames. Neither side is relaxed: a row
+    that claims a reply the wire never carried is refused, and so is a row that drops a
+    reply the wire did carry.
+    """
+    require(row["request"] == wire["request"],
+            "per-case request or reply differs from the actual wire exchange")
+    late = row.get("late", [])
+    require(isinstance(late, list), "late replies are not a list")
+    if row["response"] is not None:
+        require(encoded(row["response"]) == encoded(wire["response"]) and not late,
+                "per-case request or reply differs from the actual wire exchange")
+        return
+    require(wire["response"] is None or any(encoded(wire["response"]) == encoded(reply) for reply in late),
             "per-case request or reply differs from the actual wire exchange")
 
 
@@ -542,6 +585,41 @@ def checked_result(exchange):
     reply = exchange["response"]
     require(isinstance(reply, dict) and isinstance(reply.get("result"), dict) and "error" not in reply, "missing tool result")
     return reply["result"]
+
+
+def expired_budget(body: dict) -> dict:
+    """Read an expired deadline from the reply the peer actually sent.
+
+    A bare error, the zero-budget argument refusal and a plain no-match all leave a
+    route unproven: only a refusal that names an exceeded timeout is evidence that the
+    route bounded the search, and only then is the absence of results meaningful.
+    """
+    detail = str(body.get("error") or body.get("message") or "")
+    results, count = body.get("results"), body.get("count")
+    partial = bool(results) or (type(count) is int and count > 0)
+    lowered = detail.lower()
+    if not detail:
+        classification = "no_match"
+    elif "must be positive" in lowered:
+        classification = "invalid_argument"
+    elif "exceeded" in lowered and "timeout" in lowered:
+        classification = "deadline_exceeded"
+    else:
+        classification = "refused"
+    return {"classification": classification, "expired": classification == "deadline_exceeded",
+            "partial_results": partial, "detail": detail or None}
+
+
+def require_bounded_search(body: dict) -> None:
+    """A positive budget far below one tick must be answered as an expired deadline.
+
+    Accepting a bare error, the zero-budget argument refusal or a partial result set
+    here would let a peer that never bounded the search pass as bounded.
+    """
+    found = expired_budget(body)
+    require(found["expired"],
+            f"tiny positive budget was not reported as an expired deadline: {found['classification']}: {found['detail']}")
+    require(found["partial_results"] is False, "a search that ran out of budget returned partial results")
 
 
 def journey_facts(exchanges, measured):
@@ -554,6 +632,8 @@ def journey_facts(exchanges, measured):
     expect("output_checkpoint", "output_checkpoint", name="parity")
     expect("stop", "stop_debug")
     expect("search_source_zero_timeout", "search_source", pattern="x", timeout_seconds=0)
+    expect("search_source_expired_budget", "search_source", pattern=TINY_TIMEOUT_PATTERN,
+           file_glob=TINY_TIMEOUT_GLOB, timeout_seconds=TINY_TIMEOUT_SECONDS, max_results=8)
     for key, p, context in (("search_output", "token", 1), ("search_output_invalid", "(", 0),
                             ("expression_search", pattern, 0), ("search_output_oversized", "x" * (CANDIDATE_OUTPUT_SEARCH_LIMIT + 1), 0)):
         expect(key, "search_output", pattern=p, context_lines=context)
@@ -593,15 +673,57 @@ def journey_facts(exchanges, measured):
             facts[label] = body
     require(set(mapping.values()) <= set(facts) and ready and exchanges[-1]["request"]["params"]["name"] == "stop_debug",
             "incomplete console journey")
+    require_bounded_search(facts["search_source_expired_budget"])
     return output_facts_norm(facts)
 
 
-def verify_cleanup(measured):
+def interrupted_cases(frames):
+    """Case ids whose request never received a reply in one route frame block.
+
+    The consumer keys a restart record by the corpus case id, while a ``search_source``
+    call identifies its case by the file it was given. Both are reduced to the same id
+    here, and a directory-qualified glob does not reduce to the bare case.
+    """
+    found = []
+    for exchange in frames:
+        if exchange["response"] is not None:
+            continue
+        arguments = exchange["request"]["params"]["arguments"]
+        plan = arguments.get("plan")
+        if isinstance(plan, dict):
+            found.append(plan["cases"][0]["id"])
+        else:
+            require(isinstance(arguments.get("file_glob"), str), "interrupted call has no identifying argument")
+            glob = arguments["file_glob"]
+            found.append(glob[: -len(".cs")] if glob.endswith(".cs") else glob)
+    return found
+
+
+def route_restarts(measured, route, interrupted):
+    """Require every replaced peer to be accounted for by the case that lost its reply.
+
+    A peer that stopped answering leaves a session to clean up. The restart record is
+    the only account of that session, so an interrupted call without one is unproven
+    cleanup, and a restart record without an interrupted call describes nothing.
+    """
+    require(set(interrupted) == set(SIDES), f"{route}: interrupted cases are not reported for every side")
+    for side in SIDES:
+        rows = measured.cleanup["sides"][f"{side}/{route}"].get("restarts", [])
+        require(all(isinstance(row, dict) and isinstance(row.get("case"), str) for row in rows),
+                f"{side}/{route}: malformed restart record")
+        replaced = sorted(row["case"] for row in rows)
+        require(replaced == sorted(interrupted[side]),
+                f"{side}/{route}: restarted sessions {replaced} do not match the interrupted calls {sorted(interrupted[side])}")
+
+
+def verify_cleanup(measured, interrupted):
     from .native_expression_consumer import complete_cleanup
     report = measured.cleanup
     sides = report["sides"]
     require(set(sides) == set(SIDE_KEYS) and report.get("scratchRemoved") is True and report.get("scratchError") is None
             and report.get("remainingObservedProcesses") == 0 and complete_cleanup(SIDES, sides), "incomplete owned process cleanup")
+    route_restarts(measured, "source", interrupted["source"])
+    route_restarts(measured, "jsonpath", interrupted["jsonpath"])
     result = {}
     for side in SIDES:
         output = sides[f"{side}/output"]
@@ -612,7 +734,9 @@ def verify_cleanup(measured):
                 "stock adapter not observed")
         if side == "candidate":
             require(not any(basename(p["executable"]).lower().startswith(("python", "pypy")) for p in rows), "native session launched Python")
-        result[side] = {"exit": output["exit_code"], "roles": output["roles"], "forced": output["forced_terminations"], "remaining": output["remaining"]}
+        result[side] = {"exit": output["exit_code"], "roles": output["roles"], "forced": output["forced_terminations"],
+                        "remaining": output["remaining"],
+                        "restarts": sorted(row["case"] for row in sides[f"{side}/jsonpath"].get("restarts", []))}
     return result
 
 
@@ -678,8 +802,12 @@ def grade(measured, expected, pinned):
     manifest = measured.manifest
     require(measured.cases["summary"] == manifest["summary"] == counted and manifest["caseIds"] == ids and manifest["routesComplete"] is True
             and manifest["cleanupComplete"] is True and manifest["exitCode"] == 0, "capture summary does not match replay")
+    interrupted = {
+        "source": {side: interrupted_cases(frames["search_source"]) for side, (_, _, frames) in sides.items()},
+        "jsonpath": {side: interrupted_cases(frames["run_runtime_smoke/file.json"]) for side, (_, _, frames) in sides.items()},
+    }
     return {"identity": identity, "assemblies": assemblies, "semantics": semantics, "dispositions": outcomes,
-            "journey": {"requests": requests, "facts": result}, "cleanup": verify_cleanup(measured), "counts": counted, "routesComplete": True}
+            "journey": {"requests": requests, "facts": result}, "cleanup": verify_cleanup(measured, interrupted), "counts": counted, "routesComplete": True}
 
 
 def observed_text(verdict: dict) -> dict[str, str]:

@@ -16,6 +16,7 @@ import zlib
 from pathlib import Path
 
 from .installed_python_reference import DIGEST, RELEASE, TESTS, fetch_wheel, install_reference, release_dependencies
+from .native_expression_consumer import SCENARIO_TIMEOUT, WATCHDOG_GRACE
 
 REPO = TESTS.parent
 ADAPTERS = {
@@ -122,7 +123,11 @@ def main():
     engine = subprocess.run(["dotnet", probe_dir / "NativeExpressionProbe.dll", native.parent, corpus, evidence / "engine.json"],
                             cwd=root, timeout=90, check=False)
     result_dir = evidence / "consumer"
-    run(sys.executable, "-m", "tests.native_expression_consumer", "--reference", reference, "--candidate", native, "--debugger", adapter, "--fixture", fixture, "--corpus", corpus, "--golden", evidence / "golden.json", "--scratch", root / "journeys", "--output", result_dir, "--platform-label", label, timeout=1200)
+    watchdog = int(SCENARIO_TIMEOUT + WATCHDOG_GRACE)
+    try:
+        run(sys.executable, "-m", "tests.native_expression_consumer", "--reference", reference, "--candidate", native, "--debugger", adapter, "--fixture", fixture, "--corpus", corpus, "--golden", evidence / "golden.json", "--scratch", root / "journeys", "--output", result_dir, "--platform-label", label, timeout=watchdog)
+    except subprocess.TimeoutExpired:
+        check(False, f"consumer exceeded the {watchdog}s watchdog; its own scenario budget is {SCENARIO_TIMEOUT:.0f}s and its partial evidence is under {result_dir}")
     manifest = json.loads((result_dir / "manifest.json").read_bytes())
     print(label, json.dumps(manifest["summary"], sort_keys=True), flush=True)
     check(engine.returncode == 0, "installed engine probe failed; both peers' observed evidence is retained")

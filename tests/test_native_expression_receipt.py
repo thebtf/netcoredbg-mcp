@@ -21,10 +21,16 @@ from pathlib import Path
 from .native_expression_receipt import (
     Measured,
     correlate,
+    expired_budget,
     grouped_side,
+    interrupted_cases,
     main,
     package_members,
+    pin_paths,
+    require_bounded_search,
+    sha256,
     sha256_bytes,
+    stream_digest,
     transactions,
     verify_cleanup,
     verify_semantics,
@@ -123,7 +129,7 @@ def process(role, pid, executable):
     return {"role": role, "pid": pid, "create_time": 1700000000, "executable": executable}
 
 
-def clean_row(roles, observed):
+def clean_row(roles, observed, suspects=()):
     return {
         "exit_code": 0,
         "stderr_closed": True,
@@ -133,6 +139,11 @@ def clean_row(roles, observed):
         "roles": roles,
         "observed": observed,
         "observed_total": len(observed),
+        # Accounting happened while the server was alive, and the passive scan for
+        # unowned lookalikes ran; complete_cleanup requires both facts on every record.
+        "captured_before_exit": len(observed),
+        "lookalike_scan": {"performed": True, "error": None, "suspects": list(suspects)},
+        "unowned_suspects": len(suspects),
     }
 
 
@@ -141,6 +152,7 @@ def cleanup_evidence(candidate_executable=HOST):
     for side in ("reference", "candidate"):
         host = HOST if side == "reference" else candidate_executable
         sides[f"{side}/source"] = clean_row(["server"], [process("server", 11, host)])
+        sides[f"{side}/source"]["restarts"] = []
         output = [
             process("server", 12, host),
             process("debugger", 13, ADAPTER),
@@ -291,6 +303,52 @@ class WireTests(unittest.TestCase):
         (exchange,) = transactions([frame("sent", CALL)])
         self.assertIsNone(exchange["response"])
 
+    def test_a_float_reply_id_is_not_the_reply_the_client_accepted(self):
+        """7.0 equals 7 in Python, but Peer.response requires an exact int id."""
+        float_reply = {**clone(REPLY), "id": 7.0}
+        with self.assertRaisesRegex(ValueError, "tool reply id is not an integer"):
+            transactions([frame("sent", CALL), frame("received", float_reply)])
+
+    def test_a_string_reply_id_is_refused_even_when_it_renders_the_request_id(self):
+        string_reply = {**clone(REPLY), "id": "7"}
+        with self.assertRaisesRegex(ValueError, "tool reply id is not an integer"):
+            transactions([frame("sent", CALL), frame("received", string_reply)])
+
+    def test_an_int_reply_id_still_binds_to_its_request(self):
+        (exchange,) = transactions([frame("sent", CALL), frame("received", REPLY)])
+        self.assertEqual(exchange["response"], REPLY)
+
+    def test_a_console_journey_that_reopens_a_session_is_refused(self):
+        """The live journey is one session; only the replaced routes may reinitialize."""
+        opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        frames = [
+            frame("sent", opening),
+            frame("sent", CALL),
+            frame("received", REPLY),
+            frame("sent", {**opening, "id": 2}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        with self.assertRaisesRegex(ValueError, "console journey block spans more than one session"):
+            transactions(frames, single_session=True)
+
+    def test_a_replaced_route_may_reopen_its_peer(self):
+        frames = [
+            frame("sent", CALL),
+            frame("sent", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        found = transactions(frames)
+        self.assertEqual([row["response"] for row in found], [None, REPLY])
+
+    def test_the_search_glob_is_compared_as_sent_not_by_its_basename(self):
+        """plain.cs and alternate/plain.cs are different search arguments."""
+        sent = {"pattern": "token", "file_glob": "alternate/plain.cs", "max_results": 8}
+        pinned = pin_paths(sent)
+        self.assertEqual(pinned["file_glob"], "alternate/plain.cs")
+        self.assertNotEqual(pinned["file_glob"], "plain.cs")
+
     def test_a_stdout_line_that_is_not_protocol_stops_the_replay(self):
         with self.assertRaises(ValueError):
             transactions([{"direction": "received", "text": "Traceback (most recent call last):"}])
@@ -314,30 +372,36 @@ class WireTests(unittest.TestCase):
 class CleanupTests(unittest.TestCase):
     """AC-008-2 claims owned cleanup; a survivor or a borrowed peer must stop it."""
 
-    def evidence(self, **overrides):
-        return measured(cleanup=cleanup_evidence(**overrides), provenance={"files": {"debugger": DEBUGGER}})
+    def check(self, report, jsonpath=None, source=None):
+        return verify_cleanup(
+            measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}),
+            {
+                "source": source if source is not None else {"reference": [], "candidate": []},
+                "jsonpath": jsonpath if jsonpath is not None else {"reference": [], "candidate": []},
+            },
+        )
 
     def test_complete_cleanup_is_read_from_the_observed_processes(self):
-        result = verify_cleanup(self.evidence())
+        result = self.check(cleanup_evidence())
         self.assertEqual(result["candidate"]["remaining"], 0)
 
     def test_a_surviving_process_on_a_peer_is_refused(self):
         report = cleanup_evidence()
         report["sides"]["reference/output"]["remaining"] = 1
         with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
-            verify_cleanup(measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}))
+            self.check(report)
 
     def test_a_survivor_the_archive_does_not_admit_at_all_is_refused(self):
         report = cleanup_evidence()
         report["remainingObservedProcesses"] = 1
         with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
-            verify_cleanup(measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}))
+            self.check(report)
 
     def test_a_peer_that_had_to_be_killed_is_not_an_owned_shutdown(self):
         report = cleanup_evidence()
         report["sides"]["candidate/source"]["forced_terminations"] = 1
         with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
-            verify_cleanup(measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}))
+            self.check(report)
 
     def test_a_restart_that_left_a_server_behind_is_refused(self):
         report = cleanup_evidence()
@@ -345,11 +409,59 @@ class CleanupTests(unittest.TestCase):
         restart["cleanup"]["remaining"] = 1
         report["sides"]["reference/jsonpath"]["restarts"] = [restart]
         with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
-            verify_cleanup(measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}))
+            self.check(report, jsonpath={"reference": ["surrogate-key"], "candidate": []})
+
+    def test_an_interrupted_session_without_its_restart_record_is_unproven_cleanup(self):
+        """Dropping the restart record must not turn an abandoned session into a clean one."""
+        report = cleanup_evidence()
+        report["sides"]["reference/jsonpath"]["restarts"] = []
+        with self.assertRaisesRegex(ValueError, "do not match the interrupted calls"):
+            self.check(report, jsonpath={"reference": ["surrogate-key"], "candidate": []})
+
+    def test_a_restart_record_without_an_interrupted_call_describes_nothing(self):
+        report = cleanup_evidence()
+        report["sides"]["reference/jsonpath"]["restarts"] = [
+            {"case": "surrogate-key", "cleanup": clean_row(["server"], [process("server", 16, HOST)])}
+        ]
+        with self.assertRaisesRegex(ValueError, "do not match the interrupted calls"):
+            self.check(report)
+
+    def test_a_source_session_that_lost_its_reply_needs_its_own_restart_record(self):
+        with self.assertRaisesRegex(ValueError, "source: restarted sessions"):
+            self.check(cleanup_evidence(), source={"reference": ["plain"], "candidate": []})
+
+    def test_a_source_restart_record_matches_the_case_that_lost_its_reply(self):
+        """The record is keyed by corpus case id, so a matching pair is accepted."""
+        report = cleanup_evidence()
+        report["sides"]["reference/source"]["restarts"] = [
+            {"case": "plain", "cleanup": clean_row(["server"], [process("server", 17, HOST)])}
+        ]
+        result = self.check(report, source={"reference": ["plain"], "candidate": []})
+        self.assertEqual(result["reference"]["remaining"], 0)
+
+    def test_a_source_restart_record_for_another_case_is_refused(self):
+        report = cleanup_evidence()
+        report["sides"]["reference/source"]["restarts"] = [
+            {"case": "dotted", "cleanup": clean_row(["server"], [process("server", 18, HOST)])}
+        ]
+        with self.assertRaisesRegex(ValueError, "source: restarted sessions"):
+            self.check(report, source={"reference": ["plain"], "candidate": []})
+
+    def test_an_interrupted_source_call_is_reduced_to_the_restart_record_key(self):
+        """The wire says `plain.cs`; the restart record is keyed `plain`."""
+        sent = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "search_source",
+                           "arguments": {"pattern": "x", "file_glob": "plain.cs", "max_results": 8}}}
+        (exchange,) = transactions([frame("sent", sent)])
+        self.assertEqual(interrupted_cases([exchange]), ["plain"])
+
+    def test_a_replied_case_is_not_required_to_carry_a_restart(self):
+        result = self.check(cleanup_evidence())
+        self.assertEqual(result["reference"]["restarts"], [])
 
     def test_a_native_session_that_launched_python_is_not_the_native_peer(self):
         with self.assertRaisesRegex(ValueError, "native session launched Python"):
-            verify_cleanup(self.evidence(candidate_executable="C:/Python312/python.exe"))
+            self.check(cleanup_evidence(candidate_executable="C:/Python312/python.exe"))
 
     def test_a_journey_that_never_observed_the_stock_adapter_proves_nothing(self):
         report = cleanup_evidence()
@@ -357,17 +469,130 @@ class CleanupTests(unittest.TestCase):
             if row["role"] == "debugger":
                 row["executable"] = "C:/scratch/other/netcoredbg.exe"
         with self.assertRaisesRegex(ValueError, "stock adapter not observed"):
-            verify_cleanup(measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}))
+            self.check(report)
 
     def test_a_scratch_that_was_not_removed_is_refused(self):
         report = cleanup_evidence()
         report["scratchRemoved"] = False
         with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
-            verify_cleanup(measured(cleanup=report, provenance={"files": {"debugger": DEBUGGER}}))
+            self.check(report)
+
+    def test_a_passive_scan_that_did_not_run_leaves_the_run_unconfirmed(self):
+        """Scanning is passive: it never signals, and not running it proves nothing."""
+        report = cleanup_evidence()
+        report["sides"]["candidate/output"]["lookalike_scan"]["performed"] = False
+        with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
+            self.check(report)
+
+    def test_an_unowned_lookalike_makes_the_run_unconfirmed_not_cleaned(self):
+        """A suspect is passive evidence: it is refused, never treated as our cleanup."""
+        report = cleanup_evidence()
+        suspect = {"pid": 9001, "create_time": 1700000123.5, "role": "debuggee", "signal_sent": False}
+        report["sides"]["candidate/output"]["lookalike_scan"]["suspects"] = [suspect]
+        report["sides"]["candidate/output"]["unowned_suspects"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
+            self.check(report)
+
+    def test_an_unowned_suspect_alone_refuses_the_run_while_nothing_is_forced(self):
+        """The two zero-claims are independent: the suspect, not a kill, is what refuses."""
+        report = cleanup_evidence()
+        suspect = {"pid": 9002, "create_time": 1700000124.5, "role": "debugger", "signal_sent": False}
+        report["sides"]["candidate/source"]["lookalike_scan"]["suspects"] = [suspect]
+        report["sides"]["candidate/source"]["unowned_suspects"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
+            self.check(report)
+        # Same report with the suspect withdrawn passes, and no termination was ever
+        # recorded: the refusal came from the unowned process, not from a kill.
+        report["sides"]["candidate/source"]["lookalike_scan"]["suspects"] = []
+        report["sides"]["candidate/source"]["unowned_suspects"] = 0
+        self.assertEqual(report["sides"]["candidate/source"]["forced_terminations"], 0)
+        self.assertEqual(self.check(report)["candidate"]["remaining"], 0)
+
+    def test_a_suspect_count_that_contradicts_the_scan_is_refused(self):
+        report = cleanup_evidence()
+        report["sides"]["candidate/output"]["lookalike_scan"]["suspects"] = [
+            {"pid": 9003, "create_time": 1700000125.5, "role": "debuggee", "signal_sent": False}
+        ]
+        report["sides"]["candidate/output"]["unowned_suspects"] = 0
+        with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
+            self.check(report)
+
+    def test_a_cleanup_that_accounted_no_descendants_before_exit_is_unproven(self):
+        report = cleanup_evidence()
+        report["sides"]["candidate/output"]["captured_before_exit"] = 0
+        with self.assertRaisesRegex(ValueError, "incomplete owned process cleanup"):
+            self.check(report)
+
+
+class ExpiryTests(unittest.TestCase):
+    """A bounded search must be read from what the peer said, not from the absence of rows."""
+
+    def test_an_expired_deadline_is_recognised_in_either_peer_wording(self):
+        for detail in (
+            "search_source exceeded 0.00s timeout",
+            "search_source exceeded its cooperative timeout",
+        ):
+            with self.subTest(detail=detail):
+                found = expired_budget({"error": detail})
+                self.assertEqual(found["classification"], "deadline_exceeded")
+                self.assertTrue(found["expired"])
+                self.assertFalse(found["partial_results"])
+
+    def test_the_zero_budget_refusal_is_not_an_expired_deadline(self):
+        found = expired_budget({"error": "timeout_seconds must be positive"})
+        self.assertEqual(found["classification"], "invalid_argument")
+        self.assertFalse(found["expired"])
+
+    def test_a_plain_no_match_does_not_prove_the_route_bounded_itself(self):
+        found = expired_budget({"results": [], "count": 0})
+        self.assertEqual(found["classification"], "no_match")
+        self.assertFalse(found["expired"])
+
+    def test_a_bare_unrelated_error_is_not_counted_as_a_timeout(self):
+        found = expired_budget({"error": "project root is not configured"})
+        self.assertEqual(found["classification"], "refused")
+        self.assertFalse(found["expired"])
+
+    def test_rows_returned_with_a_timeout_are_visible_as_partial_results(self):
+        found = expired_budget({"error": "search_source exceeded 0.00s timeout",
+                                "results": [{"file": "a.cs", "line": 1, "context": "x"}], "count": 1})
+        self.assertTrue(found["expired"])
+        self.assertTrue(found["partial_results"])
+
+    def test_an_expired_deadline_is_required_by_the_journey_gate(self):
+        require_bounded_search({"error": "search_source exceeded its cooperative timeout"})
+
+    def test_the_journey_gate_refuses_a_route_that_answered_no_match(self):
+        """A route that ignores the budget answers no_match; that is not a bounded route."""
+        with self.assertRaisesRegex(ValueError, "was not reported as an expired deadline"):
+            require_bounded_search({"results": [], "count": 0})
+
+    def test_the_journey_gate_refuses_the_zero_budget_refusal_as_evidence(self):
+        with self.assertRaisesRegex(ValueError, "invalid_argument"):
+            require_bounded_search({"error": "timeout_seconds must be positive"})
+
+    def test_the_journey_gate_refuses_an_unrelated_error(self):
+        with self.assertRaisesRegex(ValueError, "refused"):
+            require_bounded_search({"error": "search backend unavailable"})
+
+    def test_the_journey_gate_refuses_a_timeout_that_returned_rows(self):
+        with self.assertRaisesRegex(ValueError, "returned partial results"):
+            require_bounded_search({"error": "search_source exceeded 0.00s timeout",
+                                    "results": [{"file": "a.cs", "line": 1, "context": "x"}], "count": 1})
 
 
 class PackageTests(unittest.TestCase):
     """The measured package must be the bytes the archive holds."""
+
+    def test_the_stream_digest_matches_the_bytes_it_hashed(self):
+        """The chunked helper replaces hashlib.file_digest, which needs Python 3.11."""
+        payload = b"host" * 700_000
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "host.bin"
+            path.write_bytes(payload)
+            with path.open("rb") as stream:
+                self.assertEqual(stream_digest(stream), hashlib.sha256(payload).hexdigest())
+            self.assertEqual(sha256(path), hashlib.sha256(payload).hexdigest())
 
     def test_a_zip_yields_the_digest_of_each_member_it_carries(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -444,8 +669,14 @@ class ArchivedRunTests(unittest.TestCase):
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
                 status = main(arguments)
         self.assertEqual(status, 1)
-        self.assertIn("EVIDENCE_REJECTED", output.getvalue())
         self.assertNotIn("NATIVE_REPLACEMENT_EVIDENCE", output.getvalue())
+        # This retained archive predates the corpus and engine captures, so it is refused
+        # for that missing member. Naming the reason keeps the test honest: any
+        # EVIDENCE_REJECTED would also be produced with every later check disabled.
+        self.assertIn(
+            "EVIDENCE_REJECTED: missing archived evidence member: corpus.json",
+            output.getvalue(),
+        )
 
     def test_the_recorded_red_rows_are_not_a_passing_capture(self):
         summary_path = RED / "consumer/cases.json"

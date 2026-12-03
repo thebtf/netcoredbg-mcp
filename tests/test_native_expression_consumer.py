@@ -9,6 +9,7 @@ against the installed pair on CI.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -153,6 +154,26 @@ def test_refusal_kind_separates_pattern_errors_from_missing_routes() -> None:
     assert consumer.refusal_kind("missing ), unterminated subpattern") == "invalid_pattern"
     assert consumer.refusal_kind("Unknown tool: search_source") == "unavailable"
     assert consumer.refusal_kind("Debug session cleanup is unconfirmed.") == "refused"
+
+
+def test_a_group_name_corpus_row_is_a_pattern_refusal_not_a_plain_refusal() -> None:
+    # The released CPython diagnostic for the corpus row ``invalid-symbol-id-start``.
+    assert (
+        consumer.refusal_kind("bad character in group name '\U0001F6F0' at position 4")
+        == "invalid_pattern"
+    )
+    assert consumer.refusal_kind("unknown extension ?<g at position 1") == "invalid_pattern"
+
+
+def test_an_expired_budget_is_not_an_invalid_argument_and_not_a_no_match() -> None:
+    # Both peers word the expiry differently; neither wording may be read as bad input.
+    for detail in (
+        "search_source exceeded 0.00s timeout",
+        "search_source exceeded its cooperative timeout",
+    ):
+        assert consumer.refusal_kind(detail) == "deadline_exceeded"
+    assert consumer.refusal_kind("timeout_seconds must be positive") == "refused"
+    assert consumer.refusal_kind("") == "refused"
 
 
 def test_regex_norm_reports_a_pattern_refusal_as_such() -> None:
@@ -388,7 +409,8 @@ def _output_facts(**overrides) -> dict:
         "launched": True,
         "output_ready": True,
         "stop": {"call_observed": True, "success": True, "error": None},
-        "expression": {"search_lines": [consumer.EXPRESSION_OUTPUT_LINE], "assert_lines": [consumer.EXPRESSION_OUTPUT_LINE],
+        "expression": {"search_lines": [consumer.EXPRESSION_OUTPUT_LINE], "assert_status": "PASS",
+                       "assert_lines": [consumer.EXPRESSION_OUTPUT_LINE],
                        "smoke_default": "PASS", "smoke_count": 1, "smoke_literal": "FAIL",
                        "smoke_literal_missing": [consumer.EXPRESSION_OUTPUT_PATTERN]},
         "checkpoint": {"status": "PASS"},
@@ -400,6 +422,12 @@ def _output_facts(**overrides) -> dict:
         "assert_oversized_matches": {"refused": False, "error": None, "matched": True},
         "search_output_oversized": {"refused": False, "error": None, "echo_and_no_matches": True},
         "search_source_zero_timeout": {"refused": True, "detail": "timeout_seconds must be positive"},
+        "search_source_expired_budget": {
+            "outcome": "deadline_exceeded",
+            "expired": True,
+            "detail": "search_source exceeded 0.00s timeout",
+            "count": None,
+        },
     }
     facts.update(overrides)
     return facts
@@ -414,13 +442,45 @@ def test_output_journey_agrees_on_the_full_journey() -> None:
     )
 
 
-@pytest.mark.parametrize("bad", ["search_lines", "assert_lines", "smoke_count", "smoke_literal_missing"])
+@pytest.mark.parametrize("bad", ["search_lines", "assert_lines", "assert_status", "smoke_count", "smoke_literal_missing"])
 def test_a_different_native_expression_observation_cannot_pass(bad):
     expected = _output_facts()
     actual = copy.deepcopy(expected)
     actual["expression"][bad] = None
     status, notes, _ = consumer.output_journey_status(expected, actual, [1, 2])
     assert status == "DIVERGENT" and any("expression." + bad in note for note in notes)
+
+
+def test_a_passing_line_with_a_failing_assertion_status_cannot_agree() -> None:
+    # The finding: a reply that returns the right line but is itself a refusal or a
+    # FAIL was read as agreement because only the matched line was compared.
+    expected = _output_facts()
+    actual = copy.deepcopy(expected)
+    actual["expression"]["assert_status"] = "FAIL"
+    status, notes, _ = consumer.output_journey_status(expected, actual, [1, 2])
+    assert status == "DIVERGENT"
+    assert any("expression.assert_status" in note for note in notes)
+
+
+def test_an_ignored_positive_budget_cannot_agree() -> None:
+    expected = _output_facts()
+    actual = copy.deepcopy(expected)
+    actual["search_source_expired_budget"] = {
+        "outcome": "no_match", "expired": False, "detail": None, "count": 0,
+    }
+    status, notes, _ = consumer.output_journey_status(expected, actual, [1, 2])
+    assert status == "DIVERGENT"
+    assert any("search_source_expired_budget" in note for note in notes)
+
+
+def test_a_broken_journey_is_never_graded_as_agreement() -> None:
+    expected = _output_facts()
+    actual = copy.deepcopy(expected)
+    actual["complete"] = False
+    actual["error"] = "TimeoutError()"
+    status, notes, _ = consumer.output_journey_status(expected, actual, [1, 2])
+    assert status == "PARTIAL"
+    assert "TimeoutError()" in notes[0]
 
 
 def test_output_journey_never_agrees_when_a_tool_is_absent() -> None:
@@ -509,6 +569,64 @@ def test_spawn_options_are_native_per_platform() -> None:
     assert consumer.spawn_options() == expected
 
 
+class _ScriptedWire(consumer.Peer):
+    """A Peer whose inbound messages are a fixed script; no process is started."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.roots = Path(".")
+        self.server_requests = []
+        self.tools = None
+        self.late_replies = []
+        self.frames = []
+        self.next_id = 1
+
+    async def receive(self):
+        return self.script.pop(0)
+
+    async def send(self, **fields):
+        self.frames.append({"direction": "sent", "text": json.dumps(fields, ensure_ascii=True)})
+
+    async def begin(self, method, params):
+        request_id = self.next_id
+        self.next_id += 1
+        return request_id
+
+
+def test_a_late_reply_is_kept_and_does_not_desynchronise_the_next_request() -> None:
+    # Finding: after a timeout, the abandoned answer was read as the answer to the
+    # next request and the whole session collapsed. The abandoned reply must be
+    # retained as evidence and skipped, so request 2 still reads reply 2.
+    stale = {"jsonrpc": "2.0", "id": 1, "result": {"stale": True}}
+    current = {"jsonrpc": "2.0", "id": 2, "result": {"current": True}}
+    wire = _ScriptedWire([stale, current])
+    assert asyncio.run(wire.response(2)) == current
+    assert wire.late_replies == [stale]
+
+
+def test_late_replies_are_bounded_rather_than_drained_without_limit() -> None:
+    wire = _ScriptedWire([{"jsonrpc": "2.0", "id": n, "result": {}} for n in range(1, 20)])
+    with pytest.raises(ValueError, match="too many unanswered replies"):
+        asyncio.run(wire.response(19))
+
+
+def test_the_runner_watchdog_fires_after_the_consumer_finishes_its_own_cleanup() -> None:
+    from tests import native_expression_consumer as module
+
+    assert module.WATCHDOG_GRACE > 0
+    assert module.SCENARIO_TIMEOUT + module.WATCHDOG_GRACE == 1800
+    assert consumer.CALL_TIMEOUT < consumer.SCENARIO_TIMEOUT
+
+
+def test_the_timeout_probe_uses_a_positive_budget_and_an_absent_literal() -> None:
+    arguments = consumer.timeout_probe_arguments()
+    assert arguments["timeout_seconds"] == consumer.TIMEOUT_PROBE_SECONDS > 0
+    assert arguments["pattern"] == consumer.TIMEOUT_PROBE_PATTERN
+    assert arguments["file_glob"] == consumer.TIMEOUT_PROBE_GLOB
+    assert consumer.TIMEOUT_PROBE_PATTERN not in consumer.FIXTURE_STDOUT
+    assert all(consumer.TIMEOUT_PROBE_PATTERN not in line for line in consumer.FIXTURE_STDOUT)
+
+
 def test_remaining_processes_walks_nested_cleanup_reports() -> None:
     report = {
         "reference/source": {"remaining": 0},
@@ -550,11 +668,13 @@ def test_unanswered_key_needs_a_sent_request_an_actual_server_error_and_no_reply
     assert consumer.jsonpath_case_status(golden, {"outcome": "transport_error"}, explicit, True, case)[0] != "ROUTE_ONLY"
 
 
-@pytest.mark.parametrize("fault", ["absent", "forced", "unknown_exit", "lost_debuggee", "open_stderr"])
+@pytest.mark.parametrize("fault", ["absent", "forced", "unknown_exit", "lost_debuggee", "open_stderr", "no_pre_exit_capture", "no_lookalike_scan"])
 def test_missing_cleanup_or_process_evidence_cannot_pass(fault):
     def closed(roles):
         return {"exit_code": 0, "stderr_closed": True, "forced_terminations": 0, "remaining": 0,
-                "remaining_identities": [], "roles": roles, "observed": [{"role": r} for r in roles], "observed_total": len(roles)}
+                "remaining_identities": [], "roles": roles, "observed": [{"role": r} for r in roles],
+                "observed_total": len(roles), "captured_before_exit": len(roles),
+                "lookalike_scan": {"performed": True, "error": None, "suspects": []}, "unowned_suspects": 0}
     reports = {"candidate/source": closed(["server"]), "candidate/jsonpath": {"cleanup": closed(["server"]), "restarts": []},
                "candidate/output": closed(["server", "debugger", "debuggee"])}
     assert consumer.complete_cleanup(["candidate"], reports)
@@ -563,7 +683,125 @@ def test_missing_cleanup_or_process_evidence_cannot_pass(fault):
     if fault == "unknown_exit": reports["candidate/source"]["exit_code"] = None
     if fault == "lost_debuggee": reports["candidate/output"]["roles"].remove("debuggee")
     if fault == "open_stderr": reports["candidate/jsonpath"]["cleanup"]["stderr_closed"] = False
+    if fault == "no_pre_exit_capture": del reports["candidate/output"]["captured_before_exit"]
+    if fault == "no_lookalike_scan": reports["candidate/output"]["lookalike_scan"] = {"performed": False, "error": "denied", "suspects": []}
     assert not consumer.complete_cleanup(["candidate"], reports)
+
+
+def test_a_lookalike_is_refused_but_never_signalled(monkeypatch) -> None:
+    # A path is not shutdown authority. A process that merely shares the debugger's
+    # image is reported as a suspect and can fail the run, but no signal is sent to
+    # it: kill authority stays on the admitted immediate-parent identity only.
+    owned = consumer.Owned(Path("S:/run/candidate.exe"), Path("S:/run/netcoredbg"), Path("S:/run/app.dll"))
+    victim = type("P", (), {"pid": 4242, "create_time": lambda self: 1.0, "exe": lambda self: "S:/run/netcoredbg"})()
+    signalled: list[int] = []
+
+    class Root:
+        pid, create_time = 1, 1.0
+        def children(self, recursive=False):
+            return [victim]
+
+    monkeypatch.setattr(consumer.Owned, "live", staticmethod(lambda identity: Root()))
+    monkeypatch.setattr(consumer.psutil.Process, "kill", lambda self, *a, **k: signalled.append(self.pid), raising=False)
+
+    report = owned.lookalikes()
+    assert report["performed"] is True
+    assert [(s["pid"], s["role"], s["signal_sent"]) for s in report["suspects"]] == [(4242, "debugger", False)]
+    assert signalled == []
+    assert 4242 not in {identity[0] for identity in owned.rows}
+    # The unowned suspect, not the absence of a signal, is what stops acceptance.
+    record = {"exit_code": 0, "stderr_closed": True, "forced_terminations": 0, "remaining": 0,
+              "remaining_identities": [], "roles": ["server"], "observed": [{"role": "server"}],
+              "observed_total": 1, "captured_before_exit": 1,
+              "lookalike_scan": report, "unowned_suspects": len(report["suspects"])}
+    assert not consumer.complete_cleanup(["candidate"], {
+        "candidate/source": record,
+        "candidate/jsonpath": {"cleanup": record, "restarts": []},
+        "candidate/output": {**record, "roles": ["server", "debugger", "debuggee"],
+                             "observed": [{"role": r} for r in ("server", "debugger", "debuggee")],
+                             "observed_total": 3, "captured_before_exit": 3},
+    })
+
+
+def test_a_replaced_source_session_must_also_prove_its_shutdown() -> None:
+    def closed(roles):
+        return {"exit_code": 0, "stderr_closed": True, "forced_terminations": 0, "remaining": 0,
+                "remaining_identities": [], "roles": roles, "observed": [{"role": r} for r in roles],
+                "observed_total": len(roles), "captured_before_exit": len(roles),
+                "lookalike_scan": {"performed": True, "error": None, "suspects": []}, "unowned_suspects": 0}
+    reports = {
+        "candidate/source": {**closed(["server"]), "restarts": []},
+        "candidate/jsonpath": {"cleanup": closed(["server"]), "restarts": []},
+        "candidate/output": closed(["server", "debugger", "debuggee"]),
+    }
+    assert consumer.complete_cleanup(["candidate"], reports)
+    reports["candidate/source"]["restarts"] = [{"case": "plain", "cleanup": {**closed(["server"]), "remaining": 1}}]
+    assert not consumer.complete_cleanup(["candidate"], reports)
+
+
+def _capture_with_fakes(monkeypatch, scratch, plan):
+    """Drive ``capture_regex_sources`` with fakes: the first call times out, the
+    replacement session answers the rest. No process is created."""
+
+    class FakePeer:
+        def __init__(self, fail_first):
+            self.fail_first = fail_first
+            self.tools = ["search_source"]
+            self.frames = []
+            self.late_replies = []
+            self.server_requests = []
+            self.calls = 0
+
+        def advertises(self, name):
+            return name in self.tools
+
+        async def load_tools(self):
+            return self.tools
+
+        async def begin(self, method, params):
+            self.calls += 1
+            return self.calls
+
+        async def response(self, request_id):
+            if self.fail_first and request_id == 1:
+                self.late_replies.append({"jsonrpc": "2.0", "id": 1, "result": {"late": True}})
+                raise asyncio.TimeoutError()
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "result": {"structuredContent": {"results": [], "count": 0}}}
+
+    created = []
+
+    async def fake_open(*args, **kwargs):
+        peer = FakePeer(fail_first=not created)
+        created.append(peer)
+        return object(), object(), peer, {"serverInfo": {"name": "fake"}}
+
+    async def fake_close(process, owned):
+        return {"exit_code": 0, "stderr_closed": True, "forced_terminations": 0, "remaining": 0,
+                "remaining_identities": [], "roles": ["server"], "observed": [{"role": "server"}],
+                "observed_total": 1, "captured_before_exit": 1,
+                "lookalike_scan": {"performed": True, "error": None, "suspects": []}, "unowned_suspects": 0}
+
+    monkeypatch.setattr(consumer, "open_session", fake_open)
+    monkeypatch.setattr(consumer, "close", fake_close)
+    return asyncio.run(
+        consumer.capture_regex_sources(
+            consumer.Side("candidate", Path("x"), []), scratch, Path("d"), Path("f"), plan
+        )
+    )
+
+
+def test_a_timed_out_source_call_is_isolated_and_the_rest_continue(monkeypatch, tmp_path):
+    plan = [{"id": f"case{index}", "pattern_sent": "x", "text": ""} for index in range(3)]
+    (tmp_path / "project").mkdir()
+    rows = _capture_with_fakes(monkeypatch, tmp_path, plan)
+    # The timed-out case is recorded as a transport error, its late reply is kept,
+    # and the two remaining cases still run in exactly one replacement session.
+    assert rows["case0"]["norm"]["outcome"] == "transport_error"
+    assert rows["case0"]["request"] is not None
+    assert [rows[f"case{i}"]["norm"]["outcome"] for i in (1, 2)] == ["no_match", "no_match"]
+    assert [restart["case"] for restart in rows["_restarts"]] == ["case0"]
+    assert rows["_late_replies"] == [{"jsonrpc": "2.0", "id": 1, "result": {"late": True}}]
 
 
 def test_written_evidence_keeps_surrogates_and_round_trips(tmp_path: Path) -> None:

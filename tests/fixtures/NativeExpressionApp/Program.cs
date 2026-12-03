@@ -16,10 +16,6 @@ internal static class Program
 
         var stdoutLines = ReadLines(Value(args, "--stdout-lines"));
         var stderrLines = ReadLines(Value(args, "--stderr-lines"));
-        var laterLines = ReadLines(Value(args, "--later-lines"));
-        var gapMilliseconds = int.Parse(
-            Value(args, "--gap-milliseconds") ?? "0",
-            CultureInfo.InvariantCulture);
         var holdSeconds = int.Parse(
             Value(args, "--hold-seconds") ?? "60",
             CultureInfo.InvariantCulture);
@@ -27,12 +23,6 @@ internal static class Program
         Emit(stdoutLines);
         Write("PARITY_READY", error: false);
         Emit(stderrLines, error: true);
-
-        if (gapMilliseconds > 0 && laterLines.Length > 0)
-        {
-            Thread.Sleep(gapMilliseconds);
-            Emit(laterLines);
-        }
 
         var deadline = DateTime.UtcNow.AddSeconds(Math.Max(0, holdSeconds));
         while (DateTime.UtcNow < deadline)

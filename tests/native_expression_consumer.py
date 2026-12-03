@@ -45,12 +45,33 @@ SCHEMA = "netcoredbg.native_expression_consumer.v1"
 CLIENT = {"name": "native-expression-consumer", "version": "1"}
 CALL_TIMEOUT = 90.0
 BOOT_TIMEOUT = 45.0
-SCENARIO_TIMEOUT = 1800.0
+# One budget, owned here. ``main`` cancels every in-flight session and finishes its
+# cleanup inside ``SCENARIO_TIMEOUT``; the runner's watchdog waits out ``WATCHDOG_GRACE``
+# beyond it, so a hard kill can only happen after the consumer's own orderly stop.
+SCENARIO_TIMEOUT = 1500.0
+WATCHDOG_GRACE = 300.0
 
 # Public limits the probes exercise. The candidate documents these; the reference
 # does not implement them, so an asymmetry is a finding, not parity.
 CANDIDATE_OUTPUT_SEARCH_LIMIT = 256 * 1024
 CANDIDATE_ASSERT_MATCH_LIMIT = 256
+
+# A positive search budget the route cannot meet, plus a harmless literal that is
+# absent from the fixture. Together they separate "the deadline expired" from
+# "the argument was invalid" and from "the pattern simply did not match".
+TIMEOUT_PROBE_PATTERN = "PARITY_ABSENT_TIMEOUT"
+TIMEOUT_PROBE_SECONDS = 0.000001
+TIMEOUT_PROBE_GLOB = "timeout-probe.cs"
+
+
+def timeout_probe_arguments() -> dict[str, Any]:
+    """The exact public arguments of the expired-budget probe, shared by every reader."""
+    return {
+        "pattern": TIMEOUT_PROBE_PATTERN,
+        "file_glob": TIMEOUT_PROBE_GLOB,
+        "timeout_seconds": TIMEOUT_PROBE_SECONDS,
+        "max_results": 8,
+    }
 
 FIXTURE_STDOUT = (
     "alpha token beta",
@@ -252,11 +273,16 @@ def golden_jsonpath_consistency(row: dict) -> list[str]:
 class Peer(RecordingWire):
     """RecordingWire that also answers server-initiated requests (roots/list)."""
 
+    MAX_LATE_REPLIES = 8
+
     def __init__(self, process: asyncio.subprocess.Process, roots: Path):
         super().__init__(process)
         self.roots = roots
         self.server_requests: list[dict] = []
         self.tools: list[str] | None = None
+        # Replies to requests whose wait already expired. They are kept as evidence
+        # and drained by id, so one timed-out call cannot desynchronise the session.
+        self.late_replies: list[dict] = []
 
     async def load_tools(self) -> list[str]:
         """Record the advertised tool names. A missing route is real evidence."""
@@ -291,8 +317,19 @@ class Peer(RecordingWire):
                 if "id" in message:
                     await self.answer(message)
                 continue
+            reply_id = message.get("id")
+            if type(reply_id) is int and reply_id < request_id:
+                # The request ids increase by one, so a smaller id is a reply to a
+                # call whose wait already expired. Draining it here keeps the next
+                # request readable and keeps the reply itself as evidence.
+                require(
+                    len(self.late_replies) < self.MAX_LATE_REPLIES,
+                    f"too many unanswered replies before response to {request_id}",
+                )
+                self.late_replies.append(message)
+                continue
             require(
-                type(message.get("id")) is int and message["id"] == request_id,
+                type(reply_id) is int and reply_id == request_id,
                 f"unexpected response to {request_id}: {sorted(message)}",
             )
             require(
@@ -419,6 +456,58 @@ class Owned:
                 if child_identity not in seen:
                     queue.append(child_identity)
 
+    def expected_image(self, process: psutil.Process) -> str | None:
+        """The role an executable *looks* like, without granting any authority."""
+        try:
+            executable = process.exe()
+        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied, OSError):
+            return None
+        if same_path(executable, self.debugger):
+            return "debugger"
+        if same_path(executable, self.fixture) or same_path(
+            executable, self.fixture.with_suffix(".exe" if os.name == "nt" else "")
+        ):
+            return "debuggee"
+        return None
+
+    def lookalikes(self) -> dict[str, Any]:
+        """Read, never signal, this run's children that look like its targets.
+
+        A matching image name is not ownership. On Linux a target outlives its server
+        only by being reparented (to PID 1 unless this process is a subreaper); on
+        Windows it is not reparented to Python at all. So a scan of our own children
+        cannot prove that every descendant is gone, and a process this run did not
+        admit through its immediate parent is never signalled here. The scan reports
+        what it saw; any unadmitted lookalike makes cleanup unconfirmed.
+        """
+        root = self.live(self.client)
+        if root is None:
+            return {"performed": False, "error": "own process identity changed", "suspects": []}
+        try:
+            candidates = root.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied, OSError) as error:
+            return {"performed": False, "error": repr(error), "suspects": []}
+        suspects: list[dict[str, Any]] = []
+        for candidate in candidates:
+            try:
+                identity = (candidate.pid, candidate.create_time())
+                if identity in self.rows:
+                    continue
+                role = self.expected_image(candidate)
+                if role is None:
+                    continue
+                suspects.append(
+                    {
+                        "pid": identity[0],
+                        "create_time": identity[1],
+                        "role": role,
+                        "signal_sent": False,
+                    }
+                )
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied, OSError):
+                continue
+        return {"performed": True, "error": None, "suspects": suspects}
+
     def observe(self) -> list[dict[str, Any]]:
         self.capture()
         return [
@@ -447,6 +536,10 @@ class Owned:
                 break
             time.sleep(0.05)
         alive = [identity for identity in self.rows if self.live(identity) is not None]
+        # Every process named here was admitted through an observed immediate parent
+        # and is signalled only through that identity; the scan that follows reads
+        # image-name lookalikes and never signals them.
+        lookalike_report = self.lookalikes()
         return {
             "observed_total": len(self.rows),
             "observed": list(self.rows.values()),
@@ -454,6 +547,10 @@ class Owned:
             "forced_terminations": forced,
             "remaining": len(alive),
             "remaining_identities": [list(identity) for identity in alive],
+            # Zero forced and zero unowned suspects are separate claims: a run can
+            # prove it signalled nothing without proving no unrelated image survived.
+            "lookalike_scan": lookalike_report,
+            "unowned_suspects": len(lookalike_report.get("suspects") or []),
         }
 
 
@@ -474,6 +571,9 @@ PATTERN_REFUSAL_MARKERS = (
     "nothing to repeat",
     "multiple repeat",
     "bad character range",
+    "bad character in group name",
+    "missing group name",
+    "unknown group name",
     "invalid group name",
     "unknown extension",
     "unsupported extension",
@@ -486,6 +586,13 @@ def refusal_kind(detail: str) -> str:
         return "unavailable"
     if any(marker in lowered for marker in PATTERN_REFUSAL_MARKERS):
         return "invalid_pattern"
+    # A budget that expired is its own outcome. It is not an invalid argument, and
+    # it is not a plain refusal: a positive deadline that ran out says the route
+    # reached its own limit, which invalid-input refusal does not prove. The two
+    # peers word it differently ("exceeded 0.00s timeout" / "exceeded its
+    # cooperative timeout"), so the kind is matched on those two words only.
+    if "exceeded" in lowered and "timeout" in lowered:
+        return "deadline_exceeded"
     return "refused"
 
 
@@ -880,6 +987,10 @@ async def spawn(
 
 
 async def close(process: asyncio.subprocess.Process, owned: Owned) -> dict:
+    # Account for the whole tree while the server is still alive. Once the parent
+    # exits, a target it started is reparented and a tree walk can no longer reach
+    # it, so this capture is what makes the later proof cover every descendant.
+    before_exit = owned.observe()
     if process.stdin is not None and not process.stdin.is_closing():
         process.stdin.close()
     forced = False
@@ -892,6 +1003,7 @@ async def close(process: asyncio.subprocess.Process, owned: Owned) -> dict:
     cleanup = owned.cleanup()
     cleanup["forced_terminations"] += int(forced)
     cleanup["exit_code"] = code
+    cleanup["captured_before_exit"] = len(before_exit)
     try:
         cleanup["stderr_tail"] = (await asyncio.wait_for(owned.diagnostics, 10)).decode("utf-8", errors="replace")
         cleanup["stderr_closed"] = True
@@ -918,28 +1030,42 @@ async def open_session(
 
 async def probe_source(peer: Peer, project: Path, case: dict) -> dict:
     path = write_source_case(project, case)
+    method, arguments = "tools/call", {
+        "name": "search_source",
+        "arguments": {"pattern": case["pattern_sent"], "file_glob": path.name, "max_results": 8},
+    }
 
-    exchange = await asyncio.wait_for(
-        peer.call_raw(
-            "search_source",
-            {"pattern": case["pattern_sent"], "file_glob": path.name, "max_results": 8},
-        ),
-        CALL_TIMEOUT,
-    )
+    # The request is built and sent here, not inside ``call_raw``, so a call whose
+    # answer never arrives still carries the exact bytes it put on the wire.
+    request_id = await peer.begin(method, arguments)
+    request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": arguments}
+    try:
+        response = await asyncio.wait_for(peer.response(request_id), CALL_TIMEOUT)
+    except (asyncio.TimeoutError, ValueError) as error:
+        return {
+            "request": request,
+            "response": None,
+            "late": [reply for reply in peer.late_replies if reply.get("id") == request_id],
+            "norm": {"outcome": "transport_error", "detail": repr(error)},
+        }
     return {
-        "request": exchange["request"],
-        "response": exchange["response"],
-        "norm": regex_route_norm(exchange["response"].get("result")),
+        "request": request,
+        "response": response,
+        "norm": regex_route_norm(response.get("result")),
     }
 
 
 async def capture_regex_sources(
     side: "Side", scratch: Path, debugger: Path, fixture: Path, plan: list[dict]
 ) -> dict[str, Any]:
+    rows: dict[str, Any] = {}
+    restarts: list[dict[str, Any]] = []
+    frames: list[dict] = []
+    late: list[dict] = []
     process, owned, peer, initialized = await open_session(
         side.executable, side.arguments, scratch, debugger, fixture
     )
-    rows: dict[str, Any] = {}
+    tools: list[str] | None = None
     try:
         side.initialized = initialized.get("serverInfo") or {}
         await peer.load_tools()
@@ -954,7 +1080,9 @@ async def capture_regex_sources(
                     "norm": {"outcome": "unavailable", "detail": detail},
                 }
         else:
-            for case in plan:
+            index = 0
+            while index < len(plan):
+                case = plan[index]
                 try:
                     rows[case["id"]] = await probe_source(peer, scratch / "project", case)
                 except (asyncio.TimeoutError, ValueError) as error:
@@ -963,11 +1091,51 @@ async def capture_regex_sources(
                         "response": None,
                         "norm": {"outcome": "transport_error", "detail": repr(error)},
                     }
+                if rows[case["id"]]["norm"]["outcome"] != "transport_error":
+                    index += 1
+                    continue
+                if rows[case["id"]].get("response") is None:
+                    # The call never answered: either its own wait expired or the peer
+                    # replied with something unreadable. A peer that stopped answering
+                    # will not answer the next case either, so the rest of the plan moves
+                    # to one replacement session, bounded and counted. A refusal the peer
+                    # did answer is a real observation and keeps the session.
+                    restarts.append(
+                        {"case": case["id"], "cleanup": await close(process, owned)}
+                    )
+                    # The frames of this session are kept even though it is replaced: the
+                    # timed-out call's exact bytes are the evidence for that row.
+                    frames.extend(peer.frames or [])
+                    late.extend(peer.late_replies)
+                    process = None
+                    index += 1
+                    if index >= len(plan) or len(restarts) >= 2:
+                        for remaining in plan[index:]:
+                            rows[remaining["id"]] = {
+                                "request": None,
+                                "response": None,
+                                "norm": {
+                                    "outcome": "transport_error",
+                                    "detail": "peer was not restarted again",
+                                },
+                            }
+                        break
+                    process, owned, peer, initialized = await open_session(
+                        side.executable, side.arguments, scratch, debugger, fixture
+                    )
+                    await peer.load_tools()
+                    continue
+                index += 1
         rows["_tools"] = list(peer.tools or [])
-        rows["_frames"] = list(peer.frames or [])
+        rows["_frames"] = frames + list(peer.frames or [])
         rows["_server_requests"] = list(peer.server_requests)
+        rows["_late_replies"] = late + list(peer.late_replies)
     finally:
-        rows["_cleanup"] = await close(process, owned)
+        if process is None:
+            rows["_cleanup"] = restarts[-1]["cleanup"]
+        else:
+            rows["_cleanup"] = await close(process, owned)
+        rows["_restarts"] = restarts
     return rows
 
 
@@ -1005,6 +1173,7 @@ async def capture_jsonpath_cases(
     rows: dict[str, Any] = {}
     restarts: list[dict[str, Any]] = []
     frames: list[dict] = []
+    late: list[dict] = []
     process, owned, peer, initialized = await open_session(
         side.executable, side.arguments, scratch, debugger, fixture
     )
@@ -1036,6 +1205,8 @@ async def capture_jsonpath_cases(
                 frames.extend(peer.frames)
                 rows[case["id"]] = interrupted_json_call(case, {"name": "run_runtime_smoke", "arguments": {"plan": plan}},
                                                          peer.frames[first_frame:], error)
+                rows[case["id"]]["late"] = [reply for reply in peer.late_replies
+                                            if reply.get("id") == (rows[case["id"]]["request"] or {}).get("id")]
                 restarts.append(
                     {
                         "case": case["id"],
@@ -1043,6 +1214,7 @@ async def capture_jsonpath_cases(
                         "cleanup": await close(process, owned),
                     }
                 )
+                late.extend(peer.late_replies)
                 process = None
                 index += 1
                 if index >= len(cases) or len(restarts) >= 2:
@@ -1078,6 +1250,9 @@ async def capture_jsonpath_cases(
         rows["_tools"] = tools or []
         rows["_server"] = initialized.get("serverInfo") or {}
         rows["_frames"] = frames
+        # Kept per side, like the source route: a reply that arrived after its wait
+        # expired is an independent witness a journal row cannot forge.
+        rows["_late_replies"] = late + list(peer.late_replies)
     return rows
 
 
@@ -1093,6 +1268,11 @@ async def probe_output_journey(
     process, owned, peer, initialized = await open_session(
         executable, arguments, scratch, debugger, fixture
     )
+    # Ordinary, owned fixture source for the positive-budget probe. It contains the
+    # fixture's own text and not the probe literal, so an ignored budget answers
+    # no_match instead of a match that would hide the missing deadline.
+    timeout_probe = scratch / "project" / TIMEOUT_PROBE_GLOB
+    timeout_probe.write_text("\n".join(FIXTURE_STDOUT) + "\n", encoding="utf-8", newline="\n")
     calls: list[dict] = []
     facts: dict[str, Any] = {"server": initialized.get("serverInfo")}
     try:
@@ -1137,17 +1317,27 @@ async def probe_output_journey(
         )
 
         ready = False
+        captured = ""
         deadline = time.monotonic() + 60
         while facts["launched"] and time.monotonic() < deadline:
             poll = await asyncio.wait_for(peer.call_raw("get_output", {}), CALL_TIMEOUT)
             calls.append(poll)
-            if "PARITY_READY" in json.dumps(
-                tool_facts(poll["response"].get("result")), ensure_ascii=True
-            ):
+            # The route may answer with the text itself or wrap it; the readiness
+            # signal is the actual captured console text, not a substring of a
+            # serialized envelope that could be echoed back without the debuggee.
+            facts_poll = tool_facts(poll["response"].get("result"))
+            text = facts_poll.get("output", facts_poll.get("data"))
+            if not isinstance(text, str):
+                text = json.dumps(facts_poll, ensure_ascii=True)
+            captured = text
+            if all(fragment in text for fragment in (*FIXTURE_STDOUT, "PARITY_READY")):
                 ready = True
                 break
             await asyncio.sleep(0.2)
         facts["output_ready"] = ready
+        facts["capturedLines"] = [
+            fragment for fragment in (*FIXTURE_STDOUT, "PARITY_READY") if fragment in captured
+        ]
 
         if ready:
             owned.capture()
@@ -1262,6 +1452,19 @@ async def probe_output_journey(
             )
             calls.append(zero)
             facts["search_source_zero_timeout"] = tool_facts(zero["response"].get("result"))
+
+            # A zero budget only shows the argument is rejected. This probe hands the
+            # route a positive budget it cannot meet against ordinary fixture source,
+            # so the observed refusal can be read as an expired deadline rather than
+            # as invalid input or as a plain no-match. The literal is harmless and
+            # absent from the fixture, so a route that ignores the budget answers
+            # no_match and is graded on that difference.
+            expiry = await asyncio.wait_for(
+                peer.call_raw("search_source", timeout_probe_arguments()),
+                CALL_TIMEOUT,
+            )
+            calls.append(expiry)
+            facts["search_source_expired_budget"] = tool_facts(expiry["response"].get("result"))
         else:
             facts["search_source_zero_timeout"] = {
                 "error": "search_source is not advertised by this server"
@@ -1270,10 +1473,27 @@ async def probe_output_journey(
         stop = await asyncio.wait_for(peer.call_raw("stop_debug", {}), CALL_TIMEOUT)
         calls.append(stop)
         facts["stop"] = tool_facts(stop["response"].get("result"))
+    except Exception as error:
+        # A journey that broke halfway is evidence of what the route did before it
+        # broke. The partial calls are kept and the scenario stays unfinished: the
+        # failure is recorded, never replaced by an empty, passing-looking journey.
+        facts["error"] = repr(error)
+        facts["complete"] = False
+    except BaseException as error:
+        # Cancellation still has to hand the partial record to the caller.
+        facts.setdefault("calls", calls)
+        facts.setdefault("frames", list(peer.frames or []))
+        facts["error"] = repr(error)
+        facts["complete"] = False
+        setattr(error, "journey", facts)
+        raise
     finally:
+        # Archived before ``close`` so the surviving calls and cleanup report are
+        # written even when the scenario above raised.
+        facts.setdefault("calls", calls)
+        facts.setdefault("frames", list(peer.frames or []))
+        facts.setdefault("complete", True)
         facts["cleanup"] = await close(process, owned)
-    facts["calls"] = calls
-    facts["frames"] = list(peer.frames or [])
     return facts
 
 
@@ -1294,6 +1514,7 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
     oversized_assert = payload("output_assert_since_oversized_matches")
     oversized_search = payload("search_output_oversized")
     zero = payload("search_source_zero_timeout")
+    expired = payload("search_source_expired_budget")
     checkpoint = payload("output_checkpoint")
     stop = payload("stop")
     def smoke_probe(key):
@@ -1304,6 +1525,8 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
     return {
         "available": facts.get("available"),
         "missingTools": facts.get("missingTools"),
+        "complete": facts.get("complete") is not False,
+        "error": facts.get("error"),
         "launched": bool(facts.get("launched")),
         "output_ready": bool(facts.get("output_ready")),
         "stop": {
@@ -1314,6 +1537,9 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
         "checkpoint": {"status": checkpoint.get("status")},
         "expression": {
             "search_lines": [m.get("match") for m in payload("expression_search").get("matches", [])],
+            # A matching line is not a passing assertion: both facts are kept, so a
+            # refusal or a FAIL that still lists the line cannot read as agreement.
+            "assert_status": payload("expression_assert").get("status"),
             "assert_lines": [m.get("text") for m in payload("expression_assert").get("matches", [])],
             "smoke_default": smoke_probe("smoke_default").get("status"),
             "smoke_count": (smoke_probe("smoke_default").get("value") or {}).get("matched_line_count"),
@@ -1367,6 +1593,12 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
             "refused": bool(zero.get("error")),
             "detail": zero.get("error"),
         },
+        "search_source_expired_budget": {
+            "outcome": refusal_kind(str(expired.get("error") or "")) if expired.get("error") else "no_match",
+            "expired": refusal_kind(str(expired.get("error") or "")) == "deadline_exceeded",
+            "detail": expired.get("error"),
+            "count": expired.get("count"),
+        },
     }
 
 
@@ -1414,6 +1646,7 @@ def output_journey_status(
         "checkpoint.status": "PASS",
         "stop.success": True,
         "expression.search_lines": [EXPRESSION_OUTPUT_LINE],
+        "expression.assert_status": "PASS",
         "expression.assert_lines": [EXPRESSION_OUTPUT_LINE],
         "expression.smoke_default": "PASS",
         "expression.smoke_count": 1,
@@ -1437,6 +1670,8 @@ def output_journey_status(
         "assert_oversized_matches.refused": False,
         "assert_oversized_matches.matched": True,
         "search_source_zero_timeout.refused": True,
+        "search_source_expired_budget.expired": True,
+        "search_source_expired_budget.outcome": "deadline_exceeded",
     }
 
     def read(facts: dict, pointer: str) -> Any:
@@ -1446,6 +1681,13 @@ def output_journey_status(
     # A route that is absent, a debuggee that never launched, or an output buffer that
     # never received fixture stdout is not a comparison: the remaining facts belong to
     # a different situation and must not be graded as agreement.
+    incomplete = [
+        f"{label} journey broke before it finished: {facts.get('error')}"
+        for label, facts in (("reference", reference), ("candidate", candidate))
+        if facts.get("complete") is False
+    ]
+    if incomplete:
+        return "PARTIAL", incomplete, []
     unavailable = [
         f"{label} does not advertise {', '.join(facts.get('missingTools') or [])}"
         for label, facts in (("reference", reference), ("candidate", candidate))
@@ -1529,16 +1771,32 @@ def remaining_processes(value: Any) -> int:
 
 def complete_cleanup(sides, reports):
     def clean(record, required):
+        scan = record.get("lookalike_scan") if isinstance(record, dict) else None
+        suspects = scan.get("suspects") if isinstance(scan, dict) else None
         return (isinstance(record, dict) and record.get("exit_code") == 0
                 and record.get("stderr_closed") is True and record.get("forced_terminations") == 0
                 and record.get("remaining") == 0 and record.get("remaining_identities") == []
                 and required <= set(record.get("roles", []))
-                and isinstance(record.get("observed"), list) and len(record["observed"]) == record.get("observed_total"))
+                and isinstance(record.get("observed"), list) and len(record["observed"]) == record.get("observed_total")
+                # The tree was accounted for while the server was alive, so a target it
+                # started could not have been reparented past the later proof.
+                and type(record.get("captured_before_exit")) is int
+                and record["captured_before_exit"] >= record.get("observed_total", 0)
+                # The passive scan ran and found no unowned image-named process. A
+                # suspect is not an ownership claim: it makes the run unconfirmed
+                # rather than authorising a signal to something this run never admitted.
+                and isinstance(scan, dict) and scan.get("performed") is True
+                and record.get("unowned_suspects") == 0
+                and isinstance(suspects, list) and suspects == [])
     for name in sides:
         j = reports.get(f"{name}/jsonpath", {})
-        if not (clean(reports.get(f"{name}/source"), {"server"}) and clean(j.get("cleanup"), {"server"})
+        s = reports.get(f"{name}/source", {})
+        if not (clean(s, {"server"}) and clean(j.get("cleanup"), {"server"})
                 and clean(reports.get(f"{name}/output"), {"server", "debugger", "debuggee"})
-                and all(clean(r.get("cleanup"), {"server"}) for r in j.get("restarts", []))):
+                and all(clean(r.get("cleanup"), {"server"}) for r in j.get("restarts", []))
+                # A source session replaced after a timed-out call is a session this
+                # run started, so its own shutdown has to be proven as well.
+                and all(clean(r.get("cleanup"), {"server"}) for r in s.get("restarts", []))):
             return False
     return bool(sides)
 
@@ -1555,6 +1813,10 @@ def exchange_rows(
             "response": row.get("response"),
             "norm": row.get("norm"),
             **({"inbound": row["inbound"]} if "inbound" in row else {}),
+            # A reply that arrived after its wait expired is archived with the row so
+            # the row carries its own witness instead of relying on the frame block.
+            # ``sides[<side>/<route>].lateReplies`` remains the independent copy.
+            **({"late": row["late"]} if "late" in row else {}),
         }
         for case, row in rows.items()
         if isinstance(row, dict)
@@ -1671,6 +1933,8 @@ async def run(arguments: argparse.Namespace) -> int:
             )
         cleanup[f"{name}/source"] = source_rows[name].pop("_cleanup", {})
         cleanup[f"{name}/source"]["server"] = side.initialized
+        cleanup[f"{name}/source"]["restarts"] = source_rows[name].pop("_restarts", [])
+        cleanup[f"{name}/source"]["lateReplies"] = source_rows[name].pop("_late_replies", [])
         try:
             jsonpath_rows[name] = await capture_jsonpath_cases(
                 side, side_root, debugger, fixture, corpus["jsonpath"]
@@ -1684,19 +1948,29 @@ async def run(arguments: argparse.Namespace) -> int:
             "cleanup": jsonpath_rows[name].pop("_cleanup", {}),
             "restarts": jsonpath_rows[name].pop("_restarts", []),
             "tools": jsonpath_rows[name].pop("_tools", []),
+            "lateReplies": jsonpath_rows[name].pop("_late_replies", []),
         }
         try:
             output_rows[name] = await probe_output_journey(
                 side.executable, side.arguments, side_root, debugger, fixture, stdout_lines
             )
         except Exception as error:
-            output_rows[name] = {
-                "available": None,
-                "launched": False,
-                "output_ready": False,
-                "error": repr(error),
-                "calls": [],
-            }
+            # ``probe_output_journey`` archives its partial calls, frames and cleanup
+            # on the raised error; that record is kept rather than replaced by an
+            # empty journey that would look merely unavailable.
+            partial = getattr(error, "journey", None)
+            output_rows[name] = partial if isinstance(partial, dict) else {}
+            output_rows[name].update(
+                {
+                    "available": output_rows[name].get("available"),
+                    "launched": output_rows[name].get("launched", False),
+                    "output_ready": output_rows[name].get("output_ready", False),
+                    "complete": False,
+                    "error": repr(error),
+                    "calls": output_rows[name].get("calls", []),
+                    "frames": output_rows[name].get("frames", []),
+                }
+            )
         cleanup[f"{name}/output"] = output_rows[name].get("cleanup", {})
 
     cases: list[dict] = []
@@ -1959,7 +2233,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--side", choices=("reference", "candidate", "both"), default="both")
     parser.add_argument("--platform-label", default=None)
     arguments = parser.parse_args(argv)
-    return asyncio.run(asyncio.wait_for(run(arguments), SCENARIO_TIMEOUT))
+    try:
+        return asyncio.run(asyncio.wait_for(run(arguments), SCENARIO_TIMEOUT))
+    except asyncio.TimeoutError:
+        # The scenario exceeded its own budget. The cancellation above already
+        # unwound every session, and whatever ran before the budget expired is on
+        # disk; this record says plainly that the run was cut short, so a reader
+        # never mistakes a truncated evidence tree for a completed one.
+        output = arguments.output.resolve()
+        if output.is_dir():
+            write_json(
+                output / "timeout.json",
+                {
+                    "schema": SCHEMA,
+                    "scenarioTimeoutSeconds": SCENARIO_TIMEOUT,
+                    "watchdogGraceSeconds": WATCHDOG_GRACE,
+                    "complete": False,
+                    "detail": "the consumer exceeded its own scenario budget",
+                },
+            )
+        print(
+            f"consumer exceeded its {SCENARIO_TIMEOUT:.0f}s budget; "
+            f"partial evidence kept under {output}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
 
 if __name__ == "__main__":
