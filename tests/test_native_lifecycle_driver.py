@@ -403,6 +403,36 @@ def test_a_side_with_no_observation_claims_no_restart_coverage():
     assert driver.restart_coverage({}) == {"rebuild=false": False, "rebuild=true": False}
 
 
+def test_a_refused_restart_keeps_its_own_reason_and_build_state():
+    observation = {
+        "launches": [{"pid": 1}, {"pid": 2}],
+        "restarts": [restart(False, pid=3, replaced=2, build=False, changed=False)],
+        "refusals": [
+            {"case": "profile", "tool": "start_debug", "refusal": "not found"},
+            {
+                "case": "g2-built",
+                "tool": "restart_debug",
+                "rebuild": True,
+                "refusal": "Restore failed: 0 errors",
+                "build": {"available": True, "success": False, "projectPath": "/p/x.csproj"},
+            },
+        ],
+        "complete": False,
+    }
+    evidence = driver.restart_evidence(observation)
+    assert evidence["refusedRestarts"] == [
+        {
+            "case": "g2-built",
+            "rebuild": True,
+            "refusal": "Restore failed: 0 errors",
+            "build": {"available": True, "success": False, "projectPath": "/p/x.csproj"},
+        }
+    ]
+    # A refusal is not coverage: the route stays unproven for that side.
+    assert driver.restart_coverage(evidence) == {"rebuild=false": True, "rebuild=true": False}
+    assert evidence["complete"] is False
+
+
 def test_partial_stages_survive_a_failed_observer(monkeypatch, tmp_path):
     """The starts a side proved before its failure stay in that side's record."""
     logs = tmp_path / "logs"
@@ -442,7 +472,12 @@ def test_partial_stages_survive_a_failed_observer(monkeypatch, tmp_path):
         archive=tmp_path / "archive",
     )
     assert record["outcome"]["passed"] is False
-    assert record["restarts"] == {"launches": 1, "restarts": [], "complete": False}
+    assert record["restarts"] == {
+        "launches": 1,
+        "restarts": [],
+        "refusedRestarts": [],
+        "complete": False,
+    }
     assert driver.restart_coverage(record["restarts"]) == {
         "rebuild=false": False,
         "rebuild=true": False,

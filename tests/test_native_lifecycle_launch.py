@@ -415,6 +415,92 @@ def test_artifact_refuses_a_missing_assembly(tmp_path: Path) -> None:
         observer.artifact(tmp_path / "absent.dll")
 
 
+# ------------------------------------------------------ private child environment
+
+
+def environment_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    root = tmp_path / "root"
+    root.mkdir()
+    entry = tmp_path / "peer"
+    debugger = tmp_path / "netcoredbg"
+    dotnet = tmp_path / "dotnet-home" / "dotnet"
+    dotnet.parent.mkdir()
+    for name in (
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOME",
+        "NUGET_PACKAGES",
+        "ProgramW6432",
+        "ProgramFiles",
+    ):
+        monkeypatch.setenv(name, str(tmp_path / "operator" / name))
+    monkeypatch.setenv("TEMP", str(tmp_path / "operator" / "temp"))
+    return observer.child_environment(root, entry, debugger, dotnet)
+
+
+def test_child_environment_redirects_every_user_state_path_inside_the_owned_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    root = (tmp_path / "root").resolve()
+    operator = (tmp_path / "operator").resolve()
+    for name in (
+        "HOME",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "DOTNET_CLI_HOME",
+        "NUGET_PACKAGES",
+        "NUGET_HTTP_CACHE_PATH",
+        "NUGET_PLUGINS_CACHE_PATH",
+    ):
+        assert Path(env[name]).resolve().is_relative_to(root), name
+        assert not str(env[name]).startswith(str(operator)), name
+
+
+def test_child_environment_keeps_only_the_sdk_location_a_restore_requires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    # Exactly the one machine location measured to be load-bearing for a Windows restore.
+    assert observer.SDK_VARIABLES == ("ProgramW6432",)
+    assert env["ProgramW6432"] == str(tmp_path / "operator" / "ProgramW6432")
+    # None of the other operator location variables leak in.
+    for name in ("ProgramFiles", "ProgramData", "ALLUSERSPROFILE", "PUBLIC"):
+        assert name not in env
+
+
+def test_child_environment_creates_the_private_directories_it_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    for name in ("APPDATA", "LOCALAPPDATA", "NUGET_PACKAGES", "NUGET_HTTP_CACHE_PATH"):
+        assert Path(env[name]).is_dir(), name
+
+
+def test_child_environment_never_forwards_a_credential_or_a_nuget_feed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("GITHUB_TOKEN", "NUGET_API_KEY", "VSS_NUGET_EXTERNAL_FEED_ENDPOINTS"):
+        monkeypatch.setenv(name, "must-not-leak")
+    env = environment_for(tmp_path, monkeypatch)
+    for name in ("GITHUB_TOKEN", "NUGET_API_KEY", "VSS_NUGET_EXTERNAL_FEED_ENDPOINTS"):
+        assert name not in env
+
+
+def test_child_environment_disables_shared_build_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    assert env["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] == "1"
+    assert env["MSBUILDDISABLENODEREUSE"] == "1"
+    assert env["UseSharedCompilation"] == "false"
+
+
 # ------------------------------------------------------------------ preparing
 
 
@@ -828,6 +914,35 @@ def test_build_report_refuses_to_name_another_project(tmp_path: Path) -> None:
     assert not observer.names_project(report, tmp_path / "NativePauseApp.csproj")
 
 
+def test_build_report_keeps_the_failure_s_own_output_verbatim(tmp_path: Path) -> None:
+    """The recorded cause is the peer's captured output, not a paraphrase of its kind."""
+    report = observer.build_report(
+        build_body(
+            success=False,
+            state="failed",
+            command="restore",
+            projectPath=str(tmp_path / "NativePauseApp.csproj"),
+            configuration="Debug",
+            durationMs=120.5,
+            exitCode=1,
+            errorCount=1,
+            warningCount=0,
+            stdout="error : Value cannot be null. (Parameter 'path1')\n",
+            stderr="the SDK sent output here\n",
+            commandLine=["dotnet", "restore", "NativePauseApp.csproj"],
+            workingDirectory=str(tmp_path),
+        )
+    )
+    assert report["success"] is False
+    assert report["state"] == "failed"
+    assert report["command"] == "restore"
+    assert report["stdout"] == "error : Value cannot be null. (Parameter 'path1')\n"
+    assert report["stderr"] == "the SDK sent output here\n"
+    assert report["commandLine"] == ["dotnet", "restore", "NativePauseApp.csproj"]
+    assert report["workingDirectory"] == str(tmp_path)
+    assert report["exitCode"] == 1
+
+
 def test_restart_of_a_different_project_cannot_count_as_this_build(tmp_path: Path) -> None:
     report = observer.build_report(
         build_body(success=True, projectPath=str(tmp_path / "NativePauseApp.csproj"))
@@ -923,3 +1038,83 @@ def test_facts_line_refuses_a_lifetime_the_wire_never_carried() -> None:
         observer.facts_line(
             line(facts(pid=4242)), facts(pid=4242, startedUnixMs=1_700_000_999_000)
         )
+
+
+class RefusingPeer:
+    """Answers restart_debug with a refusal and get_build_diagnostics with a failure."""
+
+    def __init__(self, refusal: str, diagnostics: dict[str, Any] | None) -> None:
+        self.refusal = refusal
+        self.diagnostics = diagnostics
+        self.calls: list[str] = []
+
+    async def call(
+        self, name: str, arguments: dict[str, Any], timeout: float | None = None
+    ) -> tuple[bool, dict[str, Any]]:
+        self.calls.append(name)
+        if name == "restart_debug":
+            return False, {"error": self.refusal, "state": "idle"}
+        if name == "get_build_diagnostics":
+            return False, self.diagnostics or {}
+        raise AssertionError(f"unexpected call {name}")
+
+
+def stage_artifact(tmp_path: Path) -> Path:
+    assembly = tmp_path / "NativePauseApp.dll"
+    assembly.write_bytes(b"assembly")
+    return assembly
+
+
+def test_a_refused_restart_records_both_parts_of_the_cause(tmp_path: Path) -> None:
+    assembly = stage_artifact(tmp_path)
+    peer = RefusingPeer(
+        "Restore failed: 0 errors",
+        {
+            "state": "idle",
+            "message": "Build: 1 errors, 0 warnings",
+            "data": {
+                "success": False,
+                "state": "failed",
+                "command": "restore",
+                "projectPath": str(tmp_path / "NativePauseApp.csproj"),
+                "configuration": "Debug",
+                "exitCode": 1,
+                "stdout": "error : Value cannot be null. (Parameter 'path1')\n",
+            },
+        },
+    )
+    stages: dict[str, Any] = {"launches": [], "restarts": [], "refusals": [], "stops": []}
+    previous = {
+        "label": "g2",
+        "generation": "g2",
+        "pid": 4242,
+        "birth": 4242.0,
+        "startedUnixMs": 1_700_000_000_000,
+        "program": str(assembly),
+        "cwd": str(tmp_path),
+        "argv": ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS],
+        "environment": {name: "v" for name in observer.FACT_ENVIRONMENT},
+    }
+    with pytest.raises(ValueError, match="was refused: Restore failed: 0 errors"):
+        asyncio.run(
+            observer.restart_and_observe(
+                peer,
+                _no_owner(),
+                previous,
+                tmp_path / "NativePauseApp.csproj",
+                rebuild=True,
+                label="g2-built",
+                stages=stages,
+            )
+        )
+    recorded = stages["refusals"][0]
+    assert recorded["refusal"] == "Restore failed: 0 errors"
+    assert recorded["rebuild"] is True
+    assert recorded["build"]["success"] is False
+    assert recorded["build"]["stdout"].startswith("error : Value cannot be null")
+    assert peer.calls == ["get_build_diagnostics", "restart_debug", "get_build_diagnostics"]
+
+
+def _no_owner() -> Any:
+    """A stand-in for Owned: a refusal happens before any descendant is sampled."""
+    return object()

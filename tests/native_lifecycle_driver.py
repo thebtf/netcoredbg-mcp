@@ -88,6 +88,11 @@ LIMITS = (
     "The restart provenance is the side's own observation.json: its starts travel with it "
     "even when a later stage fails, so a partial run keeps the launches it proved instead "
     "of only the error text.",
+    "The staged rebuild runs the peer's own build inside the pinned project with a private "
+    "environment: an owned home, APPDATA/LOCALAPPDATA inside it, and a private NuGet "
+    "package store and cache. ProgramW6432 is the one machine location an ordinary Windows "
+    "SDK restore needs besides that redirected APPDATA; both were measured by removing them "
+    "from a working environment until restore failed. No operator profile or store is read.",
 )
 
 
@@ -181,6 +186,9 @@ def restart_evidence(observation: dict) -> dict:
     stages = observation.get("stages")
     if not isinstance(stages, dict):
         stages = {}
+    refusals = observation.get("refusals")
+    if not isinstance(refusals, list):
+        refusals = stages.get("refusals")
     restarts = observation.get("restarts")
     if not isinstance(restarts, list):
         restarts = stages.get("restarts")
@@ -213,9 +221,22 @@ def restart_evidence(observation: dict) -> dict:
                 "metadata": restart.get("metadata"),
             }
         )
+    refused: list[dict] = []
+    for refusal in refusals if isinstance(refusals, list) else []:
+        if not isinstance(refusal, dict) or refusal.get("tool") != "restart_debug":
+            continue
+        refused.append(
+            {
+                "case": refusal.get("case"),
+                "rebuild": refusal.get("rebuild"),
+                "refusal": refusal.get("refusal"),
+                "build": refusal.get("build"),
+            }
+        )
     return {
         "launches": len(launches) if isinstance(launches, list) else 0,
         "restarts": kept,
+        "refusedRestarts": refused,
         "complete": bool(observation.get("complete", True)),
     }
 
@@ -402,6 +423,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "launches": (record.get("restarts") or {}).get("launches", 0),
                 "restartCovered": restart_coverage(record.get("restarts")),
                 "restarts": (record.get("restarts") or {}).get("restarts", []),
+                "refusedRestarts": (record.get("restarts") or {}).get("refusedRestarts", []),
             }
             for label, record in records.items()
         },
@@ -411,10 +433,16 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 label: restart_coverage(record.get("restarts"))
                 for label, record in records.items()
             },
+            "refused": {
+                label: (record.get("restarts") or {}).get("refusedRestarts", [])
+                for label, record in records.items()
+            },
             "note": (
                 "A restart route counts as covered only where that side proved the replaced "
                 "identity gone, a new identity, the saved launch and either the public build "
-                "result or its absence for that restart."
+                "result or its absence for that restart. A refused restart is reported with "
+                "the peer's own refusal text and the public build diagnostics read from that "
+                "same attempt, never merged with the other side's."
             ),
         },
         "hashes": hashes,

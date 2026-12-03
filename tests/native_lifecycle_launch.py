@@ -887,24 +887,58 @@ def artifact(path: Path) -> dict[str, Any]:
     }
 
 
+SDK_VARIABLES = (
+    # Nonsecret machine-location value an ordinary Windows SDK restore requires. Measured
+    # on a Windows 11 x64 SDK 10.0.115: dropping it makes `dotnet restore` fail with
+    # "Value cannot be null. (Parameter 'path1')" inside NuGet's _GetRestoreSettings,
+    # while every other location variable is droppable. APPDATA is the second required
+    # name and is redirected into the owned home below, so no operator profile is read.
+    "ProgramW6432",
+)
+NUGET_VARIABLES = ("NUGET_HTTP_CACHE_PATH", "NUGET_PLUGINS_CACHE_PATH")
+
+
 def child_environment(
     root: Path, entry: Path, debugger: Path, dotnet: Path | None
 ) -> dict[str, str]:
-    """A private environment: owned home, the stock adapter, no inherited credentials."""
+    """A private environment: owned home and NuGet caches, no inherited credentials.
+
+    The child gets an owned home, its own NuGet package store and cache, and only the
+    machine-location values a .NET SDK needs to run at all. Everything that decides where
+    user state goes (``APPDATA``, ``LOCALAPPDATA``, ``USERPROFILE``) points inside the
+    owned root, so an SDK build cannot read or write the operator's profile or store.
+    """
     allowed = (
         "SystemRoot",
         "WINDIR",
         "SYSTEMDRIVE",
         "COMSPEC",
         "PATHEXT",
+        "PROCESSOR_ARCHITECTURE",
+        "USERNAME",
+        "USERDOMAIN",
+        "COMPUTERNAME",
         "LD_LIBRARY_PATH",
         "LANG",
         "LC_ALL",
+        *SDK_VARIABLES,
     )
     env = {name: os.environ[name] for name in allowed if name in os.environ}
     home = root / "home"
     temporary = root / "tmp"
-    for directory in (home, temporary):
+    appdata = home / "AppData"
+    nuget = root / "nuget"
+    directories = (
+        home,
+        temporary,
+        appdata / "Roaming",
+        appdata / "Local",
+        root / "dotnet-home",
+        nuget / "packages",
+        nuget / "http-cache",
+        nuget / "plugins-cache",
+    )
+    for directory in directories:
         directory.mkdir(parents=True, exist_ok=True)
     search = [entry.parent]
     if dotnet is not None:
@@ -919,9 +953,19 @@ def child_environment(
             "TEMP": str(temporary),
             "TMP": str(temporary),
             "TMPDIR": str(temporary),
+            # Both are inside the owned home: an SDK restore reads and writes only here.
+            "APPDATA": str(appdata / "Roaming"),
+            "LOCALAPPDATA": str(appdata / "Local"),
             "DOTNET_CLI_HOME": str(root / "dotnet-home"),
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
             "DOTNET_NOLOGO": "1",
+            "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER": "1",
+            "MSBUILDDISABLENODEREUSE": "1",
+            "UseSharedCompilation": "false",
+            # A private package store and cache: no shared or operator-wide NuGet state.
+            "NUGET_PACKAGES": str(nuget / "packages"),
+            "NUGET_HTTP_CACHE_PATH": str(nuget / "http-cache"),
+            "NUGET_PLUGINS_CACHE_PATH": str(nuget / "plugins-cache"),
             "PYTHONUTF8": "1",
             "PYTHONNOUSERSITE": "1",
             "NETCOREDBG_PATH": str(debugger),
@@ -1111,7 +1155,12 @@ async def launch_and_observe(
 
 
 def build_report(body: dict[str, Any]) -> dict[str, Any]:
-    """Normalize either peer's ``get_build_diagnostics`` reply to the public fields."""
+    """Normalize either peer's ``get_build_diagnostics`` reply to the public fields.
+
+    A failure's captured stdout/stderr, argv and working directory are kept verbatim when
+    the peer returns them, so the recorded cause is the peer's own output rather than text
+    this observer inferred from the refusal kind.
+    """
 
     data = data_of(body)
     project = data.get("projectPath", data.get("project_path"))
@@ -1122,7 +1171,7 @@ def build_report(body: dict[str, Any]) -> dict[str, Any]:
             "message": message if isinstance(message, str) else None,
         }
     duration = data.get("durationMs", data.get("duration_ms"))
-    return {
+    report: dict[str, Any] = {
         "available": True,
         "success": data.get("success"),
         "state": data.get("state"),
@@ -1132,6 +1181,13 @@ def build_report(body: dict[str, Any]) -> dict[str, Any]:
         "durationMs": duration,
         "exitCode": data.get("exitCode", data.get("exit_code")),
     }
+    for key in ("errorCount", "warningCount", "stdout", "stderr", "commandLine"):
+        if key in data:
+            report[key] = data[key]
+    working = data.get("workingDirectory", data.get("working_directory"))
+    if working is not None:
+        report["workingDirectory"] = working
+    return report
 
 
 def names_project(report: dict[str, Any], project_file: Path) -> bool:
@@ -1152,6 +1208,7 @@ async def restart_and_observe(
     project_file: Path,
     rebuild: bool,
     label: str,
+    stages: dict[str, Any],
 ) -> dict[str, Any]:
     """Restart the saved launch and prove both what persisted and what was replaced.
 
@@ -1160,6 +1217,10 @@ async def restart_and_observe(
     being gone. A restart that rebuilds must show a public build result naming this staged
     project and an assembly whose bytes changed during this restart; one that does not
     rebuild must show neither.
+
+    A refused restart is recorded before this function raises: the peer's own refusal text
+    and the public build diagnostics it returns afterwards both travel in ``stages``, so a
+    failure keeps the raw reason instead of only the exception message.
     """
     before = artifact(Path(previous["program"]))
     diagnostics_before = await read_build_report(peer)
@@ -1168,7 +1229,28 @@ async def restart_and_observe(
         "restart_debug", restart_request(rebuild), timeout=RESTART_TIMEOUT
     )
     refusal = refusal_of(is_error, body)
-    require(refusal is None, f"restart_debug(rebuild={rebuild}) was refused: {refusal}")
+    if refusal is not None:
+        # Read the diagnostics while the peer still holds this attempt, then record both
+        # the released refusal text and the public build state as they were reported. A
+        # diagnostics read that itself fails is recorded as such, never as a lost refusal.
+        try:
+            diagnostics = await read_build_report(peer)
+        except (ValueError, OSError, json.JSONDecodeError) as error:
+            diagnostics = {"available": False, "reason": f"diagnostics read failed: {error}"}
+        stages["refusals"].append(
+            {
+                "case": label,
+                "tool": "restart_debug",
+                "rebuild": rebuild,
+                "refusal": refusal,
+                "isError": is_error,
+                "body": body,
+                "build": diagnostics,
+                "buildBeforeRestart": diagnostics_before,
+                "artifact": {"before": before, "after": artifact(Path(previous["program"]))},
+            }
+        )
+        require(False, f"restart_debug(rebuild={rebuild}) was refused: {refusal}")
     owned.sample()
     facts, text = await await_facts(
         peer,
@@ -1491,14 +1573,26 @@ async def journey(
         f"The restartable launch did not start the staged build output {build_output(cwd)}",
     )
     kept = await restart_and_observe(
-        peer, owned, second, project_file, rebuild=False, label=f"{nonce}-g2-kept"
+        peer,
+        owned,
+        second,
+        project_file,
+        rebuild=False,
+        label=f"{nonce}-g2-kept",
+        stages=stages,
     )
     stages["restarts"].append(kept)
     # A rebuild that reproduced identical bytes would prove nothing, so the staged project
     # carries a new assembly version before the rebuilding restart.
     mark_project_revision(cwd, PROJECT_VERSION)
     rebuilt = await restart_and_observe(
-        peer, owned, kept, project_file, rebuild=True, label=f"{nonce}-g2-built"
+        peer,
+        owned,
+        kept,
+        project_file,
+        rebuild=True,
+        label=f"{nonce}-g2-built",
+        stages=stages,
     )
     stages["restarts"].append(rebuilt)
     stopped_again = await stop_and_confirm(peer, owned, rebuilt["label"])
