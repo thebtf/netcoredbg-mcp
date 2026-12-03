@@ -76,8 +76,8 @@ def test_discovery_error_does_not_imply_observed_modern_support():
     assert old["outcome"] == "not_advertised"
 
 
-@pytest.mark.parametrize("reused", [False, True])
-def test_legacy_recovery_uses_a_new_callback_and_observes_eof_boundary(tmp_path, reused):
+@pytest.mark.parametrize(("reused", "timing"), [(False, "early"), (False, "late"), (False, "silent"), (True, "early")])
+def test_legacy_recovery_uses_a_new_callback_and_observes_eof_boundary(tmp_path, reused, timing):
     from types import SimpleNamespace
     from tests.native_protocol_negotiation import PROTOCOL, legacy
     from tests.native_protocol_subscriptions import NotificationWire
@@ -94,12 +94,13 @@ def test_legacy_recovery_uses_a_new_callback_and_observes_eof_boundary(tmp_path,
         body = {"data": {"project_root": str(tmp_path), "lines": [{"text": "expected source"}]}}
         received = [
             (1, {"result": {"protocolVersion": PROTOCOL}}), (31, {"method": "roots/list"}),
-            (2, {"error": {"code": 0, "message": "Request cancelled"}}),
             (31 if reused else 32, {"method": "roots/list"}),
             (3, {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}}),
             (33, {"method": "roots/list"}), (4, {"error": {"code": 0, "message": "No roots"}}),
             (34, {"method": "roots/list"}),
         ]
+        if timing != "silent":
+            received.insert(2 if timing == "early" else 5, (2, {"error": {"code": 0, "message": "Request cancelled"}}))
         for seq, fields in received:
             stdout.feed_data(wire_frame("received", seq, **fields)["text"].encode())
         stdout.feed_eof()
@@ -117,7 +118,8 @@ def test_legacy_recovery_uses_a_new_callback_and_observes_eof_boundary(tmp_path,
             asyncio.run(observe())
     else:
         result = asyncio.run(observe())
-        assert result["matchedReleasedCancellation"] and result["reads"][0]["recovered"]
+        assert result["matchedReleasedCancellation"] == (timing != "silent")
+        assert result["reads"][0]["recovered"]
         assert result["unansweredOnClose"] == {"clientRequest": 5, "rootsRequest": 34}
 
 

@@ -142,23 +142,40 @@ async def legacy(wire, markers):
     await wire.send(method="notifications/initialized", params={})
     lookup = {"name": "get_source_context", "arguments": {"file": "Marker.cs", "line": 1, "radius": 0}}
     ids = []
+    cancelled_id = None
+    cancelled = None
+
+    async def incoming():
+        nonlocal cancelled
+        while True:
+            msg = await wire.receive()
+            if "id" not in msg and "method" in msg:
+                continue
+            if "method" not in msg and type(msg.get("id")) is int and msg["id"] == cancelled_id:
+                require(cancelled is None and (("result" in msg) != ("error" in msg)), "invalid cancelled reply")
+                cancelled = msg
+                continue
+            return msg
 
     async def start():
         seq = await wire.begin("tools/call", lookup)
-        callback = await wire.roots_request()
+        callback = await incoming()
+        require(callback.get("method") == "roots/list" and "id" in callback, "expected owned roots callback")
         key = callback["id"]
         require(key not in ids and type(key) in (int, str), "stale or invalid roots callback id")
         ids.append(key)
         return seq, key
 
-    seq, _ = await start()
-    await wire.send(method="notifications/cancelled", params={"requestId": seq, "reason": "owned roots lookup"})
-    cancelled = await wire.response(seq)
+    cancelled_id, _ = await start()
+    await wire.send(method="notifications/cancelled", params={"requestId": cancelled_id, "reason": "owned roots lookup"})
+    # Cancellation is fire-and-forget. Record a released-style late reply, but never wait for it.
     observations = []
     for root, line in (markers[0], (None, None)):
         seq, key = await start()
         await wire.send(id=key, result={"roots": [{"uri": root.as_uri()}] if root else []})
-        reply = await wire.response(seq)
+        reply = await incoming()
+        require(type(reply.get("id")) is int and reply["id"] == seq and "method" not in reply
+                and (("result" in reply) != ("error" in reply)), "uncorrelated roots recovery reply")
         if root is None:
             observations.append({"emptyRootsReply": reply})
             continue
@@ -173,7 +190,7 @@ async def legacy(wire, markers):
                              and isinstance(lines[0], dict) and lines[0].get("text") == line})
     seq, key = await start()
     return {"version": init["protocolVersion"], "cancelReply": cancelled,
-            "matchedReleasedCancellation": cancelled.get("error") == {"code": 0, "message": "Request cancelled"},
+            "matchedReleasedCancellation": (cancelled or {}).get("error") == {"code": 0, "message": "Request cancelled"},
             "reads": observations,
             "unansweredOnClose": {"clientRequest": seq, "rootsRequest": key}}
 
