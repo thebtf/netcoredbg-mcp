@@ -4352,7 +4352,8 @@ public sealed class RegistryShutdownContractTests
         {
             var start = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
             {
-                ["program"] = harness.ProgramPath, ["pre_build"] = false,
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
             }, "public-cleanup-start", muxA));
             Assert.NotNull(start["error"]);
             Assert.NotNull(retainedJob);
@@ -4392,7 +4393,8 @@ public sealed class RegistryShutdownContractTests
                 Assert.True(retry["data"]?["complete"]?.GetValue<bool>());
                 var next = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
                 {
-                    ["program"] = harness.ProgramPath, ["pre_build"] = false,
+                    ["program"] = harness.ProgramPath,
+                    ["pre_build"] = false,
                 }, "public-cleanup-next-start", muxA));
                 Assert.True(next["data"]?["success"]?.GetValue<bool>(), next.ToJsonString());
                 var stop = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "public-cleanup-next-stop", muxA));
@@ -4457,7 +4459,8 @@ public sealed class RegistryShutdownContractTests
         {
             var start = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
             {
-                ["program"] = harness.ProgramPath, ["pre_build"] = false,
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
             }, "pre-session-public-start", muxA));
             Assert.NotNull(start["error"]);
             var process = Assert.IsType<SafeProcessHandle>(witness);
@@ -4492,7 +4495,8 @@ public sealed class RegistryShutdownContractTests
             Assert.False(CompareObjectHandles(originalJob, job.DangerousGetHandle()));
             var next = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
             {
-                ["program"] = harness.ProgramPath, ["pre_build"] = false,
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
             }, "pre-session-public-next", muxA));
             Assert.True(next["data"]?["success"]?.GetValue<bool>(), next.ToJsonString());
             var stop = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "pre-session-public-stop", muxA));
@@ -4578,7 +4582,8 @@ public sealed class RegistryShutdownContractTests
         {
             var start = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
             {
-                ["program"] = harness.ProgramPath, ["pre_build"] = false,
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
             }, "concurrent-public-start", mux));
             Assert.NotNull(start["error"]);
             var process = Assert.IsType<SafeProcessHandle>(witness);
@@ -5402,8 +5407,8 @@ public sealed class RegistryShutdownContractTests
                         .Invoke([debuggerPath, failedStartCleanupCompleted]);
                 }
                 var buildHost = programType.GetMethod("BuildHost", BindingFlags.Static | BindingFlags.NonPublic,
-                    binder: null, types: [registryType], modifiers: null)!;
-                host = (IHost)buildHost.Invoke(null, [registry])!;
+                    binder: null, types: [registryType, typeof(Microsoft.Extensions.Logging.ILoggerProvider)], modifiers: null)!;
+                host = (IHost)buildHost.Invoke(null, [registry, null])!;
                 // Resolve the real SDK server without starting the stdio transport or consuming test-runner stdin.
                 var server = host.Services.GetRequiredService<McpServer>();
                 var call = registryType.GetMethod("CallAsync", BindingFlags.Instance | BindingFlags.NonPublic,

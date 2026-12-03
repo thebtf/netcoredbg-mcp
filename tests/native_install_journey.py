@@ -21,11 +21,11 @@ PROFILE = 'NCD_INSTALL_PROFILE'
 VERSION = '12345.71.31'  # Never a candidate for the net8.0 console fixture.
 
 
-def payload(reply):
+def payload(reply, tool):
     require(not reply.isError, f'MCP tool failed: {reply.content}')
     body = reply.structuredContent if reply.structuredContent is not None else json.loads(reply.content[0].text)
     body = body.get('result', body)
-    require('error' not in body and isinstance(body.get('data'), dict), f'Unsuccessful legacy tool result: {body}')
+    require('error' not in body and isinstance(body.get('data'), dict), f'{tool} did not return successful data: {body}')
     return body['data']
 
 
@@ -160,7 +160,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                         async def call(tool, **arguments):
                             reply = await session.call_tool(tool, arguments)
                             event(method='tools/call', tool=tool, arguments=arguments, reply=reply.model_dump(mode='json', by_alias=True))
-                            return payload(reply)
+                            return payload(reply, tool)
 
                         found = await call('find_code_symbol', name=MARKER)
                         require(same_file(found['project_root'], expected_root) and found['count'] == 1 and
@@ -283,8 +283,28 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             ('mcp-env', explicit, {'MCP_PROJECT_ROOT': str(directories['mcp-env'])}, app, directories['mcp-env']),
             ('server-env', explicit, {'MCP_PROJECT_ROOT': str(directories['mcp-env']), 'NETCOREDBG_PROJECT_ROOT': str(directories['server-env'])}, app, directories['server-env']),
         ):
-            route_rows[name] = await exchange(f'{side}-{name}', entry, settings, cwd, {**env, **additions}, offered, expected,
-                                               local_project, output, native=native, debug=name == 'emitted')
+            log = output / f'{side}-{name}.log'
+            prefix_bytes = b'prior client diagnostics\n'
+            log.write_bytes(prefix_bytes)
+            level = 'WARNING' if name == 'cwd' else 'INFO'
+            try:
+                route_rows[name] = await exchange(f'{side}-{name}', entry, settings, cwd,
+                                                   {**env, **additions, 'LOG_FILE': str(log), 'LOG_LEVEL': level},
+                                                   offered, expected, local_project, output, native=native, debug=name == 'emitted')
+            except Exception:
+                if native and name == 'emitted':
+                    # A version query of the installed stock binary separates loader failure from DAP failure.
+                    try:
+                        version = await run(stock, ['--version'], cwd=work, env=env, timeout=10)
+                    except (OSError, TimeoutError) as diagnostic:
+                        version = {'error': type(diagnostic).__name__, 'message': str(diagnostic)}
+                    save(output / 'failed-launch-adapter-version.json', version)
+                raise
+            content = log.read_bytes()
+            require(content.startswith(prefix_bytes), f'{side}-{name}: the existing log was overwritten')
+            appended = content[len(prefix_bytes):].decode('utf-8')
+            require((' - INFO - ' in appended) == (level == 'INFO'), f'{side}-{name}: log level or destination mismatch')
+            route_rows[name]['diagnostics'] = {'file': log.name, 'level': level, 'appendedBytes': len(content) - len(prefix_bytes)}
         facts[side] = {'setup': first['argv'], 'emitted': config, 'reusedConfig': json.loads(again['stdout']),
                        'adapter': str(stock), 'adapterSha256': adapter_hash, 'cachedShimSha256': sha256(cached),
                        'routes': route_rows, 'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'}

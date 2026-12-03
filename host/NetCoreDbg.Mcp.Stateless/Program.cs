@@ -51,6 +51,20 @@ internal static partial class Program
             await RunUnixProcessGroupProxyAsync(arguments[1], arguments[2]).ConfigureAwait(false);
             return;
         }
+        var legacyCompat = arguments.Contains("--legacy-compat", StringComparer.Ordinal);
+        NativeLegacyLogging? diagnostics;
+        try
+        {
+            diagnostics = legacyCompat ? new NativeLegacyLogging(Environment.GetEnvironmentVariable("LOG_LEVEL"),
+                Environment.GetEnvironmentVariable("LOG_FILE"), Console.Error) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            await Console.Error.WriteLineAsync("Cannot open LOG_FILE for appending.").ConfigureAwait(false);
+            Environment.ExitCode = 1;
+            return;
+        }
+        using var loggingLifetime = diagnostics;
         if (await NativeCommandLine.HandleAsync(arguments).ConfigureAwait(false))
             return;
 
@@ -67,7 +81,6 @@ internal static partial class Program
             return;
         }
 
-        var legacyCompat = arguments.Contains("--legacy-compat", StringComparer.Ordinal);
         var debuggerPath = Environment.GetEnvironmentVariable("NETCOREDBG_PATH");
         var sessions = new DebugSessionRegistry(
             legacyCompat ? LegacyDebuggerDiscovery.Resolve(debuggerPath) : debuggerPath,
@@ -77,15 +90,18 @@ internal static partial class Program
             ProjectRootResolver = ProjectRootResolver.FromHostArguments(arguments, Environment.CurrentDirectory),
             LegacyCompat = legacyCompat,
         };
-        var host = BuildHost(sessions);
+        var host = BuildHost(sessions, diagnostics);
         await host.RunAsync().ConfigureAwait(false);
     }
 
-    private static IHost BuildHost(DebugSessionRegistry sessions)
+    private static IHost BuildHost(DebugSessionRegistry sessions, ILoggerProvider? legacyLogging)
     {
         var builder = global::Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
-        builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+        if (legacyLogging is null)
+            builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+        else
+            builder.Logging.SetMinimumLevel(LogLevel.Trace).AddProvider(legacyLogging);
         builder.Services.AddSingleton(sessions);
         builder.Services.AddHostedService(_ => new SessionDisposer(sessions));
         var projectSearch = new NativeCodeSearch(sessions.ProjectRootResolver, sessions.ShutdownToken, useModernResultEnvelope: true);
@@ -4280,7 +4296,9 @@ internal static partial class Program
             var observed = new JsonObject
             {
                 ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate", ["status"] = "BLOCKED", ["value"] = null,
+                ["kind"] = "debug.evaluate",
+                ["status"] = "BLOCKED",
+                ["value"] = null,
             };
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;
@@ -5797,6 +5815,8 @@ internal static partial class Program
             catch (Exception exception)
             {
                 var cleanupComplete = true;
+                if (LegacyCompat)
+                    ReportProvisioningDiagnostic($"Debugger startup failed ({exception.GetType().Name}; cause: {exception.GetBaseException().GetType().Name}).");
                 if (exception is NativeShimStageCleanupException stageFailure)
                     RetainShimStage(stageFailure.Stage, cleanupAuthority);
                 else if (exception is DapStartupCleanupException startupCleanup)

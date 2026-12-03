@@ -158,7 +158,9 @@ async def capture(label):
             record = case_record(case, result)
             require(any(p.is_file() and p.stat().st_size for p in output.rglob('*')), f'{case}: missing raw evidence')
             save(evidence / 'traces' / f'{case}.json', {**trace_identity(inputs), 'records': [record]})
-        except (ValueError, RuntimeError, OSError, AssertionError, subprocess.SubprocessError) as exc:
+        except Exception as exc:
+            # SDK task groups wrap transport/tool failures in ExceptionGroup. Preserve the
+            # case boundary before rethrowing; original wire replies remain in raw/.
             save(output / 'case-failure.json', {'case': case, 'error': f'{type(exc).__name__}: {exc}'})
             raise
 
