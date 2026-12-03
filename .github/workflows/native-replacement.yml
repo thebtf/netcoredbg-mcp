@@ -94,11 +94,11 @@ jobs:
           $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-046 / $env:INSTALL_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
           if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Expected one running job for this platform, run, attempt and SHA.' }
           "INSTALL_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
-      - name: Verify a refused configuration and a failed function-breakpoint startup are not a missing session
+      - name: Verify a refused configuration, a failed function-breakpoint startup and a retained failed launch are not a missing session
         if: matrix.platform == 'windows-x64'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -c Release --filter 'FullyQualifiedName~LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_StartupProtocolFailureIsNotSessionNotFound'
+          -c Release --filter 'FullyQualifiedName~LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_StartupProtocolFailureIsNotSessionNotFound|FullyQualifiedName~FailedWindowsLaunch_UnconfirmedExitWait_RetainsAssignedCreationHandles'
       - name: Configure installed clients and debug the owned console project
         shell: pwsh
         run: python -m tests.native_install_runner capture $env:INSTALL_PLATFORM

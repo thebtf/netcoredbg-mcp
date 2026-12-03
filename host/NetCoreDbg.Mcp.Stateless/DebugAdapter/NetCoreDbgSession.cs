@@ -5896,7 +5896,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 process?.Dispose();
                 job?.Dispose();
                 if (cleanupFailure is not null)
-                    throw new AggregateException("Process launch failed and owned job cleanup could not be confirmed.", failure, cleanupFailure);
+                    throw new FailedLaunchJobCleanupException(failure, cleanupFailure);
                 throw;
             }
             finally
@@ -5986,6 +5986,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 process.Dispose();
                 job.Dispose();
             }
+        }
+
+        // The ordinary atomic path retains no owner to retry: its job is closed with
+        // kill-on-close after the drain failed. The type still has to be distinct from an
+        // ordinary launch failure so the caller cannot report a cleanup that was never
+        // confirmed as if nothing had run.
+        internal sealed class FailedLaunchJobCleanupException(Exception startupFailure, Exception cleanupFailure)
+            : AggregateException("Process launch failed and owned job cleanup could not be confirmed.", startupFailure, cleanupFailure)
+        {
+            internal Exception CleanupFailure { get; } = cleanupFailure;
         }
 
         internal sealed class FailedLaunchCleanupException(Exception startupFailure, Exception cleanupFailure, FailedLaunchOwner owner, Exception? disposalFailure)

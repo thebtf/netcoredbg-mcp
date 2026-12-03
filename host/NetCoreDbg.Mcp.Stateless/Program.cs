@@ -5846,16 +5846,28 @@ internal static partial class Program
                 if (LegacyCompat)
                     ReportProvisioningDiagnostic(NativeStartupDiagnostic.Describe(exception));
                 if (exception is NativeShimStageCleanupException stageFailure)
+                {
                     RetainShimStage(stageFailure.Stage, cleanupAuthority);
+                    cleanupComplete = false;
+                }
                 else if (exception is DapStartupCleanupException startupCleanup)
                 {
                     if (startupCleanup.RetainedSession is not null) shimStage = null;
                     RecordStartupCleanupException(startupCleanup, cleanupAuthority);
+                    // The typed failure exists precisely because the cleanup did not settle;
+                    // disposing a session that was never assigned cannot confirm otherwise.
+                    cleanupComplete = false;
+                }
+                else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchJobCleanupException launchJobCleanup)
+                {
+                    RecordStartCleanupFailure(launchJobCleanup.CleanupFailure);
+                    cleanupComplete = false;
                 }
                 else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException failedLaunch)
                 {
                     if (shimStage is not null) { failedLaunch.Owner.AttachStage(shimStage); shimStage = null; }
                     RecordFailedLaunchCleanup(failedLaunch, cleanupAuthority);
+                    cleanupComplete = false;
                 }
                 else if (exception is NetCoreDbgSession.FailedConstructedLaunchCleanupException failedConstructed)
                 {
@@ -5865,6 +5877,7 @@ internal static partial class Program
                         _failedConstructedOwners.Add(failedConstructed.Owner);
                         _failedConstructedAuthorities.Add(failedConstructed.Owner, cleanupAuthority);
                     }
+                    cleanupComplete = false;
                 }
 
                 if (registeredSlot is not null)

@@ -4328,6 +4328,13 @@ public sealed class RegistryShutdownContractTests
         {
             var result = await harness.CallAsync("start_debug", new JsonObject { ["program"] = harness.ProgramPath }, "pre-session-wait");
             Assert.True(result.IsError == true);
+            // The failed launch retained an assigned creation handle because the exit wait
+            // did not settle, so the start did not end in a settled state. Reporting
+            // "no such session" would deny the cleanup the host still owes.
+            var failedStart = Content(result);
+            Assert.Equal("debug_session_cleanup_unconfirmed", failedStart["kind"]?.GetValue<string>());
+            Assert.Equal("DEBUG_SESSION_CLEANUP_UNCONFIRMED", failedStart["error"]?.GetValue<string>());
+            Assert.Null(failedStart["debugSessionId"]);
             harness.AssertNoPublishedSessions();
             var process = Assert.IsType<SafeProcessHandle>(witness);
             var job = Assert.IsType<SafeFileHandle>(jobWitness);
