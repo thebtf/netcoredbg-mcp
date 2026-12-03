@@ -336,6 +336,10 @@ def recorded_pair(tmp_path_factory):
         wire, oracle, decoy = make_peer(root / "reference", patch)
         reference = _journey(wire, root / "reference", oracle, decoy, "reference")
         wire, oracle, decoy = make_peer(root / "candidate", patch)
+        # Startup activation varies across independent processes; input during the request must not.
+        snapshot = _decoy()
+        snapshot["events"]["activated"] = 2
+        (decoy / "decoy.json").write_text(json.dumps(snapshot), encoding="utf-8")
         candidate = _journey(wire, root / "candidate", oracle, decoy, "candidate")
     return reference, candidate
 

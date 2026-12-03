@@ -58,6 +58,7 @@ from .native_window_discovery_consumer import (
     named,
     require,
     wait_for_phase,
+    witness_log,
 )
 
 SIDES = ("reference", "candidate")
@@ -183,7 +184,8 @@ def single_tree_facts(call_: Call) -> dict:
         f"backend must answer one serialized top window",
     )
     name = body.get("name")
-    require(name in TITLES.values(), f"unexpected single-tree root name {name!r}")
+    if not isinstance(name, str) or name not in ROLE_OF_TITLE:
+        raise ObservationError(f"unexpected single-tree root name {name!r}")
     role = ROLE_OF_TITLE[name]
     require(
         body.get("automationId") == WINDOW_AUTOMATION_ID[role],
@@ -206,7 +208,7 @@ def find_facts(call_: Call) -> dict:
     body = call_.body
     automation_id = body.get("automationId")
     require(
-        isinstance(automation_id, str) and automation_id.strip(),
+        isinstance(automation_id, str) and bool(automation_id.strip()),
         f"an alternate find returned no element: {sorted(body)}",
     )
     return {
@@ -254,7 +256,8 @@ def query_facts(call_: Call) -> dict:
             },
         }
     elements = body.get("elements")
-    require(isinstance(elements, list), f"the query body carries no elements array: {sorted(body)}")
+    if not isinstance(elements, list):
+        raise ObservationError(f"the query body carries no elements array: {sorted(body)}")
     return {
         "status": status,
         "unsupported": body.get("unsupported"),
@@ -274,7 +277,8 @@ def wait_facts(call_: Call) -> dict:
     body = call_.body
     require(body.get("found") is True, f"the wait did not wrap a result: {sorted(body)}")
     element = body.get("element")
-    require(isinstance(element, dict), f"the wait wrapped no element body: {sorted(body)}")
+    if not isinstance(element, dict):
+        raise ObservationError(f"the wait wrapped no element body: {sorted(body)}")
     elapsed = body.get("elapsed")
     require(
         isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and elapsed >= 0,
@@ -650,7 +654,7 @@ async def fallback_journey(
     )
     limited = query_facts(query_limit)
     require(
-        limited.get("status") == "BLOCKED" and limited.get("elementCount") <= 1,
+        limited.get("status") == "BLOCKED" and limited.get("elementCount") == 0,
         f"{side} ignored max_results on the blocked payload: {limited}",
     )
     limit_calls = [query_limit]
@@ -822,7 +826,12 @@ async def fallback_journey(
         f"{side} did not report the absent element as a find error: {absent_facts}",
     )
 
+    before_foreign = await decoy_observation(decoy_dir)
+    witness_log(decoy_dir, "before-foreign-refusal", before_foreign)
     foreign = await call(wire, "ui_find_element", {"name": DECOY_MARKER})
+    after_foreign = await decoy_observation(decoy_dir)
+    witness_log(decoy_dir, "after-foreign-refusal", after_foreign)
+    require(after_foreign == before_foreign, f"{side} delivered input or activation to the decoy")
     foreign_facts = find_facts(foreign)
     require(
         foreign_facts.get("refused") is True,
@@ -919,6 +928,7 @@ async def fallback_journey(
         (after["pid"], after["handle"], after["seq"]) == decoy_identity[:3],
         f"{side} changed the foreign decoy: {after['seq']} vs {witness['seq']}",
     )
+    require(after["processStartTicks"] == witness["processStartTicks"], "the decoy process was replaced")
     require(after["marker"]["text"] == DECOY_MARKER, "the decoy marker itself changed")
     require(
         after["events"] == decoy_identity[3],
@@ -929,7 +939,7 @@ async def fallback_journey(
         "AC-028-2",
         f"absent element, foreign marker, empty selectors, unknown field and XPath refused; "
         f"the retarget was FlaUI-only; the 0.01 s wait reported the 0.5 s clamp; the decoy "
-        f"{after['pid']} kept its marker and zero input counters",
+        f"{after['pid']} kept its marker and unchanged input counters",
         {
             "absentElement": absent_facts,
             "foreignMarker": foreign_facts,
@@ -943,7 +953,10 @@ async def fallback_journey(
             "switch": switch,
             "lowerClamp": {"requested": 0.01, "clamped": clamped(0.01)},
             "timeout": {"requested": 2.0, "clamped": clamped(2.0)},
-            "decoy": {"marker": after["marker"]["text"], "events": after["events"]},
+            "decoy": {
+                "marker": after["marker"]["text"],
+                "eventDeltas": {key: count - decoy_identity[3][key] for key, count in after["events"].items()},
+            },
         },
         [
             absent,
