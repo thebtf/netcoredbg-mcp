@@ -6,8 +6,8 @@ namespace NetCoreDbg.Mcp.Stateless;
 
 /// <summary>
 /// The launch phases the released server reports to a client that asked for progress, in the order
-/// it reaches them (src/netcoredbg_mcp/session/manager.py, _launch_locked). A restart reports its own
-/// first update from restart_debug and then the same launch phases.
+/// it reaches them (src/netcoredbg_mcp/session/manager.py, _launch_locked). A restart instead reports
+/// its own start and completion messages.
 /// </summary>
 internal enum LegacyLaunchStage
 {

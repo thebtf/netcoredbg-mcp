@@ -330,7 +330,7 @@ jobs:
       - name: Verify the affected resource consumers on isolated Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_BreakpointInspection_IdleListClearAndSubscription|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList|FullyQualifiedName~LegacyCompat_StateResource_ExitedThreadEventPrunesRetainedList|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_BreakpointInspection_IdleListClearAndSubscription|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList|FullyQualifiedName~LegacyCompat_StateResource_ExitedThreadEventPrunesRetainedList|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchProgressTests'
 
       - name: Run the installed content diagnostic
         shell: pwsh
