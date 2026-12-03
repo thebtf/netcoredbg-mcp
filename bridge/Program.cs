@@ -243,9 +243,10 @@ public static class Program
                 if (payload is null || JsonNode.Parse(payload) is not JsonObject commit || commit.Count != 3 ||
                     !string.Equals(commit["nonce"]?.GetValue<string>(), nonce, StringComparison.Ordinal) ||
                     !string.Equals(commit["correlationId"]?.GetValue<string>(), correlationId, StringComparison.Ordinal) ||
-                    commit["request"] is not JsonObject action || action.Count != 1 ||
-                    !string.Equals(action["operation"]?.GetValue<string>(), NativeUiActionContract.OperationCommit,
-                        StringComparison.Ordinal))
+                    commit["request"] is not JsonObject action || action.Count != 2 ||
+                    !string.Equals(NativeUiActionContract.ReadText(action, "operation"),
+                        NativeUiActionContract.OperationCommit, StringComparison.Ordinal) ||
+                    !command.HoldsPreparedIdentity(action["elementRuntimeId"]))
                 {
                     return;
                 }

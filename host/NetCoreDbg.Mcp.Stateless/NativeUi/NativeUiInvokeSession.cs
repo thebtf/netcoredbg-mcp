@@ -1,12 +1,13 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
-internal sealed class NativeUiInvokeSession : IAsyncDisposable
+internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
 {
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(2);
@@ -72,17 +73,24 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
-        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null)
+        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
+        NativeUiHelperLaunch? fallback = null, bool action = false)
     {
         JsonObject Refused(string suffix) => observation
             ? NativeUiDiscoveryResult.Error("UI_DISCOVERY_" + suffix)
-            : NativeUiInvokeResult.Refused("UI_INVOKE_" + suffix, observedInvoke);
+            : action
+                ? SlotRefused(suffix)
+                : NativeUiInvokeResult.Refused("UI_INVOKE_" + suffix, observedInvoke);
         CancellationTokenSource operation;
         TaskCompletionSource<bool> completion;
         lock (_gate)
         {
             if (_retired)
-                return observation ? NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND") : NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observedInvoke);
+                return observation
+                    ? NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND")
+                    : action
+                        ? SlotRefused("DEBUG_SESSION_NOT_FOUND")
+                        : NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observedInvoke);
             if (_activeCancellation is not null)
                 return Refused("BUSY");
             if (!TryFinishRetainedCleanup())
@@ -106,14 +114,14 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             }
             else
             {
-                var pipeName = (observation ? "native-ui-observe-" : "native-ui-invoke-") + CreateToken();
+                var pipeName = (observation ? "native-ui-observe-" : action ? "native-ui-action-" : "native-ui-invoke-") + CreateToken();
                 var nonce = CreateToken();
                 var isAssembly = bridgePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
                 var executable = isAssembly
                     ? Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } dotnetHost ? dotnetHost : "dotnet.exe"
                     : bridgePath;
                 var processId = target.ProcessId.ToString(CultureInfo.InvariantCulture);
-                var mode = observation ? "--native-ui-observe-pipe" : "--native-ui-invoke-pipe";
+                var mode = observation ? "--native-ui-observe-pipe" : action ? "--native-ui-action-pipe" : "--native-ui-invoke-pipe";
                 string[] arguments = isAssembly
                     ? [bridgePath, mode, pipeName, nonce, processId]
                     : [mode, pipeName, nonce, processId];
@@ -131,7 +139,9 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
                 result = observation
                     ? await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
-                    : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
+                    : action
+                        ? await client.SendActionAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false)
+                        : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
                 {
                     operation.Token.ThrowIfCancellationRequested();
@@ -156,7 +166,9 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         {
             result = observation
                 ? Refused(cancellationToken.IsCancellationRequested || IsRetired() ? "CANCELLED" : "TIMEOUT")
-                : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
+                : action
+                    ? SlotRefused("UNAVAILABLE")
+                    : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
         }
         catch (Exception)
         {
@@ -263,6 +275,28 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         try { await stream.CopyToAsync(Stream.Null, 4_096).ConfigureAwait(false); }
         catch (Exception) { }
     }
+
+    /// <summary>
+    /// A refusal from the shared helper slot, in the action transport's own shape. The
+    /// action route has no invoked/observed vocabulary: it answers a status, and a slot
+    /// failure is the released "helper unavailable" refusal.
+    /// </summary>
+    /// <summary>
+    /// A slot-level refusal of the action route. The slot speaks in its own suffixes; each
+    /// keeps its own meaning rather than collapsing into "the target moved".
+    /// </summary>
+    private static JsonObject SlotRefused(string suffix) => new()
+    {
+        ["status"] = "refused",
+        ["code"] = suffix switch
+        {
+            "DEBUG_SESSION_NOT_FOUND" => "DEBUG_SESSION_NOT_FOUND",
+            "BUSY" => NativeUiActionContract.RefusedBusy,
+            "CLEANUP_UNCONFIRMED" => NativeUiActionContract.RefusedCleanupUnconfirmed,
+            "TARGET_CHANGED" => NativeUiActionContract.RefusedTargetChanged,
+            _ => NativeUiActionContract.RefusedUnavailable,
+        },
+    };
 
     private static JsonObject TargetRequest(string operation, NativeSceneTargetIdentity target, long hwnd) => new()
     {

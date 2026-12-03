@@ -13,13 +13,14 @@ internal enum UiActionKind
 
 /// <summary>
 /// <c>ui_toggle</c>, <c>ui_expand</c> and <c>ui_collapse</c> as the installed release
-/// publishes them: the frozen schema and docstring of each tool, the argument surface, the
-/// released payloads, and the released refusals. Every member is pure — no UI Automation
-/// call, no window and no process — so this one file is compiled into the bridge, the
-/// standalone host and its contract checks.
+/// publishes them: the frozen schema and docstring of each tool, the argument surface,
+/// the released payloads and the released refusals. Every member is pure — no UI
+/// Automation call, no window, no process — so this one file is compiled into the
+/// bridge, the standalone host and its contract checks.
 ///
-/// The vocabulary is a closed three-value enum. No member names a bridge method, a pattern
-/// interface or a type, so a request can select one of these three actions and nothing else.
+/// The vocabulary is a closed three-value enum. No member names a bridge method, a
+/// pattern interface or a type, so a request can select one of these three actions and
+/// nothing else.
 /// </summary>
 internal static class NativeUiActionContract
 {
@@ -39,7 +40,8 @@ internal static class NativeUiActionContract
 
     /// <summary>The released docstring of <c>ui_toggle</c>, line for line.</summary>
     internal const string DescriptionToggle = """
-        Toggle a CheckBox or ToggleButton using UIA TogglePattern.
+
+                Toggle a CheckBox or ToggleButton using UIA TogglePattern.
 
                 Returns the new toggle state after the operation: "On", "Off", or
                 "Indeterminate". Use this instead of ui_click for checkboxes to get
@@ -90,7 +92,8 @@ internal static class NativeUiActionContract
 
     /// <summary>
     /// The prepare frame of the two-frame action exchange. The commit frame is
-    /// <see cref="OperationCommit"/> and carries that operation name alone.
+    /// <see cref="OperationCommit"/> and must echo the element identity the prepare
+    /// frame resolved, so no frame alone can dispatch.
     /// </summary>
     internal const string OperationPrepare = "prepare_action";
     internal const string OperationCommit = "action";
@@ -105,13 +108,59 @@ internal static class NativeUiActionContract
     /// <summary>The released text for a call that names no criterion at all.</summary>
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
 
-    /// <summary>The released refusal for an element that does not publish the action's pattern.</summary>
+    /// <summary>The released pywinauto wording for an XPath toggle on that backend.</summary>
+    internal const string FallbackXPathToggleReason =
+        "XPath search requires FlaUI backend. Use automationId/name/controlType for toggle on pywinauto.";
+
+    /// <summary>
+    /// The released pywinauto wording for an element without TogglePattern: the release
+    /// names the control type alone, because its reader has no other row at hand.
+    /// </summary>
+    internal static string FallbackUnsupportedToggleText(string controlType) =>
+        $"Element does not support TogglePattern. Control type: {controlType}";
+
+    /// <summary>
+    /// The released bridge text for a cascade that resolved nothing:
+    /// <c>Element not found. Search: {criteria}</c>.
+    /// </summary>
+    internal static string NotFoundText(string? automationId, string? name, string? controlType, string? xpath) =>
+        "Element not found. Search: " + DescribeSearch(automationId, name, controlType, xpath);
+
+    /// <summary>The released <c>DescribeSearch</c> order: id, xpath, name, control type.</summary>
+    internal static string DescribeSearch(string? automationId, string? name, string? controlType, string? xpath)
+    {
+        var parts = new List<string>(4);
+        if (automationId is not null) parts.Add($"automationId='{automationId}'");
+        if (xpath is not null) parts.Add($"xpath='{xpath}'");
+        if (name is not null) parts.Add($"name='{name}'");
+        if (controlType is not null) parts.Add($"controlType='{controlType}'");
+        return parts.Count > 0 ? string.Join(", ", parts) : "(no criteria)";
+    }
+
+    /// <summary>The released bridge text for a missing ExpandCollapse target.</summary>
+    internal static string MissingAutomationIdText(string automationId) => $"Element not found: {automationId}";
+
+    /// <summary>The released bridge text for an unparsable control type.</summary>
+    internal static string UnknownControlTypeText(string controlType) => $"Unknown controlType: {controlType}";
+
+    /// <summary>
+    /// Refusal codes of the guarded action transport. Each names a pre-dispatch refusal;
+    /// a dispatched but unconfirmed provider call is a distinct <c>unknown</c> status and
+    /// never one of these.
+    /// </summary>
     internal const string RefusedInvalidArguments = "INVALID_TOOL_ARGUMENTS";
     internal const string RefusedPatternUnsupported = "UI_ACTION_PATTERN_UNSUPPORTED";
     internal const string RefusedTargetChanged = "UI_ACTION_TARGET_CHANGED";
     internal const string RefusedSelectionUnreadable = "UI_ACTION_SELECTION_UNREADABLE";
-    internal const string RefusedNotFound = "UI_ACTION_NOT_FOUND";
-    internal const string RefusedAmbiguous = "UI_ACTION_AMBIGUOUS";
+
+    /// <summary>
+    /// The refusal of a profile that does not implement the action at all. On the
+    /// bridge-less route this is the released answer for both ExpandCollapse actions.
+    /// </summary>
+    internal const string RefusedUnsupported = "UI_ACTION_UNSUPPORTED";
+    internal const string RefusedUnavailable = "UI_ACTION_UNAVAILABLE";
+    internal const string RefusedBusy = "UI_ACTION_BUSY";
+    internal const string RefusedCleanupUnconfirmed = "UI_ACTION_CLEANUP_UNCONFIRMED";
 
     internal static string Tool(UiActionKind kind) => kind switch
     {
@@ -138,6 +187,11 @@ internal static class NativeUiActionContract
         }
     }
 
+    /// <summary>
+    /// Whether the released signature of this action publishes an argument at all. The
+    /// two automation-id-only actions publish nothing else; a key their schema does not
+    /// carry is refused at admission instead of being ignored.
+    /// </summary>
     internal static bool Publishes(UiActionKind kind, string argument) =>
         kind == UiActionKind.Toggle
             ? ToggleArguments.Contains(argument, StringComparer.Ordinal)
@@ -145,28 +199,28 @@ internal static class NativeUiActionContract
 
     /// <summary>
     /// The released argument surface of one action: a string or absent for every
-    /// <c>ui_toggle</c> criterion, and a non-empty string for the two automation-id-only
-    /// actions. A key the published schema does not carry is refused, not ignored.
+    /// <c>ui_toggle</c> criterion, and a non-empty string for the two
+    /// automation-id-only actions.
     /// </summary>
-    internal static bool TryReadArguments(UiActionKind kind, JsonObject arguments, out UiActionRequest request)
+    internal static bool TryReadSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
     {
         request = default;
-        if (arguments.Any(argument => !Publishes(kind, argument.Key)))
+        if (selector.Any(argument => !Publishes(kind, argument.Key)))
             return false;
 
         if (kind != UiActionKind.Toggle)
         {
-            if (!TryReadCriterion(arguments, "automation_id", out var only) || string.IsNullOrWhiteSpace(only))
+            if (!TryReadCriterion(selector, "automation_id", out var only) || string.IsNullOrWhiteSpace(only))
                 return false;
             request = new UiActionRequest(kind, only, null, null, null, null);
             return true;
         }
 
-        if (!TryReadCriterion(arguments, "automation_id", out var automationId) ||
-            !TryReadCriterion(arguments, "name", out var name) ||
-            !TryReadCriterion(arguments, "control_type", out var controlType) ||
-            !TryReadCriterion(arguments, "root_id", out var rootId) ||
-            !TryReadCriterion(arguments, "xpath", out var xpath))
+        if (!TryReadCriterion(selector, "automation_id", out var automationId) ||
+            !TryReadCriterion(selector, "name", out var name) ||
+            !TryReadCriterion(selector, "control_type", out var controlType) ||
+            !TryReadCriterion(selector, "root_id", out var rootId) ||
+            !TryReadCriterion(selector, "xpath", out var xpath))
         {
             return false;
         }
@@ -175,10 +229,10 @@ internal static class NativeUiActionContract
         return true;
     }
 
-    private static bool TryReadCriterion(JsonObject arguments, string key, out string? value)
+    private static bool TryReadCriterion(JsonObject selector, string key, out string? value)
     {
         value = null;
-        if (!arguments.TryGetPropertyValue(key, out var node) || node is null)
+        if (!selector.TryGetPropertyValue(key, out var node) || node is null)
             return true;
         if (node is not JsonValue scalar || !scalar.TryGetValue<string>(out var text))
             return false;
@@ -188,7 +242,7 @@ internal static class NativeUiActionContract
 
     /// <summary>
     /// Whether the released signature would send anything to the provider at all. A
-    /// <c>ui_toggle</c> that names nothing is the backend's <c>ValueError</c>.
+    /// <c>ui_toggle</c> that names nothing is the backend's own refusal.
     /// </summary>
     internal static bool HasCriterion(UiActionRequest request) =>
         !string.IsNullOrEmpty(request.AutomationId) || !string.IsNullOrEmpty(request.Name) ||
@@ -196,8 +250,8 @@ internal static class NativeUiActionContract
         !string.IsNullOrEmpty(request.XPath);
 
     /// <summary>
-    /// The released <c>ui_expand</c> payload. <paramref name="wasAlready"/> is the state read
-    /// before dispatch, never an inference from the call succeeding.
+    /// The released <c>ui_expand</c> payload. <paramref name="wasAlready"/> is the state
+    /// read before dispatch, never an inference from the call succeeding.
     /// </summary>
     internal static JsonObject ExpandPayload(string automationId, bool wasAlready) => new()
     {
@@ -215,41 +269,118 @@ internal static class NativeUiActionContract
     };
 
     /// <summary>
-    /// The released <c>_exact_automation_id_mismatch_payload</c>. It is a <c>BLOCKED</c> data
-    /// payload, not an error: <c>ui_toggle</c> answers with it and performs no action.
+    /// The released pywinauto toggle payload: five keys, because that backend's reader
+    /// carries no class name or rectangle.
     /// </summary>
-    internal static JsonObject Mismatch(UiActionKind kind, UiActionRequest request, UiActionIdentity? candidate) => new()
+    internal static JsonObject FallbackTogglePayload(
+        string automationId, string name, string controlType, string newState) => new()
+        {
+            ["toggled"] = true,
+            ["newState"] = newState,
+            ["automationId"] = automationId,
+            ["name"] = name,
+            ["controlType"] = controlType,
+        };
+
+    /// <summary>
+    /// The released <c>_exact_automation_id_mismatch_payload</c> of the bridge route. It
+    /// is a <c>BLOCKED</c> data payload, not an error: the action does not run.
+    /// </summary>
+    internal static JsonObject Mismatch(UiActionKind kind, UiActionRequest request, UiActionIdentity? candidate,
+        JsonObject? backendResult = null)
+    {
+        var payload = new JsonObject
+        {
+            ["status"] = "BLOCKED",
+            ["reason"] = "selector result did not match exact automation_id",
+            ["action"] = Tool(kind),
+            ["requested"] = new JsonObject
+            {
+                ["automationId"] = request.AutomationId,
+                ["name"] = request.Name,
+                ["controlType"] = request.ControlType,
+                ["rootAutomationId"] = request.RootId,
+                ["xpath"] = request.XPath,
+            },
+            ["candidate"] = candidate is { } found
+                ? new JsonObject
+                {
+                    ["automationId"] = found.AutomationId,
+                    ["name"] = found.Name,
+                    ["controlType"] = found.ControlType,
+                }
+                : null,
+            ["accepted"] = new JsonObject { ["selector_policy"] = "exact automation_id match" },
+            ["next_step"] =
+                "Inspect the scoped tree with ui_get_window_tree or adjust the selector; " +
+                "side-effecting UI actions require the returned element to match the " +
+                "requested exact automation_id.",
+        };
+        if (backendResult is not null)
+            payload["backend_result"] = backendResult.DeepClone();
+        return payload;
+    }
+
+    /// <summary>
+    /// The released tool-level wrapper of a blocked selector. Both profiles answer the tool
+    /// with a backend payload; the released wrapper keeps that payload under
+    /// <c>backend_result</c> and reports the requested and resolved identities beside it.
+    /// A call that requested no <c>automation_id</c> has no such wrapper — the release
+    /// returns the backend answer untouched — so the caller passes it through instead.
+    /// </summary>
+    internal static JsonObject BlockedEnvelope(UiActionRequest request, JsonObject backend)
+    {
+        var candidate = ReadIdentity(backend);
+        return Mismatch(request.Kind, request, candidate, backend);
+    }
+
+    private static UiActionIdentity? ReadIdentity(JsonObject backend)
+    {
+        if (backend["candidate"] is JsonObject candidate &&
+            ReadText(candidate, "automationId") is { } candidateId)
+        {
+            return new UiActionIdentity(candidateId, ReadText(candidate, "name") ?? string.Empty,
+                ReadText(candidate, "controlType") ?? string.Empty);
+        }
+
+        return ReadText(backend, "automationId") is { } id
+            ? new UiActionIdentity(id, ReadText(backend, "name") ?? string.Empty,
+                ReadText(backend, "controlType") ?? string.Empty)
+            : null;
+    }
+
+    /// <summary>
+    /// The released pywinauto <c>_blocked_identity_result</c> of the toggle route: the
+    /// same decision, plus the action key set to <c>false</c> and the resolved row echoed
+    /// at the top level.
+    /// </summary>
+    internal static JsonObject FallbackMismatch(UiActionRequest request, UiActionIdentity candidate) => new()
     {
         ["status"] = "BLOCKED",
         ["reason"] = "selector result did not match exact automation_id",
-        ["action"] = Tool(kind),
-        ["requested"] = new JsonObject
+        ["toggled"] = false,
+        ["method"] = "ExactAutomationIdMismatch",
+        ["requested"] = new JsonObject { ["automationId"] = request.AutomationId },
+        ["candidate"] = new JsonObject
         {
-            ["automationId"] = request.AutomationId,
-            ["name"] = request.Name,
-            ["controlType"] = request.ControlType,
-            ["rootAutomationId"] = request.RootId,
-            ["xpath"] = request.XPath,
+            ["automationId"] = candidate.AutomationId,
+            ["name"] = candidate.Name,
+            ["controlType"] = candidate.ControlType,
         },
-        ["candidate"] = candidate is { } found
-            ? new JsonObject
-            {
-                ["automationId"] = found.AutomationId,
-                ["name"] = found.Name,
-                ["controlType"] = found.ControlType,
-            }
-            : null,
         ["accepted"] = new JsonObject { ["selector_policy"] = "exact automation_id match" },
         ["next_step"] =
             "Inspect the scoped tree with ui_get_window_tree or adjust the selector; " +
             "side-effecting UI actions require the returned element to match the " +
             "requested exact automation_id.",
+        ["automationId"] = candidate.AutomationId,
+        ["name"] = candidate.Name,
+        ["controlType"] = candidate.ControlType,
     };
 
     /// <summary>
     /// The released text for an element that does not offer the action's pattern, in the
-    /// two shapes the release produces: the toggle message names the element and every
-    /// pattern the provider reports, and the ExpandCollapse message names the id alone.
+    /// two shapes the release produces: the bridge names the element and every pattern the
+    /// provider reports, and the ExpandCollapse message names the id alone.
     /// </summary>
     internal static string UnsupportedPatternText(
         UiActionKind kind, string automationId, string controlType, string name, IReadOnlyList<string> supported)
@@ -280,6 +411,53 @@ internal static class NativeUiActionContract
         UiActionKind.Collapse => expandCollapseState == 0,
         _ => false,
     };
+
+    /// <summary>
+    /// The frame shapes the private transport accepts. A prepare frame names the action and
+    /// its selector; the commit frame names only the operation and the runtime identity the
+    /// prepare answer captured, so no single frame can dispatch anything on its own.
+    /// </summary>
+    internal static bool IsPrepare(JsonObject request) =>
+        ReadText(request, "operation") == OperationPrepare &&
+        TryParseKind(ReadText(request, "action"), out _) &&
+        request["selector"] is JsonObject;
+
+    internal static string? ReadStatus(JsonObject response) => ReadText(response, "status");
+
+    internal static string? ReadCode(JsonObject response) => ReadText(response, "code");
+
+    internal static string? ReadMessage(JsonObject response) => ReadText(response, "message");
+
+    /// <summary>The element runtime identity a prepare answer captured.</summary>
+    internal static int[] ReadPreparedRuntimeId(JsonNode? node) =>
+        node is JsonArray { Count: >= 1 and <= 64 } values &&
+        values.All(value => value is JsonValue number && number.TryGetValue<int>(out _))
+            ? values.Select(value => value!.GetValue<int>()).ToArray()
+            : [];
+
+    /// <summary>The released selector block an action sends to the bridge.</summary>
+    internal static JsonObject BridgeSelector(UiActionRequest request)
+    {
+        var selector = new JsonObject();
+        if (!string.IsNullOrEmpty(request.AutomationId))
+            selector["automationId"] = request.AutomationId;
+        if (!string.IsNullOrEmpty(request.Name))
+            selector["name"] = request.Name;
+        if (!string.IsNullOrEmpty(request.ControlType))
+            selector["controlType"] = request.ControlType;
+        if (!string.IsNullOrEmpty(request.RootId))
+            selector["rootAutomationId"] = request.RootId;
+        if (!string.IsNullOrEmpty(request.XPath))
+            selector["xpath"] = request.XPath;
+        return selector;
+    }
+
+    internal static string? ReadText(JsonObject source, string name) =>
+        source[name] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    /// <summary>The Python client's prefix on a bridge-reported failure.</summary>
+    internal const string BridgeRaisedPrefix = "FlaUI bridge error: Internal error: ";
+
 }
 
 /// <summary>One action request, already inside the released argument bounds.</summary>
@@ -291,5 +469,5 @@ internal readonly record struct UiActionRequest(
     string? RootId,
     string? XPath);
 
-/// <summary>The element identity a blocked selector can report without reading geometry.</summary>
+/// <summary>The element identity a refusal or a blocked selector can report.</summary>
 internal readonly record struct UiActionIdentity(string AutomationId, string Name, string ControlType);

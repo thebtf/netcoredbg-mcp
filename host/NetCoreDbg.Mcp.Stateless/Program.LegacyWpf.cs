@@ -31,10 +31,13 @@ internal static partial class Program
             FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty or
             FlaUIBridge.Commands.NativeUiPropertyContract.ToolText;
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || name is "ui_invoke" or "ui_take_screenshot";
+        private static bool IsLegacyWpfTool(string name) =>
+            IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || name is "ui_invoke" or "ui_take_screenshot";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (IsLegacyActionTool(name))
+                return ValidLegacyActionArguments(name, args);
             if (name == "ui_invoke")
                 return args.Count == 1 && args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                     IsValidUiInvokeAutomationId(id.GetString()!);
@@ -165,6 +168,16 @@ internal static partial class Program
                 _slots.ContainsKey(scope.SessionId) && !cancellation.IsCancellationRequested;
             try
             {
+                if (IsLegacyActionTool(name))
+                {
+                    // The action route needs no prior find: each action publishes its own
+                    // selector and binds the element it resolves, once.
+                    var bridgeRoute = binding.SupportsActions;
+                    if (LegacyActionInputResult(name, args, state, bridgeRoute) is { } invalid)
+                        return invalid;
+                    return await CallLegacyActionAsync(name, args, state, binding, Current, bridgeRoute,
+                        cancellation.Token).ConfigureAwait(false);
+                }
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                 if (scope.Selection is not { } selected || !Current())

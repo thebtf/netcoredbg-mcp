@@ -1,0 +1,30 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
+using NetCoreDbg.Mcp.Stateless.NativeScene;
+
+namespace NetCoreDbg.Mcp.Stateless.NativeUi;
+
+// The session slot for one pattern action. It reuses the shared one-shot UI helper slot,
+// the same owned-process launch, drains and cleanup accounting as the invoke route, and
+// only the mode and the request shape differ.
+internal sealed partial class NativeUiInvokeSession
+{
+    internal Task<JsonObject> ActAsync(
+        string bridgePath, NativeSceneTargetIdentity target, long hwnd, UiActionKind kind,
+        UiActionRequest selector, Func<bool> authorizeDispatch, CancellationToken cancellationToken)
+    {
+        var request = TargetRequest(NativeUiActionContract.OperationPrepare, target, hwnd);
+        request["action"] = NativeUiActionContract.Name(kind);
+        request["selector"] = NativeUiActionContract.BridgeSelector(selector);
+        request["expectedTarget"] = new JsonObject
+        {
+            ["processIdentity"] = target.ProcessIdentity,
+            ["hwnd"] = hwnd.ToString(CultureInfo.InvariantCulture),
+        };
+        if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
+            return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedInvalidArguments));
+        return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken,
+            action: true);
+    }
+}

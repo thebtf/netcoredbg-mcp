@@ -7,7 +7,7 @@ using System.Text.Json.Nodes;
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
 // Observation is one exchange; only SendAsync can issue the separately authorized invoke commit.
-internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
+internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
 {
     private const int MaximumFrameBytes = 8_192;
     private readonly NamedPipeClientStream _pipe;

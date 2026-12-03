@@ -94,6 +94,15 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
 
+    /// <summary>
+    /// Whether this installation serves pattern actions through the bridge. The
+    /// bridge-less route serves the toggle that the released pywinauto profile serves, so
+    /// it is a supported installation as well; this property names only which profile
+    /// answers, and it is read to word the profile's own refusals.
+    /// </summary>
+    internal bool SupportsActions => Volatile.Read(ref _disposed) == 0 && OperatingSystem.IsWindows() &&
+        (TryGetBridgePath(out _) || NativeUiFallbackAction.ResolveLaunch().HasValue);
+
     internal bool SupportsVisualEvidence =>
         Volatile.Read(ref _disposed) == 0 &&
         OperatingSystem.IsWindows() &&

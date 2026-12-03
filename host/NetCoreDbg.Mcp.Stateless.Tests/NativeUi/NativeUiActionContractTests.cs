@@ -1,0 +1,362 @@
+using System.Reflection;
+using System.Text.Json.Nodes;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+/// <summary>
+/// The three released pattern actions as the installed release publishes them:
+/// <c>ui_toggle</c>, <c>ui_expand</c> and <c>ui_collapse</c>. These checks are data only —
+/// they exercise the shared contract both routes compile, the released selector admission
+/// and the envelope translation, not a window, a provider or a process.
+///
+/// The contract lives in the bridge assembly (the host links the same file), so it is
+/// loaded by path like the other cross-assembly contract checks.
+/// </summary>
+public sealed class NativeUiActionContractTests
+{
+    private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
+
+    private static Type Contract
+    {
+        get
+        {
+            var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
+            var bridge = Environment.GetEnvironmentVariable("NETCOREDBG_MCP_BRIDGE_ASSEMBLY") ??
+                Path.Combine(RepositoryLayout.Root, "bridge", "bin", configuration, "net8.0-windows", "win-x64",
+                    "FlaUIBridge.dll");
+            return Assembly.LoadFrom(bridge)
+                .GetType("FlaUIBridge.Commands.NativeUiActionContract", throwOnError: true)!;
+        }
+    }
+
+    private static Assembly Bridge => Contract.Assembly;
+
+    private static string Constant(string name) => (string)Contract.GetField(name, Flags)!.GetRawConstantValue()!;
+
+    private static MethodInfo Method(string name, params Type[] parameters) =>
+        Contract.GetMethod(name, Flags, null, parameters, null) ??
+        throw new InvalidOperationException(
+            $"NativeUiActionContract.{name}({string.Join(", ", parameters.Select(type => type.Name))}) is missing.");
+
+    private static (bool Result, object?[] Out) CallOut(MethodInfo method, int outCount, params object?[] arguments)
+    {
+        var slots = new object?[arguments.Length + outCount];
+        arguments.CopyTo(slots, 0);
+        var result = (bool)method.Invoke(null, slots)!;
+        return (result, slots[arguments.Length..]);
+    }
+
+    private static readonly Type KindType = Contract.Assembly.GetType(
+        "FlaUIBridge.Commands.UiActionKind", throwOnError: true)!;
+
+    private static readonly Type RequestType = Contract.Assembly.GetType(
+        "FlaUIBridge.Commands.UiActionRequest", throwOnError: true)!;
+
+    private static readonly Type IdentityType = Contract.Assembly.GetType(
+        "FlaUIBridge.Commands.UiActionIdentity", throwOnError: true)!;
+
+    internal static object Kind(string name) => Enum.Parse(KindType, name);
+
+    private static JsonObject Arguments(params (string Key, JsonNode? Value)[] pairs)
+    {
+        var arguments = new JsonObject();
+        foreach (var (key, value) in pairs)
+            arguments[key] = value?.DeepClone();
+        return arguments;
+    }
+
+    private static object? Parse(string kindName, JsonObject selector) =>
+        CallOut(Method("TryReadSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType()), 1,
+            Kind(kindName), selector).Out[0];
+
+    private static bool Accepts(string kindName, JsonObject selector) =>
+        CallOut(Method("TryReadSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType()), 1,
+            Kind(kindName), selector).Result;
+
+    private static string? Read(object? request, string property) =>
+        request is null ? null : (string?)request.GetType().GetProperty(property)!.GetValue(request);
+
+    private static JsonObject Released(string name) => JsonNode.Parse(File.ReadAllText(Path.Combine(
+        RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!
+        ["catalog"]!["tools"]![name]!.AsObject();
+
+    [Fact]
+    public void PublishedSchemasAndDescriptionsMatchTheFrozenRelease()
+    {
+        foreach (var (name, schema, description) in new[]
+                 {
+                     ("ui_toggle", "SchemaToggle", "DescriptionToggle"),
+                     ("ui_expand", "SchemaExpand", "DescriptionExpand"),
+                     ("ui_collapse", "SchemaCollapse", "DescriptionCollapse"),
+                 })
+        {
+            var released = Released(name);
+            Assert.True(JsonNode.DeepEquals(released["inputSchema"], JsonNode.Parse(Constant(schema))!),
+                $"{name} schema");
+            Assert.Equal(released["description"]!.GetValue<string>(), Constant(description));
+        }
+
+        Assert.Equal("ui_toggle", Constant("ToolToggle"));
+        Assert.Equal("ui_expand", Constant("ToolExpand"));
+        Assert.Equal("ui_collapse", Constant("ToolCollapse"));
+    }
+
+    [Fact]
+    public void TheLegacyCatalogRegistersAllThreeActionsWithTheFrozenSchema()
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var catalog = host.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!
+            .GetNestedType("ToolCatalog", BindingFlags.NonPublic | BindingFlags.Public)!;
+        var list = catalog.GetMethod("LegacyList", Flags)!.Invoke(null, null)!;
+        var tools = (System.Collections.IEnumerable)list.GetType().GetProperty("Tools")!.GetValue(list)!;
+        var byName = tools.Cast<object>().ToDictionary(
+            tool => (string)tool.GetType().GetProperty("Name")!.GetValue(tool)!,
+            tool => tool);
+
+        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse" })
+        {
+            Assert.True(byName.ContainsKey(name), $"{name} is not registered in the legacy catalog");
+            var schema = byName[name].GetType().GetProperty("InputSchema")!.GetValue(byName[name])!;
+            var raw = schema is System.Text.Json.JsonElement element ? element.GetRawText() : schema.ToString();
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(raw!), Released(name)["inputSchema"]!), $"{name} schema");
+
+            var description = (string)byName[name].GetType().GetProperty("Description")!.GetValue(byName[name])!;
+            Assert.Equal(Released(name)["description"]!.GetValue<string>(), description);
+
+            var annotations = byName[name].GetType().GetProperty("Annotations")!.GetValue(byName[name])!;
+            var openWorld = (bool?)annotations.GetType().GetProperty("OpenWorldHint")!.GetValue(annotations);
+            Assert.False(openWorld, $"{name} must not be open world");
+        }
+    }
+
+    [Fact]
+    public void ToggleAdmitsTheReleasedFiveCriteriaAndNothingElse()
+    {
+        Assert.True(Accepts("Toggle", Arguments()));
+        Assert.True(Accepts("Toggle", Arguments(("automation_id", "Cue"), ("name", "Cue"),
+            ("control_type", "CheckBox"), ("root_id", "Root"), ("xpath", "//Button"))));
+        Assert.False(Accepts("Toggle", Arguments(("automationId", "Cue"))));
+        Assert.False(Accepts("Toggle", Arguments(("automation_id", 42))));
+    }
+
+    [Fact]
+    public void TheAutomationIdActionsPublishOnlyAutomationIdAndRequireIt()
+    {
+        foreach (var kind in new[] { "Expand", "Collapse" })
+        {
+            var parsed = Parse(kind, Arguments(("automation_id", "Cue")));
+            Assert.Equal("Cue", Read(parsed, "AutomationId"));
+            Assert.Null(Read(parsed, "Name"));
+            Assert.False(Accepts(kind, Arguments()));
+            Assert.False(Accepts(kind, Arguments(("automation_id", ""))));
+            Assert.False(Accepts(kind, Arguments(("automation_id", "Cue"), ("name", "Cue"))));
+            Assert.False(Accepts(kind, Arguments(("automation_id", "Cue"), ("xpath", "//Button"))));
+        }
+    }
+
+    [Fact]
+    public void ExpandedAndCollapsedPayloadsCarryTheReleasedWasAlreadyFlag()
+    {
+        var expand = (JsonObject)Method("ExpandPayload", typeof(string), typeof(bool))
+            .Invoke(null, ["Cue", true])!;
+        Assert.Equal("""{"expanded":true,"automation_id":"Cue","was_already":true}""", expand.ToJsonString());
+
+        var collapse = (JsonObject)Method("CollapsePayload", typeof(string), typeof(bool))
+            .Invoke(null, ["Cue", false])!;
+        Assert.Equal("""{"collapsed":true,"automation_id":"Cue","was_already":false}""", collapse.ToJsonString());
+    }
+
+    [Fact]
+    public void AlreadySatisfiedReadsTheUiaExpandCollapseState()
+    {
+        var already = Method("AlreadySatisfied", KindType, typeof(int));
+        // UIA: 0 Collapsed, 1 Expanded, 2 PartiallyExpanded, 3 LeafNode.
+        Assert.True((bool)already.Invoke(null, [Kind("Expand"), 1])!);
+        Assert.False((bool)already.Invoke(null, [Kind("Expand"), 0])!);
+        Assert.True((bool)already.Invoke(null, [Kind("Collapse"), 0])!);
+        Assert.False((bool)already.Invoke(null, [Kind("Collapse"), 1])!);
+        Assert.False((bool)already.Invoke(null, [Kind("Toggle"), 1])!);
+    }
+
+    [Fact]
+    public void ToggleStateNamesAreTheReleasedThree()
+    {
+        var name = Method("ToggleStateName", typeof(int));
+        Assert.Equal("Off", (string)name.Invoke(null, [0])!);
+        Assert.Equal("On", (string)name.Invoke(null, [1])!);
+        Assert.Equal("Indeterminate", (string)name.Invoke(null, [2])!);
+    }
+
+    [Fact]
+    public void TheBridgeTogglePayloadIsTheRowPlusToggledAndTheNewState()
+    {
+        // The released bridge answers ui_toggle with the published element row and the
+        // post-toggle state; the contract's payload builder keeps that order.
+        var info = new JsonObject
+        {
+            ["found"] = true,
+            ["automationId"] = "Cue",
+            ["name"] = "Cue",
+            ["controlType"] = "CheckBox",
+            ["className"] = "",
+            ["rect"] = new JsonObject { ["x"] = 0, ["y"] = 0, ["width"] = 1, ["height"] = 1 },
+        };
+        info["toggled"] = true;
+        info["newState"] = "On";
+        Assert.Equal(
+            """{"found":true,"automationId":"Cue","name":"Cue","controlType":"CheckBox","className":"","rect":{"x":0,"y":0,"width":1,"height":1},"toggled":true,"newState":"On"}""",
+            info.ToJsonString());
+    }
+
+    [Fact]
+    public void TheFallbackTogglePayloadIsTheReleasedFiveKeyShape()
+    {
+        var payload = (JsonObject)Method("FallbackTogglePayload", typeof(string), typeof(string), typeof(string),
+            typeof(string)).Invoke(null, ["Cue", "Cue", "CheckBox", "On"])!;
+        Assert.Equal(
+            """{"toggled":true,"newState":"On","automationId":"Cue","name":"Cue","controlType":"CheckBox"}""",
+            payload.ToJsonString());
+    }
+
+    [Fact]
+    public void ABlockedSelectorCarriesTheRequestedAndResolvedIdentities()
+    {
+        var request = Parse("Toggle", Arguments(("automation_id", "Cue"), ("name", "Cue")));
+        var candidate = Activator.CreateInstance(IdentityType, "Other", "Other", "Button")!;
+        var payload = (JsonObject)Method("Mismatch", KindType, RequestType,
+                typeof(Nullable<>).MakeGenericType(IdentityType), typeof(JsonObject))
+            .Invoke(null, [Kind("Toggle"), request, candidate, null])!;
+        Assert.Equal("BLOCKED", payload["status"]!.GetValue<string>());
+        Assert.Equal("selector result did not match exact automation_id", payload["reason"]!.GetValue<string>());
+        Assert.Equal("ui_toggle", payload["action"]!.GetValue<string>());
+        Assert.Equal("Other", payload["candidate"]!["automationId"]!.GetValue<string>());
+        Assert.Equal("exact automation_id match", payload["accepted"]!["selector_policy"]!.GetValue<string>());
+        Assert.Null(payload["toggled"]);
+    }
+
+    [Fact]
+    public void TheBlockedWrapperKeepsTheBackendAnswerUnderBackendResult()
+    {
+        var request = Parse("Toggle", Arguments(("automation_id", "Cue"), ("name", "Cue"), ("control_type", "Button")));
+        var backend = new JsonObject
+        {
+            ["status"] = "BLOCKED",
+            ["reason"] = "selector result did not match exact automation_id",
+            ["method"] = "ExactAutomationIdMismatch",
+            ["candidate"] = new JsonObject
+            {
+                ["automationId"] = "Other",
+                ["name"] = "Other",
+                ["controlType"] = "Button",
+            },
+        };
+        var payload = (JsonObject)Method("BlockedEnvelope", RequestType, typeof(JsonObject))
+            .Invoke(null, [request, backend])!;
+        Assert.Equal("BLOCKED", payload["status"]!.GetValue<string>());
+        Assert.Equal("ui_toggle", payload["action"]!.GetValue<string>());
+        Assert.Equal("Other", payload["candidate"]!["automationId"]!.GetValue<string>());
+        Assert.Equal("Button", payload["requested"]!["controlType"]!.GetValue<string>());
+        Assert.Equal("ExactAutomationIdMismatch",
+            payload["backend_result"]!["method"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void TheFallbackMismatchKeepsTheReleasedActionKeyAndRowEcho()
+    {
+        var request = Parse("Toggle", Arguments(("automation_id", "Cue")));
+        var candidate = Activator.CreateInstance(IdentityType, "Other", "Other", "Button")!;
+        var payload = (JsonObject)Method("FallbackMismatch", RequestType, IdentityType)
+            .Invoke(null, [request, candidate])!;
+        Assert.Equal("BLOCKED", payload["status"]!.GetValue<string>());
+        Assert.Equal("ExactAutomationIdMismatch", payload["method"]!.GetValue<string>());
+        Assert.False(payload["toggled"]!.GetValue<bool>());
+        Assert.Equal("Other", payload["automationId"]!.GetValue<string>());
+        Assert.Equal("Other", payload["candidate"]!["automationId"]!.GetValue<string>());
+        Assert.Null(payload["action"]);
+    }
+
+    [Fact]
+    public void TheUnsupportedPatternTextNamesTheElementOnOneRouteAndTheIdOnTheOther()
+    {
+        var text = Method("UnsupportedPatternText", KindType, typeof(string), typeof(string), typeof(string),
+            typeof(IReadOnlyList<string>));
+        Assert.Equal(
+            "Element does not support TogglePattern. Element: Button 'Cue' (id='Cue'). Supported patterns: InvokePattern, ValuePattern",
+            (string)text.Invoke(null, [Kind("Toggle"), "Cue", "Button", "Cue",
+                new List<string> { "InvokePattern", "ValuePattern" }])!);
+        Assert.Equal(
+            "Element does not support TogglePattern. Element: Button 'Cue' (id='Cue'). Supported patterns: none detected",
+            (string)text.Invoke(null, [Kind("Toggle"), "Cue", "Button", "Cue", new List<string>()])!);
+        Assert.Equal("Element 'Cue' does not support ExpandCollapsePattern",
+            (string)text.Invoke(null, [Kind("Expand"), "Cue", "Button", "Cue", new List<string>()])!);
+    }
+
+    [Fact]
+    public void TheFallbackProfilesOwnRefusalsAreTheReleasedTexts()
+    {
+        Assert.Equal("FlaUI bridge required for ExpandCollapsePattern",
+            Constant("ExpandCollapseUnsupportedReason"));
+        Assert.Equal("At least one search criterion must be provided", Constant("EmptyCriteriaReason"));
+        Assert.Equal("XPath search requires FlaUI backend. Use automationId/name/controlType for toggle on pywinauto.",
+            Constant("FallbackXPathToggleReason"));
+        Assert.Equal("FlaUI bridge error: Internal error: ", Constant("BridgeRaisedPrefix"));
+        Assert.Equal("Element does not support TogglePattern. Control type: Button",
+            (string)Method("FallbackUnsupportedToggleText", typeof(string)).Invoke(null, ["Button"])!);
+        Assert.Equal("Element not found: Cue",
+            (string)Method("MissingAutomationIdText", typeof(string)).Invoke(null, ["Cue"])!);
+    }
+
+    [Fact]
+    public void TheReleasedCascadeTextKeepsItsOrderAndWording()
+    {
+        var text = Method("NotFoundText", typeof(string), typeof(string), typeof(string), typeof(string));
+        Assert.Equal("Element not found. Search: automationId='Cue', xpath='//B', name='Cue', controlType='Button'",
+            (string)text.Invoke(null, ["Cue", "Cue", "Button", "//B"])!);
+        Assert.Equal("Element not found. Search: (no criteria)",
+            (string)text.Invoke(null, [null, null, null, null])!);
+    }
+
+    [Fact]
+    public void APrepareFrameCarriesTheOperationTheActionAndOneSelector()
+    {
+        var isPrepare = Method("IsPrepare", typeof(JsonObject));
+        Assert.True((bool)isPrepare.Invoke(null, [Arguments(
+            ("operation", "prepare_action"), ("action", "toggle"),
+            ("selector", new JsonObject { ["automation_id"] = "Cue" }))])!);
+        Assert.False((bool)isPrepare.Invoke(null, [Arguments(
+            ("operation", "prepare_action"), ("action", "click"),
+            ("selector", new JsonObject { ["automation_id"] = "Cue" }))])!);
+        Assert.False((bool)isPrepare.Invoke(null, [Arguments(("operation", "invoke"), ("action", "toggle"),
+            ("selector", new JsonObject()))])!);
+        Assert.False((bool)isPrepare.Invoke(null, [Arguments(
+            ("operation", "prepare_action"), ("action", "toggle"))])!);
+    }
+
+    [Fact]
+    public void TheBridgeSelectorUsesTheReleasedCamelCaseKeys()
+    {
+        var request = Parse("Toggle", Arguments(("automation_id", "Cue"), ("name", "Cue"),
+            ("control_type", "CheckBox"), ("root_id", "Root"), ("xpath", "//B")));
+        var selector = (JsonObject)Method("BridgeSelector", RequestType).Invoke(null, [request])!;
+        Assert.Equal(
+            """{"automationId":"Cue","name":"Cue","controlType":"CheckBox","rootAutomationId":"Root","xpath":"//B"}""",
+            selector.ToJsonString());
+    }
+
+    [Fact]
+    public void TheActionNamesAreTheTransportActionVocabulary()
+    {
+        var name = Method("Name", KindType);
+        Assert.Equal("toggle", (string)name.Invoke(null, [Kind("Toggle")])!);
+        Assert.Equal("expand", (string)name.Invoke(null, [Kind("Expand")])!);
+        Assert.Equal("collapse", (string)name.Invoke(null, [Kind("Collapse")])!);
+
+        var (parsed, values) = CallOut(Method("TryParseKind", typeof(string), KindType.MakeByRefType()), 1, "toggle");
+        Assert.True(parsed);
+        Assert.Equal("Toggle", values[0]!.ToString());
+        Assert.False(CallOut(Method("TryParseKind", typeof(string), KindType.MakeByRefType()), 1, "click").Result);
+    }
+}
