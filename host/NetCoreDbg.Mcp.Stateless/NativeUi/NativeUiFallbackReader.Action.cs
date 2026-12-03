@@ -37,12 +37,14 @@ internal static partial class NativeUiFallbackReader
         if (!NativeUiActionContract.TryReadSelector(kind, selector, out var request))
             return RefusedAction(NativeUiActionContract.RefusedInvalidArguments);
 
-        // The released backend refuses both ExpandCollapse actions before any lookup: the
-        // pattern it would need belongs to the bridge profile only.
+        // The released backend refuses both ExpandCollapse actions and every range write
+        // before any lookup: each pattern it would need belongs to the bridge profile only.
+        // The released tool wrapper turns that answer into an error whose text is the
+        // reason, so each action keeps its own sentence.
+        if (kind == UiActionKind.SetValue)
+            return ActionError(NativeUiActionContract.SetValueUnsupportedReason);
         if (kind != UiActionKind.Toggle)
-        {
             return RefusedAction(NativeUiActionContract.RefusedUnsupported);
-        }
 
         if (!string.IsNullOrEmpty(request.XPath))
             return ActionError(NativeUiActionContract.FallbackXPathToggleReason);

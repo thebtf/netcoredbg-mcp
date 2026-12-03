@@ -170,7 +170,12 @@ internal sealed class NativeUiActionCommand : IDisposable
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
             }
 
-            response = _kind == UiActionKind.Toggle ? Toggle(element) : ExpandCollapse(element);
+            response = _kind switch
+            {
+                UiActionKind.Toggle => Toggle(element),
+                UiActionKind.SetValue => SetValue(element),
+                _ => ExpandCollapse(element),
+            };
         }
         catch (Exception)
         {
@@ -225,6 +230,80 @@ internal sealed class NativeUiActionCommand : IDisposable
         info["newState"] = newState;
         return Succeeded(info);
     }
+
+    /// <summary>
+    /// The released <c>ui_set_value</c>: read the element's own Minimum and Maximum,
+    /// answer an out-of-range request as data without calling the provider, and otherwise
+    /// read the value the provider reports after the call.
+    ///
+    /// All three reads happen before the single dispatch, so a failed bound or value read
+    /// is a refusal and never a partly applied write. Afterwards the provider's value is
+    /// read again: a value equal to the request confirms it, a value that moved but equals
+    /// neither the request nor the pre-call value is a control that snapped to its own
+    /// step (a real range control does), and a value that did not move while the request
+    /// asked for a different one is an unconfirmed write — reported unknown, never as the
+    /// applied value.
+    /// </summary>
+    private JsonObject SetValue(AutomationElement element)
+    {
+        if (!element.Patterns.RangeValue.TryGetPattern(out var pattern))
+            return Unsupported(element);
+
+        var automationId = _request.AutomationId ?? string.Empty;
+        double minimum, maximum, previous;
+        try
+        {
+            minimum = pattern.Minimum.Value;
+            maximum = pattern.Maximum.Value;
+            previous = pattern.Value.Value;
+        }
+        catch (Exception)
+        {
+            // Nothing was written: the bounds and value the release compares were unreadable.
+            return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+        }
+
+        var requested = _request.Value ?? double.NaN;
+        if (!double.IsFinite(requested))
+            return Refused(NativeUiActionContract.RefusedInvalidArguments);
+        if (requested < minimum || requested > maximum)
+            return Succeeded(NativeUiActionContract.OutOfRangePayload(automationId, requested, minimum, maximum));
+
+        try
+        {
+            pattern.SetValue(requested);
+        }
+        catch (Exception)
+        {
+            return Unknown();
+        }
+
+        double applied;
+        try
+        {
+            applied = pattern.Value.Value;
+        }
+        catch (Exception)
+        {
+            return Unknown();
+        }
+
+        if (!double.IsFinite(applied) || applied < minimum || applied > maximum)
+            return Unknown();
+        // An unchanged value cannot evidence the write unless the request already matched
+        // it; a moved value is the provider's own answer and is reported as observed.
+        if (SameValue(applied, previous) && !SameValue(applied, requested))
+            return Unknown();
+
+        return Succeeded(NativeUiActionContract.SetValuePayload(automationId, applied, minimum, maximum));
+    }
+
+    /// <summary>
+    /// Whether two provider values are the same reading. Equality of the parsed doubles is
+    /// the only comparison the provider's own precision supports, so a value that moved
+    /// by any amount is treated as moved.
+    /// </summary>
+    private static bool SameValue(double left, double right) => left == right;
 
     /// <summary>
     /// The released expand/collapse: an element already in the requested state is answered
@@ -283,7 +362,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             if (kind == UiActionKind.Toggle)
                 return ResolveToggle(main, request, pid, hwnd, windows, automation);
-            return ResolveExpandCollapse(main, request, pid);
+            return ResolveAutomationId(main, request, pid);
         }
         catch (ExactAutomationIdMismatchException error)
         {
@@ -333,7 +412,12 @@ internal sealed class NativeUiActionCommand : IDisposable
         return Resolution.Resolved(element);
     }
 
-    private static Resolution ResolveExpandCollapse(AutomationElement main, UiActionRequest request, int pid)
+    /// <summary>
+    /// The released resolution of the three automation-id-only actions: the exact id is
+    /// looked up in the bound main window, and a miss is the released raised text for that
+    /// action. The element must belong to the bound process and to the bound root window.
+    /// </summary>
+    private static Resolution ResolveAutomationId(AutomationElement main, UiActionRequest request, int pid)
     {
         var automationId = request.AutomationId ?? string.Empty;
         var element = main.FindFirstDescendant(new ConditionFactory(main.Automation.PropertyLibrary)

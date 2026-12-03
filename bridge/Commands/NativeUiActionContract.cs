@@ -3,12 +3,13 @@ using System.Text.Json.Nodes;
 
 namespace FlaUIBridge.Commands;
 
-/// <summary>The three released side-effecting pattern actions.</summary>
+/// <summary>The released side-effecting pattern actions.</summary>
 internal enum UiActionKind
 {
     Toggle,
     Expand,
     Collapse,
+    SetValue,
 }
 
 /// <summary>
@@ -27,6 +28,7 @@ internal static class NativeUiActionContract
     internal const string ToolToggle = "ui_toggle";
     internal const string ToolExpand = "ui_expand";
     internal const string ToolCollapse = "ui_collapse";
+    internal const string ToolSetValue = "ui_set_value";
 
     /// <summary>The frozen <c>ui_toggleArguments</c> schema, byte for byte.</summary>
     internal const string SchemaToggle =
@@ -37,6 +39,9 @@ internal static class NativeUiActionContract
 
     internal const string SchemaCollapse =
         """{"properties":{"automation_id":{"title":"Automation Id","type":"string"}},"required":["automation_id"],"title":"ui_collapseArguments","type":"object"}""";
+
+    internal const string SchemaSetValue =
+        """{"properties":{"automation_id":{"title":"Automation Id","type":"string"},"value":{"title":"Value","type":"number"}},"required":["automation_id","value"],"title":"ui_set_valueArguments","type":"object"}""";
 
     /// <summary>The released docstring of <c>ui_toggle</c>, line for line.</summary>
     internal const string DescriptionToggle = """
@@ -80,6 +85,18 @@ internal static class NativeUiActionContract
                 
         """;
 
+    internal const string DescriptionSetValue = """
+        Set a numeric value on a slider, spinner, or progress bar via RangeValuePattern.
+
+                Returns {set: false, reason: "value X out of range [min..max]"} if the
+                value is outside the element's Min/Max bounds — does NOT raise an exception.
+
+                Args:
+                    automation_id: AutomationId of the RangeValue element (slider, spinner, etc.)
+                    value: The numeric value to set. Must be within element's [Minimum, Maximum].
+                
+        """;
+
     /// <summary>The released <c>ui_toggle</c> argument names, in schema order.</summary>
     internal static readonly string[] ToggleArguments =
         ["automation_id", "name", "control_type", "root_id", "xpath"];
@@ -89,6 +106,13 @@ internal static class NativeUiActionContract
     /// selector argument is refused at admission rather than silently dropped.
     /// </summary>
     internal static readonly string[] AutomationIdArguments = ["automation_id"];
+
+    /// <summary>
+    /// <c>ui_set_value</c> publishes the element's <c>automation_id</c> and the numeric
+    /// value it asks the provider for. Neither is optional: the released signature takes
+    /// both positionally.
+    /// </summary>
+    internal static readonly string[] SetValueArguments = ["automation_id", "value"];
 
     /// <summary>
     /// The prepare frame of the two-frame action exchange. The commit frame is
@@ -104,6 +128,14 @@ internal static class NativeUiActionContract
     /// tool wrapper publishes the reason as a tool error.
     /// </summary>
     internal const string ExpandCollapseUnsupportedReason = "FlaUI bridge required for ExpandCollapsePattern";
+
+    /// <summary>
+    /// The released pywinauto text for <c>ui_set_value</c>. That backend answers
+    /// <c>{unsupported: True, reason}</c> and the tool wrapper publishes the reason as a
+    /// tool error, so the bridge-less route keeps the same refusal instead of inventing a
+    /// range write the released profile does not have.
+    /// </summary>
+    internal const string SetValueUnsupportedReason = "FlaUI bridge required for RangeValuePattern";
 
     /// <summary>The released text for a call that names no criterion at all.</summary>
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
@@ -166,6 +198,7 @@ internal static class NativeUiActionContract
     {
         UiActionKind.Toggle => ToolToggle,
         UiActionKind.Expand => ToolExpand,
+        UiActionKind.SetValue => ToolSetValue,
         _ => ToolCollapse,
     };
 
@@ -173,6 +206,7 @@ internal static class NativeUiActionContract
     {
         UiActionKind.Toggle => "toggle",
         UiActionKind.Expand => "expand",
+        UiActionKind.SetValue => "set_value",
         _ => "collapse",
     };
 
@@ -183,30 +217,42 @@ internal static class NativeUiActionContract
             case "toggle": kind = UiActionKind.Toggle; return true;
             case "expand": kind = UiActionKind.Expand; return true;
             case "collapse": kind = UiActionKind.Collapse; return true;
+            case "set_value": kind = UiActionKind.SetValue; return true;
             default: kind = default; return false;
         }
     }
 
     /// <summary>
     /// Whether the released signature of this action publishes an argument at all. The
-    /// two automation-id-only actions publish nothing else; a key their schema does not
-    /// carry is refused at admission instead of being ignored.
+    /// automation-id-only actions and <c>ui_set_value</c> publish nothing else; a key
+    /// their schema does not carry is refused at admission instead of being ignored.
     /// </summary>
-    internal static bool Publishes(UiActionKind kind, string argument) =>
-        kind == UiActionKind.Toggle
-            ? ToggleArguments.Contains(argument, StringComparer.Ordinal)
-            : AutomationIdArguments.Contains(argument, StringComparer.Ordinal);
+    internal static bool Publishes(UiActionKind kind, string argument) => kind switch
+    {
+        UiActionKind.Toggle => ToggleArguments.Contains(argument, StringComparer.Ordinal),
+        UiActionKind.SetValue => SetValueArguments.Contains(argument, StringComparer.Ordinal),
+        _ => AutomationIdArguments.Contains(argument, StringComparer.Ordinal),
+    };
 
     /// <summary>
     /// The released argument surface of one action: a string or absent for every
-    /// <c>ui_toggle</c> criterion, and a non-empty string for the two
-    /// automation-id-only actions.
+    /// <c>ui_toggle</c> criterion, the element's id plus its required numeric value for
+    /// <c>ui_set_value</c>, and a non-empty string for the automation-id-only actions.
     /// </summary>
     internal static bool TryReadSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
     {
         request = default;
         if (selector.Any(argument => !Publishes(kind, argument.Key)))
             return false;
+
+        if (kind == UiActionKind.SetValue)
+        {
+            if (!TryReadCriterion(selector, "automation_id", out var valueId) || string.IsNullOrWhiteSpace(valueId) ||
+                !TryReadFiniteNumber(selector, "value", out var value))
+                return false;
+            request = new UiActionRequest(kind, valueId, null, null, null, null, Value: value);
+            return true;
+        }
 
         if (kind != UiActionKind.Toggle)
         {
@@ -227,6 +273,19 @@ internal static class NativeUiActionContract
 
         request = new UiActionRequest(kind, automationId, name, controlType, rootId, xpath);
         return true;
+    }
+
+    /// <summary>
+    /// A published numeric argument. The release parses it as a double and refuses a
+    /// value that is not a number; a non-finite or missing value is refused here so the
+    /// transport never carries one to a provider.
+    /// </summary>
+    private static bool TryReadFiniteNumber(JsonObject selector, string key, out double value)
+    {
+        value = 0;
+        if (!selector.TryGetPropertyValue(key, out var node) || node is not JsonValue scalar)
+            return false;
+        return scalar.TryGetValue<double>(out value) && double.IsFinite(value);
     }
 
     private static bool TryReadCriterion(JsonObject selector, string key, out string? value)
@@ -267,6 +326,51 @@ internal static class NativeUiActionContract
         ["automation_id"] = automationId,
         ["was_already"] = wasAlready,
     };
+
+    /// <summary>
+    /// The released <c>ui_set_value</c> success payload. <paramref name="value"/> is the
+    /// value the provider was asked for and the bounds are the ones the provider reported
+    /// before the call, so the payload repeats observed facts and never a guess.
+    /// </summary>
+    internal static JsonObject SetValuePayload(string automationId, double value, double minimum, double maximum) => new()
+    {
+        ["set"] = true,
+        ["automation_id"] = automationId,
+        ["value"] = Number(value),
+        ["minimum"] = Number(minimum),
+        ["maximum"] = Number(maximum),
+    };
+
+    /// <summary>
+    /// The released out-of-range answer: data, not an error, and no provider call. The
+    /// formatted value and bounds are the release's <c>{value} out of range [{min}..{max}]</c>.
+    /// </summary>
+    internal static JsonObject OutOfRangePayload(string automationId, double value, double minimum, double maximum) => new()
+    {
+        ["set"] = false,
+        ["reason"] = OutOfRangeReason(value, minimum, maximum),
+        ["automation_id"] = automationId,
+        ["minimum"] = Number(minimum),
+        ["maximum"] = Number(maximum),
+    };
+
+    /// <summary>The released <c>value {value} out of range [{min}..{max}]</c> sentence.</summary>
+    internal static string OutOfRangeReason(double value, double minimum, double maximum) =>
+        $"value {Format(value)} out of range [{Format(minimum)}..{Format(maximum)}]";
+
+    /// <summary>
+    /// The released bridge formats the value and the bounds with C# interpolation, so a
+    /// whole value prints without a decimal point (<c>50</c>, not <c>50.0</c>) and a
+    /// fractional one prints round-trip. Both the reason text and the payload carry it.
+    /// </summary>
+    internal static string Format(double value) =>
+        value == Math.Floor(value) && Math.Abs(value) < 1e15
+            ? ((long)value).ToString(CultureInfo.InvariantCulture)
+            : value.ToString("R", CultureInfo.InvariantCulture);
+
+    /// <summary>The same number, as the JSON value the released payload carries.</summary>
+    private static JsonValue Number(double value) => JsonValue.Create(
+        value == Math.Floor(value) && Math.Abs(value) < 1e15 ? (long)value : value);
 
     /// <summary>
     /// The released pywinauto toggle payload: five keys, because that backend's reader
@@ -379,17 +483,24 @@ internal static class NativeUiActionContract
 
     /// <summary>
     /// The released text for an element that does not offer the action's pattern, in the
-    /// two shapes the release produces: the bridge names the element and every pattern the
-    /// provider reports, and the ExpandCollapse message names the id alone.
+    /// shapes the release produces: the bridge names the element and every pattern the
+    /// provider reports for a toggle, and each other action names the pattern it needed.
     /// </summary>
     internal static string UnsupportedPatternText(
         UiActionKind kind, string automationId, string controlType, string name, IReadOnlyList<string> supported)
     {
-        if (kind != UiActionKind.Toggle)
-            return $"Element '{automationId}' does not support ExpandCollapsePattern";
-        var patterns = supported.Count > 0 ? string.Join(", ", supported) : "none detected";
-        return "Element does not support TogglePattern. " +
-            $"Element: {controlType} '{name}' (id='{automationId}'). Supported patterns: {patterns}";
+        switch (kind)
+        {
+            case UiActionKind.Expand:
+            case UiActionKind.Collapse:
+                return $"Element '{automationId}' does not support ExpandCollapsePattern";
+            case UiActionKind.SetValue:
+                return $"Element '{automationId}' does not support RangeValuePattern";
+            default:
+                var patterns = supported.Count > 0 ? string.Join(", ", supported) : "none detected";
+                return "Element does not support TogglePattern. " +
+                    $"Element: {controlType} '{name}' (id='{automationId}'). Supported patterns: {patterns}";
+        }
     }
 
     /// <summary>The released toggle-state names.</summary>
@@ -449,6 +560,10 @@ internal static class NativeUiActionContract
             selector["rootAutomationId"] = request.RootId;
         if (!string.IsNullOrEmpty(request.XPath))
             selector["xpath"] = request.XPath;
+        // ui_set_value publishes the value beside automation_id, and the released bridge
+        // reads both from the same params object.
+        if (request.Kind == UiActionKind.SetValue && request.Value is { } value)
+            selector["value"] = value;
         return selector;
     }
 
@@ -467,7 +582,8 @@ internal readonly record struct UiActionRequest(
     string? Name,
     string? ControlType,
     string? RootId,
-    string? XPath);
+    string? XPath,
+    double? Value = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>
 internal readonly record struct UiActionIdentity(string AutomationId, string Name, string ControlType);

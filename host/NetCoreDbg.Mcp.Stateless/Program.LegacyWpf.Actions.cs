@@ -11,20 +11,22 @@ internal static partial class Program
     private sealed partial class DebugSessionRegistry
     {
         /// <summary>
-        /// The three released pattern actions: <c>ui_toggle</c>, <c>ui_expand</c> and
-        /// <c>ui_collapse</c>. They are not discovery tools — they change the application —
-        /// and they are not <c>ui_invoke</c> either: each names its own released pattern.
+        /// The released pattern actions: <c>ui_toggle</c>, <c>ui_expand</c>,
+        /// <c>ui_collapse</c> and <c>ui_set_value</c>. They are not discovery tools — they
+        /// change the application — and they are not <c>ui_invoke</c> either: each names
+        /// its own released pattern.
         /// </summary>
         private static bool IsLegacyActionTool(string name) => name is
             NativeUiActionContract.ToolToggle or NativeUiActionContract.ToolExpand or
-            NativeUiActionContract.ToolCollapse;
+            NativeUiActionContract.ToolCollapse or NativeUiActionContract.ToolSetValue;
 
         /// <summary>
         /// The released argument admission of one action. <c>ui_toggle</c> publishes five
-        /// optional criteria and publishes nothing else; the two automation-id actions
-        /// publish exactly <c>automation_id</c> and require it. A key outside the published
-        /// schema, a mistyped value or an empty required id is refused here, before a
-        /// backend or a bound session is consulted.
+        /// optional criteria and publishes nothing else; the automation-id actions publish
+        /// exactly <c>automation_id</c> and require it, and <c>ui_set_value</c> publishes
+        /// <c>automation_id</c> and its required numeric <c>value</c>. A key outside the
+        /// published schema, a mistyped value or an empty required id is refused here,
+        /// before a backend or a bound session is consulted.
         /// </summary>
         private static bool ValidLegacyActionArguments(string name, Dictionary<string, JsonElement> args)
         {
@@ -35,7 +37,7 @@ internal static partial class Program
                 return false;
             // ui_expand / ui_collapse require a non-empty automation_id; TryReadSelector
             // enforces the key set, and this is the released "automation_id is required".
-            return kind == UiActionKind.Toggle ||
+            return kind is UiActionKind.Toggle or UiActionKind.SetValue ||
                 args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                 !string.IsNullOrWhiteSpace(id.GetString());
         }
@@ -44,6 +46,7 @@ internal static partial class Program
         {
             NativeUiActionContract.ToolToggle => "toggle",
             NativeUiActionContract.ToolExpand => "expand",
+            NativeUiActionContract.ToolSetValue => "set_value",
             _ => "collapse",
         };
 
@@ -154,6 +157,9 @@ internal static partial class Program
                 "Inspect the application and debugger state.",
             UiActionKind.Expand =>
                 "ExpandCollapsePattern.Expand may have run. Its result was not confirmed; do not automatically " +
+                "retry. Inspect the application and debugger state.",
+            UiActionKind.SetValue =>
+                "RangeValuePattern.SetValue may have run. Its result was not confirmed; do not automatically " +
                 "retry. Inspect the application and debugger state.",
             _ =>
                 "ExpandCollapsePattern.Collapse may have run. Its result was not confirmed; do not automatically " +

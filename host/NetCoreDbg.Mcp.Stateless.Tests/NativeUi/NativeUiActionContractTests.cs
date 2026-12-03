@@ -90,6 +90,7 @@ public sealed class NativeUiActionContractTests
                      ("ui_toggle", "SchemaToggle", "DescriptionToggle"),
                      ("ui_expand", "SchemaExpand", "DescriptionExpand"),
                      ("ui_collapse", "SchemaCollapse", "DescriptionCollapse"),
+                     ("ui_set_value", "SchemaSetValue", "DescriptionSetValue"),
                  })
         {
             var released = Released(name);
@@ -101,10 +102,11 @@ public sealed class NativeUiActionContractTests
         Assert.Equal("ui_toggle", Constant("ToolToggle"));
         Assert.Equal("ui_expand", Constant("ToolExpand"));
         Assert.Equal("ui_collapse", Constant("ToolCollapse"));
+        Assert.Equal("ui_set_value", Constant("ToolSetValue"));
     }
 
     [Fact]
-    public void TheLegacyCatalogRegistersAllThreeActionsWithTheFrozenSchema()
+    public void TheLegacyCatalogRegistersEveryActionWithTheFrozenSchema()
     {
         var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
             Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
@@ -116,7 +118,7 @@ public sealed class NativeUiActionContractTests
             tool => (string)tool.GetType().GetProperty("Name")!.GetValue(tool)!,
             tool => tool);
 
-        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse" })
+        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse", "ui_set_value" })
         {
             Assert.True(byName.ContainsKey(name), $"{name} is not registered in the legacy catalog");
             var schema = byName[name].GetType().GetProperty("InputSchema")!.GetValue(byName[name])!;
@@ -353,10 +355,95 @@ public sealed class NativeUiActionContractTests
         Assert.Equal("toggle", (string)name.Invoke(null, [Kind("Toggle")])!);
         Assert.Equal("expand", (string)name.Invoke(null, [Kind("Expand")])!);
         Assert.Equal("collapse", (string)name.Invoke(null, [Kind("Collapse")])!);
+        Assert.Equal("set_value", (string)name.Invoke(null, [Kind("SetValue")])!);
 
         var (parsed, values) = CallOut(Method("TryParseKind", typeof(string), KindType.MakeByRefType()), 1, "toggle");
         Assert.True(parsed);
         Assert.Equal("Toggle", values[0]!.ToString());
+        var (setValue, setValueKind) = CallOut(Method("TryParseKind", typeof(string), KindType.MakeByRefType()), 1,
+            "set_value");
+        Assert.True(setValue);
+        Assert.Equal("SetValue", setValueKind[0]!.ToString());
         Assert.False(CallOut(Method("TryParseKind", typeof(string), KindType.MakeByRefType()), 1, "click").Result);
+    }
+
+    [Fact]
+    public void SetValuePublishesTheIdAndANumericValueAndRefusesAnythingElse()
+    {
+        var parsed = Parse("SetValue", Arguments(("automation_id", "VolumeSlider"), ("value", 42.5)));
+        Assert.Equal("VolumeSlider", Read(parsed, "AutomationId"));
+        Assert.Equal(42.5, (double)parsed!.GetType().GetProperty("Value")!.GetValue(parsed)!);
+
+        // An integer is the same published `number`; the transport reads it as a double.
+        var integer = Parse("SetValue", Arguments(("automation_id", "VolumeSlider"), ("value", 7)));
+        Assert.Equal(7d, (double)integer!.GetType().GetProperty("Value")!.GetValue(integer)!);
+
+        // Both published arguments are required, and no other key is accepted.
+        Assert.False(Accepts("SetValue", Arguments(("automation_id", "VolumeSlider"))));
+        Assert.False(Accepts("SetValue", Arguments(("value", 42.5))));
+        Assert.False(Accepts("SetValue", Arguments(("automation_id", ""), ("value", 42.5))));
+        Assert.False(Accepts("SetValue", Arguments(("automation_id", "VolumeSlider"), ("value", 42.5),
+            ("mode", "replace"))));
+        Assert.False(Accepts("SetValue", Arguments(("automation_id", "VolumeSlider"), ("value", "42.5"))));
+    }
+
+    [Fact]
+    public void SetValueRefusesANonFiniteNumberBeforeDispatch()
+    {
+        // `NaN` and the infinities are numbers to some parsers and useless to a provider;
+        // the transport refuses them at admission instead of carrying them to a pattern.
+        foreach (var value in new[] { "NaN", "Infinity", "-Infinity" })
+        {
+            var selector = new JsonObject { ["automation_id"] = "VolumeSlider" };
+            selector["value"] = JsonValue.Create(double.Parse(value, System.Globalization.CultureInfo.InvariantCulture))!;
+            Assert.False(Accepts("SetValue", selector), value);
+        }
+    }
+
+    [Fact]
+    public void TheSetValuePayloadsKeepTheReleasedKeyOrderAndNumberShape()
+    {
+        var succeeded = (JsonObject)Method("SetValuePayload", typeof(string), typeof(double), typeof(double),
+            typeof(double)).Invoke(null, ["VolumeSlider", 50d, 0d, 100d])!;
+        Assert.Equal(
+            """{"set":true,"automation_id":"VolumeSlider","value":50,"minimum":0,"maximum":100}""",
+            succeeded.ToJsonString());
+
+        var refused = (JsonObject)Method("OutOfRangePayload", typeof(string), typeof(double), typeof(double),
+            typeof(double)).Invoke(null, ["VolumeSlider", 200d, 0d, 100d])!;
+        Assert.Equal(
+            """{"set":false,"reason":"value 200 out of range [0..100]","automation_id":"VolumeSlider","minimum":0,"maximum":100}""",
+            refused.ToJsonString());
+
+        // A fractional request keeps its fraction in both the reason and the payload.
+        var fractional = (JsonObject)Method("OutOfRangePayload", typeof(string), typeof(double), typeof(double),
+            typeof(double)).Invoke(null, ["VolumeSlider", 100.5d, 0d, 100d])!;
+        Assert.Equal("value 100.5 out of range [0..100]", fractional["reason"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void SetValueIsRefusedOnTheBridgeLessRouteWithItsReleasedText()
+    {
+        // The released pywinauto backend answers `{unsupported: True, reason}` for every
+        // range write, and the wrapper publishes that reason as the tool error.
+        Assert.Equal("FlaUI bridge required for RangeValuePattern", Constant("SetValueUnsupportedReason"));
+        Assert.NotEqual(Constant("ExpandCollapseUnsupportedReason"), Constant("SetValueUnsupportedReason"));
+    }
+
+    [Fact]
+    public void SetValueSendsTheValueBesideTheAutomationId()
+    {
+        var request = Parse("SetValue", Arguments(("automation_id", "VolumeSlider"), ("value", 42.5)));
+        var selector = (JsonObject)Method("BridgeSelector", RequestType).Invoke(null, [request])!;
+        Assert.Equal("""{"automationId":"VolumeSlider","value":42.5}""", selector.ToJsonString());
+    }
+
+    [Fact]
+    public void ANonToggleActionWithoutItsPatternNamesThePatternItNeeded()
+    {
+        var text = Method("UnsupportedPatternText", KindType, typeof(string), typeof(string), typeof(string),
+            typeof(IReadOnlyList<string>));
+        Assert.Equal("Element 'VolumeSlider' does not support RangeValuePattern",
+            (string)text.Invoke(null, [Kind("SetValue"), "VolumeSlider", "Slider", "Volume", new List<string>()])!);
     }
 }
