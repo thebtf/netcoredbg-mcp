@@ -44,6 +44,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             return Refused(RefusedUnreadable);
 
         Process? process = null;
+        var stage = WindowReadStage.Process;
         try
         {
             process = Process.GetProcessById(boundProcessId);
@@ -54,6 +55,7 @@ internal static class NativeUiLegacyDiscoveryCommand
 
             // The caller's own handle is a comparison value, never a selection: every
             // window on this route comes from the bound process's live top-level list.
+            stage = WindowReadStage.Enumerate;
             var windows = ElementCommands.GetProcessTopLevelWindows(automation, boundProcessId);
             var main = windows.FirstOrDefault(window => ElementCommands.SafeHandle(window) == mainHandle);
             if (main is null || !NativeUiInvokeCommand.IsRootBound(main, boundProcessId, mainHandle))
@@ -75,6 +77,7 @@ internal static class NativeUiLegacyDiscoveryCommand
                     : Respond(switched, resulting);
             }
 
+            stage = WindowReadStage.SelectedScope;
             var scopeFailure = TryResolveScope(envelope.SelectedWindow, windows, main, boundProcessId, envelope.Hwnd,
                 out var scope);
             if (scopeFailure is not null)
@@ -83,6 +86,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             // Every read below is bounded to the selected root: a control that
             // belongs to another enumerated top-level HWND is that window's, even
             // when UIA nests it inside the selected root's control tree.
+            stage = WindowReadStage.Observe;
             var outcome = envelope.Tool switch
             {
                 ToolTree => ObserveTree(windows, scope, boundProcessId, envelope.Arguments),
@@ -93,6 +97,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             if (outcome.Refusal is { } refusal)
                 return Refused(refusal);
 
+            stage = WindowReadStage.Recheck;
             var recheck = Recheck(automation, process, envelope.Identity, boundProcessId, mainHandle,
                 outcome.Window ?? scope);
             if (recheck is not null)
@@ -102,9 +107,9 @@ internal static class NativeUiLegacyDiscoveryCommand
                 return Refused(RefusedTargetChanged);
             return Respond(outcome, outcome.Window ?? scope);
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            return Refused(RefusedUnreadable);
+            return Refused(NativeWindowReadDiagnostic.Code(stage, error));
         }
         finally
         {
@@ -340,15 +345,9 @@ internal static class NativeUiLegacyDiscoveryCommand
                     new NativeRootBoundary(windows, window), ref budget));
             }
         }
-        catch (InvalidOperationException)
+        catch (Exception error)
         {
-            // A foreign or truncated descendant makes the whole tree unpublished:
-            // a partial tree would misrepresent which nodes were verified.
-            return ToolOutcome.Refused(RefusedUnreadable);
-        }
-        catch (Exception)
-        {
-            return ToolOutcome.Refused(RefusedUnreadable);
+            return ToolOutcome.Refused(NativeWindowReadDiagnostic.Code(WindowReadStage.TreeProperties, error));
         }
 
         var primary = SafeText(() => scope.Root.Name);
@@ -376,7 +375,7 @@ internal static class NativeUiLegacyDiscoveryCommand
         ref int budget)
     {
         if (budget-- <= 0)
-            throw new InvalidOperationException("The bounded tree walk exceeded its node budget.");
+            throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
         if (!element.Properties.ProcessId.TryGetValue(out var observedPid) || observedPid != pid)
             throw new InvalidOperationException("An element outside the bound process was observed.");
 
@@ -386,14 +385,14 @@ internal static class NativeUiLegacyDiscoveryCommand
 
         var children = element.FindAllChildren();
         if (children.Length > budget)
-            throw new InvalidOperationException("The bounded tree walk exceeded its node budget.");
+            throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
 
         var childArray = new JsonArray();
         var contentCount = 0;
         foreach (var child in children)
         {
             if (!child.Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
-                throw new InvalidOperationException("A child is outside the bound process.");
+                throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
             if (boundary.IsOtherRoot(child)) continue;
             if (++contentCount <= maxChildren)
                 childArray.Add(BoundTree(child, maxDepth, maxChildren, depth + 1, pid, boundary, ref budget));

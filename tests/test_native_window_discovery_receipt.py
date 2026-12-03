@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from .native_window_discovery_consumer import MARKERS, TITLES
 from .native_window_discovery_receipt import (
     CASES,
     FRAMEWORKS,
@@ -179,4 +180,54 @@ def test_reopen_requires_ordered_refusal_and_fresh_read_from_wire(fault):
     else:
         with pytest.raises(ValueError):
             _ground_candidate("AC-028-2", {"calls": calls})
+
+
+def _retention(samples, facts):
+    for sample in samples:
+        sample["reference"] = {**sample["reference"], "facts": facts}
+        sample["actual"] = {**sample["actual"], "facts": facts}
+
+
+def _only(samples, framework, cell):
+    return [
+        sample
+        for sample in samples
+        if sample["framework"] == framework
+        and sample["actual"]["cell"] == cell
+        and sample["reference"]["cell"] == cell
+    ]
+
+
+def test_the_retained_refusal_cannot_be_paired_with_a_fallback_candidate(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    retained = _only(samples["AC-028-1"], "wpf", "fallback")
+    assert len(retained) == 1, "the fixture must carry one wpf fallback pair"
+    _retention(retained, {"refusal": {"roots": ["Discovery Main"]}})
+    with pytest.raises(
+        ValueError,
+        match="may only be paired with the primary or restored candidate, not fallback/fallback",
+    ):
+        write_evidence(tmp_path, stamp, samples, cleanup)
+
+
+def test_a_retained_refusal_still_requires_the_candidate_to_succeed(tmp_path, captured):
+    stamp, samples, cleanup = captured
+    nested = {
+        "liveWindows": {
+            "count": 3,
+            "distinctWindows": True,
+            "titles": sorted(TITLES.values()),
+            "markers": sorted(MARKERS.values()),
+        },
+        "roots": ["Discovery Main"],
+        "markers": {},
+        "reads": [],
+        "switches": {"main": "Discovery Main"},
+        "escalation": [1, 1, 1],
+        "nestedDialogs": {"modal": "DiscoveryModalWindow", "popup": "DiscoveryPopupWindow"},
+        "refusal": {"roots": ["Discovery Main"]},
+    }
+    _retention(_only(samples["AC-028-1"], "wpf", "primary"), nested)
+    with pytest.raises(ValueError, match="working peer reported a refusal"):
+        write_evidence(tmp_path, stamp, samples, cleanup)
 

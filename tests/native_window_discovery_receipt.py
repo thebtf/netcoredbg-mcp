@@ -261,16 +261,18 @@ def _paired_calls(key, framework, requests, reference, actual, wire, output):
         f"no observed facts for {key}",
     )
     cell = (reference.get("cell"), actual.get("cell"))
-    try:
-        compare_facts(key, reference["facts"], actual["facts"])
-    except ObservationError as exc:
-        raise ValueError(str(exc)) from exc
-    if key in CASE_DELTA and reference["facts"].get("refusal"):
+    retained = key in CASE_DELTA and bool(reference["facts"].get("refusal"))
+    if retained:
         require(
             cell in DELTA_CELLS,
             f"observed facts for {key}: the retained reference refusal may only be paired with "
             f"the primary or restored candidate, not {cell[0]}/{cell[1]}",
         )
+    try:
+        compare_facts(key, reference["facts"], actual["facts"])
+    except ObservationError as exc:
+        raise ValueError(str(exc)) from exc
+    if retained:
         _ground_reference(key, reference, wire[framework, "reference", reference["cell"]], _popup_witness(output, framework))
         _ground_candidate(key, actual)
     for side, capture in (("reference", reference), ("candidate", actual)):

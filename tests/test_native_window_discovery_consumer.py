@@ -95,9 +95,19 @@ def refusal():
     }
 
 
+def live_windows():
+    return {
+        "count": len(ROLES),
+        "distinctWindows": True,
+        "titles": sorted(TITLES.values()),
+        "markers": sorted(MARKERS.values()),
+    }
+
+
 def addressing():
     """The reference's real refused nesting and a working candidate's answer."""
     reference = {
+        "liveWindows": live_windows(),
         "roots": [TITLES["main"]],
         "markers": {},
         "reads": [],
@@ -107,6 +117,7 @@ def addressing():
         "refusal": refusal(),
     }
     actual = {
+        "liveWindows": live_windows(),
         "roots": sorted(TITLES.values()),
         "markers": dict(MARKERS),
         "reads": [
@@ -124,11 +135,11 @@ def addressing():
 
 def closure():
     shared = {
-        "absent_element": {"found": False, "topLevelWindowCount": 1},
+        "absent_element": {"found": False},
         "absent_wait": {"wrapped": True, "elementFound": False, "bounded": True},
         "empty_find_rejected": True,
         "empty_switch_rejected": True,
-        "bad_field": {"status": "FAIL", "invalid": ["bogusDiscoveryField"], "reason": "unknown"},
+        "bad_field": {"status": "FAIL", "invalid": ["bogusDiscoveryField"]},
         "invalid_xpath_rejected": True,
         "lower_timeout_clamped": {"requested": 0.1, "clamped": 0.5},
         "key": "Enter",

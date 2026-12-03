@@ -142,7 +142,11 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
                         ((fallback.HasValue && result.ContainsKey("target")) ||
                          !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd)))
+                    {
+                        FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(
+                            FlaUIBridge.Commands.NativeWindowReadDiagnostic.Code(FlaUIBridge.Commands.WindowReadStage.HostEnvelope));
                         result = Refused("UNREADABLE");
+                    }
                 }
             }
         }

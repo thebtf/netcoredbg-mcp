@@ -120,6 +120,40 @@ def private_environment(workspace, host, debugger, bridge, dotnet):
     return env
 
 
+def _confirm_windows_wait(processes, inventory):
+    """Resolve psutil's PID-based timeout against the original process incarnation."""
+    import _winapi
+
+    remaining, evidence = [], []
+    for process in processes:
+        record = dict(inventory.get(process, {"pid": process.pid}))
+        handle = None
+        try:
+            handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, process.pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+            status = _winapi.WaitForSingleObject(handle, 0)
+            if status == _winapi.WAIT_OBJECT_0:
+                record.update(state="exited", exit_code=_winapi.GetExitCodeProcess(handle))
+            elif status == _winapi.WAIT_TIMEOUT:
+                current = psutil.Process(process.pid)
+                birth = current.create_time()
+                record.update(current_birth=birth, state="pid_reused" if record.get("birth") not in (None, birth) else "running")
+            else:
+                record.update(state="unknown", wait_result=status)
+        except psutil.NoSuchProcess:
+            record["state"] = "gone"
+        except (OSError, psutil.AccessDenied) as error:
+            # No such PID (ERROR_INVALID_PARAMETER) is distinct from missing rights.
+            record.update(state="gone" if getattr(error, "winerror", None) == 87 else "unknown",
+                          error=getattr(error, "winerror", None) or type(error).__name__)
+        finally:
+            if handle is not None:
+                _winapi.CloseHandle(handle)
+        if record["state"] not in ("exited", "gone", "pid_reused"):
+            remaining.append(process)
+        evidence.append(record)
+    return remaining, evidence
+
+
 @asynccontextmanager
 async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
     is_peer = decoy_dir is None
@@ -136,6 +170,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
     owner = psutil.Process(proc.pid)
     seen = {owner}
     images = set()
+    inventory = {}
+    waits = {}
 
     def observe():
         if owner.is_running():
@@ -146,7 +182,11 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
         for process in tuple(seen):
             if process.is_running():
                 try:
-                    images.add(process.exe())
+                    image = process.exe()
+                    images.add(image)
+                    if process not in inventory:
+                        inventory[process] = {"pid": process.pid, "birth": process.create_time(),
+                                              "parent": process.ppid(), "image": Path(image).name}
                 except psutil.NoSuchProcess:
                     pass
 
@@ -171,6 +211,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
             tail, _ = await asyncio.wait_for(proc.communicate(), 20)
             require(not tail or not tail.strip(), "unexpected MCP messages on EOF")
             _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
+            remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
             require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")
         finally:
             monitor.cancel()
@@ -188,7 +229,10 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                             pass
                 await asyncio.wait_for(proc.wait(), 10)
                 _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
+                remaining, waits["afterForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
                 proof.update(
+                    inventory=list(inventory.values()),
+                    wait_outcomes=waits,
                     exit_code=proc.returncode,
                     forced=forced,
                     remaining_observed_processes=len(remaining),

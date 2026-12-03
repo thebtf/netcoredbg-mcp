@@ -522,6 +522,7 @@ def refusal_pair(side: str, call_: Call, selector: dict) -> dict:
 def retained_record(tree: Call, dialogs: dict, fixture: dict, calls: list[dict]) -> dict:
     """Assemble the reference's real refused dialogs, tree roots and fixture facts."""
     facts = tree_facts(tree.body)
+    windows = fixture["windows"]
     return {
         "calls": calls,
         "roots": [root["title"] for root in facts["roots"]],
@@ -531,12 +532,11 @@ def retained_record(tree: Call, dialogs: dict, fixture: dict, calls: list[dict])
         },
         "dialogs": {role: dialog["automationId"] for role, dialog in dialogs.items()},
         "fixture": {
-            "count": len(fixture["windows"]),
-            "distinctWindows": len({window["hwnd"] for window in fixture["windows"].values()})
-            == len(ROLES),
+            "count": len(windows),
+            "distinctWindows": len({window["hwnd"] for window in windows.values()}) == len(ROLES),
             "windows": {
                 role: {"hwnd": window["hwnd"], "title": TITLES[role], "marker": window["marker"]}
-                for role, window in fixture["windows"].items()
+                for role, window in windows.items()
             },
         },
     }
@@ -641,12 +641,24 @@ def _retained_refusal(key: str, refusal: dict) -> None:
             f"{key}: the retained response answers another request",
         )
         error = Call("ui_switch_window", selector, request, response).error
-        require(error == nested_selector(selector) == call_["error"],
-                f"{key}: unexpected retained refusal: {error!r}")
+        require(
+            error == nested_selector(selector) == call_["error"],
+            f"{key}: unexpected retained refusal: {error!r}",
+        )
 
 
 def _nested_addressing(key: str, reference: dict, actual: dict) -> None:
     require(actual.get("refusal") is None, f"{key}: a working peer reported a refusal")
+    live = reference["liveWindows"]
+    require(
+        live.get("count") == len(ROLES) and live.get("distinctWindows") is True,
+        f"{key}: the fixture did not report three distinct live windows: {live}",
+    )
+    require(
+        live.get("titles") == sorted(TITLES.values())
+        and live.get("markers") == sorted(MARKERS.values()),
+        f"{key}: the fixture live windows are {live}",
+    )
     require(
         reference["escalation"] == [1, 1, 1],
         f"{key}: the reference did not report one root at each phase: {reference['escalation']}",
@@ -1208,6 +1220,10 @@ async def journey(
             modal_tree.body, {"modal": modal}, ("modal",)
         )
         address["roots"] = [root["title"] for root in modal_facts["roots"]]
+        require(
+            modal_facts["count"] == 1 and address["roots"] == [TITLES["main"]],
+            f"{side} enumerated {address['roots']} instead of the single main root",
+        )
     else:
         require(
             switch_facts(into_modal).get("title") == TITLES["modal"],
@@ -1257,6 +1273,10 @@ async def journey(
             nested_dialogs(three_tree.body, {"modal": modal, "popup": popup}, ("modal", "popup"))
         )
         address["roots"] = [root["title"] for root in three["roots"]]
+        require(
+            three["count"] == 1 and address["roots"] == [TITLES["main"]],
+            f"{side} enumerated {address['roots']} instead of the single main root",
+        )
         address["escalation"] = [facts["count"], modal_facts["count"], three["count"]]
         address["switches"] = {"main": TITLES["main"]}
         address["markers"] = {}
@@ -1323,10 +1343,20 @@ async def journey(
         by_popup_id,
         *(item for item in (popup_marker_call, back, back_marker_call) if item is not None),
     ]
+    live = {
+        "count": len(popup_state["windows"]),
+        "distinctWindows": len({w["hwnd"] for w in popup_state["windows"].values()})
+        == len(ROLES),
+        "titles": sorted(w["title"] for w in popup_state["windows"].values()),
+        "markers": sorted(w["marker"] for w in popup_state["windows"].values()),
+    }
     recorder.record(
         "AC-028-1",
-        NESTED_REASON if nested else f"Selected modal, popup and main; read each window’s own {MARKER_ID}.",
+        NESTED_REASON
+        if nested
+        else f"Selected modal, popup and main; read each window's own {MARKER_ID}.",
         {
+            "liveWindows": live,
             "roots": address["roots"],
             "markers": address["markers"],
             "reads": address["reads"],

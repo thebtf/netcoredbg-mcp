@@ -105,10 +105,11 @@ internal static class NativeTopLevelWindowDiscovery
         {
             var native = new IntPtr(handle);
             if (GetWindowThreadProcessId(native, out var pid) == 0 || pid != (uint)boundProcessId)
-                throw new InvalidOperationException("An enumerated window no longer belongs to the bound process.");
-            var element = automation.FromHandle(native);
-            if (!IsBoundControlRoot(element, boundProcessId, native))
-                throw new InvalidOperationException("An enumerated window no longer has a verified control root.");
+                throw new NativeWindowReadException(WindowReadStage.NativeOwner);
+            AutomationElement element;
+            try { element = automation.FromHandle(native); }
+            catch (Exception error) { throw new NativeWindowReadException(WindowReadStage.ElementFromHandle, error); }
+            VerifyRoot(element, boundProcessId, native);
 
             result.Add(element);
         }
@@ -121,19 +122,22 @@ internal static class NativeTopLevelWindowDiscovery
     /// control for that window, with a readable runtime identity, before any
     /// property of it is read as an observation.
     /// </summary>
-    internal static bool IsBoundControlRoot(AutomationElement element, int boundProcessId, IntPtr handle)
+    private static void VerifyRoot(AutomationElement element, int boundProcessId, IntPtr handle)
     {
+        var stage = WindowReadStage.RootPid;
         try
         {
-            return element.Properties.ProcessId.TryGetValue(out var pid) && pid == boundProcessId &&
-                   element.Properties.NativeWindowHandle.TryGetValue(out var native) && native == handle &&
-                   element.Properties.RuntimeId.TryGetValue(out var runtimeId) &&
-                   runtimeId is { Length: >= 1 and <= 64 };
+            if (!element.Properties.ProcessId.TryGetValue(out var pid) || pid != boundProcessId)
+                throw new NativeWindowReadException(stage);
+            stage = WindowReadStage.RootHwnd;
+            if (!element.Properties.NativeWindowHandle.TryGetValue(out var native) || native != handle)
+                throw new NativeWindowReadException(stage);
+            stage = WindowReadStage.RootRuntime;
+            if (!element.Properties.RuntimeId.TryGetValue(out var id) || id is not { Length: >= 1 and <= 64 })
+                throw new NativeWindowReadException(stage);
         }
-        catch (Exception)
-        {
-            return false;
-        }
+        catch (Exception error) when (error is not NativeWindowReadException)
+        { throw new NativeWindowReadException(stage, error); }
     }
 
     private static bool TryReadWindowSize(IntPtr hwnd, out int width, out int height)

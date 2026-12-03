@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from .native_window_discovery_runner import managed, private_environment
+from .native_window_discovery_runner import _confirm_windows_wait, managed, private_environment
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows hosted process manager")
@@ -25,13 +25,21 @@ def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit
                     proc,
                     seen,
                 ):
-                    assert any(p.pid == proc.pid for p in seen)
+                    owner, = [p for p in seen if p.pid == proc.pid]
+                    observed = {owner: {"pid": owner.pid, "birth": owner.create_time()}}
+                    alive, snapshot = _confirm_windows_wait([owner], observed)
+                    assert alive == [owner] and snapshot[0]["state"] == "running"
 
             if exit_code:
                 with pytest.raises(ValueError, match="did not exit cleanly"):
                     await observe()
             else:
                 await observe()
+        # A stale PID-based wait result cannot turn a dead original into a leak.
+        import psutil
+        inventory = {psutil.Process(): {"pid": os.getpid(), "birth": psutil.Process().create_time() - 1}}
+        alive, snapshot = _confirm_windows_wait(list(inventory), inventory)
+        assert alive == [] and snapshot[0]["state"] == "pid_reused"
         assert (proof["exit_code"], proof["forced"], proof["remaining_observed_processes"]) == (
             exit_code,
             False,
