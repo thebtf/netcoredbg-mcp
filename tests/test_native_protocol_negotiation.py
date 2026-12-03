@@ -1,0 +1,129 @@
+"""Offline wire evidence checks. These tests never open a transport or start a product."""
+import asyncio
+import copy
+import json
+
+import pytest
+
+from tests.native_protocol_negotiation import META, MODERN, capture, summary
+
+
+def wire_frame(direction, number, **kv):
+    msg = {"jsonrpc": "2.0", "id": number, **kv}
+    return {"direction": direction, "text": json.dumps(msg) + "\n"}
+
+
+def exchange(number, method, params, **outcome):
+    return [wire_frame("sent", number, method=method, params=params), wire_frame("received", number, **outcome)]
+
+
+def discovery(**outcome):
+    return exchange(1, "server/discover", {"_meta": META}, **outcome)
+
+
+def challenge(roots):
+    frames = discovery(result={"resultType": "complete", "supportedVersions": [MODERN], "capabilities": {"tools": {}}})
+    for seq, (root, line) in enumerate(roots):
+        key = f"request-{seq}"
+        context = {"name": "get_source_context", "arguments": {"file": "Marker.cs", "line": 1, "radius": 0},
+                   "_meta": copy.deepcopy(META)}
+        frames += exchange(len(frames) + 1, "tools/call", context,
+                           result={"resultType": "input_required", "inputRequests": {key: {"method": "roots/list"}}})
+        envelope = {"data": {"project_root": str(root), "lines": [{"line": 1, "text": line}]}}
+        frames += exchange(len(frames) + 1, "tools/call", {**context, "inputResponses": {key: {"roots": [{"uri": root.as_uri()}]}}},
+                           result={"resultType": "complete", "structuredContent": envelope,
+                                   "content": [{"type": "text", "text": json.dumps(envelope)}]})
+    return frames
+
+
+def change(frames, idx, apply):
+    msg = json.loads(frames[idx]["text"])
+    apply(msg)
+    frames[idx]["text"] = json.dumps(msg) + "\n"
+
+
+def test_only_actual_returned_lines_confirm_both_roots(tmp_path):
+    roots = [(tmp_path / "one", "class First {}"), (tmp_path / "two", "class Second {}")]
+    frames = challenge(roots)
+    assert summary(frames, roots)["observed"] == [True, True]
+    def stale(msg):
+        body = msg["result"]["structuredContent"]
+        body["data"]["project_root"] = str(roots[0][0])
+        msg["result"]["content"][0]["text"] = json.dumps(body)
+    change(frames, -1, stale)
+    result = summary(frames, roots)
+    assert (result["outcome"], result["observed"]) == ("root_result_differs", [True, False])
+
+
+@pytest.mark.parametrize(("idx", "apply", "reason"), [
+    (-1, lambda m: m.update(id=True), "not correlated"),
+    (2, lambda m: m["params"].pop("_meta"), "wrong initial context"),
+    (4, lambda m: m["params"].update(inputResponses={"not-requested": {"roots": []}}), "supplied root"),
+    (5, lambda m: m["result"]["content"][0].update(text='{"data": {}}'), "disagree"),
+])
+def test_altered_frames_cannot_confirm_the_exchange(tmp_path, idx, apply, reason):
+    roots = [(tmp_path / "one", "first"), (tmp_path / "two", "second")]
+    frames = challenge(roots)
+    change(frames, idx, apply)
+    with pytest.raises(ValueError, match=reason):
+        summary(frames, roots)
+
+
+def test_discovery_error_does_not_imply_observed_modern_support():
+    failure = {"code": -32601, "message": "Method not found"}
+    assert summary(discovery(error=failure), []) == {"outcome": "discovery_error", "error": failure}
+    old = summary(discovery(result={"supportedVersions": ["2025-11-25"], "capabilities": {}}), [])
+    assert old["outcome"] == "not_advertised"
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_legacy_recovery_uses_a_new_callback_and_observes_eof_boundary(tmp_path, reused):
+    from types import SimpleNamespace
+    from tests.native_protocol_negotiation import PROTOCOL, legacy
+    from tests.native_protocol_subscriptions import NotificationWire
+
+    class Sink:
+        def write(self, _):
+            pass
+
+        async def drain(self):
+            pass
+
+    async def observe():
+        stdout = asyncio.StreamReader()
+        body = {"data": {"project_root": str(tmp_path), "lines": [{"text": "expected source"}]}}
+        received = [
+            (1, {"result": {"protocolVersion": PROTOCOL}}), (31, {"method": "roots/list"}),
+            (2, {"error": {"code": 0, "message": "Request cancelled"}}),
+            (31 if reused else 32, {"method": "roots/list"}),
+            (3, {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}}),
+            (33, {"method": "roots/list"}), (4, {"error": {"code": 0, "message": "No roots"}}),
+            (34, {"method": "roots/list"}),
+        ]
+        for seq, fields in received:
+            stdout.feed_data(wire_frame("received", seq, **fields)["text"].encode())
+        stdout.feed_eof()
+        wire = NotificationWire(SimpleNamespace(stdin=Sink(), stdout=stdout))
+        result = await legacy(wire, [(tmp_path, "expected source")])
+        assert wire.frames is not None
+        sent = [json.loads(r["text"]) for r in wire.frames if r["direction"] == "sent"]
+        assert [r["params"]["requestId"] for r in sent if r.get("method") == "notifications/cancelled"] == [2]
+        assert [r["result"] for r in sent if r.get("id") == 33] == [{"roots": []}]
+        assert not any(r.get("id") == 34 for r in sent)
+        return result
+
+    if reused:
+        with pytest.raises(ValueError, match="stale"):
+            asyncio.run(observe())
+    else:
+        result = asyncio.run(observe())
+        assert result["matchedReleasedCancellation"] and result["reads"][0]["recovered"]
+        assert result["unansweredOnClose"] == {"clientRequest": 5, "rootsRequest": 34}
+
+
+def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    target = tmp_path / "never-created"
+    with pytest.raises(ValueError, match="hosted project runner required"):
+        asyncio.run(capture(tmp_path / "not-executed", [], target, {}))
+    assert not target.exists()
