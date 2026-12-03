@@ -56,8 +56,8 @@ internal static partial class Program
                 "name" or "automation_id" => name != "ui_get_window_tree" && pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
                 "root_id" or "control_type" or "xpath" => name is ("ui_find_element" or "ui_query" or "ui_wait_for") &&
                     pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
-                "max_depth" or "max_children" => name == "ui_get_window_tree" && TryReadOutputLineCount(pair.Value, out _),
-                "max_results" => name == "ui_query" && TryReadOutputLineCount(pair.Value, out _),
+                "max_depth" or "max_children" => name == "ui_get_window_tree" && JsonIntegerInput.TryRead(pair.Value, out _),
+                "max_results" => name == "ui_query" && JsonIntegerInput.TryRead(pair.Value, out _),
                 "fields" => name == "ui_query" && pair.Value.ValueKind == JsonValueKind.Array &&
                     pair.Value.EnumerateArray().All(value => value.ValueKind == JsonValueKind.String),
                 "timeout" => name == "ui_wait_for" && pair.Value.ValueKind == JsonValueKind.Number &&
@@ -108,7 +108,7 @@ internal static partial class Program
         {
             width = 1568;
             if (!args.TryGetValue("max_width", out var raw)) return true;
-            if (!TryReadOutputLineCount(raw, out var exact) || exact is < 1 or > 1568) return false;
+            if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > 1568) return false;
             width = (int)exact;
             return true;
         }
@@ -138,7 +138,7 @@ internal static partial class Program
         {
             var arguments = JsonSerializer.SerializeToNode(args)!.AsObject();
             foreach (var key in new[] { "max_depth", "max_children", "max_results" })
-                if (args.TryGetValue(key, out var raw) && TryReadOutputLineCount(raw, out var integer))
+                if (args.TryGetValue(key, out var raw) && JsonIntegerInput.TryRead(raw, out var integer))
                     arguments[key] = integer;
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;

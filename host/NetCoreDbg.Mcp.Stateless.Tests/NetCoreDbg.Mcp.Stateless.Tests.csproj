@@ -38,6 +38,7 @@
          intermediate outputs behind. -->
     <ProjectReference Include="..\..\bridge\FlaUIBridge.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" />
     <ProjectReference Include="..\NetCoreDbg.Mcp.Stateless\NetCoreDbg.Mcp.Stateless.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\NetCoreDbg.Mcp.CodeSearch.Core\NetCoreDbg.Mcp.CodeSearch.Core.csproj" />
     <ProjectReference Include="..\..\tools\enc_compiler\EncCompiler.csproj" />
     <ProjectReference Include="..\..\tests\fixtures\NativePauseApp\NativePauseApp.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>

@@ -8,6 +8,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="PythonUnicode15.bin" LogicalName="NetCoreDbg.Mcp.CodeSearch.Core.PythonUnicode15.bin" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="NetCoreDbg.Mcp.CodeSearch.Core.Tests" />
   </ItemGroup>
 

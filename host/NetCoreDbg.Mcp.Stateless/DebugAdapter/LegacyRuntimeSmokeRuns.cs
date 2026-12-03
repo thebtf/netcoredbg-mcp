@@ -7,8 +7,31 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 internal sealed class LegacyRuntimeSmokeEffect
 {
     private int _evaluationDispatched;
-    internal void MarkEvaluationDispatched() => Interlocked.Exchange(ref _evaluationDispatched, 1);
+    private int _evaluationResolved;
+
+    /// <summary>The evaluator may have executed code; it is the point after which cancellation is unsafe.</summary>
+    internal void MarkEvaluationDispatched()
+    {
+        // A new dispatch is a new pending effect: it clears any outcome an earlier evaluation
+        // already observed, so a later hang is not masked by an older confirmation.
+        Interlocked.Exchange(ref _evaluationResolved, 0);
+        Interlocked.Exchange(ref _evaluationDispatched, 1);
+    }
+
+    /// <summary>
+    /// The dispatched evaluator has returned an observed outcome, so its effect is known even if a
+    /// later probe's deadline expires. A dispatched evaluation without this mark is still pending.
+    /// </summary>
+    internal void MarkEvaluationResolved() => Interlocked.Exchange(ref _evaluationResolved, 1);
+
     internal bool EvaluationDispatched => Volatile.Read(ref _evaluationDispatched) != 0;
+
+    /// <summary>
+    /// True only while a dispatched evaluation has no observed outcome. A confirmed PASS or a
+    /// confirmed failure is not an unknown effect: it must not hold later runs.
+    /// </summary>
+    internal bool EvaluationUnresolved =>
+        Volatile.Read(ref _evaluationDispatched) != 0 && Volatile.Read(ref _evaluationResolved) == 0;
 }
 
 internal sealed class LegacyRuntimeSmokeRuns
@@ -62,6 +85,14 @@ internal sealed class LegacyRuntimeSmokeRuns
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke registry is closed", ["run_created"] = false, ["final"] = false };
             if (_cleanupUnconfirmed is not null || _directCleanupUnconfirmed)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed", ["run_created"] = false, ["final"] = false };
+            if (LinuxFileObservationOwnership.Shared.UnresolvedReason is string retained)
+                return new JsonObject
+                {
+                    ["status"] = "BLOCKED",
+                    ["reason"] = "runtime smoke cleanup is unconfirmed: " + retained,
+                    ["run_created"] = false,
+                    ["final"] = false
+                };
             if (_active is not null || _directCompletion is not null)
             {
                 var blocked = new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke run already active", ["run_created"] = false, ["final"] = false };
@@ -94,6 +125,8 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (_closed) return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke registry is closed" };
             if (_cleanupUnconfirmed is not null || _directCleanupUnconfirmed)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed" };
+            if (LinuxFileObservationOwnership.Shared.UnresolvedReason is string retained)
+                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed: " + retained };
             if (_active is not null || _directCompletion is not null)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke run already active" };
             _directCompletion = completion;
@@ -103,20 +136,65 @@ internal sealed class LegacyRuntimeSmokeRuns
         try
         {
             result = await LegacyRuntimeSmokeFileRunner.RunAsync(plan, cancellationToken, observer, effect).ConfigureAwait(false);
+            // Direct clients receive the released application error. Keep the final cleanup
+            // result for admission of the next run rather than treating this as lost execution.
+            if (result["exception"] is JsonObject error)
+                throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation,
+                    error["type"]!.GetValue<string>(), error["message"]!.GetValue<string>());
             return result;
         }
         finally
         {
             lock (_gate)
             {
-                if ((result is null && effect?.EvaluationDispatched == true) ||
-                    (result is not null && Text((result["cleanup"] as JsonObject)?["status"]) != "PASS") ||
-                    (cancellationToken.IsCancellationRequested && effect?.EvaluationDispatched == true))
+                // Only an evaluation present in code with no observed outcome is genuinely unknown.
+                // A PASS confirmed before the cancellation arrived is not an unknown effect.
+                if ((result is null && effect?.EvaluationUnresolved == true) ||
+                    (result is not null && NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) ||
+                    (cancellationToken.IsCancellationRequested && effect?.EvaluationUnresolved == true))
                     _directCleanupUnconfirmed = true;
                 _directCompletion = null;
                 completion.TrySetResult();
             }
         }
+    }
+
+    internal static JsonObject SelectionFailure(LegacyJsonPathException error, JsonObject admission, long elapsed, JsonObject cleanup)
+    {
+        const string reason = "runtime smoke runner raised exception";
+        cleanup["failed_case_cleanups"] = new JsonArray();
+        var detail = new JsonObject { ["type"] = error.ErrorType, ["message"] = error.Message };
+        var result = new JsonObject
+        {
+            ["status"] = "FAIL",
+            ["reason"] = reason,
+            ["elapsed_ms"] = elapsed,
+            ["action_count"] = 0,
+            ["completed_steps"] = new JsonArray(),
+            ["failed_assertions"] = new JsonArray(),
+            ["evidence_refs"] = new JsonArray(),
+            ["cases"] = new JsonArray(),
+            ["generated_case_count"] = 0,
+            ["metrics_thresholds"] = null,
+            ["baseline"] = null,
+            ["cleanup"] = cleanup,
+            ["exception"] = detail,
+            ["compact"] = new JsonObject
+            {
+                ["status"] = "FAIL",
+                ["reason"] = reason,
+                ["elapsed_ms"] = elapsed,
+                ["action_count"] = 0,
+                ["generated_case_count"] = 0,
+                ["case_count"] = 0,
+                ["cleanup"] = cleanup.DeepClone(),
+                ["evidence_refs"] = new JsonArray(),
+                ["exception"] = LegacyRuntimeSmokeFileRunner.Compact(detail),
+            },
+        };
+        foreach (var field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds" })
+            result[field] = admission[field]?.DeepClone();
+        return result;
     }
 
     public JsonObject GetResult(string runId, string? owner)
@@ -186,14 +264,25 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
+    internal static bool NeedsPermanentCleanupHold(JsonObject? cleanup)
+    {
+        if (Text(cleanup?["status"]) == "PASS") return false;
+        // An observed later exit clears the shared worker owner. Do not turn that
+        // temporary hold into a permanent one, or clear unrelated evaluation failures.
+        return Text(cleanup?["pending_file_worker"]) is not { Length: > 0 } worker ||
+               cleanup?["failures"] is not JsonArray { Count: 1 } failures || Text(failures[0]) != worker;
+    }
+
     public JsonObject CleanupContract(string? owner)
     {
         lock (_gate)
         {
             bool active = _active is not null || _directCompletion is not null;
-            bool unconfirmed = _cleanupUnconfirmed is not null || _directCleanupUnconfirmed;
+            string? workerRetained = LinuxFileObservationOwnership.Shared.UnresolvedReason;
+            bool unconfirmed = _cleanupUnconfirmed is not null || _directCleanupUnconfirmed || workerRetained is not null;
             string status = active ? "BLOCKED" : unconfirmed ? "FAIL" : "PASS";
             string reason = active ? "runtime smoke run is still active" :
+                workerRetained is not null ? "runtime smoke cleanup is unconfirmed: " + workerRetained :
                 unconfirmed ? "runtime smoke cleanup is unconfirmed" : "runtime smoke cleanup contract already clean";
             var response = new JsonObject
             {
@@ -206,7 +295,7 @@ internal sealed class LegacyRuntimeSmokeRuns
                     ["status"] = status,
                     ["required_before"] = unconfirmed,
                     ["attempted"] = new JsonArray(),
-                    ["failures"] = new JsonArray()
+                    ["failures"] = workerRetained is not null ? new JsonArray(workerRetained) : new JsonArray()
                 }
             };
             if (_active is Run run && SameOwner(run, owner)) response["run_id"] = run.Id;
@@ -317,17 +406,19 @@ internal sealed class LegacyRuntimeSmokeRuns
         try
         {
             result = await runner(plan, run.Cancellation.Token).ConfigureAwait(false);
-            eventKind = "completed";
+            eventKind = result["exception"] is JsonObject ? "failed" : "completed";
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {
-            var unknownEffect = run.Effect?.EvaluationDispatched == true;
+            // A stop after the evaluation's outcome arrived leaves nothing unknown, so it is an
+            // ordinary stop rather than a hold that blocks the next run.
+            var unknownEffect = run.Effect?.EvaluationUnresolved == true;
             var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
             var cleanup = new JsonObject
             {
                 ["status"] = unknownEffect ? "FAIL" : "PASS",
                 ["attempted"] = new JsonArray(),
-                ["failures"] = new JsonArray(),
+                ["failures"] = unknownEffect ? new JsonArray("evaluation outcome is unconfirmed") : new JsonArray(),
                 ["failed_case_cleanups"] = new JsonArray(),
                 ["tracepoints_removed"] = 0,
                 ["isolated_profiles_torn_down"] = 0,
@@ -362,14 +453,14 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (Exception)
         {
-            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationDispatched == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = null, ["evidence_refs"] = new JsonArray() };
+            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationUnresolved == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = null, ["evidence_refs"] = new JsonArray() };
             eventKind = "failed";
         }
 
         lock (_gate)
         {
             string? cleanupStatus = Text((result["cleanup"] as JsonObject)?["status"]);
-            if (cleanupStatus != "PASS") _cleanupUnconfirmed = run;
+            if (NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) _cleanupUnconfirmed = run;
             run.Status = eventKind == "stopped" ? "STOPPED" : Text(result["status"]) ?? "FAIL";
             result["run_id"] = run.Id;
             result["lifecycle_status"] = run.Status;
