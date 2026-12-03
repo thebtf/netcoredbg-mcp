@@ -218,6 +218,38 @@ public sealed class NativeSceneBridgeLifecycleTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ActionPipe_PreservesAnExplicitProviderFailure(bool afterCommit)
+    {
+        using var deadline = new CancellationTokenSource(TestTimeout);
+        await using var observer = new LocalNamedPipeObserver();
+        await using var client = NativeUiInvokeBridgeClientDriver.Create(observer.PipeName);
+        var request = new JsonObject
+        {
+            ["operation"] = "prepare_action",
+            ["action"] = "expand",
+            ["selector"] = new JsonObject { ["automation_id"] = "Branch" }
+        };
+        var pending = client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        var prepare = await observer.ReadRequestAsync(deadline.Token);
+        var frame = prepare;
+        if (afterCommit)
+        {
+            var id = new JsonArray(40, 0, 17);
+            await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = id }), deadline.Token);
+            frame = await observer.ReadRequestAsync(deadline.Token);
+            Assert.Equal(prepare.Nonce, frame.Nonce);
+            Assert.Equal(prepare.CorrelationId, frame.CorrelationId);
+            Assert.True(JsonNode.DeepEquals(id, frame.Request["elementRuntimeId"]));
+        }
+        var refusal = new JsonObject { ["status"] = "failed", ["message"] = "Element has no ExpandCollapsePattern" };
+        await observer.WriteResponseAsync(ResponseFor(frame, refusal), deadline.Token);
+        Assert.True(JsonNode.DeepEquals(refusal, await pending));
+        await observer.AssertClientDisconnectedAsync(deadline.Token);
+    }
+
+    [Theory]
     [InlineData("disconnect", "prepare", "ui_invoke")]
     [InlineData("cancel", "prepare", "ui_invoke")]
     [InlineData("timeout", "prepare", "ui_invoke")]
@@ -678,6 +710,10 @@ public sealed class NativeSceneBridgeLifecycleTests
             string nonce, JsonObject request, CancellationToken cancellationToken, Func<bool>? authorizeDispatch = null) =>
             Assert.IsAssignableFrom<Task<JsonObject>>(
                 _sendAsync.Invoke(_client, [nonce, request, authorizeDispatch ?? (Func<bool>)(() => true), cancellationToken]));
+
+        internal Task<JsonObject> SendActionAsync(string nonce, JsonObject request, CancellationToken token) =>
+            Assert.IsAssignableFrom<Task<JsonObject>>(_client.GetType().GetMethod("SendActionAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_client, [nonce, request, (Func<bool>)(() => true), token]));
 
         internal Task<JsonObject> ObserveAsync(string nonce, JsonObject request, CancellationToken cancellationToken) =>
             Assert.IsAssignableFrom<Task<JsonObject>>(

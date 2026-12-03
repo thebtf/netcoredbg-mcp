@@ -126,8 +126,7 @@ internal static class NativeUiFallbackAction
                 !string.Equals(commitCorrelation, correlationId, StringComparison.Ordinal) ||
                 commit.Count != 2 ||
                 NativeUiActionContract.ReadText(commit, "operation") != NativeUiActionContract.OperationCommit ||
-                !NativeUiActionContract.ReadPreparedRuntimeId(commit["elementRuntimeId"])
-                    .SequenceEqual(elementRuntimeId))
+                !NativeUiActionContract.MatchesPreparedRuntimeId(commit["elementRuntimeId"], elementRuntimeId))
             {
                 return 0;
             }

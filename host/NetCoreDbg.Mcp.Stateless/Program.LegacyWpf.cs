@@ -194,7 +194,7 @@ internal static partial class Program
                 {
                     // The action route needs no prior find: each action publishes its own
                     // selector and binds the element it resolves, once.
-                    var bridgeRoute = binding.SupportsActions;
+                    var bridgeRoute = binding.ActionsUseConfiguredBridge;
                     if (LegacyActionInputResult(name, args, state, bridgeRoute) is { } invalid)
                         return invalid;
                     return await CallLegacyActionAsync(name, args, state, binding, Current, bridgeRoute,

@@ -343,6 +343,19 @@ public sealed class NativeUiActionContractTests
         Assert.True(JsonNode.DeepEquals(input, selector));
     }
 
+    [Theory]
+    [InlineData("[40,0,17]", true)]
+    [InlineData("[40,17,0]", false)]
+    [InlineData("[40,0]", false)]
+    [InlineData("[]", false)]
+    [InlineData("[40,0,\"17\"]", false)]
+    [InlineData("{\"elementRuntimeId\":[40,0,17]}", false)]
+    public void OnlyTheExactPreparedRuntimeIdAuthorizesCommit(string json, bool matches)
+    {
+        var method = Method("MatchesPreparedRuntimeId", typeof(JsonNode), typeof(int[]));
+        Assert.Equal(matches, (bool)method.Invoke(null, [JsonNode.Parse(json), new[] { 40, 0, 17 }])!);
+    }
+
     [Fact]
     public void TheActionNamesAreTheTransportActionVocabulary()
     {

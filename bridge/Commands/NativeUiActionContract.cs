@@ -710,6 +710,16 @@ internal static class NativeUiActionContract
             ? values.Select(value => value!.GetValue<int>()).ToArray()
             : [];
 
+    internal static bool MatchesPreparedRuntimeId(JsonNode? node, int[] prepared)
+    {
+        if (node is not JsonArray { Count: >= 1 and <= 64 } values || values.Count != prepared.Length)
+            return false;
+        for (var i = 0; i < prepared.Length; i++)
+            if (values[i] is not JsonValue item || !item.TryGetValue<int>(out var value) || value != prepared[i])
+                return false;
+        return true;
+    }
+
     /// <summary>Both native helpers decode this private selector with TryReadSelector.</summary>
     internal static JsonObject BridgeSelector(UiActionRequest request)
     {

@@ -44,7 +44,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
             var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
                 .ConfigureAwait(false);
             var status = NativeUiActionContract.ReadStatus(prepared);
-            if (status is "refused" or "blocked")
+            if (status is "refused" or "blocked" || (status == "failed" && NativeUiActionContract.ReadMessage(prepared) is { Length: > 0 }))
                 return prepared;
             var elementRuntimeId = NativeUiActionContract.ReadPreparedRuntimeId(prepared["elementRuntimeId"]);
             if (status != "ready" || elementRuntimeId.Length == 0)
@@ -75,6 +75,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
             {
                 "succeeded" when response["result"] is JsonObject => response,
                 "refused" => response,
+                "failed" when NativeUiActionContract.ReadMessage(response) is { Length: > 0 } => response,
                 _ => Unknown(),
             };
         }

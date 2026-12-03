@@ -492,7 +492,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests'
+          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure'
 
       - name: Compare installed provider reads and actions in the same owned WPF session
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'

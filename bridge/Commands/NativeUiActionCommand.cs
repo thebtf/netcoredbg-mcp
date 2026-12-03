@@ -141,8 +141,7 @@ internal sealed class NativeUiActionCommand : IDisposable
     /// The commit frame must echo the runtime identity this command prepared. A frame that
     /// names any other element, or none, is refused before anything is dispatched.
     /// </summary>
-    internal bool HoldsPreparedIdentity(JsonNode? node) => NativeUiActionContract.ReadPreparedRuntimeId(
-        new JsonObject { ["elementRuntimeId"] = node?.DeepClone() }).SequenceEqual(_elementRuntimeId);
+    internal bool HoldsPreparedIdentity(JsonNode? node) => NativeUiActionContract.MatchesPreparedRuntimeId(node, _elementRuntimeId);
 
     internal JsonObject Execute()
     {
