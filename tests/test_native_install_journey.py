@@ -1,7 +1,11 @@
 """Offline checks of the journey observer: owned identities, sampling and startup timelines."""
 from __future__ import annotations
 
+import asyncio
+import ctypes
+import errno
 import json
+import os
 
 import psutil
 import pytest
@@ -129,8 +133,29 @@ def test_darwin_grows_the_buffer_when_it_is_too_small():
     assert journey.darwin_lineage(tree.listing())(0) == [child.pid for child in children]
 
 
-def test_darwin_reports_nothing_for_a_parent_it_cannot_read():
-    assert journey.darwin_lineage(lambda *_args: -1)(4242) == []
+def test_darwin_distinguishes_a_true_zero_from_a_failed_syscall():
+    """libproc returns 0 with errno set for a failed call; that is not an empty parent."""
+    # A plain zero with no error is a legitimate empty parent.
+    assert journey.darwin_lineage(lambda *_args: 0)(4242) == []
+    for failure in (errno.ESRCH, errno.EPERM):
+        def failing(*_args, code=failure):
+            ctypes.set_errno(code)
+            return 0
+
+        with pytest.raises(journey.LineageIncompleteError) as raised:
+            journey.darwin_lineage(failing)(4242)
+        assert raised.value.reason in ('gone', f'errno {failure}')
+    with pytest.raises(journey.LineageIncompleteError, match='error'):
+        journey.darwin_lineage(lambda *_args: -1)(4242)
+
+
+def test_darwin_never_reports_a_truncated_walk_as_complete():
+    children = [Fake(100 + index, 100) for index in range(journey.MAXIMUM_OWNED + 8)]
+    tree = Tree(*((0, child) for child in children))
+    with pytest.raises(journey.LineageIncompleteError) as raised:
+        journey.darwin_lineage(tree.listing())(0)
+    assert raised.value.reason == 'truncated'
+    assert len(raised.value.pids) <= journey.MAXIMUM_OWNED
 
 
 def test_a_new_child_is_owned_with_its_image_and_the_target_exact_path(tmp_path):
@@ -225,6 +250,40 @@ def test_a_zombie_is_not_owned():
     tree.born(0, Fake(11, 100, image='/usr/bin/netcoredbg', zombie=True))
     family.sample()
     assert family.identities() == {}
+
+
+def test_intel_macos_is_false_on_this_platform():
+    # Runs only on the reviewer's machine: an unproven translation state is never Intel.
+    assert journey.intel_mac(system='darwin', machine='x86_64', translated=None) is False
+
+
+def test_intel_requires_a_proven_native_translation_state():
+    assert journey.intel_mac(system='darwin', machine='x86_64', translated=False) is True
+    assert journey.intel_mac(system='darwin', machine='x86_64', translated=True) is False
+    assert journey.intel_mac(system='darwin', machine='x86_64', translated=None) is False
+    assert journey.intel_mac(system='darwin', machine='arm64', translated=False) is False
+    assert journey.intel_mac(system='linux', machine='x86_64', translated=False) is False
+
+
+def test_an_incomplete_enumeration_is_not_clean(tmp_path):
+    program = fixture(tmp_path)
+    tree = Tree()
+    tree.born(0, Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)]))
+    calls = {'left': 2}
+
+    def lineage(pid):
+        # One unreadable parent is enough to make "nothing left" unprovable.
+        if calls['left']:
+            calls['left'] -= 1
+            return [11]
+        raise journey.LineageIncompleteError('errno 1')
+
+    family = journey.Family(owner=0, lineage=lineage, process=tree.processes.__getitem__,
+                            now=lambda: tree.now, clock=tree.clock, cpu_clock=tree.cpu_clock)
+    outcomes = [family.sample(program) for _ in range(2)]
+    assert outcomes == [True, False]
+    cleanup_declared = family.cost['complete']
+    assert cleanup_declared is False
 
 
 def test_darwin_sampling_never_builds_a_parent_map(monkeypatch, tmp_path):
@@ -325,6 +384,52 @@ def test_a_window_excludes_identities_owned_before_the_request():
     assert window['adapterSeenMs'] is None
 
 
+class Initialized:
+    """The one field of the SDK's initialize result this observation keeps."""
+
+    def __init__(self):
+        self.protocolVersion = '2025-11-25'
+
+
+def test_an_undiscoverable_client_is_asserted_and_described(tmp_path):
+    empty = tmp_path / 'empty-path'
+    empty.mkdir()
+    found = {'results': [{'file': str(tmp_path / 'p-marker.cs')}], 'count': 1}
+    result = journey.undiscoverable('cwd', {'PATH': str(empty)}, empty, Initialized(), found)
+    assert result == {'kind': 'sdk-undiscoverable', 'path': str(empty), 'defined': [],
+                      'launchers': {'python': None, 'python3': None, 'py': None, 'uv': None, 'dotnet': None},
+                      'initialized': '2025-11-25', 'markerFile': str(tmp_path / 'p-marker.cs'),
+                      'markerCount': 1}
+
+
+def test_a_launcher_on_the_private_path_breaks_the_claim(tmp_path):
+    empty = tmp_path / 'empty-path'
+    empty.mkdir()
+    (empty / ('dotnet.exe' if os.name == 'nt' else 'dotnet')).write_text('', encoding='utf-8')
+    found = {'results': [{'file': 'x'}], 'count': 1}
+    with pytest.raises(ValueError, match='resolved a launcher'):
+        journey.undiscoverable('cwd', {'PATH': str(empty)}, empty, Initialized(), found)
+
+
+def test_a_runtime_shortcut_breaks_the_claim(tmp_path):
+    empty = tmp_path / 'empty-path'
+    empty.mkdir()
+    found = {'results': [{'file': 'x'}], 'count': 1}
+    with pytest.raises(ValueError, match='runtime shortcut'):
+        journey.undiscoverable('cwd', {'PATH': str(empty), 'DOTNET_ROOT': '/opt/sdk'},
+                               empty, Initialized(), found)
+
+
+def test_a_borrowed_path_breaks_the_claim(tmp_path):
+    empty = tmp_path / 'empty-path'
+    empty.mkdir()
+    found = {'results': [{'file': 'x'}], 'count': 1}
+    borrowed = (empty, tmp_path)
+    with pytest.raises(ValueError, match='private empty directory'):
+        journey.undiscoverable('cwd', {'PATH': os.pathsep.join(map(str, borrowed))},
+                               empty, Initialized(), found)
+
+
 def test_the_recorded_window_carries_the_reply_failure_and_receipt(tmp_path):
     tree = Tree()
     family = tree.family()
@@ -382,7 +487,7 @@ def test_a_receipt_for_an_unobserved_pid_is_unconfirmed(tmp_path):
     assert observed['birth'] is None
 
 
-def test_a_retained_identity_is_not_asked_for_its_birth_again(tmp_path):
+def test_each_sighting_rechecks_the_cheap_identity_but_not_the_image(tmp_path):
     program = fixture(tmp_path)
     child = Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)])
     tree = Tree()
@@ -390,7 +495,52 @@ def test_a_retained_identity_is_not_asked_for_its_birth_again(tmp_path):
     tree.born(0, child)
     for _ in range(5):
         family.sample(program)
-    assert child.births == 1
+    # Birth is asked every sighting (a reused pid is a new lifetime); image only once.
+    assert child.births == 5
+    assert child.images == 1
+
+
+def test_cleanup_does_not_report_a_reused_pid_as_the_old_lifetime():
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(11, 100, image='/usr/bin/netcoredbg'))
+    family.sample()
+    tree.processes[11] = Fake(11, 900, image='/usr/bin/netcoredbg')  # new lifetime, same number
+    closed = asyncio.run(family.closed())
+    assert closed['remaining'] == []  # the 100 lifetime is gone
+    assert closed['complete'] is True
+
+
+def test_an_unreadable_retained_identity_prevents_a_clean_claim():
+    class Unreadable(Fake):
+        def status(self):
+            raise psutil.AccessDenied(self.pid)
+
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Unreadable(11, 100, image='/usr/bin/netcoredbg'))
+    family.sample()
+    tree.processes[11] = Unreadable(11, 100)
+    closed = asyncio.run(family.closed())
+    assert closed['complete'] is False
+
+
+def test_a_reused_pid_becomes_a_separate_identity(tmp_path):
+    program = fixture(tmp_path)
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)]))
+    family.sample(program)
+    family.begin()
+    tree.processes[11] = Fake(11, 900, image='/usr/bin/netcoredbg', command=[str(program)])
+    family.sample(program)
+    assert family.identities() == {11: 900}
+    assert family.identities(current_only=True) == {11: 900}
+    assert family.entry_identity(11, 100) is False
+    assert family.entry_identity(11, 900) is True
+    window = family.timeline(family.asked + 1.0, 1_700_000_000.0, 1_700_000_001.0,
+                             launch='from-tool', succeeded=True)
+    assert window['targetBirth'] == {'reported': 900, 'afterRequestMs': None}
 
 
 def test_a_receipt_read_before_the_request_has_no_position(tmp_path):

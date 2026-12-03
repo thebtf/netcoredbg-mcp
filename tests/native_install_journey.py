@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import importlib.metadata
 import json
 import os
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import psutil
 
-from .native_install_preservation import environment, run
+from .native_install_preservation import bare_environment, environment, run
 from .native_install_runner import admit, require, save, sha256
 
 MARKER = 'InstallScopeMarker'
@@ -70,6 +71,18 @@ UNCLASSIFIED = 40          # a process whose image never became readable keeps i
 GONE = object()            # an identity that exited or became a zombie between two samples
 
 
+class LineageIncompleteError(Exception):
+    """A parent-filtered enumeration was cut short; absence from it is not evidence of absence.
+
+    libproc reports a failed syscall as 0 with errno set (proc_listpids in
+    libsyscall/wrappers/libproc/libproc.c), so a zero count alone is not an empty parent.
+    """
+
+    def __init__(self, reason, pids=()):
+        super().__init__(reason)
+        self.reason, self.pids = reason, list(pids)
+
+
 def darwin_lineage(listing=None):
     """Children of one parent through libproc, never through a process-table scan."""
     import ctypes
@@ -83,23 +96,46 @@ def darwin_lineage(listing=None):
         capacity = 16
         while True:
             buffer = (ctypes.c_int * capacity)()
+            ctypes.set_errno(0)
             # The documented return is the number of pids copied; the buffer size is in bytes.
             count = listing(pid, buffer, ctypes.sizeof(buffer))
-            if count <= 0:  # a negative return is libproc's error for an exited or unknown pid
-                return []
-            if count < capacity or capacity >= MAXIMUM_OWNED:
-                return [buffer[index] for index in range(min(count, capacity))]
-            capacity = min(capacity * 4, MAXIMUM_OWNED)
+            failure = ctypes.get_errno()
+            if count > 0:
+                pids = [buffer[index] for index in range(min(count, capacity))]
+                if count < capacity:
+                    return pids
+                if capacity >= MAXIMUM_OWNED:
+                    raise LineageIncompleteError('truncated', pids)
+                capacity = min(capacity * 4, MAXIMUM_OWNED)
+                continue
+            if failure == errno.ESRCH:
+                raise LineageIncompleteError('gone', [])
+            if failure:
+                # Denied or otherwise unreadable: the parent may have children we cannot see.
+                raise LineageIncompleteError(f'errno {failure}', [])
+            if count < 0:
+                raise LineageIncompleteError('error', [])
+            return []
 
     def descendants(pid):
         found, frontier, depth = [], [pid], 0
-        while frontier and depth < MAXIMUM_DEPTH and len(found) < MAXIMUM_OWNED:
+        while frontier and depth < MAXIMUM_DEPTH:
             following = []
             for parent in frontier:
-                following.extend(child for child in direct(parent)
-                                 if child not in found and child not in following)
+                try:
+                    children = direct(parent)
+                except LineageIncompleteError as incomplete:
+                    raise LineageIncompleteError(incomplete.reason, found + following + incomplete.pids) from None
+                for child in children:
+                    if child in found or child in following:
+                        continue
+                    if len(found) + len(following) >= MAXIMUM_OWNED:
+                        raise LineageIncompleteError('truncated', found + following)
+                    following.append(child)
             found.extend(following)
             frontier, depth = following, depth + 1
+        if frontier:
+            raise LineageIncompleteError('depth', found)
         return found
 
     return descendants
@@ -107,26 +143,40 @@ def darwin_lineage(listing=None):
 
 def psutil_lineage(pid):
     """One parent map per query, on the platforms whose tree walk psutil already provides."""
-    return [child.pid for child in psutil.Process(pid).children(recursive=True)]
+    try:
+        return [child.pid for child in psutil.Process(pid).children(recursive=True)]
+    except psutil.NoSuchProcess:
+        raise LineageIncompleteError('gone', []) from None
+    except (OSError, psutil.Error):
+        raise LineageIncompleteError('psutil', []) from None
 
 
 def platform_lineage():
     return darwin_lineage() if sys.platform == 'darwin' else psutil_lineage
 
 
-def intel_mac():
-    """True only for a native x64 process on Intel macOS, not for an arm64 or translated one."""
-    if sys.platform != 'darwin' or platform.machine().lower() != 'x86_64':
-        return False
+_UNSET = object()  # distinguishes "ask the system" from a fact-checked answer
+
+
+def running_translated():
+    """True/False for a proven translation state, None when the system does not say."""
     import ctypes
 
     value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
-    # Absent on older systems, where a native x64 process is the only x64 process possible.
-    translated = ctypes.CDLL(None).sysctlbyname(
-        b'sysctl.proc_translated', ctypes.byref(value), ctypes.byref(size), None, 0)
-    if translated != 0:
-        return True
-    return value.value == 0
+    if ctypes.CDLL(None).sysctlbyname(b'sysctl.proc_translated', ctypes.byref(value),
+                                      ctypes.byref(size), None, 0) != 0:
+        return None
+    return value.value != 0
+
+
+def intel_mac(*, system=None, machine=None, translated=_UNSET):
+    """True only for a proven native x64 process on Intel macOS; an indeterminate answer is not Intel."""
+    system = sys.platform if system is None else system
+    machine = platform.machine() if machine is None else machine
+    if system != 'darwin' or machine.lower() != 'x86_64':
+        return False
+    evidence = running_translated() if translated is _UNSET else translated
+    return evidence is False
 
 
 INTEL_MAC = intel_mac()
@@ -141,41 +191,48 @@ class Family:
         self.lineage = platform_lineage() if lineage is None else lineage
         self.process = psutil.Process if process is None else process
         self.now, self.clock, self.cpu_clock = now, clock, cpu_clock
-        self.existing = set(self._descendants(self.owner))
-        self.known = {}  # pid -> birth, so a retained identity is not asked about itself again
-        self.seen, self.state = {}, {}
-        self.round = 0
+        self.seen, self.state, self.round = {}, {}, 0
+        self.cost = {'samples': 0, 'complete': True, 'seconds': 0.0, 'cpuSeconds': 0.0}
+        self.baseline = self.sample()  # round 1: identities that predate this request
         self.begin()
 
     def begin(self):
         """Open the observer-cost window of one start request."""
-        self.cost = {'samples': 0, 'seconds': 0.0, 'cpuSeconds': 0.0}
+        self.cost = {'samples': 0, 'complete': True, 'seconds': 0.0, 'cpuSeconds': 0.0}
         self.opened, self.asked = self.round, self.now()
 
     def _descendants(self, pid):
+        """Owned pids, or None when the enumeration could not be completed."""
         try:
             return list(self.lineage(pid))
-        except (OSError, psutil.Error):
-            return []
+        except LineageIncompleteError:
+            return None
 
     def sample(self, program=None):
+        """One sighting. Returns whether the owned tree was enumerated in full."""
         started, cpu = self.clock(), self.cpu_clock()
         self.round += 1
+        pids = self._descendants(self.owner)
         try:
-            for pid in self._descendants(self.owner):
-                if pid not in self.existing:
-                    self._observe(pid, program)
+            # Every sighting refreshes the cheap identity, so a reused pid becomes a new row
+            # instead of inheriting an earlier lifetime's image, target flag or birth.
+            for pid in pids or ():
+                self._observe(pid, program)
         finally:
             self.cost['samples'] += 1
+            self.cost['complete'] = self.cost['complete'] and pids is not None
             self.cost['seconds'] += self.clock() - started
             self.cost['cpuSeconds'] += self.cpu_clock() - cpu
+        return pids is not None
 
     def _observe(self, pid, program):
+        # Ask the cheap identity every sighting: a reused pid is a different process, and a
+        # cached birth would fold the new lifetime into the historical row.
         try:
             process = self.process(pid)
-            birth = self.known.get(pid)
+            birth = process.create_time()
             if birth is None:
-                birth = self.known[pid] = process.create_time()
+                return
         except (OSError, psutil.Error):
             return
         key = (pid, birth)
@@ -190,7 +247,6 @@ class Family:
         observed = self._probe(process, program)
         if observed is GONE:
             del self.seen[key], self.state[key]
-            self.known.pop(pid, None)
             return
         if observed is None:
             note['unread'] += 1
@@ -227,9 +283,10 @@ class Family:
         except (OSError, psutil.Error):
             return None
 
-    def identities(self):
-        """Retained pid to birth, including an identity whose image is not readable yet."""
-        return {row['pid']: row['birth'] for row in self.seen.values()}
+    def identities(self, *, current_only=False):
+        """Retained pid to birth; ``current_only`` keeps identities first seen by this request."""
+        return {row['pid']: row['birth'] for key, row in self.seen.items()
+                if not current_only or self.state[key]['round'] > self.opened}
 
     def timeline(self, answered, wall_requested, wall_replied, *, launch, succeeded):
         """Observer cost and this request's processes, relative to the request that started them.
@@ -256,26 +313,42 @@ class Family:
                                        if reported >= 1_000_000_000 else None)}
 
         return {'kind': 'startup-window', 'launch': launch, 'succeeded': succeeded,
-                'seconds': round(answered - asked, 6),
+                'complete': bool(self.cost['complete']), 'seconds': round(answered - asked, 6),
                 'requestEpoch': round(wall_requested, 3), 'replyEpoch': round(wall_replied, 3),
                 'samples': self.cost['samples'], 'sampleSeconds': round(self.cost['seconds'], 6),
                 'sampleCpuSeconds': round(self.cost['cpuSeconds'], 6),
                 'adapterSeenMs': seen(adapter), 'targetSeenMs': seen(target),
                 'adapterBirth': born(adapter), 'targetBirth': born(target)}
 
+    def entry_identity(self, pid, birth):
+        """Whether this request itself observed that exact (pid, birth), not a historical row."""
+        key = (pid, birth)
+        return key in self.seen and self.state[key]['round'] > self.opened
+
     async def closed(self):
+        """Retained rows and the pids still alive under their own birth, or incomplete.
+
+        A reused pid is a new lifetime: comparing the fresh birth keeps it out of ``remaining``
+        and its historical row out of the cleanup decision.
+        """
         deadline = time.monotonic() + 5
         while True:
-            alive = []
+            alive, confirmed = [], True
             for pid, birth in self.seen:
                 try:
                     p = self.process(pid)
-                    if p.create_time() == birth and p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
-                        alive.append(pid)
+                    if p.create_time() == birth:
+                        if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
+                            alive.append(pid)
                 except psutil.NoSuchProcess:
                     pass
+                except (OSError, psutil.Error):
+                    # An identity we can no longer read cannot be called either way.
+                    confirmed = False
             if not alive or time.monotonic() >= deadline:
-                return {'observed': list(self.seen.values()), 'remaining': alive}
+                complete = bool(self.cost['complete']) and self.baseline and confirmed
+                return {'observed': list(self.seen.values()), 'remaining': alive,
+                        'complete': complete, 'windowComplete': bool(self.cost['complete'])}
             await asyncio.sleep(.1)
 
 
@@ -312,9 +385,10 @@ def entry_observed(receipt, family):
         if body.get('token') != receipt['token']:
             return {'state': 'unconfirmed', 'token': receipt['token']}
         pid = int(body['pid'])
-        birth = family.identities().get(pid)
+        birth = family.identities(current_only=True).get(pid)
+        current = birth is not None and family.entry_identity(pid, birth)
         return {'state': 'created', 'token': receipt['token'], 'pid': pid, 'birth': birth,
-                'pidRelation': 'unconfirmed' if birth is None else 'owned',
+                'pidRelation': 'owned' if current else 'unconfirmed',
                 'entryMsAfterRequest': (None if receipt['asked'] is None else
                                         round(float(body['utcUnixMs']) - receipt['asked'] * 1000, 1))}
 
@@ -333,7 +407,33 @@ def start_window(family, receipt, launch, failure, start, wall_requested, replie
     return fields
 
 
-async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *, native, launches=()):
+RUNTIME_SHORTCUTS = frozenset({'DOTNET_ROOT', 'DOTNET_ROOT_X64', 'DOTNET_ROOT_ARM64',
+                                'DOTNET_HOST_PATH', 'DOTNET_MULTILEVEL_LOOKUP', 'MSBuildSDKsPath'})
+LAUNCHERS = ('python', 'python3', 'py', 'uv', 'dotnet')
+
+
+def undiscoverable(label, env, empty, initialized, found):
+    """Assert the client could not discover an SDK, and describe the observation.
+
+    The claim is about discoverability from this effective child environment: one private
+    empty PATH and no runtime shortcut. It says nothing about a machine-wide runtime and is
+    not evidence for NCD-049.
+    """
+    entries = [entry for entry in env.get('PATH', '').split(os.pathsep) if entry]
+    require(entries == [str(empty)] and Path(empty).is_dir(),
+            f'{label}: child PATH is not the private empty directory: {entries}')
+    require(not any(name in env for name in RUNTIME_SHORTCUTS),
+            f'{label}: a runtime shortcut reached the child environment')
+    resolved = {name: shutil.which(name, path=env['PATH']) for name in LAUNCHERS}
+    require(not any(resolved.values()), f'{label}: the private PATH resolved a launcher')
+    return {'kind': 'sdk-undiscoverable', 'path': env['PATH'],
+            'defined': sorted(name for name in env if name in RUNTIME_SHORTCUTS),
+            'launchers': resolved, 'initialized': initialized.protocolVersion,
+            'markerFile': found['results'][0]['file'], 'markerCount': found['count']}
+
+
+async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *,
+                   native, launches=(), bare=None):
     from mcp import ClientSession, StdioServerParameters, types
     from mcp.client.stdio import stdio_client
 
@@ -356,7 +456,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
         runtime_env = {**env, **config.get('env', {})}
         params = StdioServerParameters(command=config['command'], args=config['args'], env=runtime_env, cwd=cwd)
         target = project.parent / 'bin/Debug/net8.0/NativePauseApp.dll'
-        markers = []
+        markers, undiscovered = [], None
         try:
             # Windows resolves an unqualified console script using the client's PATH. This
             # is the disposable SDK client's environment; the emitted command is unchanged.
@@ -377,6 +477,9 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                         require(same_file(found['project_root'], expected_root) and found['count'] == 1 and
                                 Path(found['results'][0]['file']).name == expected_root.name + '-marker.cs',
                                 f'{label}: wrong project for the marker: {found}')
+                        if bare:
+                            undiscovered = undiscoverable(label, runtime_env, bare, info, found)
+                            event(**undiscovered)
                         if launches:
                             for prebuild, marker in launches:
                                 args = {'program': str(target), 'cwd': str(project.parent), 'stop_at_entry': False,
@@ -434,6 +537,8 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
             cleanup = await family.closed()
             event(cleanup=cleanup)
         rows = cleanup['observed']
+        # Partial or failed enumeration is not evidence that nothing is left running.
+        require(cleanup['complete'], f'{label}: owned process enumeration was incomplete: {cleanup}')
         require(rows and not cleanup['remaining'], f'{label}: unconfirmed SDK process cleanup: {cleanup}')
         if native:
             require(any(row['image'] and same_file(row['image'], entry) for row in rows),
@@ -446,8 +551,12 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                     f'{label}: missing real target or debugger identity')
         if label.endswith('-emitted'):
             require(callbacks > 0, f'{label}: client root was not requested')
-        return {'root': found['project_root'], 'markerFile': found['results'][0]['file'], 'callbacks': callbacks,
-                'launchMarkers': markers, 'processes': len(rows), 'remaining': cleanup['remaining'], 'trace': frames.name}
+        route = {'root': found['project_root'], 'markerFile': found['results'][0]['file'], 'callbacks': callbacks,
+                 'launchMarkers': markers, 'processes': len(rows), 'remaining': cleanup['remaining'],
+                 'trace': frames.name}
+        if bare:
+            route['sdkUndiscoverable'] = undiscovered
+        return route
 
 
 def failed_peer_drained(trace: Path, entry: Path) -> bool:
@@ -533,6 +642,15 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
         emitted = json.loads((work / 'client.json').read_bytes())['mcpServers']['netcoredbg']
         explicit = {**emitted, 'args': [*prefix, '--project', str(directories['explicit-project'])]}
         route_rows = {}
+        # An empty PATH and no runtime shortcut. The emitted command stays exactly as installed;
+        # only the client that launches it is SDK-blind. This is not evidence that no machine-wide
+        # runtime exists, and it does not stand for NCD-049.
+        bare_env = env
+        if native:
+            bare_env = bare_environment(work, platform)
+            bare_path = Path(bare_env['PATH'])
+            require(bare_path.is_dir() and bare_path.is_relative_to(work),
+                    f'bare environment PATH is not this work area: {bare_env["PATH"]}')
         for name, settings, additions, offered, expected in (
             ('emitted', emitted, {}, app, app), ('cwd', emitted, {}, None, cwd_root),
             ('explicit', explicit, {}, app, directories['explicit-project']),
@@ -543,11 +661,13 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             prefix_bytes = b'prior client diagnostics\n'
             log.write_bytes(prefix_bytes)
             level = 'WARNING' if name == 'cwd' else 'INFO'
+            route_env = bare_env if native and name == 'cwd' else env
             try:
                 route_rows[name] = await exchange(f'{side}-{name}', entry, settings, cwd,
-                                                   {**env, **additions, 'LOG_FILE': str(log), 'LOG_LEVEL': level},
+                                                   {**route_env, **additions, 'LOG_FILE': str(log), 'LOG_LEVEL': level},
                                                    offered, expected, local_project, output, native=native,
-                                                   launches=((False, 'from-tool'), (True, 'from-profile')) if name == 'emitted' else ())
+                                                   launches=((False, 'from-tool'), (True, 'from-profile')) if name == 'emitted' else (),
+                                                   bare=bare_path if native and name == 'cwd' else None)
             except Exception as failure:
                 if native and name == 'emitted':
                     # A version query of the installed stock binary separates loader failure from DAP failure.
