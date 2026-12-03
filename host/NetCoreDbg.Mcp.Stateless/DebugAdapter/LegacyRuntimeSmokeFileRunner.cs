@@ -251,8 +251,15 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (rank > failureRank || row["outcome_unknown"]?.GetValue<bool>() == true)
                 { failureRank = rank; selectedFailure = row; }
             }
-            string status = timedOut || unknownEffect ? "IMPASSE" : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
-            string reason = timedOut ? TimeoutReason(effect) : status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed";
+            // An unowned-until-exit worker is a cleanup failure, not a passing run: it is reported
+            // in the status, every cleanup block and the compact payload.
+            string? workerReason = fileCleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
+            string status = workerReason is not null ? "FAIL"
+                : timedOut || unknownEffect ? "IMPASSE"
+                : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
+            string reason = workerReason is not null ? workerReason
+                : timedOut ? TimeoutReason(effect)
+                : status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed";
             string caseReason = status == "PASS" ? "case passed" : reason;
             string resultReason = status == "PASS" ? "runtime smoke v2 scenario passed" : reason;
             var after = new JsonObject();
@@ -289,6 +296,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             var caseCleanup = Cleanup();
             bool unconfirmedEffect = effect?.EvaluationDispatched == true && (timedOut || unknownEffect);
             if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
+            if (workerReason is not null) MarkWorkerCleanupUnconfirmed(caseCleanup, workerReason);
             caseCleanup["case_id"] = Text(item["id"]) ?? "";
             var caseResult = new JsonObject
             {
@@ -306,7 +314,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             };
             var cleanup = Cleanup();
             if (unconfirmedEffect) MarkUnconfirmed(cleanup);
-            if (fileCleanupFailure is not null) MarkWorkerCleanupUnconfirmed(cleanup, fileCleanupFailure);
+            if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
             cleanup["failed_case_cleanups"] = new JsonArray();
             long elapsed = started.ElapsedMilliseconds;
             var result = new JsonObject

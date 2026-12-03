@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Reflection;
-using System.Runtime.ExceptionServices;
 using System.Text;
 using Xunit;
 
@@ -11,8 +10,8 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 /// The Linux observation worker boundary, driven without starting any process: the reply pipe,
 /// the exit waiter and the terminate action are synthetic. What is pinned here is the parent's
 /// side of the contract — one bounded request frame, the current wire outcomes, a deadline that
-/// is enforced before the reply is trusted, and cleanup that stays unconfirmed until the exit is
-/// observed.
+/// is enforced before a reply is trusted, and ownership that is retained until the exit settles
+/// instead of being abandoned when a wait expires.
 /// </summary>
 public sealed class LinuxFileObservationWorkerTests
 {
@@ -25,18 +24,35 @@ public sealed class LinuxFileObservationWorkerTests
     private static readonly Type Wire = Production.GetType(
         "NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationWire", throwOnError: true)!;
 
+    private static readonly Type Ownership = Production.GetType(
+        "NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationOwnership", throwOnError: true)!;
+
     private static readonly Type Session = Production.GetType(
         "NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationSession", throwOnError: true)!;
 
     [Fact]
     public void RequestFrameCarriesTheBoundPathAndBudget()
     {
-        var frame = (byte[])Wire.GetMethod("Request", Static)!.Invoke(null, ["/tmp/state.json", 4096])!;
+        var frame = Request("/tmp/state.json", 4096);
         var path = Encoding.UTF8.GetBytes("/tmp/state.json");
         Assert.Equal(8 + path.Length, frame.Length);
         Assert.Equal(path.Length, BinaryPrimitives.ReadInt32LittleEndian(frame));
         Assert.Equal(4096, BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(4)));
         Assert.Equal(path, frame[8..]);
+    }
+
+    [Fact]
+    public void AnEmptyPathIsRefusedBeforeAnyAllocation()
+    {
+        var failure = Assert.Throws<TargetInvocationException>(() => Request("", 4096));
+        Assert.IsType<IOException>(failure.InnerException);
+    }
+
+    [Fact]
+    public void APathAboveTheFrameBoundIsRefusedBeforeAnyAllocation()
+    {
+        var failure = Assert.Throws<TargetInvocationException>(() => Request("/" + new string('a', 8192), 4096));
+        Assert.IsType<IOException>(failure.InnerException);
     }
 
     [Theory]
@@ -47,7 +63,7 @@ public sealed class LinuxFileObservationWorkerTests
     public void WireOutcomesKeepTheirExistingMeaning(int status, string exceptionType, string message)
     {
         var failure = (Exception)Wire.GetMethod("Failure", Static)!
-            .Invoke(null, [(byte)status, Encoding.UTF8.GetBytes(message), "/tmp/state.json"])!;
+            .Invoke(null, [Reply((byte)status, message), "/tmp/state.json"])!;
         Assert.Equal(exceptionType, failure.GetType().FullName);
         Assert.Contains(message, failure.Message, StringComparison.Ordinal);
     }
@@ -64,6 +80,7 @@ public sealed class LinuxFileObservationWorkerTests
             new StaticStream(OkReply(resolved, """{"state":1}"""u8)),
             exit.Task,
             terminate: null,
+            () => sessions.DisposeCount++,
             TimeSpan.FromSeconds(5),
             TimeSpan.FromSeconds(1));
 
@@ -74,17 +91,21 @@ public sealed class LinuxFileObservationWorkerTests
         var written = requests.Captured.ToArray();
         Assert.Equal(8 + Encoding.UTF8.GetByteCount("/dev/shm/native-json.json"), written.Length);
         Assert.Equal(4096, BinaryPrimitives.ReadInt32LittleEndian(written.AsSpan(4)));
-        Assert.Null(ReadCleanupFailure(session));
         await DisposeAsync(session);
+        // A confirmed exit releases the owned process and streams exactly once.
+        Assert.Null(ReadCleanupFailure(session));
+        Assert.True(requests.Disposed);
+        Assert.Equal(1, sessions.DisposeCount);
     }
 
     [Fact]
     public async Task TheSameSessionServesEveryProbeOfOnePlan()
     {
         var requests = new CaptureStream();
-        var first = OkReply("/dev/shm/a.json", "1"u8);
-        var replies = new QueueStream([.. first, .. OkReply("/dev/shm/b.json", "2"u8)]);
-        var session = CreateSession(requests, replies, new TaskCompletionSource().Task, null,
+        var replies = new QueueStream([.. OkReply("/dev/shm/a.json", "1"u8), .. OkReply("/dev/shm/b.json", "2"u8)]);
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        requests.OnDispose = () => exit.TrySetResult();
+        var session = CreateSession(requests, replies, exit.Task, null, () => { },
             TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
 
         Assert.Equal("1"u8.ToArray(), (await Observe(session, "/dev/shm/a.json", 4096, CancellationToken.None)).Bytes);
@@ -93,11 +114,13 @@ public sealed class LinuxFileObservationWorkerTests
     }
 
     [Fact]
-    public async Task DeadlineAtAnInertWaitReturnsNoValueAndTerminatesOnlyTheRetainedChild()
+    public async Task ADeadlineOverAnInertWaitReturnsNoValueAndKeepsTheOwnershipUntilExitSettles()
     {
         var requests = new CaptureStream();
         var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = 0;
         var terminated = 0;
+        var ownership = NewOwnership();
         var session = CreateSession(
             requests,
             new InertStream(),
@@ -105,23 +128,79 @@ public sealed class LinuxFileObservationWorkerTests
             () =>
             {
                 Interlocked.Increment(ref terminated);
-                exit.TrySetResult();
                 return Task.CompletedTask;
             },
+            () => Interlocked.Increment(ref released),
             TimeSpan.FromMilliseconds(250),
-            TimeSpan.FromSeconds(1));
+            TimeSpan.FromMilliseconds(50),
+            ownership);
 
         var clock = Stopwatch.StartNew();
         var failure = await Assert.ThrowsAnyAsync<Exception>(() => Observe(session, "/dev/shm/blocked.json", 4096, CancellationToken.None));
         clock.Stop();
 
         Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationTimeoutException", failure.GetType().FullName);
+        // The signal and the exit were never confirmed, so the message must not claim termination.
         Assert.Contains("no value was returned", failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("was terminated", failure.Message, StringComparison.Ordinal);
         Assert.Equal(1, Volatile.Read(ref terminated));
+        Assert.Equal(0, Volatile.Read(ref released));
+        Assert.NotNull(UnresolvedReason(ownership));
         Assert.InRange(clock.ElapsedMilliseconds, 1, 5000);
-        // The exit was observed, so this ownership is closed rather than merely abandoned.
-        Assert.Null(ReadCleanupFailure(session));
+
+        // The retained ownership refuses a second worker for this host.
+        var blocked = await Assert.ThrowsAnyAsync<Exception>(() => Observe(session, "/dev/shm/again.json", 4096, CancellationToken.None));
+        Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationUnavailableException", blocked.GetType().FullName);
+        Assert.Contains("still owned", blocked.Message, StringComparison.Ordinal);
         await DisposeAsync(session);
+
+        // The late exit is the only thing that releases it, and it does so exactly once.
+        exit.TrySetResult();
+        await WaitForReleased(() => released, 1);
+        Assert.Null(UnresolvedReason(ownership));
+        Assert.Equal(1, Volatile.Read(ref released));
+    }
+
+    [Fact]
+    public async Task DisposalWithoutAConfirmedExitRetainsTheWorkerAndReportsIt()
+    {
+        var requests = new CaptureStream();
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = 0;
+        var ownership = NewOwnership();
+        var session = CreateSession(requests, new InertStream(), exit.Task, terminate: null,
+            () => Interlocked.Increment(ref released), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(50), ownership);
+
+        await DisposeAsync(session);
+
+        var reason = ReadCleanupFailure(session);
+        Assert.NotNull(reason);
+        Assert.DoesNotContain("was terminated", reason, StringComparison.Ordinal);
+        Assert.Equal(0, Volatile.Read(ref released));
+        Assert.NotNull(UnresolvedReason(ownership));
+
+        exit.TrySetResult();
+        await WaitForReleased(() => released, 1);
+        Assert.Null(UnresolvedReason(ownership));
+    }
+
+    [Fact]
+    public async Task CancellationAtAnInertWaitRetainsTheWorkerAndSendsNoSecondWorker()
+    {
+        var requests = new CaptureStream();
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ownership = NewOwnership();
+        var session = CreateSession(requests, new InertStream(), exit.Task, terminate: null, () => { },
+            TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(50), ownership);
+        using var cancelled = new CancellationTokenSource();
+
+        var observation = Observe(session, "/dev/shm/state.json", 4096, cancelled.Token);
+        await WaitForCaptured(requests);
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => observation);
+        Assert.NotNull(UnresolvedReason(ownership));
+        await DisposeAsync(session);
+        exit.TrySetResult();
     }
 
     [Fact]
@@ -130,72 +209,100 @@ public sealed class LinuxFileObservationWorkerTests
         var requests = new CaptureStream();
         var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         requests.OnDispose = () => exit.TrySetResult();
-        var session = CreateSession(requests, new InertStream(), exit.Task, null,
-            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
+        var ownership = NewOwnership();
+        var session = CreateSession(requests, new InertStream(), exit.Task, null, () => { },
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), ownership);
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Observe(session, "/dev/shm/state.json", 4096, cancelled.Token));
         Assert.Empty(requests.Captured.ToArray());
         await DisposeAsync(session);
+        Assert.Null(UnresolvedReason(ownership));
     }
 
     [Fact]
     public async Task UnexpectedWorkerExitMakesThePathUnobservableWithoutAValue()
     {
         var requests = new CaptureStream();
-        var session = CreateSession(requests, new EndOfStreamReply(), Task.CompletedTask, null,
-            TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(1));
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ownership = NewOwnership();
+        var session = CreateSession(requests, new EndOfStreamReply(), exit.Task, null, () => { },
+            TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(50), ownership);
 
         var failure = await Assert.ThrowsAnyAsync<Exception>(() => Observe(session, "/dev/shm/state.json", 4096, CancellationToken.None));
         Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationUnavailableException", failure.GetType().FullName);
         await DisposeAsync(session);
+        exit.TrySetResult();
     }
 
     [Fact]
-    public async Task ParentShutdownClosesThePipeAndConfirmsTheExitWithoutSignalling()
+    public async Task ParentShutdownClosesThePipeAndReleasesWithoutSignalling()
     {
         var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var requests = new CaptureStream { OnDispose = () => exit.TrySetResult() };
+        var released = 0;
         var signalled = false;
         var session = CreateSession(requests, new InertStream(), exit.Task,
             terminate: () => { signalled = true; return Task.CompletedTask; },
-            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
+            () => Interlocked.Increment(ref released), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), NewOwnership());
 
         await DisposeAsync(session).WaitAsync(TimeSpan.FromSeconds(5));
+
         Assert.True(requests.Disposed);
         Assert.False(signalled);
         Assert.Null(ReadCleanupFailure(session));
+        Assert.Equal(1, Volatile.Read(ref released));
     }
 
     [Fact]
-    public async Task AnExitThatIsNeverObservedIsReportedAsUnconfirmedAndDoesNotHangDisposal()
+    public async Task OnlyOneUnresolvedWorkerIsRetainedPerHostAndTheLateExitClearsIt()
     {
-        var requests = new CaptureStream();
-        var session = CreateSession(requests, new InertStream(), new TaskCompletionSource().Task,
-            terminate: () => Task.CompletedTask, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
+        var ownership = NewOwnership();
+        var first = 0;
+        var second = 0;
+        var firstExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        var clock = Stopwatch.StartNew();
-        await DisposeAsync(session).WaitAsync(TimeSpan.FromSeconds(5));
-        clock.Stop();
+        var primary = Retain(ownership, "first worker", firstExit.Task, () => first++);
+        Assert.True(primary);
+        Assert.Equal("first worker", UnresolvedReason(ownership));
 
-        Assert.Contains("did not report exit", ReadCleanupFailure(session) ?? "", StringComparison.Ordinal);
-        Assert.InRange(clock.ElapsedMilliseconds, 1, 3000);
-        GC.KeepAlive(session);
+        var secondary = Retain(ownership, "second worker", Task.CompletedTask, () => second++);
+        Assert.False(secondary);
+        // A late exit that completes immediately never becomes the host gate.
+        Assert.Equal(1, second);
+        Assert.Equal("first worker", UnresolvedReason(ownership));
+
+        firstExit.TrySetResult();
+        await WaitForReleased(() => first, 1);
+        Assert.Null(UnresolvedReason(ownership));
+        Assert.Equal(1, first);
     }
 
     [Fact]
     public async Task TheWorkerBodyRefusesAPathItWasNotGivenAsAbsolute()
     {
-        await using var input = new MemoryStream(Frame("relative.json", 4096));
+        await using var input = new MemoryStream(Request("relative.json", 4096));
         await using var output = new MemoryStream();
         await InvokeWorkerBody(input, output);
 
-        Assert.Equal(4, output.ToArray()[0]);
-        var payload = output.ToArray()[1..];
-        Assert.Equal(payload.Length - 4, BinaryPrimitives.ReadInt32LittleEndian(payload));
-        Assert.Contains("not an absolute local Linux path", Encoding.UTF8.GetString(payload, 4, payload.Length - 4),
-            StringComparison.Ordinal);
+        var frame = output.ToArray();
+        Assert.Equal(4, frame[0]);
+        int length = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(1));
+        Assert.Equal(frame.Length - 5, length);
+        Assert.Contains("not an absolute local Linux path", Encoding.UTF8.GetString(frame, 5, length), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AWorkerFrameAboveThePathBoundIsRefusedRatherThanAllocated()
+    {
+        var header = new byte[8];
+        BinaryPrimitives.WriteInt32LittleEndian(header, 8193);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4), 4096);
+        await using var input = new MemoryStream(header);
+        await using var output = new MemoryStream();
+        await InvokeWorkerBody(input, output).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, output.Length);
     }
 
     [Fact]
@@ -208,30 +315,53 @@ public sealed class LinuxFileObservationWorkerTests
         Assert.Equal(0, output.Length);
     }
 
+    private static readonly WorkerReleases sessions = new();
+
+    private static byte[] Request(string path, int maximumBytes) =>
+        (byte[])Wire.GetMethod("Request", Static)!.Invoke(null, [path, maximumBytes])!;
+
+    private static object Reply(byte status, string message)
+    {
+        var type = Wire.GetNestedType("Reply", BindingFlags.NonPublic | BindingFlags.Public)!;
+        // A failure reply carries its bounded text and no resolved path.
+        return Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [status, new byte[0], Encoding.UTF8.GetBytes(message)], null)!;
+    }
+
     private static async Task InvokeWorkerBody(Stream input, Stream output) =>
         await (Task)Wire.GetMethod("RunWorkerBodyAsync", Static)!.Invoke(null, [input, output])!;
-
-    private static byte[] Frame(string path, int maximumBytes) => (byte[])Wire
-        .GetMethod("Request", Static)!.Invoke(null, [path, maximumBytes])!;
 
     private static byte[] OkReply(string resolvedPath, ReadOnlySpan<byte> content)
     {
         var resolved = Encoding.UTF8.GetBytes(resolvedPath);
-        var payload = new byte[4 + resolved.Length + content.Length];
-        BinaryPrimitives.WriteInt32LittleEndian(payload, resolved.Length);
-        resolved.CopyTo(payload, 4);
-        content.CopyTo(payload.AsSpan(4 + resolved.Length));
-        var frame = new byte[5 + payload.Length];
+        var frame = new byte[5 + 4 + resolved.Length + content.Length];
         frame[0] = 0;
-        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1), payload.Length);
-        payload.CopyTo(frame, 5);
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1), 4 + resolved.Length + content.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(5), resolved.Length);
+        resolved.CopyTo(frame, 9);
+        content.CopyTo(frame.AsSpan(9 + resolved.Length));
         return frame;
     }
 
+    private static object NewOwnership() => Activator.CreateInstance(Ownership, nonPublic: true)!;
+
+    private static string? UnresolvedReason(object ownership) =>
+        (string?)Ownership.GetProperty("UnresolvedReason", Instance)!.GetValue(ownership);
+
+    private static bool Retain(object ownership, string reason, Task exit, Action release) =>
+        (bool)Ownership.GetMethod("Retain", Instance)!.Invoke(ownership, [reason, exit, release])!;
+
     private static object CreateSession(Stream requests, Stream replies, Task exit, Func<Task>? terminate,
-        TimeSpan observationDeadline, TimeSpan cleanupDeadline) =>
+        Action release, TimeSpan observationDeadline, TimeSpan cleanupDeadline) =>
+        CreateSession(requests, replies, exit, terminate, release, observationDeadline, cleanupDeadline, NewOwnership());
+
+    private static object CreateSession(Stream requests, Stream replies, Task exit, Func<Task>? terminate,
+        Action release, TimeSpan observationDeadline, TimeSpan cleanupDeadline, object ownership) =>
         Activator.CreateInstance(Session, Instance, null,
-            [requests, replies, exit, terminate, observationDeadline, cleanupDeadline], null)!;
+            [requests, replies, exit, terminate, release, ownership, observationDeadline, cleanupDeadline], null)!;
+
+    private static string? ReadCleanupFailure(object session) =>
+        (string?)Session.GetProperty("CleanupFailure", Instance)!.GetValue(session);
 
     private static async Task DisposeAsync(object session)
     {
@@ -239,9 +369,6 @@ public sealed class LinuxFileObservationWorkerTests
             .Invoke(session, null)!;
         await ((ValueTask)disposal).ConfigureAwait(false);
     }
-
-    private static string? ReadCleanupFailure(object session) =>
-        (string?)Session.GetProperty("CleanupFailure", Instance)!.GetValue(session);
 
     private static async Task<(byte[] Bytes, string ResolvedPath)> Observe(object session, string path, int maximumBytes,
         CancellationToken cancellationToken)
@@ -252,6 +379,28 @@ public sealed class LinuxFileObservationWorkerTests
         var result = exchange.GetType().GetProperty("Result")!.GetValue(exchange)!;
         var type = result.GetType();
         return ((byte[])type.GetField("Item1")!.GetValue(result)!, (string)type.GetField("Item2")!.GetValue(result)!);
+    }
+
+    // Reads through a getter: a captured value would poll a snapshot that never changes.
+    private static Task WaitForReleased(Func<int> released, int expected) => WaitForValue(released, expected);
+
+    private static async Task WaitForValue(Func<int> read, int expected)
+    {
+        var clock = Stopwatch.StartNew();
+        while (read() < expected && clock.Elapsed < TimeSpan.FromSeconds(5)) await Task.Delay(10);
+        Assert.Equal(expected, read());
+    }
+
+    private static async Task WaitForCaptured(CaptureStream requests)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!requests.Disposed && requests.Captured.Length < 8 && clock.Elapsed < TimeSpan.FromSeconds(5))
+            await Task.Delay(10);
+    }
+
+    private sealed class WorkerReleases
+    {
+        internal int DisposeCount;
     }
 
     /// <summary>Captures the parent's requests; disposing it is the shutdown signal a real child sees as EOF.</summary>

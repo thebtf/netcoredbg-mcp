@@ -33,6 +33,8 @@ internal static class LinuxFileObservationWire
     internal static byte[] Request(string path, int maximumBytes)
     {
         var pathBytes = Encoding.UTF8.GetBytes(path);
+        if (pathBytes.Length is 0 or > MaximumPathBytes)
+            throw new IOException("The JSON path exceeds the file observation frame bound.");
         var frame = new byte[8 + pathBytes.Length];
         BinaryPrimitives.WriteInt32LittleEndian(frame, pathBytes.Length);
         BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4), maximumBytes);
@@ -40,34 +42,41 @@ internal static class LinuxFileObservationWire
         return frame;
     }
 
-    internal static async Task<(byte Status, byte[] Payload)> ReadReplyAsync(Stream replies, int maximumBytes, CancellationToken cancellationToken)
+    internal static async Task<Reply> ReadReplyAsync(Stream replies, int maximumBytes, CancellationToken cancellationToken)
     {
         var header = new byte[5];
         await replies.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
+        var status = header[0];
         int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(1));
         if (length < 0 || length > 4 + MaximumPathBytes + maximumBytes)
             throw new IOException("The file observation reply exceeded its bound.");
-        var payload = new byte[length];
-        await replies.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
-        return (header[0], payload);
-    }
-
-    internal static (byte[] Bytes, string ResolvedPath) Observation(byte[] payload)
-    {
-        if (payload.Length < 4) throw new IOException("The file observation reply was truncated.");
-        int resolvedLength = BinaryPrimitives.ReadInt32LittleEndian(payload);
-        if (resolvedLength <= 0 || resolvedLength > MaximumPathBytes || 4 + resolvedLength > payload.Length)
+        if (status != Ok)
+        {
+            // A failure reply carries only its bounded message.
+            var message = new byte[length];
+            if (length != 0) await replies.ReadExactlyAsync(message, cancellationToken).ConfigureAwait(false);
+            return new Reply(status, [], message);
+        }
+        // Sized from the declared lengths before allocation: one array per piece, no body copy.
+        var pathLength = new byte[4];
+        await replies.ReadExactlyAsync(pathLength, cancellationToken).ConfigureAwait(false);
+        int resolvedLength = BinaryPrimitives.ReadInt32LittleEndian(pathLength);
+        if (resolvedLength is <= 0 or > MaximumPathBytes || resolvedLength > length - 4)
             throw new IOException("The file observation reply carried an invalid path.");
-        return (payload[(4 + resolvedLength)..], Encoding.UTF8.GetString(payload, 4, resolvedLength));
+        var resolved = new byte[resolvedLength];
+        await replies.ReadExactlyAsync(resolved, cancellationToken).ConfigureAwait(false);
+        var content = new byte[length - 4 - resolvedLength];
+        if (content.Length != 0) await replies.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
+        return new Reply(status, resolved, content);
     }
 
-    internal static Exception Failure(byte status, byte[] payload, string path) => status switch
+    internal static Exception Failure(Reply reply, string path) => reply.Status switch
     {
         NotRegular => new NotRegularJsonFileException(),
         Missing => new FileNotFoundException("JSON file not found.", path),
         MissingDirectory => new DirectoryNotFoundException("JSON input directory not found."),
-        _ => new IOException(payload.Length is > 0 and <= MaximumMessageBytes
-            ? Encoding.UTF8.GetString(payload)
+        _ => new IOException(reply.Message.Length is > 0 and <= MaximumMessageBytes
+            ? Encoding.UTF8.GetString(reply.Message)
             : "Could not open the JSON file."),
     };
 
@@ -91,12 +100,20 @@ internal static class LinuxFileObservationWire
             if (pathLength is <= 0 or > MaximumPathBytes || maximumBytes is <= 0 or > MaximumFileBytes) return;
             var pathBytes = new byte[pathLength];
             await input.ReadExactlyAsync(pathBytes).ConfigureAwait(false);
-            var (status, payload) = Observe(Encoding.UTF8.GetString(pathBytes), maximumBytes);
-            var frame = new byte[5 + payload.Length];
-            frame[0] = status;
-            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1), payload.Length);
-            payload.CopyTo(frame, 5);
-            await output.WriteAsync(frame).ConfigureAwait(false);
+            var (status, resolved, content) = Observe(Encoding.UTF8.GetString(pathBytes), maximumBytes);
+            int bodyLength = resolved.Length == 0 ? content.Length : 4 + resolved.Length + content.Length;
+            var reply = new byte[5];
+            reply[0] = status;
+            BinaryPrimitives.WriteInt32LittleEndian(reply.AsSpan(1), bodyLength);
+            await output.WriteAsync(reply).ConfigureAwait(false);
+            if (resolved.Length != 0)
+            {
+                var length = new byte[4];
+                BinaryPrimitives.WriteInt32LittleEndian(length, resolved.Length);
+                await output.WriteAsync(length).ConfigureAwait(false);
+                await output.WriteAsync(resolved).ConfigureAwait(false);
+            }
+            if (content.Length != 0) await output.WriteAsync(content).ConfigureAwait(false);
             await output.FlushAsync().ConfigureAwait(false);
         }
     }
@@ -109,46 +126,121 @@ internal static class LinuxFileObservationWire
         return true;
     }
 
-    private static (byte Status, byte[] Payload) Observe(string path, int maximumBytes)
+    private static (byte Status, byte[] Resolved, byte[] Content) Observe(string path, int maximumBytes)
     {
         // The parent validates the path form before it writes the frame; this is the worker's
         // own guard against observing anything but one absolute local path name.
         if (path.Length is 0 or > MaximumPathBytes || path[0] != '/' || path.StartsWith("//", StringComparison.Ordinal)
             || path.Contains('\0'))
-            return FailedReply(Encoding.UTF8.GetBytes("The file observation path is not an absolute local Linux path."));
+            return FailedReply("The file observation path is not an absolute local Linux path.");
         try
         {
             using var stream = LinuxRegularJsonFile.Open(path, maximumBytes, out var resolved);
-            using var content = new MemoryStream();
-            var chunk = new byte[8192];
-            int count;
-            while ((count = stream.Read(chunk, 0, chunk.Length)) > 0)
-            {
-                if (content.Length + count > maximumBytes)
-                    return FailedReply(Encoding.UTF8.GetBytes($"File exceeds {maximumBytes} bytes."));
-                content.Write(chunk, 0, count);
-            }
             var resolvedBytes = Encoding.UTF8.GetBytes(resolved);
             if (resolvedBytes.Length > MaximumPathBytes)
-                return FailedReply(Encoding.UTF8.GetBytes("The resolved JSON path exceeded its bound."));
-            var payload = new byte[4 + resolvedBytes.Length + (int)content.Length];
-            BinaryPrimitives.WriteInt32LittleEndian(payload, resolvedBytes.Length);
-            resolvedBytes.CopyTo(payload, 4);
-            content.GetBuffer().AsSpan(0, (int)content.Length).CopyTo(payload.AsSpan(4 + resolvedBytes.Length));
-            return (Ok, payload);
+                return FailedReply("The resolved JSON path exceeded its bound.");
+            if (stream.Length > maximumBytes)
+                return FailedReply($"File exceeds {maximumBytes} bytes.");
+            var content = new byte[stream.Length];
+            int read = 0;
+            while (read < content.Length)
+            {
+                int count = stream.Read(content, read, content.Length - read);
+                if (count <= 0) break;
+                read += count;
+            }
+            if (read != content.Length) Array.Resize(ref content, read);
+            else if (stream.ReadByte() >= 0) return FailedReply($"File exceeds {maximumBytes} bytes.");
+            return (Ok, resolvedBytes, content);
         }
-        catch (NotRegularJsonFileException) { return (NotRegular, []); }
-        catch (FileNotFoundException) { return (Missing, []); }
-        catch (DirectoryNotFoundException) { return (MissingDirectory, []); }
+        catch (NotRegularJsonFileException) { return (NotRegular, [], []); }
+        catch (FileNotFoundException) { return (Missing, [], []); }
+        catch (DirectoryNotFoundException) { return (MissingDirectory, [], []); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException
             or NotSupportedException or InvalidOperationException or DecoderFallbackException)
         {
-            return FailedReply(Encoding.UTF8.GetBytes(exception.Message));
+            return FailedReply(exception.Message);
         }
     }
 
-    private static (byte Status, byte[] Payload) FailedReply(byte[] message) =>
-        (Failed, message.Length <= MaximumMessageBytes ? message : message[..MaximumMessageBytes]);
+    private static (byte Status, byte[] Resolved, byte[] Content) FailedReply(string message)
+    {
+        var bytes = Encoding.UTF8.GetBytes(message);
+        return (Failed, [], bytes.Length <= MaximumMessageBytes ? bytes : bytes[..MaximumMessageBytes]);
+    }
+
+    internal readonly record struct Reply(byte Status, byte[] Resolved, byte[] Content)
+    {
+        /// <summary>The bounded failure text; empty for a successful reply.</summary>
+        internal byte[] Message => Resolved.Length == 0 ? Content : [];
+    }
+}
+
+/// <summary>
+/// Host-level ownership of a worker whose exit was not observed. One unresolved worker is
+/// possible per host: creating another is refused until the retained exit settles and its
+/// process and streams are released.
+/// </summary>
+internal sealed class LinuxFileObservationOwnership
+{
+    internal static LinuxFileObservationOwnership Shared { get; } = new();
+
+    private readonly object _gate = new();
+    private Retained? _primary;
+    private string? _reason;
+
+    internal string? UnresolvedReason
+    {
+        get { lock (_gate) return _reason; }
+    }
+
+    /// <summary>
+    /// Keeps the exact owned process and streams alive until the exit task settles, then releases
+    /// them. Returns true when this entry is what now gates new worker creation.
+    /// </summary>
+    internal bool Retain(string reason, Task? exit, Action release)
+    {
+        var retained = new Retained(release);
+        bool primary;
+        lock (_gate)
+        {
+            primary = _primary is null;
+            if (primary)
+            {
+                _primary = retained;
+                _reason = reason;
+            }
+        }
+        if (exit is null || exit.IsCompleted) Complete(retained);
+        else _ = exit.ContinueWith(_ => Complete(retained), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return primary;
+    }
+
+    private void Complete(Retained retained)
+    {
+        retained.Release();
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_primary, retained)) return;
+            _primary = null;
+            _reason = null;
+        }
+    }
+
+    private sealed class Retained(Action release)
+    {
+        private int _released;
+
+        internal void Release()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            try { release(); }
+            catch (Exception exception) when (exception is InvalidOperationException or IOException
+                or ObjectDisposedException or NotSupportedException)
+            { }
+        }
+    }
 }
 
 internal sealed class LinuxFileObservationSession : IAsyncDisposable
@@ -162,6 +254,8 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     private readonly TimeSpan _observationDeadline;
     private readonly TimeSpan _cleanupDeadline;
     private readonly Func<Task>? _terminate;
+    private readonly Action? _releaseOwned;
+    private readonly LinuxFileObservationOwnership _ownership;
     private Process? _worker;
     private Stream? _requests;
     private Stream? _replies;
@@ -171,28 +265,34 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     private string? _cleanupFailure;
     private bool _unavailable;
     private bool _disposed;
+    private bool _released;
 
     internal LinuxFileObservationSession() : this(DefaultObservationDeadline) { }
 
     private LinuxFileObservationSession(TimeSpan observationDeadline)
-        : this(null, null, null, null, observationDeadline, DefaultCleanupDeadline) { }
+        : this(null, null, null, null, null, LinuxFileObservationOwnership.Shared,
+            observationDeadline, DefaultCleanupDeadline)
+    { }
 
     /// <summary>
     /// The observation contract with its process seam. Production passes the child it owns; the
-    /// managed tests pass synthetic waiters, so the deadline, the failure mapping and the
-    /// unconfirmed-cleanup rule are exercised without starting any process.
+    /// managed tests pass synthetic waiters, so the deadline, the failure mapping and the retained
+    /// ownership rule are exercised without starting any process.
     /// </summary>
     internal LinuxFileObservationSession(Stream? requests, Stream? replies, Task? exit, Func<Task>? terminate,
-        TimeSpan observationDeadline, TimeSpan cleanupDeadline)
+        Action? release, LinuxFileObservationOwnership ownership, TimeSpan observationDeadline, TimeSpan cleanupDeadline)
     {
         _requests = requests;
         _replies = replies;
         _exit = exit;
         _terminate = terminate;
+        _releaseOwned = release;
+        _ownership = ownership;
         _observationDeadline = observationDeadline;
         _cleanupDeadline = cleanupDeadline;
     }
 
+    /// <summary>Null while this session's worker is released or never supplied; otherwise why it is retained.</summary>
     internal string? CleanupFailure => Volatile.Read(ref _cleanupFailure);
 
     internal async Task<(byte[] Bytes, string ResolvedPath)> ObserveAsync(string path, int maximumBytes, CancellationToken cancellationToken)
@@ -203,6 +303,9 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_ownership.UnresolvedReason is string unresolved)
+                throw new LinuxFileObservationUnavailableException(
+                    $"No Linux file observation worker can be created while an earlier one is still owned: {unresolved}");
             if (_unavailable) throw Unavailable(_startFailure);
             if (_replies is null) StartChild();
             cancellationToken.ThrowIfCancellationRequested();
@@ -217,8 +320,9 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             {
                 await AbandonAsync().ConfigureAwait(false);
                 Observe(exchange);
-                throw new LinuxFileObservationTimeoutException(
-                    "The file observation deadline expired and its worker was terminated; no value was returned.");
+                throw new LinuxFileObservationTimeoutException(_cleanupFailure is null
+                    ? "The file observation deadline expired and its worker exited; no value was returned."
+                    : "The file observation deadline expired and its worker exit was not confirmed; no value was returned.");
             }
             catch (OperationCanceledException)
             {
@@ -233,8 +337,8 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             }
             var reply = await exchange.ConfigureAwait(false);
             if (reply.Status != LinuxFileObservationWire.Ok)
-                throw LinuxFileObservationWire.Failure(reply.Status, reply.Payload, path);
-            return LinuxFileObservationWire.Observation(reply.Payload);
+                throw LinuxFileObservationWire.Failure(reply, path);
+            return (reply.Content, Encoding.UTF8.GetString(reply.Resolved));
         }
         finally
         {
@@ -242,7 +346,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         }
     }
 
-    private async Task<(byte Status, byte[] Payload)> ExchangeAsync(string path, int maximumBytes)
+    private async Task<LinuxFileObservationWire.Reply> ExchangeAsync(string path, int maximumBytes)
     {
         await _requests!.WriteAsync(LinuxFileObservationWire.Request(path, maximumBytes)).ConfigureAwait(false);
         await _requests.FlushAsync().ConfigureAwait(false);
@@ -261,21 +365,20 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             if (_disposed) return;
             _disposed = true;
             if (_replies is null) return;
-            try { _requests?.Dispose(); }
-            catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+            CloseRequests();
             // Closing the request pipe is the parent shutdown signal; the child exits on EOF.
-            if (!await WaitForExitAsync().ConfigureAwait(false) && !await TerminateAsync().ConfigureAwait(false))
+            if (await WaitForExitAsync().ConfigureAwait(false) || await TerminateAsync().ConfigureAwait(false))
             {
-                _cleanupFailure ??= "the Linux file observation worker did not report exit after it was terminated";
+                ReleaseOwned();
+                await DrainAsync().ConfigureAwait(false);
                 return;
             }
-            try { _replies.Dispose(); }
-            catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
-            try
-            {
-                if (_drain is not null) await _drain.WaitAsync(_cleanupDeadline).ConfigureAwait(false);
-            }
-            catch (Exception exception) when (exception is TimeoutException or IOException or OperationCanceledException or ObjectDisposedException) { }
+            // Unconfirmed: the exact process and its streams stay owned by the host until the
+            // exit settles. They are never released early and never looked up again by identity.
+            const string reason = "the Linux file observation worker did not report exit after it was signalled";
+            _cleanupFailure = _ownership.Retain(reason, _exit, ReleaseOwned)
+                ? reason
+                : reason + "; an earlier unconfirmed worker is still owned";
         }
         finally
         {
@@ -285,12 +388,12 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
 
     private void StartChild()
     {
+        if (_ownership.UnresolvedReason is string unresolved)
+            throw new LinuxFileObservationUnavailableException(
+                $"No Linux file observation worker can be created while an earlier one is still owned: {unresolved}");
         var assemblyPath = typeof(LinuxFileObservationSession).Assembly.Location;
         if (string.IsNullOrWhiteSpace(assemblyPath))
-        {
-            SetUnavailable(new InvalidOperationException("The stateless worker assembly path is unavailable."));
-            throw Unavailable(_startFailure);
-        }
+            throw SetUnavailable(new InvalidOperationException("The stateless worker assembly path is unavailable."));
         var appHost = Path.ChangeExtension(assemblyPath, extension: null);
         var useAppHost = File.Exists(appHost);
         var dotnetHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
@@ -313,8 +416,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         }
         catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or IOException or UnauthorizedAccessException)
         {
-            SetUnavailable(exception);
-            throw Unavailable(_startFailure);
+            throw SetUnavailable(exception);
         }
         _worker = worker;
         _requests = worker.StandardInput.BaseStream;
@@ -323,10 +425,11 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         _drain = DiscardAsync(worker.StandardError.BaseStream);
     }
 
-    private void SetUnavailable(Exception cause)
+    private LinuxFileObservationUnavailableException SetUnavailable(Exception cause)
     {
         _unavailable = true;
         _startFailure = cause;
+        return new LinuxFileObservationUnavailableException($"Could not start the Linux file observation worker: {cause.Message}");
     }
 
     private static LinuxFileObservationUnavailableException Unavailable(Exception? cause) => new(cause is null
@@ -337,9 +440,17 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     {
         _unavailable = true;
         // Signal first, then observe the exit once. An uninterruptible child may not leave until
-        // its kernel wait returns, so this wait is bounded and failure is recorded, not hidden.
-        if (!await TerminateAsync().ConfigureAwait(false))
-            _cleanupFailure ??= "the Linux file observation worker did not report exit after it was terminated";
+        // its kernel wait returns, so this wait is bounded and an unseen exit is recorded as such.
+        if (await TerminateAsync().ConfigureAwait(false))
+        {
+            ReleaseOwned();
+            return;
+        }
+        const string reason = "the Linux file observation worker did not report exit after it was signalled";
+        if (_ownership.Retain(reason, _exit, ReleaseOwned))
+            _cleanupFailure = reason;
+        else
+            _cleanupFailure = reason + "; an earlier unconfirmed worker is still owned";
     }
 
     // Only the retained handle of this child is signalled; no image name and no scanned process id.
@@ -351,7 +462,10 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             else if (_terminate is not null) await _terminate().ConfigureAwait(false);
             else return await WaitForExitAsync().ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or NotSupportedException or IOException) { }
+        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or NotSupportedException or IOException)
+        {
+            // An already-exited child rejects the signal; the exit check below decides the outcome.
+        }
         return await WaitForExitAsync().ConfigureAwait(false);
     }
 
@@ -367,6 +481,34 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         {
             return false;
         }
+    }
+
+    private void CloseRequests()
+    {
+        try { _requests?.Dispose(); }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+    }
+
+    // Deterministic release of the exact owned process and both pipes, once, after confirmed exit.
+    private void ReleaseOwned()
+    {
+        if (_released) return;
+        _released = true;
+        CloseRequests();
+        try { _replies?.Dispose(); }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+        try { _worker?.Dispose(); }
+        catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException or IOException) { }
+        _releaseOwned?.Invoke();
+    }
+
+    private async Task DrainAsync()
+    {
+        try
+        {
+            if (_drain is not null) await _drain.WaitAsync(_cleanupDeadline).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is TimeoutException or IOException or OperationCanceledException or ObjectDisposedException) { }
     }
 
     private static async Task DiscardAsync(Stream stream)
