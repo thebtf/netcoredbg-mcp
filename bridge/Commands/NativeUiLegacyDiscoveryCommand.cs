@@ -366,14 +366,20 @@ internal static class NativeUiLegacyDiscoveryCommand
         /// this walk. Used before a child enumeration is iterated, so a node whose
         /// children exceed the remaining capacity refuses instead of being read.
         /// </summary>
-        internal bool CanInspect(int count) => count >= 0 && _inspections + count <= InspectionLimit;
+        internal bool CanInspect(int count) => count >= 0 && count <= InspectionLimit - _inspections;
+
+        internal bool TryInspect()
+        {
+            if (_inspections >= InspectionLimit) return false;
+            _inspections++;
+            return true;
+        }
 
         /// <summary>Charges one element published as this root's content.</summary>
         internal bool TryAdmit()
         {
-            if (_inspections >= InspectionLimit || _admissions >= MaximumNodes)
+            if (_admissions >= MaximumNodes || !TryInspect())
                 return false;
-            _inspections++;
             _admissions++;
             return true;
         }
@@ -381,9 +387,8 @@ internal static class NativeUiLegacyDiscoveryCommand
         /// <summary>Charges one direct child admitted as another enumerated root.</summary>
         internal bool TryExclude()
         {
-            if (_inspections >= InspectionLimit || _excluded >= _excludedLimit)
+            if (_excluded >= _excludedLimit || !TryInspect())
                 return false;
-            _inspections++;
             _excluded++;
             return true;
         }
@@ -452,6 +457,8 @@ internal static class NativeUiLegacyDiscoveryCommand
         var contentCount = 0;
         foreach (var child in children)
         {
+            if (!walk.CanInspect(1))
+                throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
             if (!child.Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
                 throw new NativeWindowReadException(WindowReadStage.TreeChildOwner);
             if (!boundary.IsContentOfRoot(child))
@@ -463,6 +470,8 @@ internal static class NativeUiLegacyDiscoveryCommand
 
             if (++contentCount <= maxChildren)
                 childArray.Add(BoundTree(child, maxDepth, maxChildren, depth + 1, pid, boundary, walk));
+            else if (!walk.TryInspect())
+                throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
         }
         if (contentCount > maxChildren)
             childArray.Add(new JsonObject { ["truncated"] = true, ["total"] = contentCount });

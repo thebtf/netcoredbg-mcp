@@ -17,6 +17,25 @@ public sealed class DiscoveryNodeBudgetTests
         return Assembly.LoadFrom(path).GetType("FlaUIBridge.Commands.NativeUiLegacyDiscoveryCommand+DiscoveryWalk", true)!;
     }
 
+    [Fact]
+    public void TruncatedChildrenAcrossLevelsCannotReuseTheInspectionBudget()
+    {
+        var walk = WalkType.GetMethod("For", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [2]);
+        var admit = WalkType.GetMethod("TryAdmit", Instance)!.CreateDelegate<Func<bool>>(walk);
+        var omit = WalkType.GetMethod("TryInspect", Instance)!.CreateDelegate<Func<bool>>(walk);
+        var exclude = WalkType.GetMethod("TryExclude", Instance)!.CreateDelegate<Func<bool>>(walk);
+        var fits = WalkType.GetMethod("CanInspect", Instance)!.CreateDelegate<Func<int, bool>>(walk);
+        Assert.True(admit());
+        for (int i = 0; i < 5117; i++) Assert.True(omit());
+        Assert.True(fits(2));
+        Assert.False(fits(3));
+        Assert.True(exclude());
+        Assert.True(admit());
+        Assert.False(omit());
+        Assert.False(admit());
+        Assert.False(exclude());
+    }
+
     [Theory]
     [InlineData(0, 0)]
     [InlineData(2, 2)]
