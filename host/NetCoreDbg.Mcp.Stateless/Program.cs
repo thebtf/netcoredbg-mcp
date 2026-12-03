@@ -5818,7 +5818,7 @@ internal static partial class Program
             {
                 var cleanupComplete = true;
                 if (LegacyCompat)
-                    ReportProvisioningDiagnostic($"Debugger startup failed ({exception.GetType().Name}; cause: {exception.GetBaseException().GetType().Name}).");
+                    ReportProvisioningDiagnostic(NativeStartupDiagnostic.Describe(exception));
                 if (exception is NativeShimStageCleanupException stageFailure)
                     RetainShimStage(stageFailure.Stage, cleanupAuthority);
                 else if (exception is DapStartupCleanupException startupCleanup)

@@ -109,6 +109,156 @@ public sealed class NativeLegacyLoggingTests
         Assert.Null(failure!.GetValue(registry));
     }
 
+    [Fact]
+    public void StartupDiagnostic_NamesTheFailedPhaseAndTheRefusalCategory()
+    {
+        var refused = ProductException("DapLaunchRefusedException");
+        WithPhase(refused, "launch-response");
+
+        var line = Describe(refused);
+
+        Assert.Contains("phase: launch-response", line, StringComparison.Ordinal);
+        Assert.Contains("category: dap-refused", line, StringComparison.Ordinal);
+        Assert.Contains("error: DapLaunchRefusedException", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StartupDiagnostic_SeparatesARefusedRequestFromAMalformedProtocolShape()
+    {
+        // A well-formed response with success false is an ordinary refusal; the same type
+        // without that production marker means the response shape could not be decoded.
+        var refused = WithPhase(Refusal("configurationDone"), "configuration-done");
+        var malformed = WithPhase(new InvalidDataException("malformed"), "initialized-event");
+
+        Assert.Equal("dap-refused", Category(refused));
+        Assert.Equal("dap-protocol-shape", Category(malformed));
+    }
+
+    [Fact]
+    public void StartupDiagnostic_SeparatesChannelFailureFromProcessStartup()
+    {
+        var duringHandshake = WithPhase(new IOException("stream closed"), "launch-request");
+        var beforeHandshake = WithPhase(new IOException("child exited"), "process-startup");
+        var unrecorded = WithPhase(new System.ComponentModel.Win32Exception(2), null);
+
+        Assert.Equal("channel-processing", Category(duringHandshake));
+        Assert.Equal("process-startup", Category(beforeHandshake));
+        Assert.Equal("host-preparation", Category(unrecorded));
+    }
+
+    [Fact]
+    public void StartupDiagnostic_ReportsTimeoutAndHostStateDistinctly()
+    {
+        var timedOut = WithPhase(new TimeoutException("no initialized event"), "initialized-event");
+        var hostState = WithPhase(new InvalidOperationException("registry is shutting down"), "set-breakpoints");
+
+        Assert.Equal("timeout-or-cancellation", Category(timedOut));
+        Assert.Equal("host-state", Category(hostState));
+    }
+
+    [Fact]
+    public void StartupDiagnostic_ReadsThePhaseThroughAStartupCleanupWrapper()
+    {
+        var startup = WithPhase(new InvalidDataException("malformed capabilities"), "initialize-request");
+        var wrapper = StartupCleanupException(startup, new IOException("cleanup drain failed"));
+
+        Assert.Equal("initialize-request", Phase(wrapper));
+        Assert.Equal("dap-protocol-shape", Category(wrapper));
+        Assert.Contains("error: InvalidDataException", Describe(wrapper), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StartupDiagnostic_NeverCarriesTheExceptionMessageOrItsContent()
+    {
+        var failure = WithPhase(new InvalidDataException(
+            "cannot open C:\\Users\\operator\\secret-project\\demo.dll for user alice"), "set-breakpoints");
+
+        var line = Describe(failure);
+
+        foreach (var forbidden in new[] { "secret-project", "alice", "C:\\Users", "cannot open" })
+            Assert.DoesNotContain(forbidden, line, StringComparison.Ordinal);
+        Assert.Contains("phase: set-breakpoints", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StartupDiagnostic_ReportsTheFrameCauseBehindTheReaderFailureWrapper()
+    {
+        // The session surfaces a dead reader as IOException; the mechanism that killed it
+        // (a malformed frame) must win so framing and channel failure stay distinguishable.
+        var malformedFrame = WithPhase(
+            new IOException("The debugger DAP reader is no longer available.",
+                new InvalidDataException("DAP Content-Length header is required.")),
+            "initialized-event");
+        var closedStream = WithPhase(
+            new IOException("The debugger DAP reader is no longer available.",
+                new EndOfStreamException("The debugger closed its DAP output stream.")),
+            "initialized-event");
+
+        Assert.Equal("dap-protocol-shape", Category(malformedFrame));
+        Assert.Equal("channel-processing", Category(closedStream));
+    }
+
+    [Fact]
+    public void StartupDiagnostic_LeavesAnUnrecognisedCauseUnclassified()
+    {
+        var failure = WithPhase(new NotSupportedException("unexpected"), "launch-response");
+
+        Assert.Equal("unclassified", Category(failure));
+    }
+
+    private static string Describe(Exception failure)
+    {
+        var describe = DiagnosticType().GetMethod("Describe", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(describe);
+        return Assert.IsType<string>(describe!.Invoke(null, [failure]));
+    }
+
+    private static string Category(Exception failure) =>
+        Assert.IsType<string>(DiagnosticType()
+            .GetMethod("Category", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [failure]));
+
+    private static string Phase(Exception failure) =>
+        Assert.IsType<string>(DiagnosticType()
+            .GetMethod("Phase", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [failure]));
+
+    private static Exception WithPhase(Exception failure, string? phase)
+    {
+        if (phase is not null) failure.Data[DiagnosticKey("PhaseKey")] = phase;
+        return failure;
+    }
+
+    private static Exception Refusal(string command) =>
+        Assert.IsAssignableFrom<Exception>(DiagnosticType()
+            .GetMethod("Refusal", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!
+            .Invoke(null, [command]));
+
+    private static object DiagnosticKey(string name)
+    {
+        var field = DiagnosticType().GetField(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert.NotNull(field);
+        return field!.GetValue(null)!;
+    }
+
+    private static Exception ProductException(string name) =>
+        Assert.IsAssignableFrom<Exception>(Activator.CreateInstance(
+            DiagnosticType().Assembly.GetType($"NetCoreDbg.Mcp.Stateless.DebugAdapter.{name}", throwOnError: true)!,
+            nonPublic: true));
+
+    private static AggregateException StartupCleanupException(Exception startupFailure, Exception cleanupFailure)
+    {
+        var type = DiagnosticType().Assembly.GetType(
+            "NetCoreDbg.Mcp.Stateless.DebugAdapter.DapStartupCleanupException", throwOnError: true)!;
+        var constructor = type.GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+            .Single(candidate => candidate.GetParameters().Length >= 2
+                && candidate.GetParameters()[0].ParameterType == typeof(Exception));
+        return Assert.IsAssignableFrom<AggregateException>(constructor.Invoke([startupFailure, cleanupFailure, null]));
+    }
+
+    private static Type DiagnosticType() =>
+        Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"))
+            .GetType("NetCoreDbg.Mcp.Stateless.NativeStartupDiagnostic", throwOnError: true)!;
+
     private static int Occurrences(string text, string fragment)
     {
         var count = 0;

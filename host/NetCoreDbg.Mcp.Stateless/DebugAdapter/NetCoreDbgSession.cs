@@ -176,6 +176,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private int _requestedBreakpointCount;
     private bool _breakpointUpdatesClosed;
     private bool _initializeResponseObserved;
+    private volatile string _startupPhase = NativeStartupDiagnostic.PhaseProcessStartup;
     private bool CapabilitiesObserved { get; set; }
     private readonly TaskCompletionSource<bool>? _initializeResponseContinuationReached;
     private readonly Task? _initializeResponseContinuationRelease;
@@ -774,6 +775,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
         catch (Exception startupFailure)
         {
+            if (!startupFailure.Data.Contains(NativeStartupDiagnostic.PhaseKey))
+            {
+                startupFailure.Data[NativeStartupDiagnostic.PhaseKey] = session is null
+                    ? NativeStartupDiagnostic.PhaseProcessStartup
+                    : session._startupPhase;
+            }
             try
             {
                 if (session is not null)
@@ -2216,6 +2223,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private async Task InitializeProtocolAsync(TimeSpan initializeTimeout, CancellationToken cancellationToken)
     {
+        _startupPhase = NativeStartupDiagnostic.PhaseInitializeRequest;
         _ = await SendRequestAsync("initialize", new
         {
             clientID = "netcoredbg-mcp-stateless",
@@ -2230,6 +2238,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             supportsInvalidatedEvent = true,
             supportsProgressReporting = true,
         }, initializeTimeout, cancellationToken).ConfigureAwait(false);
+        _startupPhase = NativeStartupDiagnostic.PhaseInitializedEvent;
         await _initialized.Task.WaitAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
     }
 
@@ -2244,12 +2253,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         await InitializeProtocolAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
         if (_encHookPresent)
         {
+            _startupPhase = NativeStartupDiagnostic.PhaseSetHotReload;
             _ = await SendRequestAsync("setHotReload", new { enable = true }, _requestTimeout, cancellationToken).ConfigureAwait(false);
             _encEnabled = true;
         }
+        _startupPhase = NativeStartupDiagnostic.PhaseSetBreakpoints;
         await ConfigureBreakpointsAsync(breakpoints, cancellationToken).ConfigureAwait(false);
         if (functionBreakpoints is not null)
         {
+            _startupPhase = NativeStartupDiagnostic.PhaseSetFunctionBreakpoints;
             DapBreakpointUpdateResult result;
             try
             {
@@ -2280,6 +2292,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             lock (_nativeSceneTargetIdentityGate)
                 _nativeSceneLaunchPending = _nativeSceneCaptureAuthorityInvalidated == 0 && HasNativeLaunchHistory();
         }
+        _startupPhase = NativeStartupDiagnostic.PhaseLaunchRequest;
         var launch = await BeginRequestAsync(
             "launch",
             launchArguments,
@@ -2289,6 +2302,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             if (_supportsConfigurationDone)
             {
+                _startupPhase = NativeStartupDiagnostic.PhaseConfigurationDone;
                 _ = await SendRequestAsync(
                     "configurationDone",
                     arguments: null,
@@ -2296,11 +2310,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     cancellationToken).ConfigureAwait(false);
             }
 
+            _startupPhase = NativeStartupDiagnostic.PhaseLaunchResponse;
             var response = await WaitForResponseAsync(launch, _requestTimeout, cancellationToken).ConfigureAwait(false);
             if (!response.Success)
             {
                 throw new DapLaunchRefusedException();
             }
+
+            _startupPhase = NativeStartupDiagnostic.PhaseStarted;
         }
         finally
         {
@@ -3080,7 +3097,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             var response = await WaitForResponseAsync(request, timeout, cancellationToken).ConfigureAwait(false);
             if (!response.Success)
             {
-                throw new InvalidDataException($"DAP request '{command}' failed or returned an invalid success flag.");
+                // A well-formed response with success false is an ordinary refusal; a missing or
+                // non-boolean flag never reaches here because response dispatch fails it first.
+                throw NativeStartupDiagnostic.Refusal(command);
             }
 
             if (string.Equals(command, "initialize", StringComparison.Ordinal)
@@ -3612,7 +3631,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             || (success.ValueKind != JsonValueKind.True && success.ValueKind != JsonValueKind.False))
         {
             FailRequest(request, new InvalidDataException(
-                $"DAP request '{request.Command}' failed or returned an invalid success flag."));
+                $"DAP request '{request.Command}' response has no boolean success flag."));
             return;
         }
 
