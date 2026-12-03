@@ -251,6 +251,8 @@ class FakeWire:
         )
 
     async def _wait(self, arguments: dict) -> dict:
+        if set(arguments) == {"control_type", "timeout"} and arguments["control_type"] == "Text":
+            return self._error(f"Element not found within {arguments['timeout']}s. Last error: ")
         if not any(key in arguments for key in ("automation_id", "name", "control_type", "xpath")):
             return self._error(WAIT_CRITERION_REASON)
         bound = clamped(float(arguments.get("timeout", 5.0)))
@@ -445,6 +447,9 @@ def test_fallback_journey_records_the_required_rows(peer, tmp_path):
         assert all(item["response"]["id"] == item["request"]["id"] for item in row["raw"])
     assert recorder.rows["tool:ui_get_window_tree"]["facts"]["single"] is True
     assert recorder.rows["tool:ui_query"]["facts"]["status"] == "BLOCKED"
+    limits = recorder.rows["tool:ui_query/max_results"]["raw"]
+    assert [call["request"]["params"]["arguments"]["max_results"] for call in limits] == [1, 0, 21]
+    assert all(call["request"]["params"]["arguments"]["fields"] == [] for call in limits[1:])
     assert recorder.rows["AC-028-1"]["facts"]["reportedWindowCount"] == 1
     assert recorder.rows["AC-028-1"]["facts"]["secondRoot"] == TITLES["modal"]
     assert recorder.rows["AC-028-2"]["facts"]["foreignMarker"]["refused"] is True

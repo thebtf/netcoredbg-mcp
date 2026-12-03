@@ -7,7 +7,17 @@ namespace FlaUIBridge.Commands;
 
 internal static class ScopedDiscoveryXPath
 {
-    internal static IReadOnlyList<AutomationElement> Select(AutomationElement root, int pid, string xpath)
+    internal static IReadOnlyList<AutomationElement> Select(AutomationElement root, int pid, string xpath) =>
+        Select(root, pid, xpath, null);
+
+    /// <summary>
+    /// Selects inside one discovery root's own subtree. <paramref name="otherRoot"/>
+    /// names elements that are another live top-level window of the bound process:
+    /// UIA may present such a window inside this root's control tree, and neither it
+    /// nor anything under it is part of this root.
+    /// </summary>
+    internal static IReadOnlyList<AutomationElement> Select(
+        AutomationElement root, int pid, string xpath, Func<AutomationElement, bool>? otherRoot)
     {
         bool Owned(XPathNavigator node)
         {
@@ -21,7 +31,11 @@ internal static class ScopedDiscoveryXPath
             return false;
         }
 
-        var navigator = new ScopedDiscoveryNavigator(new AutomationElementXPathNavigator(root), Owned);
+        bool Separated(XPathNavigator node) =>
+            otherRoot is not null && node.UnderlyingObject is AutomationElement element &&
+            !element.Equals(root) && otherRoot(element);
+
+        var navigator = new ScopedDiscoveryNavigator(new AutomationElementXPathNavigator(root), Owned, Separated);
         try
         {
             var matches = navigator.Select(xpath);
@@ -31,6 +45,8 @@ internal static class ScopedDiscoveryXPath
                 if (result.Count >= 4096) throw new InvalidOperationException("XPath result exceeds the observation limit.");
                 if (matches.Current?.UnderlyingObject is not AutomationElement element)
                     throw new ArgumentException("XPath did not select an automation element.", nameof(xpath));
+                if (Separated(matches.Current))
+                    throw new InvalidOperationException("XPath selected another owned top-level window.");
                 result.Add(element);
             }
             return result;
@@ -44,16 +60,21 @@ internal static class ScopedDiscoveryXPath
 
 internal sealed class ScopedDiscoveryNavigator : XPathNavigator
 {
-    private sealed class Scope(XPathNavigator root, Func<XPathNavigator, bool> owned)
+    private sealed class Scope(XPathNavigator root, Func<XPathNavigator, bool> owned, Func<XPathNavigator, bool> separated)
     {
         internal readonly XPathNavigator Root = root.Clone();
         internal readonly Func<XPathNavigator, bool> Owned = owned;
+        internal readonly Func<XPathNavigator, bool> Separated = separated;
         internal int RemainingMoves = 32_768;
     }
 
     private readonly XPathNavigator _position;
     private readonly Scope _scope;
-    internal ScopedDiscoveryNavigator(XPathNavigator root, Func<XPathNavigator, bool> owned) : this(root, new Scope(root, owned)) { }
+    internal ScopedDiscoveryNavigator(XPathNavigator root, Func<XPathNavigator, bool> owned)
+        : this(root, owned, _ => false) { }
+    internal ScopedDiscoveryNavigator(
+        XPathNavigator root, Func<XPathNavigator, bool> owned, Func<XPathNavigator, bool> separated)
+        : this(root, new Scope(root, owned, separated)) { }
     private ScopedDiscoveryNavigator(XPathNavigator position, Scope scope)
     {
         _position = position.Clone();
@@ -82,10 +103,52 @@ internal sealed class ScopedDiscoveryNavigator : XPathNavigator
     }
 
     // FlaUI stops at the root on MoveToParent, but its sibling methods do not stop there.
-    public override bool MoveToNext() => !AtRoot && AfterMove(Checked.MoveToNext());
-    public override bool MoveToPrevious() => !AtRoot && AfterMove(Checked.MoveToPrevious());
+    public override bool MoveToNext() => !AtRoot && StepSibling(forward: true);
+    public override bool MoveToPrevious() => !AtRoot && StepSibling(forward: false);
     public override bool MoveToParent() => !AtRoot && AfterMove(Checked.MoveToParent());
-    public override bool MoveToFirstChild() => AfterMove(Checked.MoveToFirstChild());
+
+    /// <summary>
+    /// Steps over a sibling that is another live top-level window of the bound
+    /// process, so that window's subtree is never entered from this root. A failed
+    /// step leaves the position exactly where it started, as <see cref="MoveToNext"/>
+    /// and <see cref="MoveToPrevious"/> promise.
+    /// </summary>
+    private bool StepSibling(bool forward)
+    {
+        var start = _position.Clone();
+        if (--_scope.RemainingMoves < 0) throw new InvalidOperationException("XPath traversal exceeds the observation limit.");
+        while (forward ? _position.MoveToNext() : _position.MoveToPrevious())
+        {
+            if (--_scope.RemainingMoves < 0) throw new InvalidOperationException("XPath traversal exceeds the observation limit.");
+            if (!_scope.Separated(Checked)) return true;
+        }
+
+        _position.MoveTo(start);
+        return false;
+    }
+
+    /// <summary>
+    /// Descends only into this root's own controls. A direct child that is another
+    /// live top-level window is stepped over; when every child belongs elsewhere the
+    /// position returns to this same node and the descent reports no children.
+    /// </summary>
+    public override bool MoveToFirstChild()
+    {
+        if (!AfterMove(_position.MoveToFirstChild()))
+            return false;
+        while (_scope.Separated(_position))
+        {
+            if (!AfterMove(_position.MoveToNext()))
+            {
+                // Only direct children were traversed, so one step restores the node.
+                _ = _position.MoveToParent();
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public override bool MoveToFirstAttribute() => AfterMove(Checked.MoveToFirstAttribute());
     public override bool MoveToNextAttribute() => AfterMove(Checked.MoveToNextAttribute());
     public override bool MoveToAttribute(string localName, string namespaceUri) => AfterMove(Checked.MoveToAttribute(localName, namespaceUri));

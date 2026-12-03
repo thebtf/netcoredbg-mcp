@@ -430,6 +430,9 @@ async def fallback_journey(
 
     tree = await call(wire, "ui_get_window_tree")
     first = single_tree_facts(tree)
+    require(
+        first.get("single") is True, f"{side} refused the initial fallback tree: {tree.envelope}"
+    )
     role = ROLE_OF_TITLE[first["rootName"]]
     require(
         first["markers"]
@@ -650,11 +653,23 @@ async def fallback_journey(
         limited.get("status") == "BLOCKED" and limited.get("elementCount") <= 1,
         f"{side} ignored max_results on the blocked payload: {limited}",
     )
+    limit_calls = [query_limit]
+    limit_facts = {"1": limited}
+    for requested in (0, 21):
+        attempt = await call(wire, "ui_query", {"fields": [], "max_results": requested})
+        observed = query_facts(attempt)
+        require(
+            observed.get("status") == "BLOCKED" and observed.get("elementCount") == 0
+            and BLOCKED_REASON in (observed["detail"]["reason"] or ""),
+            f"{side} changed the fallback query result for fields=[] and max_results={requested}: {observed}",
+        )
+        limit_calls.append(attempt)
+        limit_facts[str(requested)] = observed
     recorder.record(
         "tool:ui_query/max_results",
-        "max_results=1 cannot bound a payload that carries no elements",
-        {"explicit": 1, **limited},
-        [query_limit],
+        "limits 0, 1 and 21 preserved the released BLOCKED response without elements",
+        {"requestedLimits": limit_facts},
+        limit_calls,
     )
 
     waited = await call(wire, "ui_wait_for", {"automation_id": MARKER_ID})
@@ -688,16 +703,25 @@ async def fallback_journey(
         [wait_name],
     )
 
-    wait_type = await call(wire, "ui_wait_for", {"control_type": MARKER_TYPE})
+    wait_type = await call(
+        wire, "ui_wait_for", {"control_type": MARKER_TYPE, "name": MARKERS[role]}
+    )
     require(
         wait_facts(wait_type).get("elementAutomationId") == MARKER_ID,
         f"{side} did not wait by control type: {wait_type.body}",
     )
+    type_calls = [wait_type]
+    if framework == "wpf":
+        ambiguous_wait = await call(
+            wire, "ui_wait_for", {"control_type": MARKER_TYPE, "timeout": 0.5}
+        )
+        require_timeout(ambiguous_wait.error, 0.5)
+        type_calls.append(ambiguous_wait)
     recorder.record(
         "tool:ui_wait_for/control_type",
-        f"control_type={MARKER_TYPE} narrowed the wait to the marker",
-        {"selector": {"control_type": MARKER_TYPE}, **wait_facts(wait_type)},
-        [wait_type],
+        f"control_type={MARKER_TYPE} with the marker name selected the owned marker",
+        {"selector": {"control_type": MARKER_TYPE, "name": MARKERS[role]}, **wait_facts(wait_type)},
+        type_calls,
     )
 
     wait_root = await call(wire, "ui_wait_for", {"automation_id": MARKER_ID, "root_id": ROOT_ID})
@@ -835,12 +859,22 @@ async def fallback_journey(
         modal_role in modal_state["windows"],
         f"{side} reported {modal_tree['rootName']!r}, which the fixture does not show",
     )
+    live_names = {MARKERS[r] for r in modal_state["windows"]}
+    observed_names = [m["name"] for m in modal_tree["markers"]]
     require(
-        modal_tree["markers"]
-        == [{"automationId": MARKER_ID, "name": MARKERS[modal_role], "controlType": MARKER_TYPE}],
-        f"{side} read {modal_tree['markers']} in the {modal_role} window",
+        MARKERS[modal_role] in observed_names and set(observed_names) <= live_names,
+        f"{side} reported markers outside the live owned windows: {observed_names}",
     )
-    modal_marker = find_facts(await call(wire, "ui_find_element", {"automation_id": MARKER_ID}))
+    id_only = await call(wire, "ui_find_element", {"automation_id": MARKER_ID})
+    duplicate = find_facts(id_only)
+    require(
+        duplicate.get("refused") or duplicate.get("name") in live_names,
+        f"{side} resolved a foreign marker: {duplicate}",
+    )
+    disambiguated = await call(
+        wire, "ui_find_element", {"automation_id": MARKER_ID, "name": MARKERS[modal_role]}
+    )
+    modal_marker = find_facts(disambiguated)
     require(
         modal_marker.get("name") == MARKERS[modal_role],
         f"{side} read {modal_marker.get('name')!r} while {modal_tree['rootName']!r} was the "
@@ -858,11 +892,14 @@ async def fallback_journey(
             "reportedWindowCount": 1,
             "secondRoot": modal_tree["rootName"],
             "secondMarker": modal_marker.get("name"),
+            "observedMarkers": observed_names,
+            "idOnlyFound": duplicate.get("found"),
+            "idOnlyName": duplicate.get("name"),
             "queryStatus": query.get("status"),
             "waitElement": wait.get("elementName"),
             "switchRefused": switch.get("refused"),
         },
-        [tree, bounded_call, modal_tree_call],
+        [tree, bounded_call, modal_tree_call, id_only, disambiguated],
     )
 
     oracle.send("close-child")

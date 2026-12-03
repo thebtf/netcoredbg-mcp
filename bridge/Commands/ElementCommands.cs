@@ -268,7 +268,7 @@ public static class ElementCommands
     internal static List<AutomationElement> GetProcessTopLevelWindows(UIA3Automation automation)
     {
         var pid = JsonRpcHandler.RequireOriginalConnectedProcess();
-        var windows = GetProcessTopLevelWindows(automation, pid);
+        var windows = GetDesktopTopLevelWindows(automation, pid);
         JsonRpcHandler.RequireOriginalConnectedProcess();
         return windows;
     }
@@ -277,8 +277,27 @@ public static class ElementCommands
     /// Enumerate live top-level windows for an explicitly bound process without
     /// touching the retained JSON-RPC connection state. The native helper pipe
     /// never calls <c>connect</c>, so it cannot use the retained-connection guard.
+    /// The list comes from the process's own native top-level windows: UIA presents
+    /// a Win32-owned dialog as a child of the window that owns it, so a desktop
+    /// child walk loses the dialog and hides its controls inside the owner's tree.
     /// </summary>
     internal static List<AutomationElement> GetProcessTopLevelWindows(UIA3Automation automation, int pid)
+    {
+        try
+        {
+            return NativeTopLevelWindowDiscovery.Enumerate(automation, pid);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"Unable to enumerate live top-level windows for connected process {pid}.", ex);
+        }
+    }
+
+    /// <summary>
+    /// The retained JSON-RPC route keeps its released desktop-child enumeration.
+    /// </summary>
+    private static List<AutomationElement> GetDesktopTopLevelWindows(UIA3Automation automation, int pid)
     {
         var result = new List<AutomationElement>();
         var seen = new HashSet<IntPtr>();
@@ -1250,12 +1269,19 @@ public static class ElementCommands
             new(null, reason);
     }
 
+    /// <summary>
+    /// Unique match inside one root's own subtree. <paramref name="excluded"/> names
+    /// elements that belong to another live top-level window of the bound process:
+    /// UIA may nest such a window inside this root's control tree, and its contents
+    /// are that window's, so they neither match nor widen an ambiguity here.
+    /// </summary>
     internal static GuardedSelectorResolution ResolveUniqueBoundElement(
         AutomationElement root,
         JsonObject selector,
         int boundProcessId,
         int maximumNodes,
-        bool requireReadableAutomationId = false)
+        bool requireReadableAutomationId = false,
+        Func<AutomationElement, bool>? excluded = null)
     {
         if (maximumNodes is < 1 or > 4_096)
             throw new ArgumentOutOfRangeException(nameof(maximumNodes));
@@ -1351,6 +1377,11 @@ public static class ElementCommands
                         truncated = true;
                         break;
                     }
+
+                    // Another live top-level window of the bound process owns its
+                    // own discovery root; its controls are not this root's matches.
+                    if (excluded is not null && excluded(child))
+                        continue;
 
                     queue.Enqueue(child);
                 }

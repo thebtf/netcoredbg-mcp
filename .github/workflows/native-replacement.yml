@@ -150,6 +150,15 @@ jobs:
           "PARITY_JOB_ID=$jobId" >> $env:GITHUB_ENV
           Write-Host "Running job $name is $jobId"
 
+      - name: Check discovery contracts before opening fixture windows
+        if: env.PARITY_CARD == 'NCD-028'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeRootBoundaryTests|FullyQualifiedName~ScopedDiscoveryXPathTests|FullyQualifiedName~LegacyDiscovery|FullyQualifiedName~NativeUiFallbackContractTests|FullyQualifiedName~NativeUiFallbackRouteTests'
+          uvx --from pytest==9.0.2 --with pytest-asyncio==1.3.0 --with psutil==7.2.2 pytest -q -o addopts= -p no:cacheprovider tests/test_native_window_discovery_consumer.py tests/test_native_window_discovery_receipt.py tests/test_native_window_discovery_runner.py tests/test_native_window_fallback_consumer.py
+
       - name: Prepare the released reference bridge and owned desktop fixtures
         if: env.PARITY_CARD == 'NCD-028'
         shell: pwsh

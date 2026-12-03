@@ -110,6 +110,7 @@ internal static partial class Program
                 }
                 lastError = result["error"]?.GetValue<string>() ?? "No observation was returned.";
                 if (!waiting) return LegacyError(lastError, state);
+                if (result["errorType"]?.GetValue<string>() == "element_not_found") lastError = string.Empty;
                 var remaining = TimeSpan.FromSeconds(seconds) - Stopwatch.GetElapsedTime(start);
                 if (remaining <= TimeSpan.Zero) break;
                 await Task.Delay(remaining.TotalMilliseconds <= 500 ? remaining : TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);

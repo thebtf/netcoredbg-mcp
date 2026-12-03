@@ -53,7 +53,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> ObserveLegacyAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
-        string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken)
+        string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
+        NativeUiHelperLaunch? fallback = null)
     {
         if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query") ||
             (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
@@ -64,12 +65,12 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         request["selectedWindow"] = selectedWindow?.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_LIMIT_EXCEEDED"));
-        return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken);
+        return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken, fallback: fallback);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
-        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false)
+        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null)
     {
         JsonObject Refused(string suffix) => observation
             ? NativeUiDiscoveryResult.Error("UI_DISCOVERY_" + suffix)
@@ -114,7 +115,12 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                 string[] arguments = isAssembly
                     ? [bridgePath, mode, pipeName, nonce, processId]
                     : [mode, pipeName, nonce, processId];
-                // Both read-only observation and two-phase invoke use this same owned helper slot.
+                if (fallback is { } readOnly)
+                {
+                    executable = readOnly.Executable;
+                    arguments = [.. readOnly.Prefix, pipeName, nonce, processId, target.ProcessIdentity, hwnd.ToString(CultureInfo.InvariantCulture)];
+                }
+                // All observers and the two-phase invoke share the same owned helper slot.
                 launch = NetCoreDbgSession.WindowsProcessTreeOwnership.Start(executable, arguments);
                 drains = Task.WhenAll(DrainHelperOutputAsync(launch.Output), DrainHelperOutputAsync(launch.Error));
                 if (_drainCompletion is { } drainCompletion)
@@ -134,7 +140,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                             request["maxDepth"]!.GetValue<int>(), request["maxChildren"]!.GetValue<int>()))
                         result = Refused("UNREADABLE");
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
-                        !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd))
+                        ((fallback.HasValue && result.ContainsKey("target")) ||
+                         !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd)))
                         result = Refused("UNREADABLE");
                 }
             }

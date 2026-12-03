@@ -22,7 +22,7 @@ internal sealed class NativeSceneObserverCleanupException(Exception inner)
     : InvalidOperationException("Native scene observer cleanup is unconfirmed.", inner)
 { }
 
-internal sealed class NativeSceneSessionBinding : IAsyncDisposable
+internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 {
     private const string ArtifactSchemaVersion = "native-scene-artifact/1";
     private const int MaximumPngBytes = 67_108_864;
@@ -136,16 +136,21 @@ internal sealed class NativeSceneSessionBinding : IAsyncDisposable
         CancellationToken cancellationToken) => ObserveBoundAsync(isSessionCurrent, cancellationToken,
             (bridge, target, hwnd, current) => _uiInvoke.ObserveAsync(bridge, target, hwnd, maxDepth, maxChildren, current, cancellationToken));
 
+    /// <summary>
+    /// The five released discovery tools. A configured bridge owns the route; an
+    /// absent bridge selects the packaged read-only fallback; an explicitly configured
+    /// but unusable or failing bridge stays fail-closed and never reaches the fallback.
+    /// </summary>
     internal Task<JsonObject> ObserveLegacyDiscoveryAsync(string tool, JsonObject arguments, JsonObject? selectedWindow,
-        Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveBoundAsync(isSessionCurrent, cancellationToken,
-            (bridge, target, hwnd, current) => _uiInvoke.ObserveLegacyAsync(bridge, target, hwnd, tool, arguments, selectedWindow, current, cancellationToken));
+        Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
+            tool, arguments, selectedWindow, isSessionCurrent, cancellationToken);
 
     private async Task<JsonObject> ObserveBoundAsync(Func<bool> isSessionCurrent, CancellationToken cancellationToken,
-        Func<string, NativeSceneTargetIdentity, long, Func<bool>, Task<JsonObject>> observe)
+        Func<string, NativeSceneTargetIdentity, long, Func<bool>, Task<JsonObject>> observe, bool allowUnconfiguredBridge = false)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND");
-        if (!OperatingSystem.IsWindows() || !TryGetBridgePath(out var bridgePath))
+        if (!OperatingSystem.IsWindows() || (!TryGetBridgePath(out var bridgePath) && !allowUnconfiguredBridge))
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
         if (_session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) ||
             !TryGetBoundWindowHandle(out var hwnd))
