@@ -90,6 +90,35 @@ internal static class NativeUiDiscoveryContract
         return true;
     }
 
+    internal static bool IsWindowIdentity(JsonObject window) => window.Count == 2 &&
+        long.TryParse(Text(window, "hwnd"), NumberStyles.None, CultureInfo.InvariantCulture, out var hwnd) && hwnd > 0 &&
+        IsRuntimeId(window["runtimeId"]);
+
+    internal static bool IsLegacyObservation(JsonObject result, JsonObject request, string processIdentity, long mainHwnd)
+    {
+        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "error" or "errorType")))
+            return false;
+        if (result.ContainsKey("errorType") && (!result.ContainsKey("error") || Text(request, "tool") != "ui_find_element" ||
+            Text(result, "errorType") != "element_not_found")) return false;
+        if (result.ContainsKey("error"))
+            return !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
+        if (result["data"] is not JsonObject data || result["window"] is not JsonObject window || !IsWindowIdentity(window))
+            return false;
+        if (Text(request, "tool") == "ui_switch_window")
+        {
+            if (!Boolean(data["switched"], out var switched) || !switched) return false;
+        }
+        else
+        {
+            if (request["selectedWindow"] is JsonObject selected ? !JsonNode.DeepEquals(window, selected) :
+                Text(window, "hwnd") != mainHwnd.ToString(CultureInfo.InvariantCulture)) return false;
+        }
+        if (!result.ContainsKey("target")) return true;
+        return Text(request, "tool") == "ui_find_element" && result["target"] is JsonObject target && target.Count == 4 &&
+            Text(target, "processIdentity") == processIdentity && Text(target, "hwnd") == Text(window, "hwnd") &&
+            JsonNode.DeepEquals(target["rootRuntimeId"], window["runtimeId"]) && IsRuntimeId(target["elementRuntimeId"]);
+    }
+
     internal static string? Text(JsonObject value, string name) =>
         value[name] is JsonValue field && field.TryGetValue<string>(out var text) ? text : null;
 

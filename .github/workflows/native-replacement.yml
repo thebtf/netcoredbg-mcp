@@ -1,10 +1,10 @@
 name: Native replacement
 
-run-name: ${{ inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) || format('Native replacement / {0}', inputs.card || 'NCD-027') }}
+run-name: ${{ (inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform)) || (inputs.card == 'NCD-046' && format('Native replacement / {0}', inputs.card)) || ((inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification')) == 'winforms-modal' && 'Window diagnostic / NCD-028') || ((inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification')) == 'preflight' && 'Window preflight / NCD-028') || format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027')) }}
 
 on:
   push:
-    branches: [task/NCD-027]
+    branches: [task/NCD-027, task/NCD-028]
   workflow_dispatch:
     inputs:
       card:
@@ -12,7 +12,13 @@ on:
         type: choice
         required: true
         default: NCD-027
-        options: [NCD-027, NCD-046]
+        options: [NCD-027, NCD-028, NCD-046]
+      scope:
+        description: Full acceptance, build checks only, or one WinForms modal diagnostic
+        type: choice
+        options: [qualification, preflight, winforms-modal]
+        default: qualification
+        required: true
       install_platform:
         description: One install platform for diagnosis, or all five for acceptance
         type: choice
@@ -34,6 +40,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Reject a window-only scope on the install card
+        shell: bash
+        run: |
+          if [ "${{ inputs.scope }}" != "qualification" ]; then
+            echo "The install card accepts only scope=qualification; got '${{ inputs.scope }}'." >&2
+            exit 1
+          fi
       - name: Compare both frozen release records to Samsung's published metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -114,10 +127,13 @@ jobs:
           if-no-files-found: warn
 
   parity:
-    name: NCD-027 / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (!inputs.card || inputs.card == 'NCD-027')
+    name: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }} / windows-x64
+    env:
+      PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
+      PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card != 'NCD-046'
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
       - name: Check out the exact run source
         uses: actions/checkout@v6
@@ -130,10 +146,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $scratch = Join-Path $env:RUNNER_TEMP "ncd-027-native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ($env:PARITY_MODE -eq 'winforms-modal' -and $env:PARITY_CARD -ne 'NCD-028') {
+            throw 'The WinForms modal diagnostic applies only to NCD-028.'
+          }
+          $scratch = Join-Path $env:RUNNER_TEMP "native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           if (Test-Path -LiteralPath $scratch) { throw "This run's scratch already exists: $scratch" }
           New-Item -ItemType Directory -Path $scratch | Out-Null
-          "NCD027_SCRATCH=$scratch" >> $env:GITHUB_ENV
+          "PARITY_SCRATCH=$scratch" >> $env:GITHUB_ENV
           Write-Host "Isolated scratch for this run is $scratch"
 
       - name: Admit the disposable Windows x64 runner
@@ -152,7 +171,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The checkout has no readable commit.' }
           $sha = "$sha".Trim()
           if ($sha -ne $env:GITHUB_SHA) { throw 'The checkout is not the run source.' }
-          "NCD027_RUNNER_IMAGE=$($env:ImageOS):$($env:ImageVersion)" >> $env:GITHUB_ENV
+          "PARITY_RUNNER_IMAGE=$($env:ImageOS):$($env:ImageVersion)" >> $env:GITHUB_ENV
           Write-Host "Isolated Windows x64 runner image $($env:ImageOS):$($env:ImageVersion) at $sha"
 
       - name: Set up the .NET SDKs
@@ -179,7 +198,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $scratch = $env:NCD027_SCRATCH
+          $scratch = $env:PARITY_SCRATCH
           if (-not (Test-Path -LiteralPath $scratch -PathType Container)) {
             throw "This run's scratch is missing: $scratch"
           }
@@ -202,8 +221,8 @@ jobs:
           Expand-Archive -LiteralPath $download -DestinationPath $stock
           $adapter = @(Get-ChildItem -LiteralPath $stock -File -Recurse -Filter netcoredbg.exe)
           if ($adapter.Count -ne 1) { throw 'Expected exactly one stock adapter executable.' }
-          "NCD027_PACKAGE=$package" >> $env:GITHUB_ENV
-          "NCD027_DEBUGGER=$($adapter[0].FullName)" >> $env:GITHUB_ENV
+          "PARITY_PACKAGE=$package" >> $env:GITHUB_ENV
+          "PARITY_DEBUGGER=$($adapter[0].FullName)" >> $env:GITHUB_ENV
           Write-Host "Package $package holds $($entries.Count) entries; stock adapter is $($adapter[0].FullName)"
 
       - name: Read the numeric identity of this running job
@@ -213,7 +232,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $name = 'NCD-027 / windows-x64'
+          $name = "$env:PARITY_CARD / windows-x64"
           $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
           $headers = @{
             Authorization = "Bearer $env:GH_TOKEN"
@@ -239,51 +258,108 @@ jobs:
           if ($found.Count -ne 1) { throw "Expected exactly one running $name job; found $($found.Count)." }
           $jobId = [long]$found[0].id
           if ($jobId -le 0) { throw 'The running job does not report a positive numeric identity.' }
-          "NCD027_JOB_ID=$jobId" >> $env:GITHUB_ENV
+          "PARITY_JOB_ID=$jobId" >> $env:GITHUB_ENV
           Write-Host "Running job $name is $jobId"
 
-      - name: Capture the two-sided installed evidence
-        id: capture
+      - name: Check discovery contracts before opening fixture windows
+        if: env.PARITY_CARD == 'NCD-028'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m tests.native_replacement_bootstrap capture --package $env:NCD027_PACKAGE --debugger $env:NCD027_DEBUGGER --scratch-parent $env:NCD027_SCRATCH --output (Join-Path $env:NCD027_SCRATCH 'evidence') --source-sha $env:GITHUB_SHA --runner-image "$env:NCD027_RUNNER_IMAGE" --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --job-id $env:NCD027_JOB_ID
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeRootBoundaryTests|FullyQualifiedName~ScopedDiscoveryXPathTests|FullyQualifiedName~DiscoveryNodeBudgetTests|FullyQualifiedName~NativeUiFallbackContainmentTests|FullyQualifiedName~LegacyDiscovery|FullyQualifiedName~NativeUiFallbackContractTests|FullyQualifiedName~NativeUiFallbackSelectionTests|FullyQualifiedName~NativeUiFallbackRouteTests'
+          uvx --from pytest==9.0.2 --with pytest-asyncio==1.3.0 --with psutil==7.2.2 pytest -q -o addopts= -p no:cacheprovider tests/test_native_window_discovery_consumer.py tests/test_native_window_discovery_receipt.py tests/test_native_window_discovery_runner.py tests/test_native_window_fallback_consumer.py
 
-      - name: Retain the exact native ZIP used in the comparison
+      - name: Inspect one installed WinForms modal without running the other desktop journeys
+        if: env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'winforms-modal'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::UserInteractive) { throw 'An isolated interactive desktop is required.' }
+          dotnet publish tests/fixtures/SmokeTestApp/SmokeTestApp.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'SmokeTestApp')
+          python -m tests.native_window_modal_diagnostic
+
+      - name: Retain the modal diagnostic, never as a parity receipt
+        if: always() && env.PARITY_MODE == 'winforms-modal'
         uses: actions/upload-artifact@v7
         with:
-          name: package-NCD-027-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-027-native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-windows-x64.zip
+          name: diagnostic-winforms-modal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic
+          if-no-files-found: warn
+
+      - name: Prepare the released reference bridge and owned desktop fixtures
+        if: env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'qualification'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::UserInteractive) { throw 'Window discovery requires an isolated interactive desktop.' }
+          $scratch = $env:PARITY_SCRATCH
+          $archive = Join-Path $scratch 'reference-bridge-source.zip'
+          git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
+          $source = Join-Path $scratch 'reference-source'
+          Expand-Archive -LiteralPath $archive -DestinationPath $source
+          dotnet publish (Join-Path $source 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'reference-bridge')
+          dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
+          foreach ($fixture in 'ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') {
+            dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
+          }
+
+      - name: Capture the two-sided installed evidence
+        id: capture
+        if: env.PARITY_MODE == 'qualification'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $scratch = $env:PARITY_SCRATCH
+          $capture = @('capture', '--package', $env:PARITY_PACKAGE, '--debugger', $env:PARITY_DEBUGGER,
+            '--scratch-parent', $scratch, '--output', (Join-Path $scratch 'evidence'), '--source-sha', $env:GITHUB_SHA,
+            '--runner-image', $env:PARITY_RUNNER_IMAGE, '--run-id', $env:GITHUB_RUN_ID, '--attempt', $env:GITHUB_RUN_ATTEMPT, '--job-id', $env:PARITY_JOB_ID)
+          if ($env:PARITY_CARD -eq 'NCD-028') {
+            python -m tests.native_window_discovery_runner @capture --reference-bridge (Join-Path $scratch 'reference-bridge/FlaUIBridge.exe') --wpf (Join-Path $scratch 'ProviderAttachFixture/ProviderAttachFixture.dll') --winforms (Join-Path $scratch 'SmokeTestApp/SmokeTestApp.dll') --avalonia (Join-Path $scratch 'AvaloniaSmokeApp/AvaloniaSmokeApp.dll')
+          } else {
+            python -m tests.native_replacement_bootstrap @capture
+          }
+
+      - name: Retain the exact native ZIP used in the comparison
+        if: env.PARITY_MODE == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-windows-x64.zip
           if-no-files-found: error
           compression-level: 0
 
       - name: Retain the two-sided evidence
         id: upload
-        if: success()
+        if: success() && env.PARITY_MODE == 'qualification'
         uses: actions/upload-artifact@v7
         with:
-          name: NCD-027-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-027-native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          name: ${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: error
           overwrite: false
 
       - name: Print the exact evidence receipt
+        if: env.PARITY_MODE == 'qualification'
         shell: pwsh
         env:
-          NCD027_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          PARITY_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $archive = $env:NCD027_ARCHIVE_DIGEST -creplace '^sha256:', ''
-          python -m tests.native_replacement_bootstrap receipt --output (Join-Path $env:NCD027_SCRATCH 'evidence') --package $env:NCD027_PACKAGE --archive-sha256 $archive --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --job-id $env:NCD027_JOB_ID --runner-image "$env:NCD027_RUNNER_IMAGE"
+          $archive = $env:PARITY_ARCHIVE_DIGEST -creplace '^sha256:', ''
+          $module = if ($env:PARITY_CARD -eq 'NCD-028') { 'tests.native_window_discovery_runner' } else { 'tests.native_replacement_bootstrap' }
+          python -m $module receipt --output (Join-Path $env:PARITY_SCRATCH 'evidence') --package $env:PARITY_PACKAGE --archive-sha256 $archive --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --job-id $env:PARITY_JOB_ID --runner-image "$env:PARITY_RUNNER_IMAGE"
 
       - name: Retain the partial captures of a failed run
-        if: failure() && steps.upload.outcome != 'success'
+        if: failure() && env.PARITY_MODE == 'qualification' && steps.upload.outcome != 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: incomplete-NCD-027-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-027-native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          name: incomplete-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: ignore
           overwrite: false
 
@@ -292,12 +368,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrEmpty($env:NCD027_SCRATCH)) {
+          if ([string]::IsNullOrEmpty($env:PARITY_SCRATCH)) {
             Write-Host 'This run never registered a scratch, so there is nothing of its own to remove.'
             return
           }
-          $owned = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP "ncd-027-native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")))
-          $registered = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($env:NCD027_SCRATCH))
+          $owned = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP "native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")))
+          $registered = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath($env:PARITY_SCRATCH))
           if (-not [string]::Equals($registered, $owned, [StringComparison]::OrdinalIgnoreCase)) {
             throw "This run registered a scratch it does not own: $registered"
           }

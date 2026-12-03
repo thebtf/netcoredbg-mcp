@@ -74,6 +74,13 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
     }
 
+    private static JsonObject InvalidObservation(Exception? error)
+    {
+        FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(
+            FlaUIBridge.Commands.NativeWindowReadDiagnostic.Code(FlaUIBridge.Commands.WindowReadStage.PipeEnvelope, error));
+        return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
+    }
+
     internal async Task<JsonObject> ObserveAsync(string authorizationNonce, JsonObject request, CancellationToken cancellationToken)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
@@ -88,24 +95,23 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
             {
                 var code = NativeUiDiscoveryContract.Text(response, "code");
+                FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(code);
                 return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
                     "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
             }
-            return NativeUiDiscoveryContract.Text(response, "kind") == "ui_window_tree"
-                ? response : NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
+            var expectedKind = NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
+                ? "legacy_discovery" : "ui_window_tree";
+            if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
+            return InvalidObservation(null);
         }
         catch (OperationCanceledException) { throw; }
         catch (NativeUiDiscoveryLimitException)
         {
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_LIMIT_EXCEEDED");
         }
-        catch (InvalidDataException)
+        catch (Exception error) when (error is InvalidDataException or JsonException)
         {
-            return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
-        }
-        catch (JsonException)
-        {
-            return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
+            return InvalidObservation(error);
         }
         catch (Exception)
         {
@@ -164,7 +170,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             throw new InvalidDataException("The helper response frame is invalid.");
         var payload = new byte[length];
         await _pipe.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
-        if (JsonNode.Parse(payload) is not JsonObject envelope || envelope.Count != 3 ||
+        if (FlaUIBridge.Commands.DiscoveryResponseJson.Parse(payload) is not JsonObject envelope || envelope.Count != 3 ||
             !StringComparer.Ordinal.Equals(ReadString(envelope, "nonce"), nonce) ||
             !StringComparer.Ordinal.Equals(ReadString(envelope, "correlationId"), correlationId) ||
             envelope["response"] is not JsonObject response)

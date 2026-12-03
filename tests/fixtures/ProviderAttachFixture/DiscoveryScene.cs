@@ -1,0 +1,508 @@
+using System.Globalization;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Threading;
+using NativeDiscoveryFixture;
+
+namespace ProviderAttachFixture;
+
+/// <summary>
+/// Opt-in self-driving scene for NCD-028. Active only when
+/// <c>NATIVE_DISCOVERY_ORACLE_DIR</c> is set; the ordinary attach fixture keeps its
+/// existing behaviour otherwise. With <c>NATIVE_DISCOVERY_ROLE=decoy</c> the same
+/// binary runs a foreign single-window decoy instead.
+/// </summary>
+internal sealed class DiscoveryScene
+{
+    private readonly string _directory;
+    private readonly DiscoveryObservationWriter _writer;
+    private readonly DispatcherTimer _timer;
+    private readonly List<string> _appliedActions = new();
+    private readonly List<DiscoveryWindowFact> _closedWindows = new();
+    private readonly List<DiscoveryRejection> _rejections = new();
+    private readonly DiscoveryInputTracker _input = new();
+    private readonly DecoySceneState? _decoy;
+
+    private string _rejectionReason = string.Empty;
+
+    // Kept here rather than in the shared protocol file: only the WPF opt-in scene
+    // owns grids, and the consumer repeats these two literals.
+    private const string SelectedGridAutomationId = "DiscoverySelectedGrid";
+    private const string EmptyGridAutomationId = "DiscoveryEmptyGrid";
+
+    private DiscoveryPostResult? _post;
+
+    private long _sequence;
+    private bool _exitRequested;
+    private Window? _main;
+    private Window? _modal;
+    private Window? _popup;
+    private string? _mainHandle;
+    private string? _modalHandle;
+    private string? _popupHandle;
+
+    private DiscoveryScene(string directory, bool decoy)
+    {
+        _directory = directory;
+        if (decoy)
+            _decoy = new DecoySceneState();
+        _writer = new DiscoveryObservationWriter(
+            directory,
+            decoy ? DiscoveryContract.DecoyObservationFileName : null);
+        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(DiscoveryContract.PollIntervalMilliseconds) };
+        _timer.Tick += OnTick;
+    }
+
+    public static void Run(string directory, bool decoy)
+        => new DiscoveryScene(directory, decoy).Start(decoy);
+
+    private void Start(bool decoy)
+    {
+        if (Application.Current is { } application)
+            application.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
+        if (decoy)
+        {
+            _main = CreateDecoyWindow();
+            _main.Show();
+        }
+        else
+        {
+            _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, 320);
+            _main.Show();
+        }
+
+        _timer.Start();
+        Publish(force: true);
+    }
+
+    private Window CreateWindow(string role, string title, int width, int height)
+    {
+        var marker = new TextBlock
+        {
+            Text = DiscoveryContract.MarkerName(role),
+            FontSize = 14,
+        };
+        AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
+        AutomationProperties.SetName(marker, DiscoveryContract.MarkerName(role));
+
+        var content = new StackPanel();
+        content.Children.Add(marker);
+        if (role == "main")
+        {
+            // NCD-028: the released ui_query(fields=["selection"]) route reads a
+            // DataGrid's own selected rows, so the opt-in main window owns one grid
+            // whose row is selected when the scene is built and one that never is.
+            content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
+            content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+        }
+
+        var root = new GroupBox
+        {
+            Header = role,
+            Content = content,
+            Padding = new Thickness(12),
+            Margin = new Thickness(8),
+        };
+        AutomationProperties.SetAutomationId(root, DiscoveryContract.RootAutomationId);
+        AutomationProperties.SetName(root, DiscoveryContract.RootAutomationId);
+
+        var window = new Window
+        {
+            Title = title,
+            Width = width,
+            Height = height,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = 220,
+            Top = 220,
+            Content = root,
+        };
+        AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
+        AutomationProperties.SetName(window, title);
+        window.SourceInitialized += (_, _) => CaptureHandle(role, window);
+        return window;
+    }
+
+    private void CaptureHandle(string role, Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        if (handle == IntPtr.Zero)
+            return;
+        var text = handle.ToInt64().ToString(CultureInfo.InvariantCulture);
+        switch (role)
+        {
+            case "main": _mainHandle = text; break;
+            case "modal": _modalHandle = text; break;
+            case "popup": _popupHandle = text; break;
+        }
+    }
+
+    /// <summary>
+    /// One ordinary WPF DataGrid for the NCD-028 grid-selection route: real rows of a
+    /// real item source, and a selection fixed when the scene is built. <paramref
+    /// name="selectedIndex"/> -1 leaves the grid with no selection at all, so the two
+    /// grids stay distinguishable without any input the fixture would have to send.
+    /// </summary>
+    private static DataGrid CreateDiscoveryGrid(string automationId, int selectedIndex)
+    {
+        var grid = new DataGrid
+        {
+            AutoGenerateColumns = false,
+            IsReadOnly = true,
+            EnableRowVirtualization = false,
+            SelectionMode = DataGridSelectionMode.Single,
+            SelectionUnit = DataGridSelectionUnit.FullRow,
+            Height = 88,
+            Margin = new Thickness(0, 8, 0, 0),
+            ItemsSource = new[]
+            {
+                new DiscoveryGridRow($"{automationId} Alpha", "alpha"),
+                new DiscoveryGridRow($"{automationId} Beta", "beta"),
+                new DiscoveryGridRow($"{automationId} Gamma", "gamma"),
+            },
+            Columns =
+            {
+                new DataGridTextColumn
+                {
+                    Header = "Label",
+                    Binding = new System.Windows.Data.Binding(nameof(DiscoveryGridRow.Label)),
+                },
+                new DataGridTextColumn
+                {
+                    Header = "Note",
+                    Binding = new System.Windows.Data.Binding(nameof(DiscoveryGridRow.Note)),
+                },
+            },
+        };
+        AutomationProperties.SetAutomationId(grid, automationId);
+        AutomationProperties.SetName(grid, automationId);
+        // No click and no key press ever reaches these grids: the one selection that
+        // exists is the one written here.
+        grid.SelectedIndex = selectedIndex;
+        return grid;
+    }
+
+    private sealed record DiscoveryGridRow(string Label, string Note);
+
+    private Window CreateDecoyWindow()
+    {
+        var state = _decoy!;
+        var marker = new TextBlock
+        {
+            Text = state.MarkerText,
+            FontSize = 14,
+        };
+        AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
+        AutomationProperties.SetName(marker, DiscoveryContract.DecoyMarkerName);
+
+        var action = new Button
+        {
+            Content = "Decoy action",
+            Width = 120,
+            Height = 28,
+            Margin = new Thickness(0, 12, 0, 0),
+        };
+        AutomationProperties.SetAutomationId(action, DiscoveryContract.DecoyActionAutomationId);
+        action.Click += (_, _) => Interlocked.Increment(ref state.InvokeCount);
+
+        var stack = new StackPanel();
+        stack.Children.Add(marker);
+        stack.Children.Add(action);
+
+        var root = new GroupBox
+        {
+            Header = "decoy",
+            Content = stack,
+            Padding = new Thickness(12),
+            Margin = new Thickness(8),
+        };
+        AutomationProperties.SetAutomationId(root, DiscoveryContract.RootAutomationId);
+        AutomationProperties.SetName(root, DiscoveryContract.RootAutomationId);
+
+        var window = new Window
+        {
+            Title = DiscoveryContract.DecoyTitle,
+            Width = 320,
+            Height = 200,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = 700,
+            Top = 220,
+            Content = root,
+        };
+        AutomationProperties.SetAutomationId(window, DiscoveryContract.DecoyWindowAutomationId);
+        AutomationProperties.SetName(window, DiscoveryContract.DecoyTitle);
+        window.SourceInitialized += (_, _) => CaptureHandle("main", window);
+        window.Activated += (_, _) => Interlocked.Increment(ref state.ActivatedCount);
+        window.PreviewKeyDown += (_, _) => Interlocked.Increment(ref state.KeyCount);
+        window.AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((_, e) =>
+        {
+            Interlocked.Increment(ref state.MouseCount);
+            if (!ReferenceEquals(e.OriginalSource, window)) Interlocked.Increment(ref state.ChildMouseCount);
+        }), handledEventsToo: true);
+        window.AddHandler(Keyboard.GotKeyboardFocusEvent, new KeyboardFocusChangedEventHandler((_, e) =>
+        {
+            if (!ReferenceEquals(e.NewFocus, window)) Interlocked.Increment(ref state.ChildFocusCount);
+        }), handledEventsToo: true);
+        window.IsKeyboardFocusWithinChanged += (_, e) =>
+        {
+            if (e.NewValue is true)
+                Interlocked.Increment(ref state.FocusCount);
+        };
+        return window;
+    }
+
+    private void OnTick(object? sender, EventArgs e)
+    {
+        if (_exitRequested)
+            return;
+
+        var decoy = _decoy is not null;
+        var command = DiscoveryCommands.TryRead(_directory, _sequence, decoy);
+        if (command is null)
+        {
+            Publish();
+            return;
+        }
+
+        _sequence = command.Sequence;
+        if (!Apply(command))
+        {
+            _rejections.Add(new DiscoveryRejection(command.Sequence, command.Action, _rejectionReason));
+            Publish(force: true);
+            return;
+        }
+        _appliedActions.Add(command.Action);
+        Publish(force: true);
+    }
+
+    /// <summary>
+    /// Applies one command. Returns false when the fixture refuses it, leaving the
+    /// windows exactly as they were; the reason is in <see cref="_rejectionReason"/>.
+    /// </summary>
+    private bool Apply(DiscoveryCommand command)
+    {
+        _rejectionReason = string.Empty;
+        if (_decoy is not null)
+        {
+            // The decoy answers the private freshness probe and exit, and refuses every UI
+            // action: a sample republishes its own state at the asked sequence without
+            // touching a window, a marker or a counter.
+            if (command.Action == DiscoveryContract.Sample)
+            {
+                _decoy.AcknowledgeSample(command.Sequence);
+                Publish(force: true);
+                return true;
+            }
+
+            Interlocked.Exchange(ref _decoy.Sequence, command.Sequence);
+            if (command.Action != DiscoveryContract.Exit)
+                return Refuse("the decoy host only honours exit");
+            Exit();
+            return true;
+        }
+
+        switch (command.Action)
+        {
+            case DiscoveryContract.OpenModal:
+                if (_modal is not null)
+                    return Refuse("a modal dialog is already open");
+                _main!.Dispatcher.BeginInvoke(new Action(OpenModal));
+                return true;
+            case DiscoveryContract.OpenPopup:
+                if (_popup is not null)
+                    return Refuse("an owned popup is already open");
+                if (!_input.EverOpenedPopup)
+                    return Refuse("open-popup only reopens: a scoped Enter must open the popup first");
+                OpenPopup();
+                return true;
+            case DiscoveryContract.PostEnter:
+                // A refusal never republishes an earlier post's evidence: the answer to
+                // this sequence is a fresh refusal naming why no Enter was posted.
+                _post = null;
+                if (_popup is not null) return Refuse("an owned popup is already open");
+                if (_modal is null)
+                    return Refuse("no live modal to receive the scoped Enter");
+                var posted = DiscoveryScopedInput.PostEnter(_input, _modalHandle, command.Sequence);
+                _post = posted;
+                if (!posted.Dispatched)
+                    return Refuse(posted.Reason ?? "the scoped Enter was not posted");
+                return true;
+            case DiscoveryContract.CloseChild:
+                return CloseChild();
+            case DiscoveryContract.Exit:
+                Exit();
+                return true;
+            default:
+                return Refuse("unknown action");
+        }
+    }
+
+    private bool Refuse(string reason)
+    {
+        _rejectionReason = reason;
+        return false;
+    }
+
+    private void AttachInputHook(string role, Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        if (handle == IntPtr.Zero)
+            return;
+        var source = HwndSource.FromHwnd(handle);
+        if (source is null)
+            return;
+
+        // The scoped expectation is the modal's own HWND: only a message that really
+        // arrives at this window proc can satisfy AC-028-2.
+        if (role == "modal")
+            _input.Arm(DiscoveryContract.HandleText(handle), Environment.ProcessId);
+
+        source.AddHook((IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+            => OnWindowMessage(hwnd, message, wParam));
+    }
+
+    /// <summary>
+    /// The modal's own window procedure observes the synchronous fixture message without
+    /// requiring keyboard focus. Opening the popup here records the actual recipient rather
+    /// than assuming WPF will also raise a routed KeyDown.
+    /// </summary>
+    private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam)
+    {
+        if (message is not (DiscoveryInputFact.MessageKeyDownId
+            or DiscoveryInputFact.MessageKeyUpId or DiscoveryInputFact.MessageCharId))
+            return IntPtr.Zero;
+
+        var recipient = DiscoveryContract.HandleText(hwnd);
+        if (!_input.ReportKey(DiscoveryInputFact.CaptureWpfHook, message, wParam.ToInt32(),
+                recipient, _sequence, out _))
+            return IntPtr.Zero;
+
+        _main?.Dispatcher.InvokeAsync(() =>
+        {
+            OpenPopup();
+            Publish(force: true);
+        }, DispatcherPriority.Input);
+        return IntPtr.Zero;
+    }
+
+    private void OpenModal()
+    {
+        if (_modal is not null || _main is null)
+            return;
+
+        var modal = CreateWindow("modal", DiscoveryContract.ModalTitle, 380, 220);
+        modal.Owner = _main;
+        modal.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        modal.SourceInitialized += (_, _) => AttachInputHook("modal", modal);
+        modal.ContentRendered += (_, _) => Publish(force: true);
+        _modal = modal;
+        try
+        {
+            // Same-process modal: ShowDialog blocks this dispatcher frame until the
+            // dialog closes, which keeps the command loop honest about phase.
+            modal.ShowDialog();
+        }
+        finally
+        {
+            _input.Disarm();
+            if (ReferenceEquals(_modal, modal))
+            {
+                _closedWindows.Add(Fact("modal", DiscoveryContract.ModalTitle, _modalHandle));
+                _modal = null;
+            }
+        }
+    }
+
+    private void OpenPopup()
+    {
+        if (_popup is not null || _main is null)
+            return;
+
+        var popup = CreateWindow("popup", DiscoveryContract.PopupTitle, 320, 200);
+        popup.Owner = _main;
+        popup.Left += 40;
+        popup.Top += 40;
+        popup.ContentRendered += (_, _) => Publish(force: true);
+        popup.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_popup, popup))
+            {
+                _closedWindows.Add(Fact("popup", DiscoveryContract.PopupTitle, _popupHandle));
+                _popup = null;
+                _input.Rearm();
+                Publish(force: true);
+            }
+        };
+        _input.PopupShown();
+        _popup = popup;
+        popup.Show();
+    }
+
+    /// <summary>
+    /// Closes one owned child window. With no popup and no modal there is nothing this
+    /// command owns to close, so it refuses: the main window is never a child, and a
+    /// command that names a child must not close the window that owns the scene.
+    /// </summary>
+    private bool CloseChild()
+    {
+        if (_popup is not null)
+        {
+            _popup.Close();
+            return true;
+        }
+        if (_modal is not null)
+        {
+            _modal.Close();
+            return true;
+        }
+        return Refuse("no owned child window to close");
+    }
+
+    private void Exit()
+    {
+        _exitRequested = true;
+        _timer.Stop();
+
+        _popup?.Close();
+        _modal?.Close();
+        _main?.Close();
+        _popup = null;
+        _modal = null;
+        _main = null;
+        Publish(force: true);
+
+        if (Application.Current is { } application)
+            application.Shutdown();
+    }
+
+    private static DiscoveryWindowFact Fact(string role, string title, string? handle)
+        => new(role, title, handle, Visible: false, OwnerHandle: null,
+            PlatformHandleDescriptor: null, DiscoveryContract.MarkerName(role));
+
+    private void Publish(bool force = false)
+    {
+        if (_decoy is not null)
+        {
+            _writer.Write(_decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested), force);
+            return;
+        }
+
+        var live = new List<DiscoveryWindowFact>();
+        if (_main is not null)
+            live.Add(new DiscoveryWindowFact("main", _main.Title, _mainHandle, _main.IsVisible, null,
+                null, DiscoveryContract.MarkerName("main")));
+        if (_modal is not null)
+            live.Add(new DiscoveryWindowFact("modal", _modal.Title, _modalHandle, _modal.IsVisible,
+                _mainHandle, null, DiscoveryContract.MarkerName("modal")));
+        if (_popup is not null)
+            live.Add(new DiscoveryWindowFact("popup", _popup.Title, _popupHandle, _popup.IsVisible,
+                _mainHandle, null, DiscoveryContract.MarkerName("popup")));
+
+        var observation = DiscoveryObservation.Create(
+            _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        _writer.Write(observation, force);
+    }
+}

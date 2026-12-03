@@ -10,6 +10,16 @@ internal static class NativeCommandLine
 {
     internal static async Task<bool> HandleAsync(string[] arguments)
     {
+        // The read-only discovery helper is a private one-shot mode, not a client
+        // surface; it must be handled before any MCP serving starts.
+        if (arguments.Length != 0 &&
+            string.Equals(arguments[0], NativeUi.NativeUiFallbackDiscovery.PipeMode, StringComparison.Ordinal))
+        {
+            NativeUi.NativeUiFallbackHelper.TryHandle(arguments, out var helperExitCode);
+            Environment.ExitCode = helperExitCode;
+            return true;
+        }
+
         if (!arguments.Contains("--legacy-compat", StringComparer.Ordinal))
             return false;
 
