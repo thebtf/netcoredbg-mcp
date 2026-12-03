@@ -28,6 +28,7 @@ import asyncio
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -775,6 +776,37 @@ def windows_or_linux() -> bool:
     return os.name == "nt" or sys.platform == "linux"
 
 
+# The labels the qualification actually runs on. ``family_empty`` reads only these two,
+# so the recorded platform must be one of them: ``sys.platform`` reports ``win32`` and
+# ``linux``, which no cleanup check accepts.
+PLATFORM_LABELS = {
+    ("win32", "AMD64"): "windows-x64",
+    ("win32", "x86_64"): "windows-x64",
+    ("linux", "x86_64"): "linux-x64",
+    ("linux", "AMD64"): "linux-x64",
+}
+
+
+def canonical_platform(label: str | None = None) -> str:
+    """Resolve the evidence platform label, refusing an unrecognised explicit one.
+
+    An omitted label is computed from the host so a clean local run is not failed by a
+    label nothing reads. An explicit label is validated here, before any server starts,
+    rather than after a whole scenario has been observed under a name no check accepts.
+    """
+    if label is None:
+        resolved = PLATFORM_LABELS.get((sys.platform, platform.machine()))
+        if resolved is None:
+            raise ValueError(
+                f"unsupported host for expression qualification: {sys.platform}/{platform.machine()}"
+            )
+        return resolved
+    require(label in set(PLATFORM_LABELS.values()), f"unknown platform label: {label}")
+    require(PLATFORM_LABELS.get((sys.platform, platform.machine())) == label,
+            f"platform label {label} does not describe this host ({sys.platform}/{platform.machine()})")
+    return label
+
+
 def jsonpath_case_status(
     golden: dict, reference: dict, candidate: dict, platform_supported: bool, case: dict | None = None
 ) -> tuple[str, list[str]]:
@@ -1162,7 +1194,11 @@ async def capture_regex_sources(
         error.partial_rows = rows
         if hasattr(error, "opening"): rows["_failed_open"] = error.opening
         raise
-    except (OSError, ValueError, EOFError, RuntimeError) as error:
+    # ``asyncio.TimeoutError`` is not ``OSError`` on Python 3.10, so a replacement
+    # server whose ``initialize`` never answered escapes the tuple above. Cancellation
+    # stays on its own handler; a reopen timeout only ends the remaining cases, and the
+    # rows already observed stay in the archive instead of becoming ``failed_rows``.
+    except (OSError, ValueError, EOFError, RuntimeError, asyncio.TimeoutError) as error:
         for case in plan:
             if case["id"] not in rows:
                 rows[case["id"]] = {"request": None, "response": None, "norm": {"outcome": "transport_error", "detail": str(error)}}
@@ -1286,7 +1322,10 @@ async def capture_jsonpath_cases(
         error.partial_rows = rows
         if hasattr(error, "opening"): rows["_failed_open"] = error.opening
         raise
-    except (OSError, ValueError, EOFError, RuntimeError) as error:
+    # Same reason as the source route: a replacement peer whose ``initialize`` expired
+    # raises ``asyncio.TimeoutError``, which is not an ``OSError`` on Python 3.10. The
+    # cases already answered are real observations and must survive that timeout.
+    except (OSError, ValueError, EOFError, RuntimeError, asyncio.TimeoutError) as error:
         for case in cases:
             if case["id"] not in rows:
                 rows[case["id"]] = {"request": None, "response": None, "norm": {"outcome": "transport_error", "detail": str(error)}}
@@ -1544,22 +1583,60 @@ async def probe_output_journey(
     return facts
 
 
+def failed_journey_record(error: BaseException) -> dict[str, Any]:
+    """Build the archived record for a console journey that raised.
+
+    ``probe_output_journey`` attaches its partial facts to the error; that record is
+    kept rather than replaced by an empty journey that would look merely unavailable.
+    An ``initialize`` that never answered still produced real frames and a finished
+    ``close()``, and those belong in the archive too: without them the run reads as a
+    peer that said nothing, not as one that timed out while opening.
+    """
+    partial = getattr(error, "journey", None)
+    record = dict(partial) if isinstance(partial, dict) else {"failedOpen": getattr(error, "opening", None)}
+    record.update(
+        {
+            "available": record.get("available"),
+            "launched": record.get("launched", False),
+            "output_ready": record.get("output_ready", False),
+            "complete": False,
+            "error": repr(error),
+            "calls": record.get("calls", []),
+            "frames": record.get("frames", []),
+        }
+    )
+    opening = record.get("failedOpen")
+    if isinstance(opening, dict):
+        record["frames"] = [*(opening.get("frames") or []), *record["frames"]]
+        record["cleanup"] = opening.get("cleanup") or record.get("cleanup") or {}
+    return record
+
+
 def expired_budget(body: dict) -> dict:
     """Read an expired deadline from the reply the peer actually sent.
 
     A bare error, the zero-budget argument refusal and a plain no-match all leave a
     route unproven: only a refusal that names an exceeded timeout is evidence that the
     route bounded the search, and only then is the absence of results meaningful.
+
+    The diagnostic alone is not the outcome. A reply that reports success with an
+    empty result set is an answer, however its message reads, so a timeout-shaped
+    message next to ``success: true`` is never accepted as proof of a bounded route.
     """
     detail = str(body.get("error") or body.get("message") or "")
     results, count = body.get("results"), body.get("count")
     partial = bool(results) or (type(count) is int and count > 0)
     lowered = detail.lower()
-    if not detail:
+    # ``error`` is how both peers mark a refusal; ``success: false`` is the same claim
+    # in the other envelope. Either one must be present for the deadline reading.
+    refused = body.get("success") is False or bool(str(body.get("error") or "").strip())
+    if body.get("success") is True:
+        classification = "reported_success"
+    elif not detail:
         classification = "no_match"
     elif "must be positive" in lowered:
         classification = "invalid_argument"
-    elif "exceeded" in lowered and "timeout" in lowered:
+    elif refused and "exceeded" in lowered and "timeout" in lowered:
         classification = "deadline_exceeded"
     else:
         classification = "refused"
@@ -1905,6 +1982,9 @@ def exchange_rows(
 
 
 async def run(arguments: argparse.Namespace, observe_family) -> int:
+    # Resolved first: an explicit label no cleanup check accepts must be refused before
+    # a server is launched under it, not after a whole scenario has been observed.
+    platform_label = canonical_platform(arguments.platform_label)
     reference_executable = arguments.reference.resolve(strict=True)
     candidate_executable = arguments.candidate.resolve(strict=True)
     debugger = arguments.debugger.resolve(strict=True)
@@ -1939,7 +2019,7 @@ async def run(arguments: argparse.Namespace, observe_family) -> int:
 
     provenance = {
         "schema": SCHEMA,
-        "platform": arguments.platform_label or sys.platform,
+        "platform": platform_label,
         "osName": os.name,
         "consumerPid": os.getpid(),
         "corpusSha256": sha256(corpus_path),
@@ -2042,22 +2122,9 @@ async def run(arguments: argparse.Namespace, observe_family) -> int:
                     side.executable, side.arguments, side_root, debugger, fixture, stdout_lines
                 )
             except Exception as error:
-                # ``probe_output_journey`` archives its partial calls, frames and cleanup
-                # on the raised error; that record is kept rather than replaced by an
-                # empty journey that would look merely unavailable.
-                partial = getattr(error, "journey", None)
-                output_rows[name] = partial if isinstance(partial, dict) else {"failedOpen": getattr(error, "opening", None)}
-                output_rows[name].update(
-                    {
-                        "available": output_rows[name].get("available"),
-                        "launched": output_rows[name].get("launched", False),
-                        "output_ready": output_rows[name].get("output_ready", False),
-                        "complete": False,
-                        "error": repr(error),
-                        "calls": output_rows[name].get("calls", []),
-                        "frames": output_rows[name].get("frames", []),
-                    }
-                )
+                # A journey that broke halfway is evidence of what the route did before it
+                # broke; the recorded calls, frames and cleanup are kept.
+                output_rows[name] = failed_journey_record(error)
             cleanup[f"{name}/output"] = output_rows[name].get("cleanup", {})
     except asyncio.CancelledError as error:
         write_json(output / "partial.json", {

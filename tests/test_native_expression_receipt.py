@@ -330,11 +330,72 @@ class WireTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "precedes initialize"):
             transactions([frame("sent", CALL), frame("received", REPLY), frame("sent", opening)], single_session=True)
 
-    def test_a_console_journey_that_reopens_a_session_is_refused(self):
-        """The live journey is one session; only the replaced routes may reinitialize."""
+    def test_a_console_call_needs_a_successful_initialize_reply(self):
+        """The live client holds an ``initialize`` result before any call is sent."""
         opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
         frames = [
             frame("sent", opening),
+            frame("sent", {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        with self.assertRaisesRegex(ValueError, "completed initialize handshake"):
+            transactions(frames, single_session=True)
+
+    def test_a_console_call_needs_the_initialized_notification(self):
+        opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        frames = [
+            frame("sent", opening),
+            frame("received", {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        with self.assertRaisesRegex(ValueError, "completed initialize handshake"):
+            transactions(frames, single_session=True)
+
+    def test_an_initialize_error_reply_does_not_open_the_session(self):
+        opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        frames = [
+            frame("sent", opening),
+            frame("received", {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "failed"}}),
+            frame("sent", {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        with self.assertRaisesRegex(ValueError, "completed initialize handshake"):
+            transactions(frames, single_session=True)
+
+    def test_the_completed_handshake_admits_the_console_call(self):
+        opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        frames = [
+            frame("sent", opening),
+            frame("received", {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}),
+            frame("sent", {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        (exchange,) = transactions(frames, single_session=True)
+        self.assertEqual(exchange["response"], REPLY)
+
+    def test_a_replaced_route_still_reopens_without_the_handshake_gate(self):
+        """Only the single-session console journey is gated; replaced routes may reopen."""
+        frames = [
+            frame("sent", CALL),
+            frame("sent", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        found = transactions(frames)
+        self.assertEqual([row["response"] for row in found], [None, REPLY])
+
+    def test_a_console_journey_that_reopens_a_session_is_refused(self):
+        """The live journey is one session; only the replaced routes may reinitialize."""
+        opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        initialized = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+        frames = [
+            frame("sent", opening),
+            frame("received", {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}),
+            frame("sent", initialized),
             frame("sent", CALL),
             frame("received", REPLY),
             frame("sent", {**opening, "id": 2}),

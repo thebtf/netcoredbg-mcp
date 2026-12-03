@@ -13,6 +13,8 @@ import asyncio
 import copy
 import json
 import os
+import platform
+import sys
 from pathlib import Path
 
 import pytest
@@ -798,7 +800,10 @@ def test_the_jsonpath_route_also_exports_its_late_replies(monkeypatch, tmp_path)
             self.frames.append({"direction": "sent", "text": json.dumps(request)})
             if self.request_id == 1:
                 self.late_replies.append({"jsonrpc": "2.0", "id": 1, "result": {"late": True}})
-                raise TimeoutError()
+                # ``asyncio.wait_for`` raises this exact class; on Python 3.10 the
+                # builtin ``TimeoutError`` is a different type and the route's restart
+                # branch would never see it.
+                raise asyncio.TimeoutError()
             return {"request": request, "response": {"jsonrpc": "2.0", "id": self.request_id, "error": {"code": -32602, "message": "fixture refusal"}}}
 
     async def open_peer(*args, first_id=1):
@@ -926,3 +931,161 @@ def test_differences_points_at_the_departing_field() -> None:
     actual = {"search_output": {"match_count": 1, "line_numbers": [1, 2]}}
     assert consumer.differences(expected, actual) == ["/search_output/match_count"]
     assert consumer.differences(expected, expected) == []
+
+
+# ------------------------------------------------- observation integrity of a run
+
+
+def test_a_reopen_timeout_keeps_the_rows_already_observed(monkeypatch, tmp_path):
+    """Python 3.10: ``asyncio.TimeoutError`` is not an ``OSError``.
+
+    The first case is answered; the replacement peer's ``initialize`` then expires.
+    That timeout must end the remaining cases, not the rows already captured. On 3.11+
+    ``asyncio.TimeoutError`` is ``TimeoutError`` and therefore an ``OSError``, so the
+    3.10 identity is modelled explicitly: the raised class is only reachable through
+    the name the handler tuple has to include.
+    """
+    plan = [{"id": f"case{index}", "pattern_sent": "x", "text": ""} for index in range(3)]
+    (tmp_path / "project").mkdir()
+    opens = []
+
+    class Python310Timeout(Exception):
+        """Stands in for the 3.10 ``asyncio.TimeoutError``: not an ``OSError``."""
+
+    monkeypatch.setattr(consumer.asyncio, "TimeoutError", Python310Timeout)
+
+    class TimeoutPeer:
+        tools = ["search_source"]
+
+        def __init__(self):
+            self.calls = 0
+            self.frames: list = []
+            self.late_replies: list = []
+            self.server_requests: list = []
+
+        def advertises(self, name):
+            return name in self.tools
+
+        async def load_tools(self):
+            return self.tools
+
+        async def begin(self, method, params):
+            self.calls += 1
+            self.frames.append({"direction": "sent",
+                                "text": json.dumps({"jsonrpc": "2.0", "id": self.calls, "method": method})})
+            return self.calls
+
+        async def response(self, request_id):
+            if request_id == 1:
+                return {"jsonrpc": "2.0", "id": request_id,
+                        "result": {"structuredContent": {"results": [], "count": 0}}}
+            raise Python310Timeout()
+
+    async def fake_open(*args, **kwargs):
+        opens.append(kwargs)
+        if len(opens) == 2:
+            error = Python310Timeout("initialize exceeded")
+            error.opening = {"frames": [{"direction": "sent", "text": "{}"}],
+                             "cleanup": {"exit_code": 0, "remaining": 0}}
+            raise error
+        return object(), object(), TimeoutPeer(), {"serverInfo": {}}
+
+    async def fake_close(*args, **kwargs):
+        return {"exit_code": 0, "remaining": 0}
+
+    monkeypatch.setattr(consumer, "open_session", fake_open)
+    monkeypatch.setattr(consumer, "close", fake_close)
+    rows = asyncio.run(consumer.capture_regex_sources(
+        consumer.Side("candidate", Path("x"), []), tmp_path, Path("d"), Path("f"), plan))
+
+    # The answered case survives as an observation rather than being replaced.
+    assert rows["case0"]["norm"]["outcome"] == "no_match"
+    # The cases behind the failed reopen stay explicitly unobservable.
+    assert [rows[f"case{i}"]["norm"]["outcome"] for i in (1, 2)] == ["transport_error", "transport_error"]
+    # The first session's real frames and its shutdown report are archived.
+    assert [frame["direction"] for frame in rows["_frames"]] == ["sent", "sent"]
+    assert rows["_cleanup"]["exit_code"] == 0
+    # The failed open's own frames and finished close are archived too, not dropped.
+    assert rows["_failed_open"]["cleanup"]["exit_code"] == 0
+    assert rows["_failed_open"]["frames"] == [{"direction": "sent", "text": "{}"}]
+
+
+def test_a_successful_search_is_not_read_as_an_expired_deadline() -> None:
+    """The diagnostic alone is not the outcome: ``success: true`` answers, it does not refuse."""
+    for success in (True,):
+        found = consumer.expired_budget({
+            "success": success,
+            "message": "search_source exceeded its cooperative timeout",
+            "count": 0,
+            "results": [],
+        })
+        assert found["classification"] == "reported_success"
+        assert found["expired"] is False
+    # A real refusal without partial results still reads as the expired deadline.
+    refusal = consumer.expired_budget({
+        "success": False,
+        "error": "search_source exceeded its cooperative timeout",
+        "count": 0,
+        "results": [],
+    })
+    assert refusal["classification"] == "deadline_exceeded"
+    assert refusal["expired"] is True and refusal["partial_results"] is False
+
+
+def test_the_released_refusal_envelope_still_reads_as_an_expired_deadline() -> None:
+    """No ``success`` field at all is the released shape; ``error`` carries the refusal."""
+    found = consumer.expired_budget({"error": "search_source exceeded 0.00s timeout", "count": None})
+    assert found["classification"] == "deadline_exceeded"
+    assert found["expired"] is True
+
+
+def test_a_timeout_shaped_message_without_a_refusal_is_not_a_deadline() -> None:
+    found = consumer.expired_budget({"message": "search_source exceeded its cooperative timeout", "count": 0})
+    assert found["classification"] == "refused"
+    assert found["expired"] is False
+
+
+def test_a_failed_output_open_keeps_its_frames_and_cleanup() -> None:
+    error = asyncio.TimeoutError("initialize exceeded")
+    error.opening = {
+        "frames": [{"direction": "sent", "text": "initialize"}, {"direction": "received", "text": "{}"}],
+        "cleanup": {"exit_code": 0, "stderr_closed": True, "remaining": 0},
+    }
+    record = consumer.failed_journey_record(error)
+    assert record["complete"] is False
+    assert [frame["text"] for frame in record["frames"]] == ["initialize", "{}"]
+    assert record["cleanup"] == {"exit_code": 0, "stderr_closed": True, "remaining": 0}
+    assert record["error"] == repr(error)
+
+
+def test_a_broken_journey_keeps_its_calls_and_does_not_claim_completion() -> None:
+    error = RuntimeError("stop_debug never answered")
+    error.journey = {
+        "launched": True,
+        "output_ready": True,
+        "calls": [{"request": {"id": 1}, "response": {"result": {}}}],
+        "frames": [{"direction": "sent", "text": "{}"}],
+    }
+    record = consumer.failed_journey_record(error)
+    assert record["complete"] is False
+    assert len(record["calls"]) == 1
+    assert record["frames"] == [{"direction": "sent", "text": "{}"}]
+
+
+def test_an_omitted_platform_label_is_the_canonical_one() -> None:
+    """``sys.platform`` reports ``win32``/``linux``; no cleanup check accepts those."""
+    resolved = consumer.canonical_platform()
+    assert resolved in {"windows-x64", "linux-x64"}
+    assert resolved == consumer.PLATFORM_LABELS[(sys.platform, platform.machine())]
+
+
+def test_an_unrecognised_explicit_platform_label_is_refused() -> None:
+    for label in ("linux", "win32", "windows-x86", ""):
+        with pytest.raises(ValueError, match="unknown platform label"):
+            consumer.canonical_platform(label)
+
+
+def test_an_explicit_label_for_another_host_is_refused() -> None:
+    other = "linux-x64" if consumer.canonical_platform() == "windows-x64" else "windows-x64"
+    with pytest.raises(ValueError, match="does not describe this host"):
+        consumer.canonical_platform(other)

@@ -503,10 +503,20 @@ def pinned_arguments(family: str, case: dict) -> dict:
 
 
 def transactions(frames, single_session=False):
-    """Replay client requests in session order; request IDs restart after a peer reconnects."""
+    """Replay client requests in session order; request IDs restart after a peer reconnects.
+
+    A session counts as open only once the released three-step handshake finished. The
+    live client (``Peer.initialize``) cannot send a ``tools/call`` before it holds a
+    successful ``initialize`` result and has sent ``notifications/initialized``, so an
+    archive that carries only the ``initialize`` request cannot certify a console call
+    that follows it. Replaced routes may still reopen their peer.
+    """
     active = None
     result = []
     opened = 0
+    initialize_id = None
+    replied = False
+    notified = False
     for entry in frames:
         msg = json.loads(entry["text"], object_pairs_hook=lambda p: _unique(p, "stdio frame"))
         require(msg.get("jsonrpc") == "2.0", "non-protocol stdout")
@@ -516,11 +526,21 @@ def transactions(frames, single_session=False):
             opened += 1
             require(not single_session or opened == 1, "the console journey block spans more than one session")
             active = None
+            initialize_id = msg.get("id") if type(msg.get("id")) is int else None
+            replied = notified = False
+        elif sent and msg.get("method") == "notifications/initialized":
+            notified = True
         elif sent and msg.get("method") == "tools/call":
             require(not single_session or opened == 1, "console tool call precedes initialize")
+            require(not single_session or (replied and notified),
+                    "console tool call precedes the completed initialize handshake")
             require(active is None and type(msg.get("id")) is int, "overlapping or invalid tool call")
             active = {"request": msg, "response": None, "frames": [entry]}
             result.append(active)
+        elif not sent and "method" not in msg and not replied and type(msg.get("id")) is int and msg["id"] == initialize_id:
+            require(("result" in msg) != ("error" in msg), "invalid initialize reply")
+            # An error reply is a terminal answer, but not an open session.
+            replied = "result" in msg
         elif active is not None and not sent:
             active["frames"].append(entry)
             if "method" not in msg:
