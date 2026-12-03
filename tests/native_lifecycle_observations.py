@@ -41,9 +41,8 @@ HEARTBEAT_PREFIX = "NATIVE_PAUSE_HEARTBEAT iteration="
 # documented granularity, so it admits a real timer tick while still rejecting a window that
 # was not actually waited out - it is not a tolerance fitted to an observation.
 TIMER_GRANULARITY_MS = 15.625
-# A real wait always exceeds the requested window by less than one tick. The check also
-# requires the reported interval to agree with the peer's own start and end readings, so a
-# fabricated ``elapsedMs`` cannot pass even when it sits inside the bracket.
+# The two clocks the peer reports must explain its elapsed time. The RPC has its own
+# timeout; a runnable continuation can resume more than one tick late on a busy runner.
 ELAPSED_CONSISTENCY_MS = 1e-6
 
 VERDICTS = frozenset(
@@ -465,11 +464,6 @@ def require_mismatched_freshness(
     }
 
 
-def _elapsed_bracket(window_ms: int) -> tuple[float, float]:
-    """The closed interval a real bounded wait can report for this window."""
-    return (window_ms - TIMER_GRANULARITY_MS, window_ms + TIMER_GRANULARITY_MS)
-
-
 def require_activity(record: dict[str, Any], pid: int, window_ms: int) -> dict[str, Any]:
     """A running window of the requested length on the owned PID that emitted output."""
     require(
@@ -495,11 +489,9 @@ def require_activity(record: dict[str, Any], pid: int, window_ms: int) -> dict[s
         f"The reported interval {elapsed!r} ms disagrees with its own readings "
         f"{started!r} to {ended!r}",
     )
-    low, high = _elapsed_bracket(window_ms)
     require(
-        low <= elapsed <= high,
-        f"The measured interval {elapsed!r} ms is outside the {low:g}-{high:g} ms bracket "
-        f"a real {window_ms} ms wait can report",
+        elapsed >= window_ms - TIMER_GRANULARITY_MS,
+        f"The measured interval {elapsed!r} ms is too short for a {window_ms} ms wait",
     )
     require(
         record["start"]["state"] == "running",

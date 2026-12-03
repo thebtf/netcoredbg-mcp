@@ -603,7 +603,7 @@ def test_a_running_window_with_output_is_accepted() -> None:
 
 def test_a_window_shorter_than_requested_is_refused() -> None:
     body = activity_body(window_ms=2500, elapsedMs=2000.0, startedAt=1000.0, endedAt=1002.0)
-    with pytest.raises(ValueError, match="outside the"):
+    with pytest.raises(ValueError, match="too short"):
         observations.require_activity(observations.activity(body), 4242, 2500)
 
 
@@ -634,14 +634,19 @@ def test_a_window_one_timer_tick_early_is_accepted() -> None:
     )
     record = observations.require_activity(observations.activity(body), 4242, 2500)
     assert record["elapsedMs"] == 2499.926500000015
-    assert observations.TIMER_GRANULARITY_MS == 15.625
+
+
+def test_a_late_scheduler_wakeup_keeps_the_actual_measured_duration() -> None:
+    body = activity_body(window_ms=2500, startedAt=1000.0, endedAt=1002.75, elapsedMs=2750.0)
+    observed = observations.require_activity(observations.activity(body), 4242, 2500)
+    assert observed["elapsedMs"] == 2750.0
 
 
 def test_a_window_more_than_one_tick_short_is_refused() -> None:
     body = activity_body(
         window_ms=2500, startedAt=1000.0, endedAt=1002.4, elapsedMs=2400.0
     )
-    with pytest.raises(ValueError, match="outside the"):
+    with pytest.raises(ValueError, match="too short"):
         observations.require_activity(observations.activity(body), 4242, 2500)
 
 
