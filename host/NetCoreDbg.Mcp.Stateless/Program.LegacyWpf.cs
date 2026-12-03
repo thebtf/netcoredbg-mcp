@@ -107,7 +107,7 @@ internal static partial class Program
                     if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
                         data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
                         scope.Selection = new(id, target, data);
-                    return LegacyResponse(data, state);
+                    return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
                 }
                 lastError = result["error"]?.GetValue<string>() ?? "No observation was returned.";
                 if (!waiting) return LegacyError(lastError, state);

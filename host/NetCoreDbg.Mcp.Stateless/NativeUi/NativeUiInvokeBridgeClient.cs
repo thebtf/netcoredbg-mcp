@@ -170,7 +170,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             throw new InvalidDataException("The helper response frame is invalid.");
         var payload = new byte[length];
         await _pipe.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
-        if (JsonNode.Parse(payload) is not JsonObject envelope || envelope.Count != 3 ||
+        if (FlaUIBridge.Commands.DiscoveryResponseJson.Parse(payload) is not JsonObject envelope || envelope.Count != 3 ||
             !StringComparer.Ordinal.Equals(ReadString(envelope, "nonce"), nonce) ||
             !StringComparer.Ordinal.Equals(ReadString(envelope, "correlationId"), correlationId) ||
             envelope["response"] is not JsonObject response)

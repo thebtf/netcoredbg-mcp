@@ -4280,7 +4280,9 @@ internal static partial class Program
             var observed = new JsonObject
             {
                 ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate", ["status"] = "BLOCKED", ["value"] = null,
+                ["kind"] = "debug.evaluate",
+                ["status"] = "BLOCKED",
+                ["value"] = null,
             };
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;
@@ -5213,6 +5215,32 @@ internal static partial class Program
 
         private static CallToolResult LegacyResponseWithMessage(object data, string state, string message) =>
             Result(new { state, next_actions = LegacyActions(state), message, data }, false);
+
+        /// <summary>
+        /// The released public shape for a legacy window tree: one text block holding the
+        /// complete data envelope, and no structured content. A tree writes an object and a
+        /// children array per level, so the advertised <c>max_depth=32</c> nests past the
+        /// serializer default of 64; the bounded depth covers the response only and no
+        /// request, byte, node or depth bound changes.
+        /// </summary>
+        private static CallToolResult LegacyTreeResponse(JsonObject data, string state) => new()
+        {
+            ResultType = "complete",
+            IsError = false,
+            Content =
+            [
+                new TextContentBlock
+                {
+                    Text = FlaUIBridge.Commands.DiscoveryResponseJson.Serialize(new
+                    {
+                        state,
+                        next_actions = LegacyActions(state),
+                        message = LegacyStateMessage(state),
+                        data,
+                    }),
+                },
+            ],
+        };
 
         private CallToolResult LegacyError(string error) => LegacyError(error, LegacySnapshot().State);
 

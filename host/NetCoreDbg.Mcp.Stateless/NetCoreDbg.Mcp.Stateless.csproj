@@ -17,6 +17,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
+    <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/ProjectRootResolver.cs" Link="ProjectRootResolver.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/NativeCodeSearch.cs" Link="NativeCodeSearch.cs" />

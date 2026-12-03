@@ -159,9 +159,9 @@ public static class Program
                 var observation = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request)
                     ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation)
                     : NativeUiWindowTreeCommand.Observe(request, processId, JsonRpcHandler.Automation);
-                var observationPayload = JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
+                var observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
                 if (observationPayload.Length > 262_144)
-                    observationPayload = JsonSerializer.SerializeToUtf8Bytes(new
+                    observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new
                     {
                         nonce,
                         correlationId,

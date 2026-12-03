@@ -106,7 +106,7 @@ internal static class NativeUiFallbackHelper
 
     private static void WriteFrame(Stream stream, JsonObject envelope)
     {
-        var payload = JsonSerializer.SerializeToUtf8Bytes(envelope);
+        var payload = FlaUIBridge.Commands.DiscoveryResponseJson.SerializeToUtf8Bytes(envelope);
         var header = new byte[sizeof(int)];
         BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
         stream.Write(header, 0, header.Length);

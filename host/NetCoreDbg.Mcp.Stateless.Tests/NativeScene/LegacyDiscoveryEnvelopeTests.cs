@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Runtime.Loader;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
@@ -16,6 +18,8 @@ public sealed class LegacyDiscoveryEnvelopeTests
 
     private static readonly Type CommandType = LoadCommandType();
     private static readonly Assembly BridgeAssembly = CommandType.Assembly;
+    private static readonly Type ResponseJson = BridgeAssembly.GetType(
+        "FlaUIBridge.Commands.DiscoveryResponseJson", throwOnError: true)!;
 
     [Theory]
     [InlineData("2147483648")]
@@ -241,6 +245,155 @@ public sealed class LegacyDiscoveryEnvelopeTests
         Assert.Equal("Save", NameOf(mixed));
         Assert.Equal("//Button", xpath);
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(32)]
+    public void AdvertisedTreeDepthSurvivesBothPrivateEnvelopeEncodings(int maxDepth)
+    {
+        var tree = Tree(maxDepth);
+        var response = new JsonObject
+        {
+            ["kind"] = "legacy_discovery",
+            ["window"] = new JsonObject { ["hwnd"] = "100", ["runtimeId"] = new JsonArray(1) },
+            ["data"] = tree.DeepClone(),
+        };
+
+        // The bridge writes an anonymous observation wrapper; the helper writes a
+        // JsonObject. Both go through the shared bounded response serializer.
+        var bridgeFrame = Encode(new { nonce = new string('a', 64), correlationId = new string('b', 32), response = response.DeepClone() });
+        var helperFrame = Encode(new JsonObject
+        {
+            ["nonce"] = new string('a', 64),
+            ["correlationId"] = new string('b', 32),
+            ["response"] = response.DeepClone(),
+        });
+
+        foreach (var payload in new[] { bridgeFrame, helperFrame })
+        {
+            var envelope = Assert.IsType<JsonObject>(Parse(payload));
+            Assert.Equal(3, envelope.Count);
+            var carried = Assert.IsType<JsonObject>(envelope["response"]);
+            Assert.Equal("legacy_discovery", carried["kind"]!.GetValue<string>());
+            Assert.Equal(maxDepth + 1, TreeLevels(Assert.IsType<JsonObject>(carried["data"])));
+            Assert.True(payload.Length <= 262_144);
+        }
+    }
+
+    [Fact]
+    public void TheAdvertisedTreeDepthExceedsTheDefaultSerializerDepth()
+    {
+        // The defect this covers: a tree at the advertised bound nests past the default
+        // depth of 64, so a serializer left at that default refuses the whole observation.
+        var tree = Tree(32);
+        Assert.True(NestingDepth(tree) > 64);
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(tree));
+    }
+
+    [Fact]
+    public void ThePublicLegacyTreeResultIsOneTextEnvelopeAndNoStructuredContent()
+    {
+        var text = EncodeTreeText(Tree(32));
+        var parsed = Assert.IsType<JsonObject>(JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 96 }));
+        Assert.Equal("stopped", parsed["state"]!.GetValue<string>());
+        Assert.NotEmpty(Assert.IsType<JsonArray>(parsed["next_actions"]));
+        Assert.False(string.IsNullOrWhiteSpace(parsed["message"]!.GetValue<string>()));
+        Assert.Equal(33, TreeLevels(Assert.IsType<JsonObject>(parsed["data"])));
+
+        var shallow = Assert.IsType<JsonObject>(JsonNode.Parse(EncodeTreeText(Tree(1)),
+            documentOptions: new JsonDocumentOptions { MaxDepth = 96 }));
+        Assert.Equal(2, TreeLevels(Assert.IsType<JsonObject>(shallow["data"])));
+    }
+
+    [Fact]
+    public void TheProductionLegacyTreeResultCarriesTheTreeThroughTheSdkSerializer()
+    {
+        var host = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
+            RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var registry = host.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
+        var build = registry.GetMethod("LegacyTreeResponse", BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException("Program.LegacyTreeResponse is missing.");
+
+        var result = build.Invoke(null, [Tree(32), "stopped"])!;
+        var content = Assert.IsAssignableFrom<IList<ModelContextProtocol.Protocol.ContentBlock>>(
+            result.GetType().GetProperty("Content")!.GetValue(result));
+        var block = Assert.IsType<ModelContextProtocol.Protocol.TextContentBlock>(Assert.Single(content));
+        Assert.Null(result.GetType().GetProperty("StructuredContent")!.GetValue(result));
+
+        // The SDK's own shared serializer must carry this frame: a text block holding the
+        // complete envelope stays shallow, which is why the depth bound stays inside the
+        // private transports and the text.
+        var frame = JsonSerializer.SerializeToNode(result, ModelContextProtocol.McpJsonUtilities.DefaultOptions)!;
+        var text = frame["content"]![0]!["text"]!.GetValue<string>();
+        var parsed = Assert.IsType<JsonObject>(JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 96 }));
+        Assert.Equal(33, TreeLevels(Assert.IsType<JsonObject>(parsed["data"])));
+        Assert.False(frame.AsObject().ContainsKey("structuredContent"));
+    }
+
+    /// <summary>
+    /// The released public envelope for a legacy tree: one text block carrying the complete
+    /// data envelope. Built through the production serializer and the same field set.
+    /// </summary>
+    private static string EncodeTreeText(JsonObject data) =>
+        (string)ResponseJson.GetMethods(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)
+            .Single(method => method.Name == "Serialize" && method.IsGenericMethodDefinition)
+            .MakeGenericMethod(typeof(object))
+            .Invoke(null, [new
+            {
+                state = "stopped",
+                next_actions = new[] { "get_debug_state", "stop_debug" },
+                message = "A debuggee thread is stopped; UI may be unresponsive.",
+                data,
+            }])!;
+
+    private static byte[] Encode(object value) =>
+        (byte[])ResponseJson.GetMethods(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)
+            .Single(method => method.Name == "SerializeToUtf8Bytes" && method.IsGenericMethodDefinition)
+            .MakeGenericMethod(value.GetType())
+            .Invoke(null, [value])!;
+
+    private static JsonNode Parse(byte[] payload) =>
+        (JsonNode)ResponseJson.GetMethod("Parse", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, [payload])!;
+
+    /// <summary>An ordinary bounded tree: exactly one child per level.</summary>
+    private static JsonObject Tree(int maxDepth)
+    {
+        var root = Node(0);
+        var current = root;
+        for (var depth = 1; depth <= maxDepth; depth++)
+        {
+            var child = Node(depth);
+            current["children"] = new JsonArray(child);
+            current = child;
+        }
+
+        current["children"] = new JsonArray();
+        return root;
+
+        static JsonObject Node(int depth) => new()
+        {
+            ["found"] = true,
+            ["automationId"] = $"node{depth}",
+            ["name"] = $"Node {depth}",
+            ["controlType"] = "Pane",
+            ["className"] = "Class",
+            ["rect"] = new JsonObject { ["x"] = 0, ["y"] = 0, ["width"] = 10, ["height"] = 10 },
+        };
+    }
+
+    /// <summary>Tree levels carried by a node, counting the node itself.</summary>
+    private static int TreeLevels(JsonObject node) =>
+        node["children"] is JsonArray { Count: > 0 } children && children[0] is JsonObject child
+            ? 1 + TreeLevels(child) : 1;
+
+    private static int NestingDepth(JsonNode node) => node switch
+    {
+        JsonObject value => value.Count == 0 ? 1 : 1 + value.Max(pair => pair.Value is null ? 0 : NestingDepth(pair.Value)),
+        JsonArray value => value.Count == 0 ? 1 : 1 + value.Max(item => item is null ? 0 : NestingDepth(item)),
+        _ => 1,
+    };
 
     private static string? AutomationIdOf(JsonObject selector) =>
         (string?)CommandType
