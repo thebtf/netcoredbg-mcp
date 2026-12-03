@@ -189,8 +189,24 @@ def test_this_run_uses_the_labels_the_workflow_and_negotiation_stage_name(monkey
 def test_the_admitted_child_bound_is_the_number_of_peers_this_run_starts():
     """Admission admits an observed scope; a stage that starts more must move the number."""
     assert runner.OWNED_CHILDREN == len(runner.SIDES) * (
-        runner.CAPTURE_PROCESSES + runner.NEGOTIATION_DIALECTS
+        runner.CAPTURE_PROCESSES + runner.NEGOTIATION_DIALECTS + sum(runner.mux.OWNED_PER_SIDE.values())
     )
+
+
+def test_equal_resource_values_do_not_substitute_for_two_observed_mux_owners():
+    report = {
+        "journey": {"observedIsolation": True},
+        "owners": {k: {"attested": True, "status": "ok", "endpoint": k} for k in ("a", "b")},
+        "processes": [{"pid": i, "birth": 20.0, "role": "upstream"} for i in (10, 11)],
+        "cleanup": {"confirmed": True},
+    }
+    assert runner.mux_result(report)["observedIsolation"]
+    report["owners"]["b"]["endpoint"] = "a"
+    result = runner.mux_result(report)
+    assert result["receivedOwnChanges"] and not result["observedIsolation"]
+    report["owners"]["b"]["endpoint"] = "b"
+    report["processes"][1]["birth"] = None
+    assert not runner.mux_result(report)["observedIsolation"]
 
 
 class AdmissionHandedOffError(Exception):

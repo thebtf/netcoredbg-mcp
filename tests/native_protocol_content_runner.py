@@ -36,6 +36,8 @@ import psutil
 from . import native_installed_pair as pair
 from . import native_protocol_active as active_stage
 from . import native_protocol_content as content
+from . import native_protocol_mux as mux
+from . import native_protocol_mux_journey as mux_journey
 from . import native_protocol_negotiation as negotiation
 from . import native_protocol_subscriptions as subscriptions
 from .installed_python_reference import (
@@ -65,7 +67,7 @@ SIDES = ("reference", "candidate")
 CAPTURE_PROCESSES = 1
 NEGOTIATION_DIALECTS = 2
 PEER_PROCESSES_PER_SIDE = CAPTURE_PROCESSES + NEGOTIATION_DIALECTS
-OWNED_CHILDREN = len(SIDES) * PEER_PROCESSES_PER_SIDE
+OWNED_CHILDREN = len(SIDES) * (PEER_PROCESSES_PER_SIDE + sum(mux.OWNED_PER_SIDE.values()))
 
 
 # ── admission and owned scratch ──────────────────────────────────────────
@@ -449,10 +451,11 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
     scratch.mkdir()
-    try:
-        return run_owned(args, checkout, scratch, output)
-    finally:
-        shutil.rmtree(scratch)
+    # The disposable runner reclaims its scratch on failure; active or unconfirmed
+    # owners must not have their files removed underneath them.
+    result = run_owned(args, checkout, scratch, output)
+    shutil.rmtree(scratch)
+    return result
 
 
 def run_owned(args, checkout, scratch, output):
@@ -503,13 +506,59 @@ def run_owned(args, checkout, scratch, output):
     }
     try:
         recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active)
+        mux_results = capture_mux(args.platform, sides, adapter, work, scratch, output)
+        hashes["mux"] = mux_results["staged"]
     except Exception as error:
         try:
             pair.save(output / "summary.json", gap_summary(args.stamp, hashes, error))
         except ValueError:
             pass
         raise
-    return compare_sides(args.stamp, hashes, recorded, frames, output)
+    return compare_sides(args.stamp, hashes, recorded, frames, output, mux_results["sides"])
+
+
+def mux_result(report):
+    owners = report["owners"]
+    responses = report["journey"]["observedIsolation"]
+    bound = set(owners) == {"a", "b"} and all(
+        row.get("status") == "ok" and row.get("attested") is True and row.get("endpoint")
+        for row in owners.values()
+    )
+    distinct = bool(bound and owners["a"]["endpoint"] != owners["b"]["endpoint"])
+    observed = report["processes"]
+    upstreams = {(p["pid"], p["birth"]) for p in observed if p["role"] == "upstream" and p["birth"] is not None}
+    return {
+        "receivedOwnChanges": responses, "distinctReportedOwners": distinct,
+        "observedIsolation": responses is True and distinct and len(upstreams) >= 2
+                            and report["cleanup"]["confirmed"] is True,
+        "processCount": len(observed), "upstreamIdentities": len(upstreams), "cleanup": report["cleanup"],
+    }
+
+
+def capture_mux(platform, sides, adapter, work, scratch, output):
+    from .native_protocol_mux_transport import capture as capture_transport
+
+    launch = {
+        side: {"server": [str(peer), *arguments], "env": pair.environment(workspace, peer, adapter)}
+        for side, (peer, arguments, workspace) in sides.items()
+    }
+    plan = mux.plan(platform, work / "mux-bin", scratch / "m", launch)
+    results = {}
+    for side in SIDES:
+        settings = plan["sides"][side]
+        if side == "candidate":
+            pair.require_no_python(settings["env"])
+        for client in settings["clients"]:
+            marker = Path(client["marker"])
+            with marker.open("xb") as stream:
+                stream.write(f"public class {marker.stem} {{}}\n".encode("ascii"))
+        raw = output / "raw" / f"mux-{side}"
+        raw.mkdir()
+        report = asyncio.run(capture_transport(settings, Path(plan["executable"]), mux_journey.journey, raw))
+        pair.save(raw / "result.json", report)
+        require(report["cleanup"]["confirmed"] is True, f"{side} mux cleanup unconfirmed")
+        results[side] = mux_result(report)
+    return {"staged": plan["staged"], "sides": results}
 
 
 def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
@@ -571,7 +620,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
     return recorded, frames
 
 
-def compare_sides(stamp, hashes, recorded, frames, output):
+def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
     counts = {
         label: {family: len(side["catalog"][family]) for family in FAMILIES}
         for label, side in recorded.items()
@@ -583,7 +632,7 @@ def compare_sides(stamp, hashes, recorded, frames, output):
     )
     report = content.compare(recorded["reference"]["capture"], recorded["candidate"]["capture"])
     pair.save(output / "comparison.json", report)
-    started = {side: row["peerProcesses"] for side, row in recorded.items()}
+    started = {side: row["peerProcesses"] + mux_results[side]["processCount"] for side, row in recorded.items()}
     require(
         started.keys() == set(SIDES),
         f"both installed peers must be observed, not {sorted(started)}",
@@ -595,6 +644,7 @@ def compare_sides(stamp, hashes, recorded, frames, output):
     )
     pair.save(output / "active.json", active)
     summary["active"] = active
+    summary["muxClients"] = mux_results
     pair.save(output / "summary.json", summary)
     return summary
 
@@ -641,6 +691,7 @@ def main() -> None:
                 "contentComplete": summary["contentComplete"],
                 "launchFeedback": summary["active"]["launchFeedback"],
                 "buildLogObserved": summary["active"]["buildLogObserved"],
+                "muxClients": summary["muxClients"],
                 "productStatus": summary["productStatus"],
                 "receipt": summary["receipt"],
                 "counts": summary["counts"],
