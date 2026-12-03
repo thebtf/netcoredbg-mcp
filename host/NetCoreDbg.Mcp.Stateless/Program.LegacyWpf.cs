@@ -26,11 +26,7 @@ internal static partial class Program
 
         private sealed record LegacyWpfSelection(string AutomationId, JsonObject Target, JsonObject Element);
 
-        private static bool IsLegacyDiscoveryTool(string name) => name is
-            "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for" or
-            FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty or
-            FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or
-            FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem;
+        private static bool IsLegacyDiscoveryTool(string name) => name == "ui_wait_for" || FlaUIBridge.Commands.NativeUiReadContract.Supports(name);
 
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || name is "ui_invoke" or "ui_take_screenshot";

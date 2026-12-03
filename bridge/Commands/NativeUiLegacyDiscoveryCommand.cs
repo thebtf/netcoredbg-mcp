@@ -35,10 +35,6 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private const int MaximumSelectorScalars = 256;
     private const int MaximumRuntimeIdLength = 64;
 
-    private static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText,
-         NativeUiSelectionContract.ToolSelectedItem];
-
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
 
@@ -166,7 +162,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             !Integer(request["processId"], out var pid) || pid != boundProcessId ||
             Text(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd <= 0 ||
-            Text(request, "tool") is not { } tool || !Tools.Contains(tool, StringComparer.Ordinal) ||
+            Text(request, "tool") is not { } tool || !NativeUiReadContract.Supports(tool) ||
             request["arguments"] is not JsonObject arguments)
         {
             return false;

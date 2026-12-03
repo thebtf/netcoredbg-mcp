@@ -64,9 +64,6 @@ internal static class NativeUiFallbackDiscovery
 
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
 
-    internal static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, NativeUiPropertyContract.ToolProperty, NativeUiPropertyContract.ToolText,
-         NativeUiSelectionContract.ToolSelectedItem];
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
     private static readonly string[] ElementArgumentProperties =
@@ -196,7 +193,7 @@ internal static class NativeUiFallbackDiscovery
             !IsProcessIdentity(identity, processId) ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd <= 0 ||
             NativeUiDiscoveryContract.Text(request, "tool") is not { } tool ||
-            !Tools.Contains(tool, StringComparer.Ordinal) ||
+            !NativeUiReadContract.Supports(tool) ||
             request["arguments"] is not JsonObject arguments)
         {
             return false;

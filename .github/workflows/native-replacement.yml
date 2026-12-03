@@ -25,6 +25,11 @@ on:
         options: [qualification, preflight, winforms-modal, owned-reads]
         default: qualification
         required: true
+      provider_slice:
+        description: Installed provider diagnostic (selection omits unrelated UI calls)
+        type: choice
+        default: all
+        options: [all, selection]
       mode:
         type: choice
         description: Expression check mode (auto checks without starting installed peers)
@@ -496,6 +501,8 @@ jobs:
 
       - name: Compare installed provider reads and actions in the same owned WPF session
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
+        env:
+          PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
         run: python -m tests.native_provider_reads_consumer
 
       - name: Retain the read diagnostic and original client frames

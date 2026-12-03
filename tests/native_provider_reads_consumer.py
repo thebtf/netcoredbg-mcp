@@ -463,7 +463,7 @@ def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -512,6 +512,10 @@ async def journey(
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
+    if selection_only:
+        await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
+                               check_envelope=require_envelope, selection_only=True)
+        return recorder
     before_decoy = await decoy.bracket()
     witness_log(decoy_dir, "before-reads", before_decoy[1], next_request=wire.next_id)
     by_name = await call(
@@ -761,4 +765,10 @@ __all__ = [
 if __name__ == "__main__":
     from .native_window_read_pair import run
 
-    run("NCD-030", TOOLS, journey, fallback=partial(journey, fallback=True))
+    import os
+
+    scope = os.environ.get("PROVIDER_SLICE", "all")
+    require(scope in ("selection", "all"), f"unknown provider diagnostic slice: {scope}")
+    chosen = partial(journey, selection_only=scope == "selection")
+    tools = ("ui_select_items", "ui_get_selected_item") if scope == "selection" else TOOLS
+    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True))

@@ -107,7 +107,7 @@ def selection_refusal(fallback, error, before, after):
     return error
 
 
-async def observe_range_and_list(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
+async def observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
     for value in (3.5, 11):
         answer = await call(wire, "ui_set_value", {"automation_id": RANGE, "value": value})
         current = await oracle.sample(bound, wire.next_id)
@@ -129,6 +129,10 @@ async def observe_range_and_list(wire, oracle, bound, previous, calls, facts, fa
         facts["ui_set_value"].append({"reply": reply, "observedValue": current["value"]})
         previous = current
 
+    return previous
+
+
+async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
     async def read_selection(sample):
         response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
         check_envelope(response, "running")
@@ -180,13 +184,28 @@ async def observe_range_and_list(wire, oracle, bound, previous, calls, facts, fa
         previous = current
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope):
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False):
     oracle = PatternOracle(directory)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
     require(not any(previous.values()), f"pattern controls did not start untouched: {previous}")
     decoy_before = await decoy.bracket()
     witness_log(decoy.directory, "before-patterns", decoy_before[1], next_request=wire.next_id)
+    tools = ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
+    calls = {tool: [] for tool in tools}
+    facts = {tool: [] for tool in tools}
+    if not selection_only:
+        previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
+        previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
+    await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
+    decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
+    for tool in tools:
+        recorder.record("tool:" + tool, f"{tool}: compared the public reply with independent WPF state",
+                        {"observations": facts[tool]}, calls[tool])
+
+
+async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
     actions = [
         (
             "ui_toggle",
@@ -219,8 +238,6 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
             else f"FlaUI bridge error: Internal error: Element not found: {absent}",
         )
     )
-    calls = {tool: [] for tool in TOOLS}
-    facts = {tool: [] for tool in TOOLS}
     for tool, args, refusal in actions:
         answer = await call(wire, tool, args)
         current = await oracle.sample(bound, wire.next_id)
@@ -260,13 +277,4 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         calls[tool].append(answer)
         facts[tool].append({"reply": data, "before": previous, "after": current})
         previous = current
-    await observe_range_and_list(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
-    decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
-    witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
-    for tool in TOOLS:
-        recorder.record(
-            "tool:" + tool,
-            f"{tool}: compared the public reply with independent WPF state",
-            {"observations": facts[tool]},
-            calls[tool],
-        )
+    return previous

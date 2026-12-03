@@ -273,6 +273,29 @@ public sealed class NativeUiSelectionContractTests
         Assert.False((bool)valid.Invoke(null, [Args("""{"automation_id":"ItemsList","indices":[0]}""")])!);
     }
 
+    [Theory]
+    [InlineData("ui_get_selected_item", true, "UI_DISCOVERY_TARGET_CHANGED")]
+    [InlineData("ui_get_selected_item", false, "UI_DISCOVERY_UNREADABLE")]
+    [InlineData("ui_select_items", true, "UI_DISCOVERY_UNREADABLE")]
+    public async Task SelectionReadHonorsBoundWindowAndNeverAdmitsAWrite(string name, bool validWindow, string code)
+    {
+        const BindingFlags members = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var session = host.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeSession", true)!;
+        var identity = host.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneTargetIdentity", true)!;
+        var target = Activator.CreateInstance(identity, members, null, [1, "owned", "unused", new string('0', 64), null, null], null)!;
+        await using var owner = (IAsyncDisposable)Activator.CreateInstance(session, nonPublic: true)!;
+        var window = new JsonObject { ["hwnd"] = "321", ["runtimeId"] = validWindow ? new JsonArray(4, 2) : new JsonArray() };
+        var args = new JsonObject { ["automation_id"] = "PatternList", ["root_id"] = "PatternGroup" };
+        var observe = session.GetMethod("ObserveLegacyAsync", members)!;
+        var result = await (Task<JsonObject>)observe.Invoke(owner,
+            [string.Empty, target, 321L, name, args, window, (Func<bool>)(() => false), CancellationToken.None, null])!;
+        Assert.Equal(code, result["code"]!.GetValue<string>());
+        Assert.False(result.ContainsKey("target"));
+        Assert.False(result.ContainsKey("data"));
+    }
+
     [Fact]
     public void TheLegacyCatalogRegistersBothSelectionTools()
     {
