@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 import subprocess
 import time
@@ -70,7 +71,8 @@ LIMITATIONS = (
     "stop, a continue into the fixture's own heartbeat loop, live debug://state, "
     "debug://threads and debug://output reads, subscribe/unsubscribe with the deliveries "
     "those changes caused, and a normal stop. Two-session mux authority, cancellation, "
-    "progress and roots callbacks are not observed here and stay unqualified.",
+    "build logging and roots callbacks are not observed here. Launch progress is recorded separately "
+    "from debugger state; silence is not evidence that a client received an update.",
     "The target is the repository NativePauseApp console fixture, copied into this run's "
     "scratch and compiled once there. It proves these reads against one owned ordinary "
     "console program, not against a GUI, a foreign process or an attached target.",
@@ -282,6 +284,34 @@ def window(frames: list[dict], exchange: dict) -> tuple[int, int]:
     end = position(frames, "received", exchange["response"])
     require(start < end, "a reply precedes its own request on the wire")
     return start, end
+
+
+def launch_feedback(frames: list[dict], exchange: dict | None) -> dict | None:
+    if exchange is None:
+        return None
+    token = exchange['request']['params'].get('_meta', {}).get('progressToken')
+    if token is None:
+        return None  # An older recording did not ask for progress.
+    start, end = window(frames, exchange)
+    received, violations = [], []
+    def number(value):
+        return type(value) is int or (type(value) is float and math.isfinite(value))
+    for i, row in enumerate(frames):
+        if row['direction'] != 'received':
+            continue
+        msg = json.loads(row['text'])
+        if msg.get('method') != 'notifications/progress':
+            continue
+        params = msg.get('params')
+        if ('id' in msg or not start < i < end or not isinstance(params, dict)
+                or params.get('progressToken') != token or not number(params.get('progress'))
+                or ('total' in params and not number(params['total']))
+                or ('message' in params and not isinstance(params['message'], str))
+                or (received and params['progress'] <= received[-1]['progress'])):
+            violations.append(i)
+        else:
+            received.append(params)
+    return {'received': received, 'violations': violations}
 
 
 def mutation_points(frames: list[dict], calls: dict, labels=WINDOWS) -> list[tuple[int, str]]:
@@ -653,7 +683,10 @@ async def observe(wire, prepared: dict) -> dict:
     peer = peer_process(wire)
 
     async def call(label: str, name: str, arguments: dict) -> dict:
-        exchange = await wire.call("tools/call", {"name": name, "arguments": arguments})
+        params = {"name": name, "arguments": arguments}
+        if label == "start":
+            params["_meta"] = {"progressToken": "owned-console-start"}
+        exchange = await wire.call("tools/call", params)
         calls[label] = exchange
         value = payload(exchange["response"])
         refusal(value, label, exchange["response"])
@@ -799,6 +832,7 @@ async def observe(wire, prepared: dict) -> dict:
         frames = getattr(wire, "frames", None) or []
         if frames:
             try:
+                record["launchProgress"] = launch_feedback(frames, calls.get("start"))
                 record["deliveries"] = delivered(frames, calls)
                 record["unbound"] = unbound(frames, calls)
                 record["afterUnsubscribe"] = {
@@ -974,6 +1008,7 @@ def compare(reference: dict, candidate: dict) -> dict:
             "error": record.get("error"),
             "settled": sorted(record.get("settled") or {}),
             "liveThreads": counts(record),
+            "launchProgress": record.get("launchProgress"),
             "output": {
                 label: item.get("facts")
                 for label, item in rows.items()

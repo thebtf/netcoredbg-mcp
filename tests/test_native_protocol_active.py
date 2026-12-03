@@ -138,6 +138,26 @@ CALLS = {
 }
 
 
+def test_launch_progress_only_credits_the_live_request_and_its_own_token():
+    start = ('tools/call', {'name': 'start_debug', '_meta': {'progressToken': 'this-launch'}}, {'result': {}})
+    frames, _, calls = wire({'start': start}, {})
+    def update(value, token='this-launch'):
+        return frame('received', {'method': 'notifications/progress',
+                                  'params': {'progressToken': token, 'progress': value, 'total': 100}})
+    frames[1:1] = [update(0), update(50, 'other'), update(60), update(50)]
+    frames.append(update(100))  # completion already arrived
+    feedback = active.launch_feedback(frames, calls['start'])
+    assert [row['progress'] for row in feedback['received']] == [0, 60]
+    assert feedback['violations'] == [2, 4, 6]
+
+
+def test_progress_silence_is_not_absence_of_a_launch_request():
+    start = ('tools/call', {'name': 'start_debug', '_meta': {'progressToken': 'this-launch'}}, {'result': {}})
+    frames, _, calls = wire({'start': start}, {})
+    assert active.launch_feedback(frames, calls['start']) == {'received': [], 'violations': []}
+    assert active.launch_feedback(frames, None) is None
+
+
 def test_a_delivery_is_credited_only_inside_the_change_that_caused_it():
     frames, _, table = wire(
         CALLS,
