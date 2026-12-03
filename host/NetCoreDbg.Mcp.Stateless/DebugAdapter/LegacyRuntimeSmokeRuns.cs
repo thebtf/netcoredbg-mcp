@@ -7,8 +7,31 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 internal sealed class LegacyRuntimeSmokeEffect
 {
     private int _evaluationDispatched;
-    internal void MarkEvaluationDispatched() => Interlocked.Exchange(ref _evaluationDispatched, 1);
+    private int _evaluationResolved;
+
+    /// <summary>The evaluator may have executed code; it is the point after which cancellation is unsafe.</summary>
+    internal void MarkEvaluationDispatched()
+    {
+        // A new dispatch is a new pending effect: it clears any outcome an earlier evaluation
+        // already observed, so a later hang is not masked by an older confirmation.
+        Interlocked.Exchange(ref _evaluationResolved, 0);
+        Interlocked.Exchange(ref _evaluationDispatched, 1);
+    }
+
+    /// <summary>
+    /// The dispatched evaluator has returned an observed outcome, so its effect is known even if a
+    /// later probe's deadline expires. A dispatched evaluation without this mark is still pending.
+    /// </summary>
+    internal void MarkEvaluationResolved() => Interlocked.Exchange(ref _evaluationResolved, 1);
+
     internal bool EvaluationDispatched => Volatile.Read(ref _evaluationDispatched) != 0;
+
+    /// <summary>
+    /// True only while a dispatched evaluation has no observed outcome. A confirmed PASS or a
+    /// confirmed failure is not an unknown effect: it must not hold later runs.
+    /// </summary>
+    internal bool EvaluationUnresolved =>
+        Volatile.Read(ref _evaluationDispatched) != 0 && Volatile.Read(ref _evaluationResolved) == 0;
 }
 
 internal sealed class LegacyRuntimeSmokeRuns
@@ -124,9 +147,11 @@ internal sealed class LegacyRuntimeSmokeRuns
         {
             lock (_gate)
             {
-                if ((result is null && effect?.EvaluationDispatched == true) ||
+                // Only an evaluation present in code with no observed outcome is genuinely unknown.
+                // A PASS confirmed before the cancellation arrived is not an unknown effect.
+                if ((result is null && effect?.EvaluationUnresolved == true) ||
                     (result is not null && NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) ||
-                    (cancellationToken.IsCancellationRequested && effect?.EvaluationDispatched == true))
+                    (cancellationToken.IsCancellationRequested && effect?.EvaluationUnresolved == true))
                     _directCleanupUnconfirmed = true;
                 _directCompletion = null;
                 completion.TrySetResult();
@@ -385,13 +410,15 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {
-            var unknownEffect = run.Effect?.EvaluationDispatched == true;
+            // A stop after the evaluation's outcome arrived leaves nothing unknown, so it is an
+            // ordinary stop rather than a hold that blocks the next run.
+            var unknownEffect = run.Effect?.EvaluationUnresolved == true;
             var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
             var cleanup = new JsonObject
             {
                 ["status"] = unknownEffect ? "FAIL" : "PASS",
                 ["attempted"] = new JsonArray(),
-                ["failures"] = new JsonArray(),
+                ["failures"] = unknownEffect ? new JsonArray("evaluation outcome is unconfirmed") : new JsonArray(),
                 ["failed_case_cleanups"] = new JsonArray(),
                 ["tracepoints_removed"] = 0,
                 ["isolated_profiles_torn_down"] = 0,
@@ -426,7 +453,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (Exception)
         {
-            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationDispatched == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = null, ["evidence_refs"] = new JsonArray() };
+            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationUnresolved == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = null, ["evidence_refs"] = new JsonArray() };
             eventKind = "failed";
         }
 

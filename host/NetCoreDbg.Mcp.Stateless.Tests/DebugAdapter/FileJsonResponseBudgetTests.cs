@@ -134,11 +134,18 @@ public sealed class FileJsonResponseBudgetTests
     [InlineData(10_000, 2, 2)]
     public async Task KeepsWholeSelectionsOrExplainsWhichDidNotFit(int length, int count, int expectedPasses)
     {
-        var path = Path.GetTempFileName();
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        // The probe requires a supported filesystem. On Linux the default temp location may be
+        // OverlayFS, which the file observation refuses, so the file lives on /dev/shm instead.
+        var path = Path.Combine(OperatingSystem.IsWindows() ? Path.GetTempPath() : "/dev/shm", $"smoke-budget-{Guid.NewGuid():N}.json");
         try
         {
             var items = new[] { new string('a', length), new string('b', length) };
-            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { items }));
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                var body = JsonSerializer.SerializeToUtf8Bytes(new { items });
+                stream.Write(body);
+            }
             var probes = new JsonArray();
             for (int i = 0; i < count; i++) probes.Add(new JsonObject
             {

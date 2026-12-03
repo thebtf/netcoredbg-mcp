@@ -197,6 +197,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                         : await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     observed.Add(observation);
+                    // A returned evaluation observation is an observed outcome: a dispatched
+                    // evaluation whose result arrived is known, so a later deadline cannot make it
+                    // unconfirmed. A confirmed PASS or a definitive FAIL both resolve the effect.
+                    if (Text(probe["kind"]) == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
+                        effect?.MarkEvaluationResolved();
                     if (fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null)
                     {
                         unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
@@ -287,9 +292,17 @@ internal static class LegacyRuntimeSmokeFileRunner
                 string name = Text(probe["name"]) is string n && n.Length > 0 ? n : kind;
                 string key = ProbeKey(probe);
                 observation["path"] = key;
-                JsonNode? value = observation["value"];
-                after[key] = value?.DeepClone();
-                if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
+                // A row that lost its value to the evidence budget says nothing about the value,
+                // so it must not rewrite or erase what an earlier row already projected.
+                if (observation.ContainsKey("value"))
+                {
+                    JsonNode? value = observation["value"];
+                    after[key] = value?.DeepClone();
+                    // A null after value is a difference from the initial state, and the diff must
+                    // say so instead of keeping the previous row's `to` beside a null `after`.
+                    if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
+                    else diff.Remove(key);
+                }
                 if (Text(observation["evidence_ref"]) is string evidence)
                     refs.Add(new JsonObject { ["case_id"] = item["id"]?.DeepClone(), ["phase"] = "after", ["probe"] = name, ["evidence_ref"] = evidence });
             }
@@ -308,7 +321,9 @@ internal static class LegacyRuntimeSmokeFileRunner
             };
             if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = idleMs };
             var caseCleanup = Cleanup();
-            bool unconfirmedEffect = effect?.EvaluationDispatched == true && (timedOut || unknownEffect);
+            // Only a dispatched evaluation with no observed outcome is an unknown effect. A PASS
+            // confirmed before a later probe's deadline expired stays confirmed.
+            bool unconfirmedEffect = effect?.EvaluationUnresolved == true && (timedOut || unknownEffect);
             if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
             if (workerReason is not null) MarkWorkerCleanupUnconfirmed(caseCleanup, workerReason);
             caseCleanup["case_id"] = Text(item["id"]) ?? "";
@@ -655,7 +670,9 @@ internal static class LegacyRuntimeSmokeFileRunner
         return value?.DeepClone();
     }
 
-    private static string TimeoutReason(LegacyRuntimeSmokeEffect? effect) => effect?.EvaluationDispatched == true
+    // A deadline that expired after an evaluation's outcome arrived left nothing unknown, so its
+    // reason must not warn against retrying.
+    private static string TimeoutReason(LegacyRuntimeSmokeEffect? effect) => effect?.EvaluationUnresolved == true
         ? "elapsed time budget exhausted; evaluation may have executed. Do not retry automatically."
         : "elapsed time budget exhausted";
 

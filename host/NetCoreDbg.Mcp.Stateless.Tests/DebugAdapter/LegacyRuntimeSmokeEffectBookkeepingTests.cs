@@ -1,0 +1,232 @@
+using System.Reflection;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+
+/// <summary>
+/// Which effect a run is allowed to call unknown. Only a dispatched evaluation whose outcome never
+/// came back is unconfirmed; a PASS confirmed before a later probe's deadline (or a stop arriving
+/// afterwards) must leave the run and the next admission clean. Observers here are inert: they
+/// signal once and then await the run's own token, so nothing is executed and no target is used.
+/// </summary>
+public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
+{
+    private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+    private const string Prefix = "NetCoreDbg.Mcp.Stateless.DebugAdapter.";
+
+    private static readonly Assembly Production = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(
+        RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+
+    private static readonly Type Effect = Production.GetType(Prefix + "LegacyRuntimeSmokeEffect", true)!;
+    private static readonly Type Runs = Production.GetType(Prefix + "LegacyRuntimeSmokeRuns", true)!;
+    private static readonly Type Runner = Production.GetType(Prefix + "LegacyRuntimeSmokeFileRunner", true)!;
+
+    [Fact]
+    public void ADispatchIsPendingUntilItsOutcomeIsObservedAndANewDispatchIsPendingAgain()
+    {
+        var effect = NewEffect();
+        Assert.False(Flag("EvaluationDispatched", effect));
+        Assert.False(Flag("EvaluationUnresolved", effect));
+
+        Invoke("MarkEvaluationDispatched", effect);
+        Assert.True(Flag("EvaluationDispatched", effect));
+        Assert.True(Flag("EvaluationUnresolved", effect));
+
+        Invoke("MarkEvaluationResolved", effect);
+        Assert.True(Flag("EvaluationDispatched", effect));
+        Assert.False(Flag("EvaluationUnresolved", effect));
+
+        // A second evaluation on the same run is a new pending effect, not a lingering clearance.
+        Invoke("MarkEvaluationDispatched", effect);
+        Assert.True(Flag("EvaluationUnresolved", effect));
+    }
+
+    [Fact]
+    public void ADeadlineWarnsAgainstRetryOnlyWhileTheEvaluationIsUnresolved()
+    {
+        string Reason(object? effect) => (string)Runner.GetMethod("TimeoutReason", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [effect])!;
+        var pending = NewEffect();
+        Invoke("MarkEvaluationDispatched", pending);
+        var confirmed = NewEffect();
+        Invoke("MarkEvaluationDispatched", confirmed);
+        Invoke("MarkEvaluationResolved", confirmed);
+
+        Assert.Contains("Do not retry automatically", Reason(pending), StringComparison.Ordinal);
+        Assert.Equal("elapsed time budget exhausted", Reason(confirmed));
+        // No evaluation in the plan is the same clean reason as a confirmed one.
+        Assert.Equal("elapsed time budget exhausted", Reason(null));
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("pass")]
+    [InlineData("fail")]
+    public async Task ACancelledDirectRunContaminatesOnlyAnUnresolvedEvaluation(string state)
+    {
+        var effect = NewEffect();
+        bool resolved = state != "pending";
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var plan = Plan(Evaluate("6 * 7"), Output("tail"));
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observer = async (probe, token) =>
+        {
+            if (Text(probe["kind"]) == "debug.evaluate")
+            {
+                Invoke("MarkEvaluationDispatched", effect);
+                if (resolved)
+                    return new JsonObject
+                    {
+                        ["name"] = "evaluation",
+                        ["kind"] = "debug.evaluate",
+                        ["status"] = state == "pass" ? "PASS" : "FAIL",
+                        ["value"] = "42",
+                        ["reason"] = state == "pass" ? null : "expected value did not match"
+                    };
+            }
+            started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return new JsonObject();
+        };
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        using var cancellation = new CancellationTokenSource();
+        var direct = (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, observer, effect, cancellation.Token])!;
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => direct);
+
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        Assert.Equal(!resolved, (bool?)cleanup["contaminated"]);
+        Assert.Equal(resolved ? "PASS" : "FAIL", (string?)cleanup["status"]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AStoppedDurableRunHoldsTheNextAdmissionOnlyWhileTheEvaluationIsUnresolved(bool confirmed)
+    {
+        var effect = NewEffect();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var plan = Plan(Evaluate("6 * 7"));
+        var dispatched = false;
+        Func<JsonObject, CancellationToken, Task<JsonObject>> runner = async (_, token) =>
+        {
+            if (!dispatched)
+            {
+                dispatched = true;
+                Invoke("MarkEvaluationDispatched", effect);
+                if (confirmed) Invoke("MarkEvaluationResolved", effect);
+                started.TrySetResult();
+            }
+            await Task.Delay(Timeout.Infinite, token);
+            return new JsonObject();
+        };
+        var admission = (JsonObject)Runs.GetMethod("StartWithRunner", Any)!
+            .Invoke(registry, [plan, "test", runner, effect])!;
+        var id = (string)admission["run_id"]!;
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopped = await (Task<JsonObject>)Runs.GetMethod("StopAsync", Any)!
+            .Invoke(registry, [id, "test", CancellationToken.None])!;
+        Assert.Equal("IMPASSE", (string?)stopped["status"]);
+        Assert.Equal(confirmed ? "PASS" : "FAIL", (string?)stopped["cleanup"]!["status"]);
+        // Only an unresolved evaluation warns against retrying and records the unknown effect.
+        Assert.Equal(confirmed ? "runtime smoke run stopped" : "runtime smoke stopped; evaluation may have executed. Do not retry automatically.",
+            (string?)stopped["reason"]);
+        Assert.Equal(!confirmed, ((JsonArray?)stopped["cleanup"]!["failures"])?.Any(node => Text(node) == "evaluation outcome is unconfirmed") == true);
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        Assert.Equal(!confirmed, (bool?)cleanup["contaminated"]);
+        // A confirmed evaluation leaves no effect behind: the next admission is not held.
+        var next = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, null, CancellationToken.None])!;
+        Assert.Equal(!confirmed, ((string?)next["reason"])!.Contains("cleanup is unconfirmed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ADeadlineExpiringAfterAConfirmedPassLeavesTheRunConfirmable()
+    {
+        // The reported path: an evaluation returns PASS, then a later probe runs out of the plan's
+        // five-second budget. The run is still IMPASSE, but nothing about the evaluation is
+        // unknown, so it must not be recorded as an unconfirmed effect.
+        var effect = NewEffect();
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v2",
+            ["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 5 },
+            ["cases"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "deadline",
+                ["transitions"] = new JsonArray(new JsonObject
+                {
+                    ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                    ["probes"] = new JsonArray(Evaluate("6 * 7"), Output("tail"))
+                })
+            })
+        };
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observer = async (probe, token) =>
+        {
+            if (Text(probe["kind"]) == "debug.evaluate")
+            {
+                Invoke("MarkEvaluationDispatched", effect);
+                return new JsonObject { ["name"] = "evaluation", ["kind"] = "debug.evaluate", ["status"] = "PASS", ["value"] = "42" };
+            }
+            await Task.Delay(Timeout.Infinite, token);
+            return new JsonObject();
+        };
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, observer, effect, CancellationToken.None])!;
+
+        Assert.Equal("IMPASSE", (string?)result["status"]);
+        Assert.Equal("elapsed time budget exhausted", (string?)result["reason"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]!["status"]);
+        Assert.Equal("PASS", (string?)result["cases"]![0]!["cleanup"]!["status"]);
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        Assert.False((bool?)cleanup["contaminated"]);
+    }
+
+    [Fact]
+    public async Task APlanWithTwoRowsForOneKeyIsRefusedSoTheTwoProjectionsCannotDiverge()
+    {
+        // Two rows can only share an `after`/`diff` key when they share a probe name, and the v2
+        // contract refuses that plan, so one rule over both map updates is never exercised with
+        // divergent rows. This pins the refusal that keeps the two projections in step.
+        var plan = Plan(Evaluate("6 * 7"), Evaluate("6 * 8"));
+        var run = Runner.GetMethod("RunAsync", BindingFlags.Static | BindingFlags.NonPublic, null,
+            [typeof(JsonNode), typeof(CancellationToken), typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>), Effect], null)!;
+        var result = await (Task<JsonObject>)run.Invoke(null,
+            [plan, CancellationToken.None, new Func<JsonObject, CancellationToken, Task<JsonObject>>((_, _) => Task.FromResult(new JsonObject())), NewEffect()])!;
+        Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+        Assert.Contains("duplicate probe path", string.Concat(result["validation_errors"]!.AsArray().Select(Text)), StringComparison.Ordinal);
+        Assert.Null(result["cases"]);
+    }
+
+    private static object NewEffect() => Activator.CreateInstance(Effect, nonPublic: true)!;
+
+    private static void Invoke(string method, object effect) => Effect.GetMethod(method, Any)!.Invoke(effect, null);
+
+    private static bool Flag(string name, object effect) => (bool)Effect.GetProperty(name, Any)!.GetValue(effect)!;
+
+    private static JsonObject Evaluate(string expression) => new()
+    { ["kind"] = "debug.evaluate", ["phase"] = "after", ["name"] = "evaluation", ["expression"] = expression };
+
+    private static JsonObject Output(string name) => new()
+    { ["kind"] = "output.since", ["phase"] = "after", ["name"] = name };
+
+    private static JsonObject Plan(params JsonObject[] probes) => new()
+    {
+        ["schema"] = "netcoredbg.runtime_smoke.v2",
+        ["cases"] = new JsonArray(new JsonObject
+        {
+            ["id"] = "effect",
+            ["transitions"] = new JsonArray(new JsonObject
+            {
+                ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                ["probes"] = new JsonArray(probes)
+            })
+        })
+    };
+
+    private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+}
