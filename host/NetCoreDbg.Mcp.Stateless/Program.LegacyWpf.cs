@@ -258,11 +258,9 @@ internal static partial class Program
 
             var id = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
             var known = events.Contains(id);
-            var afterCursor = arguments["after_cursor"]?.GetValue<int>() ?? 0;
-            if (name == "ui_monitor_events")
-                return LegacyResponse(events.MonitorEvents(id, afterCursor) ?? events.Missing(id), state);
             if (name == "ui_monitor_wait")
             {
+                var afterCursor = arguments["after_cursor"]?.GetValue<int>() ?? 0;
                 if (!known) return LegacyResponse(events.Missing(id), state);
                 // A wait answers at once when history already holds something above the cursor.
                 if (events.MonitorEvents(id, afterCursor) is { } history && history["events"]!.AsArray().Count != 0)
@@ -332,19 +330,11 @@ internal static partial class Program
             var arguments = LegacySnapshotArguments(args);
             if (LegacyEventWithoutWindow(name, arguments, state, scope.Events) is { } answered) return answered;
 
-            if (name is "ui_events" or "ui_monitor_start")
-            {
-                if (LegacyEventFields(name, arguments) is { } invalid) return LegacyResponse(invalid, state);
-                var bufferId = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
-                if (scope.Events.Contains(bufferId))
-                    return LegacyResponse(NativeUi.LegacyUiEventBufferStore.Duplicate(bufferId), state);
-            }
-
+            // The host answered an unknown field list, an existing name, a read of a buffer that
+            // is not here, and a wait with nothing retained or no time left. What remains always
+            // has its buffer, so one stored selector drives at most one observation here.
             var id = arguments[name == "ui_events" ? "buffer_id" : "monitor_id"]!.GetValue<string>();
             var afterCursor = arguments["after_cursor"]?.GetValue<int>() ?? 0;
-            if (name is "ui_monitor_poll" or "ui_monitor_wait" or "ui_events" && arguments["action"]!.GetValue<string>() == "read" &&
-                !scope.Events.Contains(id))
-                return LegacyResponse(scope.Events.Missing(id, includeMonitorId: name != "ui_events"), state);
 
             if (name == "ui_monitor_wait")
             {
