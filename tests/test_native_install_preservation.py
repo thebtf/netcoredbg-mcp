@@ -662,8 +662,10 @@ def test_stop_on_connection_never_signals_a_known_exited_child() -> None:
     detail, child = asyncio.run(scenario())
 
     assert child.calls == []
-    assert detail["attempts"] == [{"signal": "terminate", "wasRunning": False,
-                                   "secondsFromConnect": detail["secondsFromConnect"]}]
+    assert detail["attempts"] == [{
+        "signal": "terminate", "wasRunning": False, "requested": False, "reported": "exited",
+        "note": "not-requested: the child was already reported exited",
+        "secondsFromConnect": detail["secondsFromConnect"]}]
     assert detail["attributed"] is False and detail["signal"] is None
     assert detail["observedExit"] == 0
 
@@ -790,6 +792,52 @@ def test_stop_on_connection_windows_path_credits_only_its_private_exit_code() ->
     assert credited["attributed"] is True and credited["signal"] == "terminate"
     assert credited["forced"] is True
     assert ambiguous["attributed"] is False and ambiguous["signal"] is None
+
+
+def test_stop_on_connection_reports_only_what_it_observed() -> None:
+    async def definite() -> dict:
+        # A clean SIGTERM exit with the request recorded against a live child: the receipt
+        # may attribute that request, but it still reports it as a request, not proof.
+        return await stop_on_connection(TerminatedSigterm(None), Path("netcoredbg"),
+                                        ReadyEndpoint(at=time.monotonic() - 0.2).ready(),
+                                        windows=False, grace=0.2)
+
+    evidence = asyncio.run(definite())["evidence"]
+
+    assert evidence["requested"] == ["terminate"]
+    assert evidence["reportedLiveness"] == ["running"]
+    assert evidence["possibleNoOp"] is False
+    assert evidence["observedExit"] == -signal.SIGTERM
+    assert evidence["attributedSignal"] == "terminate"
+
+
+def test_stop_on_connection_names_a_noop_request_as_possible_not_as_cause() -> None:
+    class Raced(InertChild):
+        def terminate(self) -> None:
+            self.calls.append("terminate")
+            self._exit = 0
+            raise ProcessLookupError("no such process")
+
+    async def scenario() -> dict:
+        return await stop_on_connection(Raced(None), Path("netcoredbg"),
+                                        ReadyEndpoint(at=time.monotonic() - 0.3).ready(),
+                                        windows=False, grace=0.2)
+
+    detail = asyncio.run(scenario())
+
+    # The request was issued, but it cannot be credited: the recorded liveness was the
+    # asyncio view at that instant, and a clean exit is not a signalled one.
+    assert detail["attempts"][0]["requested"] is True
+    assert detail["attempts"][0]["note"] == "no-op: the child exited as the request was made"
+    assert detail["evidence"]["possibleNoOp"] is True
+    assert detail["evidence"]["attributedSignal"] is None
+    assert detail["observedExit"] == 0
+
+
+class TerminatedSigterm(InertChild):
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+        self._exit = -signal.SIGTERM
 
 
 def test_endpoint_records_its_first_connection_instant() -> None:

@@ -107,15 +107,15 @@ internal static class NativeStartupDiagnostic
         return cleanupConfirmed ? $"{prefix} {detail}" : $"{prefix} {detail} Cleanup of the failed session is unconfirmed.";
     }
 
-    internal static string Phase(Exception failure) =>
-        StartupRoot(failure).Data[PhaseKey] as string ?? PhaseUnrecorded;
+    internal static string Phase(Exception failure) => Locate(failure).Phase ?? PhaseUnrecorded;
 
     internal static string Category(Exception failure)
     {
-        var cause = StartupRoot(failure);
+        var origin = Locate(failure);
+        var cause = origin.Cause;
         // A failure that already knows its category is not re-derived from its type.
         if (cause.Data[CategoryKey] is string recorded) return recorded;
-        var phase = Phase(failure);
+        var phase = origin.Phase ?? PhaseUnrecorded;
         // No handshake step was recorded, so the failure belongs to host-side work
         // (provisioning, staging, registration) and cannot be attributed to DAP.
         if (phase == PhaseUnrecorded) return CategoryHostSide;
@@ -124,20 +124,34 @@ internal static class NativeStartupDiagnostic
             : CategoryDuringHandshake(cause);
     }
 
-    private static Exception StartupRoot(Exception failure)
+    // A cleanup wrapper is marked with the phase of the attempt that failed, while the
+    // errors it aggregates are written by lower layers and carry no mark. The most precise
+    // child mark therefore wins; an unmarked child inherits the wrapper's own phase rather
+    // than collapsing to "unrecorded" and being reported as host-side work that never ran.
+    private static StartupOrigin Locate(Exception failure)
     {
         if (failure is DapStartupCleanupException startupCleanup)
-            return StartupRoot(startupCleanup.StartupFailure);
+            return Locate(startupCleanup.StartupFailure).Inherit(failure);
         if (failure is AggregateException aggregate && aggregate.InnerExceptions.Count > 0)
         {
-            // A cleanup wrapper carries the startup failure beside the cleanup failure;
-            // the phase marker identifies which one actually failed the startup.
+            // A cleanup wrapper carries the startup failure beside the cleanup failures;
+            // a phase marker identifies which child actually failed the startup.
             foreach (var inner in aggregate.InnerExceptions)
-                if (inner.Data.Contains(PhaseKey)) return StartupRoot(inner);
-            return StartupRoot(aggregate.InnerExceptions[0]);
+                if (inner.Data.Contains(PhaseKey)) return Locate(inner).Inherit(failure);
+            return Locate(aggregate.InnerExceptions[0]).Inherit(failure);
         }
-        return failure;
+        return new StartupOrigin(failure, failure.Data[PhaseKey] as string);
     }
+
+    private readonly record struct StartupOrigin(Exception Cause, string? Phase)
+    {
+        internal StartupOrigin Inherit(Exception wrapper) =>
+            Phase is null && wrapper.Data[PhaseKey] is string recorded
+                ? this with { Phase = recorded }
+                : this;
+    }
+
+    private static Exception StartupRoot(Exception failure) => Locate(failure).Cause;
 
     private static string CategoryBeforeProtocol(Exception cause) =>
         FromDeepest(cause, ClassifyProcessStartup);

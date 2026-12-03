@@ -78,6 +78,10 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
     }
     else installing = (Task)install.Invoke(null, [client, destination, key, stop.Token])!;
     var stageObserved = false;
+    // Cleanup faults are named separately from the observation error. Awaited twice, a
+    // faulted installer rethrows the same exception object, so that repeat is not a
+    // second, independent cleanup failure.
+    var cleanupFaults = new List<Exception>();
     if (scenario == "cancel-after-write")
     {
         // The missing-stage observation is the primary result. Cancellation is still
@@ -96,17 +100,17 @@ foreach (var scenario in new[] { "changed-manifest", "wrong-content", "cancel-af
             if (!stageObserved) throw new InvalidDataException("Cancellation did not reach staged acquisition.");
         }
         catch (Exception error) { observation = error; }
-        Exception? cleanupFailure = null;
         try { await stop.CancelAsync(); }
-        catch (Exception error) { cleanupFailure = error; }
+        catch (Exception error) { cleanupFaults.Add(error); }
         try { await installing; }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        catch (Exception error) { cleanupFailure = error; }
-        if (cleanupFailure is not null)
+        catch (Exception error) when (!ReferenceEquals(error, observation)) { cleanupFaults.Add(error); }
+        if (cleanupFaults.Count > 0)
         {
-            if (observation is null) throw cleanupFailure;
+            if (observation is null) throw new AggregateException(
+                $"{scenario}: cancellation cleanup failed.", cleanupFaults);
             throw new AggregateException(
-                $"{scenario}: cancellation cleanup also failed.", observation, cleanupFailure);
+                $"{scenario}: cancellation cleanup also failed.", [observation, .. cleanupFaults]);
         }
         if (observation is not null) ExceptionDispatchInfo.Capture(observation).Throw();
     }

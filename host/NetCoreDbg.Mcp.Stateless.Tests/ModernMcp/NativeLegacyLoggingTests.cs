@@ -171,6 +171,72 @@ public sealed class NativeLegacyLoggingTests
     }
 
     [Fact]
+    public void StartupDiagnostic_KeepsTheOuterPhaseWhenTheSelectedChildCarriesNone()
+    {
+        // The cleanup wrapper is marked with the phase the start failed in; the Win32 and
+        // IO errors it aggregates are written by lower layers without a mark. That must not
+        // collapse into "unrecorded" and be reported as host-side work.
+        var win32 = new System.ComponentModel.Win32Exception(5);
+        var wrapper = StartupCleanupException(new System.ComponentModel.Win32Exception(2), win32);
+        WithPhase(wrapper, "process-startup");
+
+        Assert.Equal("process-startup", Phase(wrapper));
+        Assert.Equal("process-startup", Category(wrapper));
+        Assert.Contains("phase: process-startup", Describe(wrapper), StringComparison.Ordinal);
+        Assert.Contains("category: process-startup", Describe(wrapper), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StartupDiagnostic_PrefersAPreciseInnerPhaseOverTheOuterMark()
+    {
+        // The inner failure knows exactly which handshake step it died in, which is more
+        // specific than the wrapper's own mark and must win.
+        var inner = WithPhase(new TimeoutException("no response"), "configuration-done");
+        var wrapper = StartupCleanupException(inner, new IOException("drain failed"));
+        WithPhase(wrapper, "process-startup");
+
+        Assert.Equal("configuration-done", Phase(wrapper));
+        Assert.Equal("timeout-or-cancellation", Category(wrapper));
+        Assert.Contains("error: TimeoutException", Describe(wrapper), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StartupDiagnostic_InheritsTheOuterPhaseThroughNestedWrappersAndAggregates()
+    {
+        // An unmarked child inside a nested aggregate still reports the outer phase, and a
+        // marked child at any depth keeps its own.
+        var innerAggregate = new AggregateException(new System.ComponentModel.Win32Exception(2), new IOException("x"));
+        var nested = StartupCleanupException(innerAggregate, new IOException("drain failed"));
+        WithPhase(nested, "process-startup");
+
+        Assert.Equal("process-startup", Phase(nested));
+        Assert.Equal("process-startup", Category(nested));
+
+        var markedChild = WithPhase(new InvalidOperationException("launch failed"), "launch-request");
+        var deep = StartupCleanupException(
+            new AggregateException(markedChild, new IOException("unmarked")), new IOException("drain failed"));
+        WithPhase(deep, "process-startup");
+
+        Assert.Equal("launch-request", Phase(deep));
+        Assert.Equal("host-state", Category(deep));
+    }
+
+    [Fact]
+    public void StartupDiagnostic_CleanupWrapperNeverDisclosesItsMessages()
+    {
+        var wrapper = StartupCleanupException(
+            new System.ComponentModel.Win32Exception(2, "cannot open C:\\Users\\operator\\secret.dll"),
+            new IOException("staging at /home/operator/secret remained"));
+        WithPhase(wrapper, "process-startup");
+
+        var line = Describe(wrapper);
+        foreach (var forbidden in new[] { "secret", "operator", "C:\\Users", "/home/" })
+            Assert.DoesNotContain(forbidden, line, StringComparison.Ordinal);
+        Assert.Contains("phase: process-startup", line, StringComparison.Ordinal);
+        Assert.Contains("error: Win32Exception", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void StartupDiagnostic_NeverCarriesTheExceptionMessageOrItsContent()
     {
         var failure = WithPhase(new InvalidDataException(

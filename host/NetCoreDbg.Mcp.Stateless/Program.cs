@@ -5903,11 +5903,16 @@ internal static partial class Program
 
                 if (LegacyCompat && NativeStartupDiagnostic.LegacyRefusal(exception, cleanupComplete) is { } refusal)
                     return Error("start_debug_dap_refused", refusal);
-                return exception is DapLaunchRefusedException && cleanupComplete
+                // The start was attempted and failed. Without confirmed cleanup the host still
+                // owns resources, so "no such session" would be a false statement about what
+                // happened; the cleanup outcome is reported instead.
+                if (!cleanupComplete)
+                    return Error("debug_session_cleanup_unconfirmed", "DEBUG_SESSION_CLEANUP_UNCONFIRMED");
+                return exception is DapLaunchRefusedException
                     ? Error("dap_launch_refused", "DAP_LAUNCH_REFUSED")
-                    : exception is DapBreakpointOptionsUnsupportedException && cleanupComplete
+                    : exception is DapBreakpointOptionsUnsupportedException
                     ? Error("dap_breakpoint_options_unsupported", "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED")
-                    : exception is DapBreakpointsException breakpointFailure && cleanupComplete
+                    : exception is DapBreakpointsException breakpointFailure
                     ? breakpointFailure.IsRefused
                         ? Error("dap_breakpoints_refused", "DAP_BREAKPOINTS_REFUSED")
                         : Error("dap_breakpoints_protocol_error", "DAP_BREAKPOINTS_PROTOCOL_ERROR")
