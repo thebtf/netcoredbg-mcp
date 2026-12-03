@@ -15,7 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from .installed_python_reference import DIGEST, RELEASE, TESTS
-from .native_expression_consumer import SCHEMA as CONSUMER_SCHEMA, console_text, expired_budget, timeout_probe_arguments
+from .native_expression_consumer import (
+    MAX_LATE_REPLIES,
+    SCHEMA as CONSUMER_SCHEMA,
+    console_text,
+    expired_budget,
+    timeout_probe_arguments,
+)
 
 CARD = "NCD-008"
 SCHEMA = "netcoredbg.native_expression_receipt.v1"
@@ -511,13 +517,44 @@ def transactions(frames, single_session=False):
     successful ``initialize`` result and has sent ``notifications/initialized``, so an
     archive that carries only the ``initialize`` request cannot certify a console call
     that follows it. Replaced routes may still reopen their peer.
+
+    Replies a request never claimed are held until the next request is sent, because the
+    live client reads its stream only while it waits: at that moment the buffered reply is
+    compared with the id being awaited, a smaller one is drained as a late reply under
+    ``MAX_LATE_REPLIES``, and a larger one is the "unexpected response" it refuses.
     """
     active = None
     result = []
     opened = 0
+    late = 0
+    pending = []
     initialize_id = None
     replied = False
     notified = False
+
+    def claim(expectation):
+        """Settle buffered replies against the request id now being awaited."""
+        nonlocal late
+        if type(expectation) is not int:
+            # Nothing the client would wait for: the live peer would answer a
+            # server-initiated request here and keep reading, so the lines stay held.
+            return
+        buffered, pending[:] = list(pending), []
+        for msg in buffered:
+            # Peer.response rejects a reply whose id is not exactly an int, so 7.0
+            # answering request 7 is not a reply the client would have accepted.
+            require(type(msg.get("id")) is int, "tool reply id is not an integer")
+            # A held line can only answer an earlier request. One that answers the request
+            # about to be sent would have been received before that request was sent.
+            require(msg["id"] < expectation,
+                    f"unexpected response to {expectation}: reply {msg['id']} was already buffered")
+            # One counter for the whole session: the live peer keeps every drained reply
+            # in ``late_replies`` and never empties it between calls, so eight are allowed
+            # and the ninth stops the request it was read during.
+            require(late < MAX_LATE_REPLIES,
+                    f"too many unanswered replies before response to {expectation}")
+            late += 1
+
     for entry in frames:
         msg = json.loads(entry["text"], object_pairs_hook=lambda p: _unique(p, "stdio frame"))
         require(msg.get("jsonrpc") == "2.0", "non-protocol stdout")
@@ -527,7 +564,15 @@ def transactions(frames, single_session=False):
             opened += 1
             require(not single_session or opened == 1, "the console journey block spans more than one session")
             active = None
+            # A stream line is read by one process only. Whatever the previous peer never
+            # read died with it, so it is neither evidence for this session nor counted
+            # against this session's ``late_replies``, which start empty on a replacement.
+            pending.clear()
+            late = 0
             initialize_id = msg.get("id") if type(msg.get("id")) is int else None
+            # ``Peer.initialize`` waits for this id through the same reader, so a line
+            # buffered before the handshake is drained there too.
+            claim(initialize_id)
             replied = notified = False
         elif sent and msg.get("method") == "notifications/initialized":
             notified = True
@@ -536,6 +581,7 @@ def transactions(frames, single_session=False):
             require(not single_session or (replied and notified),
                     "console tool call precedes the completed initialize handshake")
             require(active is None and type(msg.get("id")) is int, "overlapping or invalid tool call")
+            claim(msg["id"])
             active = {"request": msg, "response": None, "frames": [entry]}
             result.append(active)
         elif not sent and "method" not in msg and not replied and type(msg.get("id")) is int and msg["id"] == initialize_id:
@@ -545,8 +591,6 @@ def transactions(frames, single_session=False):
         elif active is not None and not sent:
             active["frames"].append(entry)
             if "method" not in msg:
-                # Peer.response rejects a reply whose id is not exactly an int, so 7.0
-                # answering request 7 is not a reply the client would have accepted.
                 require(type(msg.get("id")) is int, "tool reply id is not an integer")
                 # The live client stops the request on a reply id above the waiting one
                 # ("unexpected response to {request_id}"); a smaller id is the late reply
@@ -558,6 +602,15 @@ def transactions(frames, single_session=False):
                     require(("result" in msg) != ("error" in msg), "invalid tool reply")
                     active["response"] = msg
                     active = None
+                else:
+                    require(late < MAX_LATE_REPLIES,
+                            "too many unanswered replies before response to "
+                            f"{active['request']['id']}")
+                    late += 1
+        elif not sent and "method" not in msg:
+            # No request is outstanding, so the live client has not read this line yet.
+            # It will read it inside the next wait, which is where ``claim`` settles it.
+            pending.append(msg)
     return result
 
 

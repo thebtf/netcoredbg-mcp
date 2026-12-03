@@ -8,17 +8,19 @@ also pass with the defect still in place.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import io
 import json
+import re
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-from .native_expression_consumer import SCHEMA
+from .native_expression_consumer import MAX_LATE_REPLIES, SCHEMA, Peer
 from .native_expression_receipt import (
     JOURNEY_ID,
     SIDES,
@@ -182,6 +184,30 @@ def cleanup_evidence(candidate_executable=HOST):
 
 def frame(direction, message):
     return {"direction": direction, "text": json.dumps(message, sort_keys=True)}
+
+
+class _ScriptedPeer(Peer):
+    """A real ``Peer`` whose inbound lines are a fixed script; no process is started."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.roots = Path(".")
+        self.server_requests = []
+        self.tools = None
+        self.late_replies = []
+        self.frames = []
+        self.next_id = 1
+
+    async def receive(self):
+        return self.script.pop(0)
+
+    async def send(self, **fields):
+        self.frames.append({"direction": "sent", "text": json.dumps(fields, ensure_ascii=True)})
+
+    async def begin(self, method, params):
+        request_id = self.next_id
+        self.next_id += 1
+        return request_id
 
 
 CALL = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "search_source", "arguments": {}}}
@@ -401,6 +427,118 @@ class WireTests(unittest.TestCase):
             [frame("sent", CALL), frame("received", late), frame("received", REPLY)]
         )
         self.assertEqual(exchange["response"], REPLY)
+
+    def test_late_replies_are_bounded_by_the_live_client_budget(self):
+        """Eight drained replies are accepted; the ninth stops the request, as live."""
+        drained = [{"jsonrpc": "2.0", "id": 1, "result": {"early": n}} for n in range(1, 9)]
+        frames = [frame("sent", CALL), *(frame("received", reply) for reply in drained),
+                  frame("received", REPLY)]
+        (exchange,) = transactions(frames)
+        self.assertEqual(exchange["response"], REPLY)
+        with self.assertRaisesRegex(ValueError, "too many unanswered replies before response to 7"):
+            transactions([
+                *frames[:-1],
+                frame("received", {"jsonrpc": "2.0", "id": 2, "result": {}}),
+                frame("received", REPLY),
+            ])
+
+    def test_the_late_reply_budget_counts_the_whole_session_not_one_wait(self):
+        """The live peer never empties ``late_replies``, so two waits share one budget."""
+        drained = [{"jsonrpc": "2.0", "id": 1, "result": {"early": n}} for n in range(1, 5)]
+        first = {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                 "params": {"name": "search_source", "arguments": {}}}
+        frames = [
+            frame("sent", first),
+            *(frame("received", reply) for reply in drained),
+            frame("received", {"jsonrpc": "2.0", "id": 6, "result": {}}),
+            frame("sent", CALL),
+            *(frame("received", {"jsonrpc": "2.0", "id": 2, "result": {}}) for _ in range(5)),
+            frame("received", REPLY),
+        ]
+        with self.assertRaisesRegex(ValueError, "too many unanswered replies before response to 7"):
+            transactions(frames)
+
+    def test_a_replacement_peer_starts_with_an_empty_late_reply_budget(self):
+        """A new process has its own empty ``late_replies``; the old session's are gone."""
+        opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        drained = [{"jsonrpc": "2.0", "id": 1, "result": {}} for _ in range(8)]
+        frames = [
+            frame("sent", CALL),
+            *(frame("received", reply) for reply in drained),
+            frame("sent", opening),
+            frame("sent", CALL),
+            *(frame("received", {"jsonrpc": "2.0", "id": 2, "result": {}}) for _ in range(8)),
+            frame("received", REPLY),
+        ]
+        found = transactions(frames)
+        self.assertEqual([row["response"] for row in found], [None, REPLY])
+
+    def test_a_reply_buffered_between_calls_is_counted_when_the_next_wait_reads_it(self):
+        """The live peer reads a stray line only inside a wait, and counts it then."""
+        drained = [{"jsonrpc": "2.0", "id": 1, "result": {}} for _ in range(8)]
+        frames = [
+            frame("sent", CALL),
+            frame("received", REPLY),
+            *(frame("received", reply) for reply in drained),
+            frame("sent", {**CALL, "id": 8}),
+            frame("received", {"jsonrpc": "2.0", "id": 2, "result": {}}),
+            frame("received", {**REPLY, "id": 8}),
+        ]
+        with self.assertRaisesRegex(ValueError, "too many unanswered replies before response to 8"):
+            transactions(frames)
+
+    def test_the_buffered_replies_alone_stay_within_the_budget(self):
+        """Eight lines held between calls are the eight the live peer would drain."""
+        drained = [{"jsonrpc": "2.0", "id": 1, "result": {}} for _ in range(8)]
+        frames = [
+            frame("sent", CALL),
+            frame("received", REPLY),
+            *(frame("received", reply) for reply in drained),
+            frame("sent", {**CALL, "id": 8}),
+            frame("received", {**REPLY, "id": 8}),
+        ]
+        found = transactions(frames)
+        self.assertEqual([row["response"] for row in found], [REPLY, {**REPLY, "id": 8}])
+
+    def test_the_replay_budget_is_the_live_client_budget(self):
+        """Drive the real ``Peer.response`` and the replay over the same replies."""
+        for count in range(0, MAX_LATE_REPLIES + 2):
+            late = [{"jsonrpc": "2.0", "id": 1, "result": {"early": n}} for n in range(count)]
+            frames = [frame("sent", CALL), *(frame("received", m) for m in late),
+                      frame("received", REPLY)]
+            scripted = _ScriptedPeer([*late, REPLY])
+            live, live_error = None, None
+            try:
+                live = asyncio.run(scripted.response(7))
+            except ValueError as error:
+                live_error = str(error)
+            self.assertEqual(live, None if live_error else REPLY, f"{count} late replies")
+            if live_error is None:
+                (exchange,) = transactions(frames)
+                self.assertEqual(exchange["response"], REPLY, f"{count} late replies")
+            else:
+                with self.assertRaisesRegex(ValueError, re.escape(live_error)):
+                    transactions(frames)
+
+    def test_the_replay_budget_does_not_reset_between_calls_like_the_live_peer(self):
+        """``Peer.late_replies`` lives as long as the peer, so two waits share it."""
+        drained = [{"jsonrpc": "2.0", "id": 1, "result": {}} for _ in range(MAX_LATE_REPLIES)]
+        second = {**CALL, "id": 8}
+        frames = [
+            frame("sent", CALL),
+            *(frame("received", reply) for reply in drained),
+            frame("received", REPLY),
+            frame("sent", second),
+            frame("received", {"jsonrpc": "2.0", "id": 2, "result": {}}),
+            frame("received", {**REPLY, "id": 8}),
+        ]
+        scripted = _ScriptedPeer([*drained, REPLY, {"jsonrpc": "2.0", "id": 2, "result": {}},
+                                  {**REPLY, "id": 8}])
+        self.assertEqual(asyncio.run(scripted.response(7)), REPLY)
+        with self.assertRaisesRegex(ValueError, "too many unanswered replies before response to 8"):
+            asyncio.run(scripted.response(8))
+        with self.assertRaisesRegex(ValueError, "too many unanswered replies before response to 8"):
+            transactions(frames)
 
     def test_a_console_journey_that_reopens_a_session_is_refused(self):
         """The live journey is one session; only the replaced routes may reinitialize."""

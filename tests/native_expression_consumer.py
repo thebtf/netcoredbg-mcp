@@ -272,11 +272,15 @@ def golden_jsonpath_consistency(row: dict) -> list[str]:
 
 # ------------------------------------------------------------------------ transport
 
+# How many replies to earlier requests one session may still be holding unanswered.
+# ``Peer.response`` drains them as evidence and refuses the one past this budget; the
+# replay in the receipt enforces the same number per session, so both readings of one
+# archive agree on whether the run stayed inside what the client would accept.
+MAX_LATE_REPLIES = 8
+
 
 class Peer(RecordingWire):
     """RecordingWire that also answers server-initiated requests (roots/list)."""
-
-    MAX_LATE_REPLIES = 8
 
     def __init__(self, process: asyncio.subprocess.Process, roots: Path):
         super().__init__(process)
@@ -326,7 +330,7 @@ class Peer(RecordingWire):
                 # call whose wait already expired. Draining it here keeps the next
                 # request readable and keeps the reply itself as evidence.
                 require(
-                    len(self.late_replies) < self.MAX_LATE_REPLIES,
+                    len(self.late_replies) < MAX_LATE_REPLIES,
                     f"too many unanswered replies before response to {request_id}",
                 )
                 self.late_replies.append(message)
