@@ -848,6 +848,32 @@ def rendered(record, notice=NOTICE):
 # ── comparison ───────────────────────────────────────────────────────────
 
 
+# Deliberate guide corrections: #470 describes DAP continue; the other spellings
+# come from the installed tool schemas and get_scopes' actual response fields.
+GUIDE_CORRECTIONS = (
+    ("continue-all-threads", "continue_execution(thread_id=current) to resume only that thread",
+     "continue_execution(thread_id=current) requests that the adapter resumes all threads; thread_id selects the active thread."),
+    ("get-variables-argument", "get_variables(ref=", "get_variables(variables_reference="),
+    ("set-variable-argument", "set_variable(ref=", "set_variable(variables_reference="),
+    ("fresh-scope-value", "new_scopes[0].ref", 'new_scopes["data"][0]["variablesReference"]'),
+    ("realize-item-argument", 'ui_realize_virtualized_item(container_automation_id="VirtList", property=',
+     'ui_realize_virtualized_item(container_automation_id="VirtList", prop_name='),
+    ("realize-item-example", 'container_automation_id="CueDataGrid",\n    property="AutomationId"',
+     'container_automation_id="CueDataGrid",\n    prop_name="AutomationId"'),
+)
+
+
+def explained_body_changes(released, candidate):
+    if released == candidate:
+        return []
+    applied = []
+    for label, old, new in GUIDE_CORRECTIONS:
+        if old in released:
+            released = released.replace(old, new)
+            applied.append(label)
+    return applied if released == candidate else None
+
+
 def compare(reference, candidate, notice=NOTICE):
     """Compare two bound captures by content and return a report with its verdict.
 
@@ -948,7 +974,11 @@ def compare(reference, candidate, notice=NOTICE):
                 for position, (before, after) in enumerate(pairs)
                 if before["body_sha256"] != after["body_sha256"]
             ]
-            findings.append(f"{expected['key']}: rendered body differs at messages {changed}")
+            explained = {i: explained_body_changes(pairs[i][0]["body"], pairs[i][1]["body"]) for i in changed}
+            if row["boundary_match"] and changed and all(explained.values()):
+                row["documentedBodyChanges"] = list(explained.values())
+            else:
+                findings.append(f"{expected['key']}: rendered body differs at messages {changed}")
         row["content_types_match"] = row["content_types"] == [
             message["content_type"] for message in expected["messages"]
         ]
@@ -1139,9 +1169,22 @@ def compare_references(left, right, reference_catalog, candidate_catalog):
                 "candidate_state": candidate_state,
             }
             if on_released["missing_arguments"]:
+                replacement = {"get_variables": ("ref", "variables_reference"),
+                               "set_variable": ("ref", "variables_reference"),
+                               "ui_realize_virtualized_item": ("property", "prop_name")}.get(entry["name"])
+                corrected = None
+                if replacement and on_candidate is None and on_released["missing_arguments"] == [replacement[0]]:
+                    arguments = sorted(replacement[1] if arg == replacement[0] else arg for arg in entry["arguments"])
+                    corrected_key = reference_key({**entry, "arguments": arguments})
+                    target = installed[kind].get(corrected_key)
+                    if target and set(entry["sources"]) <= set(target["sources"]):
+                        target_state = resolve(target, candidate_catalog)
+                        if not target_state["name_missing"] and not target_state["missing_arguments"]:
+                            corrected = corrected_key
                 report["released_unresolved"][key] = {
                     **row,
-                    "blocks": not (
+                    "correctedReference": corrected,
+                    "blocks": corrected is None and not (
                         candidate_state is not None
                         and not candidate_state["name_missing"]
                         and not candidate_state["missing_arguments"]

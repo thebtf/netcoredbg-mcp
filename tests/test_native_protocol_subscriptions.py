@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,7 @@ def observed(file, *, notices=("subscribed",), selected=1, retained=False):
     for timing in notices:
         if timing == "subscribed":
             frame("received", {"method": UPDATED, "params": {"uri": URI}})
-    read("added", {str(file): [{"line": selected}]})
+    read("added", {str(file).lower() if os.name == "nt" else str(file): [{"line": selected}]})
     exchange("unsubscribe", "resources/unsubscribe", {"result": {}})
     if "late" in notices:
         frame("received", {"method": UPDATED, "params": {"uri": URI}})

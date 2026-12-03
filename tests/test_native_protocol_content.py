@@ -21,6 +21,7 @@ from .native_protocol_content import (
     compare_references,
     compare_resources,
     deduplicated,
+    explained_body_changes,
     prompt_variants,
     references,
     report_summary,
@@ -389,7 +390,11 @@ def test_a_released_argument_defect_is_reported_apart_from_the_candidate():
         view,
     )
     assert fixed["candidate_regressions"] == {}, "fixing the defect is not a regression"
-    assert fixed["released_unresolved"]["tool:get_variables(ref)"]["blocks"] is True
+    original = fixed["released_unresolved"]["tool:get_variables(ref)"]
+    assert original["blocks"] is False and original["correctedReference"] == "tool:get_variables(variables_reference)"
+    elsewhere = compare_references(normalized("debug", released_text),
+                                   normalized("another-guide", "get_variables(variables_reference=...)"), view, view)
+    assert elsewhere["released_unresolved"]["tool:get_variables(ref)"]["blocks"] is True
     repaired = fixed["candidate_only"]["tool:get_variables(variables_reference)"]
     assert repaired["blocks"] is False
     assert repaired["candidate_state"]["missing_arguments"] == []
@@ -589,6 +594,14 @@ def test_a_substituted_resource_uri_is_refused():
     )
     with pytest.raises(ValueError, match="claims a uri its request does not read"):
         verify_capture(swapped, wire.exchanges)
+
+
+def test_corrected_examples_do_not_excuse_an_unrelated_text_change():
+    original = "Read get_variables(ref=42) after the stop."
+    fixed = "Read get_variables(variables_reference=42) after the stop."
+    assert explained_body_changes(original, fixed) == ["get-variables-argument"]
+    assert explained_body_changes(original, fixed.replace("after", "before")) is None
+    assert explained_body_changes(original, "Read after the stop.") is None
 
 
 def test_a_dropped_prompt_variant_cannot_be_replaced_by_a_duplicate():

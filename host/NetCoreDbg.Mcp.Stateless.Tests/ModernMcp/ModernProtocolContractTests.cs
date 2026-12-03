@@ -2523,7 +2523,7 @@ public sealed class ModernProtocolContractTests
                 new JsonObject { ["uri"] = "debug://breakpoints" }, new RequestId("function-invalidation-subscribe")));
             var initial = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/read",
                 new JsonObject { ["uri"] = "debug://breakpoints" }, new RequestId("function-invalidation-before")));
-            Assert.NotNull(JsonNode.Parse(initial["contents"]![0]!["text"]!.GetValue<string>())?[source]);
+            Assert.NotNull(JsonNode.Parse(initial["contents"]![0]!["text"]!.GetValue<string>())?[OperatingSystem.IsWindows() ? source.ToLowerInvariant() : source]);
             Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_function_breakpoint", new JsonObject { ["function_name"] = "Example.Method" }, owner))["error"]);
             Assert.True(await updates.WaitAsync(TimeSpan.FromSeconds(3)));
             await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync("resources/read",
@@ -2821,7 +2821,7 @@ public sealed class ModernProtocolContractTests
             var response = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/read",
                 new JsonObject { ["uri"] = "debug://breakpoints" }, new RequestId(Guid.NewGuid().ToString("N"))));
             var resource = Assert.IsType<JsonObject>(JsonNode.Parse(response["contents"]![0]!["text"]!.GetValue<string>()));
-            Assert.Equal("i == 2", resource[source]?[0]?["condition"]?.GetValue<string>());
+            Assert.Equal("i == 2", resource[OperatingSystem.IsWindows() ? source.ToLowerInvariant() : source]?[0]?["condition"]?.GetValue<string>());
             Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
             active = false;
             var retained = await LegacyConsoleCallAsync(driver, "list_breakpoints", new JsonObject { ["file"] = source }, owner);
@@ -2935,7 +2935,7 @@ public sealed class ModernProtocolContractTests
         Assert.False(add["data"]?["verified"]?.GetValue<bool>());
         Assert.True(await updates.WaitAsync(TimeSpan.FromSeconds(10)));
         var resource = await ReadResourceAsync();
-        var entry = Assert.Single(Assert.IsType<JsonArray>(resource[source]));
+        var entry = Assert.Single(Assert.IsType<JsonArray>(resource[OperatingSystem.IsWindows() ? source.ToLowerInvariant() : source]));
         Assert.Equal(2, entry?["line"]?.GetValue<int>());
         Assert.Null(entry?["dap_line"]);
         Assert.Null(entry?["condition"]);
@@ -3994,7 +3994,9 @@ public sealed class ModernProtocolContractTests
         {
             Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
             {
-                ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true
             }, owner))["data"]?["success"]?.GetValue<bool>());
             active = true;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -4039,7 +4041,9 @@ public sealed class ModernProtocolContractTests
             new JsonObject { ["file"] = source, ["line"] = 6 }, owner))["data"]);
         Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
         {
-            ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7"
+            ["file"] = source,
+            ["line"] = 2,
+            ["expression"] = "6 * 7"
         }, owner))["data"]?["id"]);
         var active = false;
         try
@@ -6404,10 +6408,18 @@ public sealed class ModernProtocolContractTests
     {
         var events = oversized
             ? new JsonArray(
-                new JsonObject { ["event"] = "module", ["generatedTextLength"] = 160 * 1024,
-                    ["body"] = new JsonObject { ["reason"] = "new", ["module"] = new JsonObject { ["id"] = 1, ["name"] = "module" } } },
-                new JsonObject { ["event"] = "loadedSource", ["generatedTextLength"] = 110 * 1024,
-                    ["body"] = new JsonObject { ["reason"] = "new", ["source"] = new JsonObject { ["name"] = "source" } } })
+                new JsonObject
+                {
+                    ["event"] = "module",
+                    ["generatedTextLength"] = 160 * 1024,
+                    ["body"] = new JsonObject { ["reason"] = "new", ["module"] = new JsonObject { ["id"] = 1, ["name"] = "module" } }
+                },
+                new JsonObject
+                {
+                    ["event"] = "loadedSource",
+                    ["generatedTextLength"] = 110 * 1024,
+                    ["body"] = new JsonObject { ["reason"] = "new", ["source"] = new JsonObject { ["name"] = "source" } }
+                })
             : new JsonArray(new JsonObject { ["event"] = "loadedSource", ["body"] = new JsonObject { ["reason"] = "broken" } });
         var script = new JsonObject { ["launch"] = events };
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(

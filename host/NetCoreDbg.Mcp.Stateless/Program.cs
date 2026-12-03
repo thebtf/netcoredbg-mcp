@@ -637,7 +637,10 @@ internal static partial class Program
             internal async ValueTask<EmptyResult> SubscribeAsync(McpServer server, string uri, bool subscribe, CancellationToken cancellationToken)
             {
                 if (uri is not ("debug://output" or "debug://threads" or "debug://breakpoints" or "debug://state"))
+                {
+                    if (!subscribe) return new EmptyResult(); // Removing a subscription that never existed is idempotent.
                     throw new McpProtocolException($"Unknown resource: {uri}", McpErrorCode.InvalidParams);
+                }
                 if (!await _sendGate.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false))
                     throw new McpProtocolException("Resource notification delivery is busy.", McpErrorCode.InvalidRequest);
                 try
@@ -3539,10 +3542,20 @@ internal static partial class Program
         {
             var result = new Dictionary<string, List<object>>(_legacyBreakpointPathComparer);
             if (file is not null) result[file] = [];
+            List<object> Entries(string path)
+            {
+                if (!result.TryGetValue(path, out var entries))
+                {
+                    // The released breakpoint resource publishes registry keys, lowercased on Windows.
+                    var key = !includeHits && OperatingSystem.IsWindows() ? path.ToLowerInvariant() : path;
+                    result[key] = entries = [];
+                }
+                return entries;
+            }
             foreach (var breakpoint in _legacyBreakpoints)
             {
                 if (file is not null && !_legacyBreakpointPathComparer.Equals(file, breakpoint.File)) continue;
-                if (!result.TryGetValue(breakpoint.File, out var entries)) result[breakpoint.File] = entries = [];
+                var entries = Entries(breakpoint.File);
                 _legacyBreakpointObservations.TryGetValue(breakpoint.Incarnation, out var observed);
                 entries.Add(includeHits
                     ? new { line = breakpoint.Line, dap_line = observed?.DapLine, condition = breakpoint.Condition, verified = observed?.Verified ?? false, hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(breakpoint.File, breakpoint.Line) ?? 0 }
@@ -3554,7 +3567,7 @@ internal static partial class Program
                 if (file is not null && !_legacyBreakpointPathComparer.Equals(file, point.File)) continue;
                 if (FindLegacyBreakpoint(point.File, point.Line) >= 0 || groupedLocations.Any(item => item.Line == point.Line && _legacyBreakpointPathComparer.Equals(item.File, point.File))) continue;
                 groupedLocations.Add((point.File, point.Line));
-                if (!result.TryGetValue(point.File, out var entries)) result[point.File] = entries = [];
+                var entries = Entries(point.File);
                 entries.Add(includeHits
                     ? new { line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified, hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(point.File, point.Line) ?? 0 }
                     : new { line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });

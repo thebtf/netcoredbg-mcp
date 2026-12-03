@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from .native_replacement_probe import RecordingWire, require
@@ -44,7 +45,8 @@ def summarize(record, frames, file):
     def reply(label):
         return calls[label]["response"]
     initial, added, cleared = (resource(reply(label)) for label in ("initial", "added", "cleared"))
-    rows = added.get(str(file), []) if isinstance(added, dict) else []
+    key = str(file).lower() if os.name == "nt" else str(file)
+    rows = added.get(key, []) if isinstance(added, dict) else []
     def position(direction, message):
         hits = [i for i, row in enumerate(frames) if row["direction"] == direction and json.loads(row["text"]) == message]
         require(len(hits) == 1, "subscription boundary does not identify one wire message")
@@ -58,6 +60,7 @@ def summarize(record, frames, file):
         "initiallyEmpty": initial == {},
         "knownSubscribe": "result" in reply("subscribe"),
         "duplicateSubscribe": "result" in reply("repeat"),
+        "resourceFileKeys": list(added) if isinstance(added, dict) else None,
         "observedAdded": len(rows) == 1 and rows[0].get("line") == 1,
         "receivedUpdates": subscribed,
         "knownUnsubscribe": "result" in reply("unsubscribe"),

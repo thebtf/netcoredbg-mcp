@@ -452,7 +452,7 @@ ui_click(automation_id="btnSave")
 # 6. Execution blocks until breakpoint hit — inspect
 get_call_stack()
 get_scopes(frame_id=...)
-get_variables(ref=...)
+get_variables(variables_reference=...)
 
 # 7. RESUME — the app is frozen while you inspect
 continue_execution()
@@ -533,7 +533,7 @@ pywinauto is used as fallback — works for most controls.
 | Set slider value | ui_set_value(automation_id="DurationSlider", value=75.0) — RangeValuePattern; returns {set: false, reason} on out-of-range |
 | Read clipboard | ui_clipboard_read() — returns {text: "...", has_text: bool} via STA thread |
 | Write clipboard | ui_clipboard_write(text="hello") — writes Unicode text; use before Ctrl+V |
-| Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", property="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
+| Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", prop_name="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
 
 PREFER ui_invoke over ui_click for buttons — it works even when the element is off-screen or obscured.
 PREFER ui_toggle over ui_click for checkboxes — it returns the actual state after toggling.
@@ -545,7 +545,7 @@ PREFER ui_toggle over ui_click for checkboxes — it returns the actual state af
 # Row 150 does not have an AutomationElement until realized.
 result = ui_realize_virtualized_item(
     container_automation_id="CueDataGrid",
-    property="AutomationId",
+    prop_name="AutomationId",
     value="CueDataGrid_Row_150"
 )
 # result: {realized: true, element_id: "CueDataGrid_Row_150", bounding_rect: {...}}
@@ -761,7 +761,7 @@ ui_click(automation_id="btnRefresh")
 
 # 4. Inspect at breakpoint
 get_call_stack()
-get_variables(ref=...)
+get_variables(variables_reference=...)
 
 # 5. Step through rendering logic
 step_over()
@@ -822,16 +822,16 @@ continue_execution()   # BLOCKS until stopped. One call. Done.
 WRONG:
 ```
 scopes = get_scopes(frame_id=1)
-vars = get_variables(ref=42)
+vars = get_variables(variables_reference=42)
 continue_execution()         # refs invalidated!
-get_variables(ref=42)        # GARBAGE or error
+get_variables(variables_reference=42)        # GARBAGE or error
 ```
 
 CORRECT:
 ```
 continue_execution()
 new_scopes = get_scopes(frame_id=...)   # fresh refs
-get_variables(ref=new_scopes[0].ref)    # valid
+get_variables(variables_reference=new_scopes["data"][0]["variablesReference"])    # valid
 ```
 
 ## 4. Telling user to "check the console"
@@ -853,14 +853,14 @@ output = get_output_tail(lines=30)
 WRONG:
 ```
 get_call_stack()
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # ... thinking for 30 seconds while app is frozen ...
 ```
 
 CORRECT:
 ```
 get_call_stack()
-get_variables(ref=...)
+get_variables(variables_reference=...)
 continue_execution()  # resume THEN think about findings
 ```
 
@@ -873,7 +873,7 @@ WRONG:
 
 CORRECT:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 "The variable `customer` IS null. The `LoadCustomer()` returned null
 because the query found 0 results for ID=42."
 ```
@@ -963,7 +963,7 @@ This returns exception info + call stack + variables + recent output.
 Find the null:
 ```
 get_scopes(frame_id=...)
-get_variables(ref=...)    # scan locals for null values
+get_variables(variables_reference=...)    # scan locals for null values
 ```
 
 ### Step 3: Trace the null backwards
@@ -984,7 +984,7 @@ restart_debug(rebuild=False)
 
 ### Step 5: Verify fix
 ```
-set_variable(ref=..., name="suspect", value="new object()")
+set_variable(variables_reference=..., name="suspect", value="new object()")
 continue_execution()
 # If it works → confirms the null was the issue
 ```
@@ -1009,7 +1009,7 @@ Read the message carefully — it usually tells you EXACTLY what's wrong:
 
 Inspect state:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # Look for: disposed objects, empty collections, wrong phase of lifecycle
 ```
 
@@ -1034,7 +1034,7 @@ This returns exception info + call stack + variables + recent output.
 
 Check cancellation source:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # Look for: CancellationToken.IsCancellationRequested
 # Look for: HttpClient.Timeout value
 # Look for: Task.Delay with cancellation
@@ -1130,7 +1130,7 @@ This returns exception info + call stack + variables + recent output in ONE call
 
 ### Step 4: Deeper investigation (if needed)
 ```
-get_variables(ref=...)    # specific scope inspection
+get_variables(variables_reference=...)    # specific scope inspection
 get_output_tail(lines=50) # last log messages before crash
 ```
 
@@ -1164,7 +1164,7 @@ step_over()  # one line at a time
 
 ### Step 3: Inspect the bottleneck
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 evaluate_expression("collection.Count")  # large collection?
 evaluate_expression("query.ToQueryString()")  # N+1 query?
 ```
@@ -1273,7 +1273,7 @@ configure_exceptions(filters=["all"])
 ```
 get_exception_info()      # if exception
 get_call_stack()          # where
-get_variables(ref=...)    # state
+get_variables(variables_reference=...)    # state
 get_output_tail(lines=30) # recent output
 ```
 
@@ -1342,7 +1342,7 @@ def _build_scenario_plan(problem: str, app_type: str, file_hint: str) -> str:
     steps.append("```")
     steps.append("get_call_stack()           # where are we?")
     steps.append("get_scopes(frame_id=...)   # scope references")
-    steps.append("get_variables(ref=...)     # actual values")
+    steps.append("get_variables(variables_reference=...)     # actual values")
     steps.append("get_output_tail(lines=20)  # recent log output")
     steps.append("```\n")
 

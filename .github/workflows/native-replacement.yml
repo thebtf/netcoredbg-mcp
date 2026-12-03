@@ -256,6 +256,11 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install uv==0.13.5 psutil==7.2.2
 
+      - name: Verify the affected resource consumers on isolated Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_BreakpointInspection_IdleListClearAndSubscription'
+
       - name: Run the installed content diagnostic
         shell: pwsh
         run: |
