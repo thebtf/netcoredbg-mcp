@@ -37,7 +37,7 @@ def path_case(case):
     try:
         expression = parse(case["expression"])
         matches = [match.value for match in expression.find(case["document"])]
-    except (JsonPathLexerError, JsonPathParserError) as exc:
+    except (JsonPathLexerError, JsonPathParserError, IndexError, KeyError, TypeError, ValueError) as exc:
         return {"status": "invalid", "errorType": type(exc).__name__, "message": str(exc)}
     return {
         "status": "selected",

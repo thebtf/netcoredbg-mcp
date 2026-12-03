@@ -53,6 +53,11 @@
       "status": "selected",
       "value": null
     },
+    "minimum-signed-index": {
+      "errorType": "IndexError",
+      "message": "list index out of range",
+      "status": "invalid"
+    },
     "missing": {
       "matches": [],
       "status": "selected",
@@ -494,7 +499,7 @@
       "text": "word"
     }
   },
-  "sourceSha256": "91bd7769282d9dca9e420541b3383e054e8bf87ff71f617b5700a1debf546dee",
+  "sourceSha256": "66d1768ab025e7beb2d3c25a2a18f2a671755b30100248e6f0bb086855a8a353",
   "versions": {
     "interpreter": "cpython",
     "jsonpath-ng": "1.8.0",

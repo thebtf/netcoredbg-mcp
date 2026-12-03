@@ -319,6 +319,13 @@
       }
     },
     {
+      "id": "minimum-signed-index",
+      "expression": "$[-9223372036854775808]",
+      "document": [
+        1
+      ]
+    },
+    {
       "id": "invalid-bracket",
       "expression": "$[",
       "document": [

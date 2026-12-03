@@ -648,7 +648,7 @@ internal static class Program
                 case "LegacyJsonPathException":
                     {
                         var kind = Read(error, "Kind")?.ToString();
-                        if (kind is not ("Lexer" or "Parser"))
+                        if (kind is not ("Lexer" or "Parser" or "Evaluation"))
                         {
                             throw new ProbeFailure(
                                 $"jsonpath case '{id}' raised a {kind ?? "unknown"} evaluation error the reference does not return: {error.Message}");

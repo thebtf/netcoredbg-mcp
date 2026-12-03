@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .installed_python_reference import DIGEST, RELEASE, TESTS
-from .native_expression_consumer import SCHEMA as CONSUMER_SCHEMA, timeout_probe_arguments
+from .native_expression_consumer import SCHEMA as CONSUMER_SCHEMA, console_text, expired_budget, timeout_probe_arguments
 
 CARD = "NCD-008"
 SCHEMA = "netcoredbg.native_expression_receipt.v1"
@@ -517,6 +517,7 @@ def transactions(frames, single_session=False):
             require(not single_session or opened == 1, "the console journey block spans more than one session")
             active = None
         elif sent and msg.get("method") == "tools/call":
+            require(not single_session or opened == 1, "console tool call precedes initialize")
             require(active is None and type(msg.get("id")) is int, "overlapping or invalid tool call")
             active = {"request": msg, "response": None, "frames": [entry]}
             result.append(active)
@@ -586,29 +587,6 @@ def checked_result(exchange):
     return reply["result"]
 
 
-def expired_budget(body: dict) -> dict:
-    """Read an expired deadline from the reply the peer actually sent.
-
-    A bare error, the zero-budget argument refusal and a plain no-match all leave a
-    route unproven: only a refusal that names an exceeded timeout is evidence that the
-    route bounded the search, and only then is the absence of results meaningful.
-    """
-    detail = str(body.get("error") or body.get("message") or "")
-    results, count = body.get("results"), body.get("count")
-    partial = bool(results) or (type(count) is int and count > 0)
-    lowered = detail.lower()
-    if not detail:
-        classification = "no_match"
-    elif "must be positive" in lowered:
-        classification = "invalid_argument"
-    elif "exceeded" in lowered and "timeout" in lowered:
-        classification = "deadline_exceeded"
-    else:
-        classification = "refused"
-    return {"classification": classification, "expired": classification == "deadline_exceeded",
-            "partial_results": partial, "detail": detail or None}
-
-
 def require_bounded_search(body: dict) -> None:
     """A positive budget far below one tick must be answered as an expired deadline.
 
@@ -661,8 +639,8 @@ def journey_facts(exchanges, measured):
             facts["launched"] = body.get("success") is True and result.get("isError") is not True
         elif name == "get_output":
             require(facts["launched"] and not args, "invalid output poll")
-            text = body.get("output")
-            ready |= isinstance(text, str) and all(line in text for line in (*FIXTURE_STDOUT, "PARITY_READY"))
+            text = console_text(body)
+            ready |= all(line in text for line in (*FIXTURE_STDOUT, "PARITY_READY"))
             facts["output_ready"] = ready
         else:
             label = mapping.get((name, encoded(args)))
@@ -718,6 +696,7 @@ def reconcile_late_replies(measured, route, sides, cases):
     """A drained late reply is not a timely answer, even if its contents match."""
     require(measured.cleanup.get("schema") == CONSUMER_SCHEMA, "missing current cleanup schema")
     group = {"search_source": "source", "run_runtime_smoke/file.json": "jsonpath"}[route]
+    timely = {}
     for side in SIDES:
         session = measured.cleanup["sides"][f"{side}/{group}"]
         require("lateReplies" in session,
@@ -737,12 +716,21 @@ def reconcile_late_replies(measured, route, sides, cases):
         require(len(known) == len(set(known)),
                 f"{side}/{route}: request ids are reused across sessions, so a late reply names no single call")
         require(set(late_ids) <= set(known), f"{side}/{route}: a late reply answers no call this route made")
+        delayed = {reply["id"]: reply for reply in late}
         for case, exchange in zip(cases, exchanges, strict=True):
             item = indexed[case["id"]]
-            if exchange["request"]["id"] not in late_ids:
-                continue
-            require(item.get("response") is None,
-                    f"{case['id']}: a reply drained after its wait expired is reported as the answer")
+            reply_id = exchange["request"]["id"]
+            if reply_id in delayed:
+                require(encoded(delayed[reply_id]) == encoded(exchange["response"]),
+                        f"{case['id']}: session late reply differs from the wire")
+                require(item.get("response") is None,
+                        f"{case['id']}: a reply drained after its wait expired is reported as the answer")
+            else:
+                require(not item.get("late"), f"{case['id']}: late reply absent from the session witness")
+        # Wire bytes remain unchanged for correlation. Grade and restart accounting
+        # both consume this separately timed view of those same exchanges.
+        timely[side] = [{**wire, "response": None} if wire["request"]["id"] in delayed else wire for wire in exchanges]
+    return timely
 
 
 def verify_cleanup(measured, interrupted):
@@ -786,10 +774,11 @@ def grade(measured, expected, pinned):
     require(ids == expected_ids and len(ids) == len(set(ids)) and all(set(data[0]) == set(ids[:-1]) for data in sides.values()), "wrong corpus row coverage or order")
     records = {row["id"]: row for row in stored}
     outcomes = {}
+    timed = {}
     for family, route in (("regex", "search_source"), ("jsonpath", "run_runtime_smoke/file.json")):
         cases = measured.corpus[family]
         require(all(len(data[2][route]) == len(cases) for data in sides.values()), f"wrong wire call count for {route}")
-        reconcile_late_replies(measured, route, sides, cases)
+        timed[route] = reconcile_late_replies(measured, route, sides, cases)
         for i, case in enumerate(cases):
             case_id = case["id"]
             gold = measured.golden[family][case_id]
@@ -808,6 +797,7 @@ def grade(measured, expected, pinned):
                     make = PureWindowsPath if expected.platform == "windows-x64" else PurePosixPath
                     probes = request["params"]["arguments"]["plan"]["cases"][0]["transitions"][0]["probes"]
                     require(make(probes[0]["path"]) == make(measured.cleanup["scratch"]) / side / "documents" / (case_id + ".json"), "JSON input path differs from fixture")
+                wire = timed[route][side][i]
                 if wire["response"] is None:
                     require(family == "jsonpath" and side == "reference" and case_id == "surrogate-key", "unanswered request")
                     norm = driver.interrupted_json_call(case, request["params"], wire["frames"], TimeoutError())["norm"]
@@ -837,8 +827,8 @@ def grade(measured, expected, pinned):
     require(measured.cases["summary"] == manifest["summary"] == counted and manifest["caseIds"] == ids and manifest["routesComplete"] is True
             and manifest["cleanupComplete"] is True and manifest["exitCode"] == 0, "capture summary does not match replay")
     interrupted = {
-        "source": {side: interrupted_cases(frames["search_source"]) for side, (_, _, frames) in sides.items()},
-        "jsonpath": {side: interrupted_cases(frames["run_runtime_smoke/file.json"]) for side, (_, _, frames) in sides.items()},
+        "source": {side: interrupted_cases(rows) for side, rows in timed["search_source"].items()},
+        "jsonpath": {side: interrupted_cases(rows) for side, rows in timed["run_runtime_smoke/file.json"].items()},
     }
     return {"identity": identity, "assemblies": assemblies, "semantics": semantics, "dispositions": outcomes,
             "journey": {"requests": requests, "facts": result}, "cleanup": verify_cleanup(measured, interrupted), "counts": counted, "routesComplete": True}

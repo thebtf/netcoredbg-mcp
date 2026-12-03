@@ -76,6 +76,12 @@ public sealed class LegacyJsonPathContractTests
     [InlineData("dict-index-missing", "$[0]", """{"a":1}""", "error:Evaluation:KeyError:0")]
     [InlineData("dict-index-negative", "$[-1]", """{"a":1}""", "error:Evaluation:KeyError:-1")]
     [InlineData("dict-index-huge-positive", "$[99999999999999999999]", """{"a":1}""", "select:[]")]
+    [InlineData("index-minimum", "$[-9223372036854775808]", "[1]", "error:Evaluation:IndexError:list index out of range")]
+    [InlineData("index-below-minimum", "$[-9223372036854775809]", "[1]", "error:Evaluation:IndexError:cannot fit 'int' into an index-sized integer")]
+    [InlineData("big-integer", "$.n[0]", """{"n":9223372036854775808}""", "error:Evaluation:TypeError:object of type 'int' has no len()")]
+    [InlineData("exponent", "$.n[0]", """{"n":1e19}""", "error:Evaluation:TypeError:object of type 'float' has no len()")]
+    [InlineData("unicode-column", "$.😀 ]", "{}", "error:Parser:JsonPathParserError:Parse error at 1:4 near token ] (])")]
+    [InlineData("unicode-lexer-column", "$['😀'] ?", "{}", "error:Lexer:JsonPathLexerError:Error on line 1, col 7: Unexpected character: ? ")]
     [InlineData("int-index", "$[0]", "5", "error:Evaluation:TypeError:object of type 'int' has no len()")]
     [InlineData("list-index-negative-beyond", "$[-4]", "[1,2]", "error:Evaluation:IndexError:list index out of range")]
     [InlineData("slice-scalar-parent", """$.x[*].`parent`""", """{"x":7}""", "select:[7]")]
@@ -152,6 +158,22 @@ public sealed class LegacyJsonPathContractTests
     public void Selector_KeepsTheShippedDialect(string expression, string document, string expected)
     {
         Assert.Equal(expected, Run(expression, JsonNode.Parse(document)));
+    }
+
+    [Theory]
+    [InlineData("$.*", """{"a":1,"b":2}""", "[1,2]")]
+    [InlineData("$.a", """{"a":[1,2]}""", "[[1,2]]")]
+    [InlineData("$.a", """{"a":null}""", "[null]")]
+    [InlineData("$.a", "{}", "[]")]
+    [InlineData("$[0:1].`parent`[0,0].a", """{"a":3}""", "[3,3]")]
+    [InlineData("$[0:1].`parent`.$", """{"a":3}""", """[[{"a":3}]]""")]
+    public void MatchesKeepTheirOwnCardinality(string path, string input, string expected)
+    {
+        var matches = Select(path, JsonNode.Parse(input));
+        var sequence = Assert.IsType<JsonArray>(JsonNode.Parse(expected));
+        Assert.Equal(sequence.Count, matches.Count);
+        for (var i = 0; i < matches.Count; i++)
+            Assert.True(JsonNode.DeepEquals(sequence[i], matches[i]));
     }
 
     private static string Run(string expression, JsonNode? document)

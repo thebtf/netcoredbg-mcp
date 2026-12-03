@@ -425,6 +425,7 @@ def _output_facts(**overrides) -> dict:
         "search_source_expired_budget": {
             "outcome": "deadline_exceeded",
             "expired": True,
+            "partial_results": False,
             "detail": "search_source exceeded 0.00s timeout",
             "count": None,
         },
@@ -668,7 +669,7 @@ def test_unanswered_key_needs_a_sent_request_an_actual_server_error_and_no_reply
     assert consumer.jsonpath_case_status(golden, {"outcome": "transport_error"}, explicit, True, case)[0] != "ROUTE_ONLY"
 
 
-@pytest.mark.parametrize("fault", ["absent", "forced", "unknown_exit", "lost_debuggee", "open_stderr", "no_pre_exit_capture", "no_lookalike_scan"])
+@pytest.mark.parametrize("fault", ["absent", "forced", "unknown_exit", "lost_debuggee", "open_stderr", "no_pre_exit_capture", "no_lookalike_scan", "source_failed_open", "jsonpath_failed_open"])
 def test_missing_cleanup_or_process_evidence_cannot_pass(fault):
     def closed(roles):
         return {"exit_code": 0, "stderr_closed": True, "forced_terminations": 0, "remaining": 0,
@@ -678,6 +679,8 @@ def test_missing_cleanup_or_process_evidence_cannot_pass(fault):
     reports = {"candidate/source": closed(["server"]), "candidate/jsonpath": {"cleanup": closed(["server"]), "restarts": []},
                "candidate/output": closed(["server", "debugger", "debuggee"])}
     assert consumer.complete_cleanup(["candidate"], reports)
+    if fault.endswith("_failed_open"):
+        reports["candidate/" + fault.split("_")[0]]["failedOpen"] = {"frames": [], "cleanup": None}
     if fault == "absent": del reports["candidate/source"]
     if fault == "forced": reports["candidate/output"]["forced_terminations"] = 1
     if fault == "unknown_exit": reports["candidate/source"]["exit_code"] = None
@@ -746,9 +749,34 @@ def test_the_jsonpath_route_also_exports_its_late_replies(monkeypatch, tmp_path)
     # client recorded as late. Frames alone cannot separate an in-time reply from a
     # late one, so each route must export its own witness; the jsonpath route used to
     # drop it, leaving a claimed-in-time reply unrefusable.
-    plan = [{"id": f"case{index}", "pattern_sent": "x", "text": ""} for index in range(2)]
-    (tmp_path / "project").mkdir()
-    rows = _capture_with_fakes(monkeypatch, tmp_path, plan)
+    cases = [{"id": f"case{index}", "document": [17], "expression": "$[0]"} for index in range(2)]
+    opens = []
+
+    class FilePeer:
+        tools = ["run_runtime_smoke"]
+        def __init__(self, request_id):
+            self.request_id = request_id
+            self.frames = []
+            self.late_replies = []
+        async def load_tools(self): return self.tools
+        def advertises(self, name): return name in self.tools
+        async def call_raw(self, name, arguments):
+            request = {"jsonrpc": "2.0", "id": self.request_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+            self.frames.append({"direction": "sent", "text": json.dumps(request)})
+            if self.request_id == 1:
+                self.late_replies.append({"jsonrpc": "2.0", "id": 1, "result": {"late": True}})
+                raise TimeoutError()
+            return {"request": request, "response": {"jsonrpc": "2.0", "id": self.request_id, "error": {"code": -32602, "message": "fixture refusal"}}}
+
+    async def open_peer(*args, first_id=1):
+        opens.append(first_id)
+        return object(), object(), FilePeer(first_id), {"serverInfo": {}}
+    async def close_peer(*args): return {"exit_code": 0}
+    monkeypatch.setattr(consumer, "open_session", open_peer)
+    monkeypatch.setattr(consumer, "close", close_peer)
+    rows = asyncio.run(consumer.capture_jsonpath_cases(consumer.Side("candidate", Path("x"), []), tmp_path, Path("d"), Path("f"), cases))
+    assert opens == [1, 1 + consumer.SESSION_ID_STRIDE]
+    assert rows["case1"]["norm"]["outcome"] == "protocol_error"
     assert rows["case0"]["norm"]["outcome"] == "transport_error"
     assert rows["case0"]["late"] == [{"jsonrpc": "2.0", "id": 1, "result": {"late": True}}]
     assert rows["_late_replies"] == rows["case0"]["late"]

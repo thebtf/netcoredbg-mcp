@@ -325,6 +325,11 @@ class WireTests(unittest.TestCase):
         (exchange,) = transactions([frame("sent", CALL), frame("received", REPLY)])
         self.assertEqual(exchange["response"], REPLY)
 
+    def test_an_initialize_after_the_first_console_call_cannot_certify_that_call(self):
+        opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        with self.assertRaisesRegex(ValueError, "precedes initialize"):
+            transactions([frame("sent", CALL), frame("received", REPLY), frame("sent", opening)], single_session=True)
+
     def test_a_console_journey_that_reopens_a_session_is_refused(self):
         """The live journey is one session; only the replaced routes may reinitialize."""
         opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
@@ -411,7 +416,16 @@ class LateReplyTests(unittest.TestCase):
 
     def test_a_case_that_records_no_answer_is_accepted_even_when_the_reply_arrived_late(self):
         evidence, sides = self.build([CALL["id"]], response_for_row=None)
-        reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+        timed = reconcile_late_replies(evidence, "search_source", sides, self.CASES)
+        for side in SIDES:
+            self.assertIsNone(timed[side][0]["response"])
+            self.assertEqual(sides[side][2]["search_source"][0]["response"], REPLY)
+
+    def test_a_session_witness_cannot_substitute_other_bytes_for_a_late_reply(self):
+        evidence, sides = self.build([CALL["id"]], response_for_row=None)
+        evidence.cleanup["sides"]["candidate/source"]["lateReplies"][0]["result"] = {"different": True}
+        with self.assertRaisesRegex(ValueError, "late reply differs from the wire"):
+            reconcile_late_replies(evidence, "search_source", sides, self.CASES)
 
     def test_a_case_whose_reply_was_in_time_is_accepted(self):
         evidence, sides = self.build([], response_for_row=clone(REPLY))

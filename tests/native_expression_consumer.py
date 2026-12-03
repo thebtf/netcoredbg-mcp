@@ -1032,8 +1032,8 @@ async def open_session(
     peer.next_id = first_id
     try:
         initialized = await asyncio.wait_for(peer.initialize(), BOOT_TIMEOUT)
-    except BaseException:
-        await close(process, owned)
+    except BaseException as error:
+        error.opening = {"frames": list(peer.frames or []), "cleanup": await close(process, owned)}
         raise
     return process, owned, peer, initialized
 
@@ -1140,11 +1140,20 @@ async def capture_regex_sources(
                     await peer.load_tools()
                     continue
                 index += 1
-        rows["_tools"] = list(peer.tools or [])
-        rows["_frames"] = frames + list(peer.frames or [])
-        rows["_server_requests"] = list(peer.server_requests)
-        rows["_late_replies"] = late + list(peer.late_replies)
+    except asyncio.CancelledError as error:
+        error.partial_rows = rows
+        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
+        raise
+    except (OSError, ValueError, EOFError, RuntimeError) as error:
+        for case in plan:
+            if case["id"] not in rows:
+                rows[case["id"]] = {"request": None, "response": None, "norm": {"outcome": "transport_error", "detail": str(error)}}
+        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
     finally:
+        rows["_tools"] = list(peer.tools or [])
+        rows["_frames"] = frames + (list(peer.frames or []) if process is not None else [])
+        rows["_server_requests"] = list(peer.server_requests)
+        rows["_late_replies"] = late + (list(peer.late_replies) if process is not None else [])
         if process is None:
             rows["_cleanup"] = restarts[-1]["cleanup"]
         else:
@@ -1255,6 +1264,15 @@ async def capture_jsonpath_cases(
                 "norm": jsonpath_reply_norm(reply),
             }
             index += 1
+    except asyncio.CancelledError as error:
+        error.partial_rows = rows
+        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
+        raise
+    except (OSError, ValueError, EOFError, RuntimeError) as error:
+        for case in cases:
+            if case["id"] not in rows:
+                rows[case["id"]] = {"request": None, "response": None, "norm": {"outcome": "transport_error", "detail": str(error)}}
+        if hasattr(error, "opening"): rows["_failed_open"] = error.opening
     finally:
         if process is None:
             rows["_cleanup"] = restarts[-1]["cleanup"]
@@ -1267,7 +1285,7 @@ async def capture_jsonpath_cases(
         rows["_frames"] = frames
         # Kept per side, like the source route: a reply that arrived after its wait
         # expired is an independent witness a journal row cannot forge.
-        rows["_late_replies"] = late + list(peer.late_replies)
+        rows["_late_replies"] = late + (list(peer.late_replies) if process is not None else [])
     return rows
 
 
@@ -1280,14 +1298,12 @@ async def probe_output_journey(
     stdout_lines: Path,
 ) -> dict[str, Any]:
     """Real stdout -> checkpoint -> search_output -> assertions on one session."""
+    # Do not open a transport if the owned fixture input cannot be prepared.
+    timeout_probe = scratch / "project" / TIMEOUT_PROBE_GLOB
+    timeout_probe.write_text("\n".join(FIXTURE_STDOUT) + "\n", encoding="utf-8", newline="\n")
     process, owned, peer, initialized = await open_session(
         executable, arguments, scratch, debugger, fixture
     )
-    # Ordinary, owned fixture source for the positive-budget probe. It contains the
-    # fixture's own text and not the probe literal, so an ignored budget answers
-    # no_match instead of a match that would hide the missing deadline.
-    timeout_probe = scratch / "project" / TIMEOUT_PROBE_GLOB
-    timeout_probe.write_text("\n".join(FIXTURE_STDOUT) + "\n", encoding="utf-8", newline="\n")
     calls: list[dict] = []
     facts: dict[str, Any] = {"server": initialized.get("serverInfo")}
     try:
@@ -1341,9 +1357,7 @@ async def probe_output_journey(
             # signal is the actual captured console text, not a substring of a
             # serialized envelope that could be echoed back without the debuggee.
             facts_poll = tool_facts(poll["response"].get("result"))
-            text = facts_poll.get("output", facts_poll.get("data"))
-            if not isinstance(text, str):
-                text = json.dumps(facts_poll, ensure_ascii=True)
+            text = console_text(facts_poll)
             captured = text
             if all(fragment in text for fragment in (*FIXTURE_STDOUT, "PARITY_READY")):
                 ready = True
@@ -1512,6 +1526,34 @@ async def probe_output_journey(
     return facts
 
 
+def expired_budget(body: dict) -> dict:
+    """Read an expired deadline from the reply the peer actually sent.
+
+    A bare error, the zero-budget argument refusal and a plain no-match all leave a
+    route unproven: only a refusal that names an exceeded timeout is evidence that the
+    route bounded the search, and only then is the absence of results meaningful.
+    """
+    detail = str(body.get("error") or body.get("message") or "")
+    results, count = body.get("results"), body.get("count")
+    partial = bool(results) or (type(count) is int and count > 0)
+    lowered = detail.lower()
+    if not detail:
+        classification = "no_match"
+    elif "must be positive" in lowered:
+        classification = "invalid_argument"
+    elif "exceeded" in lowered and "timeout" in lowered:
+        classification = "deadline_exceeded"
+    else:
+        classification = "refused"
+    return {"classification": classification, "expired": classification == "deadline_exceeded",
+            "partial_results": partial, "detail": detail or None}
+
+
+def console_text(body: dict) -> str:
+    text = body.get("output")
+    return text if isinstance(text, str) else ""
+
+
 def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
     """Reduce the output journey to comparable, route-visible facts."""
 
@@ -1530,6 +1572,7 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
     oversized_search = payload("search_output_oversized")
     zero = payload("search_source_zero_timeout")
     expired = payload("search_source_expired_budget")
+    deadline = expired_budget(expired)
     checkpoint = payload("output_checkpoint")
     stop = payload("stop")
     def smoke_probe(key):
@@ -1609,9 +1652,10 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
             "detail": zero.get("error"),
         },
         "search_source_expired_budget": {
-            "outcome": refusal_kind(str(expired.get("error") or "")) if expired.get("error") else "no_match",
-            "expired": refusal_kind(str(expired.get("error") or "")) == "deadline_exceeded",
-            "detail": expired.get("error"),
+            "outcome": deadline["classification"],
+            "expired": deadline["expired"],
+            "partial_results": deadline["partial_results"],
+            "detail": deadline["detail"],
             "count": expired.get("count"),
         },
     }
@@ -1686,6 +1730,7 @@ def output_journey_status(
         "assert_oversized_matches.matched": True,
         "search_source_zero_timeout.refused": True,
         "search_source_expired_budget.expired": True,
+        "search_source_expired_budget.partial_results": False,
         "search_source_expired_budget.outcome": "deadline_exceeded",
     }
 
@@ -1805,7 +1850,8 @@ def complete_cleanup(sides, reports):
     for name in sides:
         j = reports.get(f"{name}/jsonpath", {})
         s = reports.get(f"{name}/source", {})
-        if not (clean(s, {"server"}) and clean(j.get("cleanup"), {"server"})
+        if not (s.get("failedOpen") is None and j.get("failedOpen") is None
+                and clean(s, {"server"}) and clean(j.get("cleanup"), {"server"})
                 and clean(reports.get(f"{name}/output"), {"server", "debugger", "debuggee"})
                 and all(clean(r.get("cleanup"), {"server"}) for r in j.get("restarts", []))
                 # A source session replaced after a timed-out call is a session this
@@ -1935,58 +1981,73 @@ async def run(arguments: argparse.Namespace, observe_family) -> int:
     output_rows: dict[str, dict] = {}
     cleanup: dict[str, Any] = {}
 
-    for name, side in sides.items():
-        side_root = scratch / name
-        (side_root / "project").mkdir(parents=True)
-        try:
-            source_rows[name] = await capture_regex_sources(
-                side, side_root, debugger, fixture, regex_plan
-            )
-        except Exception as error:  # the side did not boot; that is itself evidence
-            source_rows[name] = failed_rows(
-                regex_plan, f"{name} source session failed: {error!r}"
-            )
-        cleanup[f"{name}/source"] = source_rows[name].pop("_cleanup", {})
-        cleanup[f"{name}/source"]["server"] = side.initialized
-        cleanup[f"{name}/source"]["restarts"] = source_rows[name].pop("_restarts", [])
-        cleanup[f"{name}/source"]["lateReplies"] = source_rows[name].pop("_late_replies", [])
-        try:
-            jsonpath_rows[name] = await capture_jsonpath_cases(
-                side, side_root, debugger, fixture, corpus["jsonpath"]
-            )
-        except Exception as error:
-            jsonpath_rows[name] = failed_rows(
-                corpus["jsonpath"], f"{name} jsonpath session failed: {error!r}"
-            )
-        cleanup[f"{name}/jsonpath"] = {
-            "server": jsonpath_rows[name].pop("_server", {}),
-            "cleanup": jsonpath_rows[name].pop("_cleanup", {}),
-            "restarts": jsonpath_rows[name].pop("_restarts", []),
-            "tools": jsonpath_rows[name].pop("_tools", []),
-            "lateReplies": jsonpath_rows[name].pop("_late_replies", []),
-        }
-        try:
-            output_rows[name] = await probe_output_journey(
-                side.executable, side.arguments, side_root, debugger, fixture, stdout_lines
-            )
-        except Exception as error:
-            # ``probe_output_journey`` archives its partial calls, frames and cleanup
-            # on the raised error; that record is kept rather than replaced by an
-            # empty journey that would look merely unavailable.
-            partial = getattr(error, "journey", None)
-            output_rows[name] = partial if isinstance(partial, dict) else {}
-            output_rows[name].update(
-                {
-                    "available": output_rows[name].get("available"),
-                    "launched": output_rows[name].get("launched", False),
-                    "output_ready": output_rows[name].get("output_ready", False),
-                    "complete": False,
-                    "error": repr(error),
-                    "calls": output_rows[name].get("calls", []),
-                    "frames": output_rows[name].get("frames", []),
-                }
-            )
-        cleanup[f"{name}/output"] = output_rows[name].get("cleanup", {})
+    try:
+        for name, side in sides.items():
+            side_root = scratch / name
+            (side_root / "project").mkdir(parents=True)
+            route = "source"
+            try:
+                source_rows[name] = await capture_regex_sources(
+                    side, side_root, debugger, fixture, regex_plan
+                )
+            except Exception as error:  # the side did not boot; that is itself evidence
+                source_rows[name] = failed_rows(
+                    regex_plan, f"{name} source session failed: {error!r}"
+                )
+                source_rows[name]["_failed_open"] = getattr(error, "opening", {"error": repr(error)})
+            cleanup[f"{name}/source"] = source_rows[name].pop("_cleanup", {})
+            cleanup[f"{name}/source"]["failedOpen"] = source_rows[name].pop("_failed_open", None)
+            cleanup[f"{name}/source"]["server"] = side.initialized
+            cleanup[f"{name}/source"]["restarts"] = source_rows[name].pop("_restarts", [])
+            cleanup[f"{name}/source"]["lateReplies"] = source_rows[name].pop("_late_replies", [])
+            route = "jsonpath"
+            try:
+                jsonpath_rows[name] = await capture_jsonpath_cases(
+                    side, side_root, debugger, fixture, corpus["jsonpath"]
+                )
+            except Exception as error:
+                jsonpath_rows[name] = failed_rows(
+                    corpus["jsonpath"], f"{name} jsonpath session failed: {error!r}"
+                )
+                jsonpath_rows[name]["_failed_open"] = getattr(error, "opening", {"error": repr(error)})
+            cleanup[f"{name}/jsonpath"] = {
+                "server": jsonpath_rows[name].pop("_server", {}),
+                "cleanup": jsonpath_rows[name].pop("_cleanup", {}),
+                "failedOpen": jsonpath_rows[name].pop("_failed_open", None),
+                "restarts": jsonpath_rows[name].pop("_restarts", []),
+                "tools": jsonpath_rows[name].pop("_tools", []),
+                "lateReplies": jsonpath_rows[name].pop("_late_replies", []),
+            }
+            route = "output"
+            try:
+                output_rows[name] = await probe_output_journey(
+                    side.executable, side.arguments, side_root, debugger, fixture, stdout_lines
+                )
+            except Exception as error:
+                # ``probe_output_journey`` archives its partial calls, frames and cleanup
+                # on the raised error; that record is kept rather than replaced by an
+                # empty journey that would look merely unavailable.
+                partial = getattr(error, "journey", None)
+                output_rows[name] = partial if isinstance(partial, dict) else {"failedOpen": getattr(error, "opening", None)}
+                output_rows[name].update(
+                    {
+                        "available": output_rows[name].get("available"),
+                        "launched": output_rows[name].get("launched", False),
+                        "output_ready": output_rows[name].get("output_ready", False),
+                        "complete": False,
+                        "error": repr(error),
+                        "calls": output_rows[name].get("calls", []),
+                        "frames": output_rows[name].get("frames", []),
+                    }
+                )
+            cleanup[f"{name}/output"] = output_rows[name].get("cleanup", {})
+    except asyncio.CancelledError as error:
+        write_json(output / "partial.json", {
+            "complete": False, "side": name, "route": route, "sources": source_rows, "jsonpath": jsonpath_rows,
+            "output": output_rows, "cleanup": cleanup, "active": getattr(error, "partial_rows", None)
+            or getattr(error, "journey", None) or getattr(error, "opening", None),
+        })
+        raise
 
     cases: list[dict] = []
     for case in corpus["regex"]:

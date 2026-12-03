@@ -208,11 +208,20 @@ internal static class LegacyRuntimeSmokeFileRunner
         while (true)
         {
             var result = ProjectResult();
-            if (fileBudget?.HasValues != true || JsonBytes(result) <= MaxEvidenceBytes) return result;
+            var fits = fileBudget?.HasValues != true || JsonBytes(result) <= MaxEvidenceBytes;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (budgeted && !timedOut && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5)))
+            {
+                timedOut = true;
+                observed.Parent?.AsObject().Remove("after");
+                observed.Clear();
+                return ProjectResult();
+            }
+            if (fits) return result;
             // The exact envelope (including keys, escaped metadata and evidence refs) did
             // not fit. Reproject without rerunning a probe or losing cleanup information.
             observed.Parent?.AsObject().Remove("after");
-            fileBudget.BlockLargest(observed);
+            fileBudget!.BlockLargest(observed);
         }
 
         JsonObject ProjectResult()
@@ -311,34 +320,6 @@ internal static class LegacyRuntimeSmokeFileRunner
                 ["evidence_refs"] = Compact(refs)
             };
             cancellationToken.ThrowIfCancellationRequested();
-            if (budgeted && !timedOut && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5)))
-            {
-                string timeoutReason = TimeoutReason(effect);
-                if (effect?.EvaluationDispatched == true)
-                {
-                    MarkUnconfirmed(caseCleanup);
-                    MarkUnconfirmed(cleanup);
-                    ((JsonObject)result["compact"]!)["cleanup"] = Compact(cleanup);
-                }
-                transitionResult["status"] = "IMPASSE";
-                transitionResult["reason"] = timeoutReason;
-                transitionResult["after"] = new JsonObject();
-                transitionResult["diff"] = new JsonObject();
-                transitionResult["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = new JsonArray() };
-                caseResult["status"] = "IMPASSE";
-                caseResult["reason"] = timeoutReason;
-                caseResult["after"] = new JsonObject();
-                caseResult["diff"] = new JsonObject();
-                refs.Clear();
-                result["status"] = "IMPASSE";
-                result["reason"] = timeoutReason;
-                result["elapsed_ms"] = started.ElapsedMilliseconds;
-                var compact = (JsonObject)result["compact"]!;
-                compact["status"] = "IMPASSE";
-                compact["reason"] = timeoutReason;
-                compact["elapsed_ms"] = started.ElapsedMilliseconds;
-                compact["evidence_refs"] = new JsonArray();
-            }
             return result;
         }
     }

@@ -798,8 +798,6 @@ internal sealed class PythonRegexParser
 
     private PythonRegexNode ParseSub(bool verbose, int nested)
     {
-        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
-            throw Error("maximum recursion depth exceeded");
         CheckBudget();
         var items = new List<PythonRegexNode>();
         while (true)
@@ -900,6 +898,9 @@ internal sealed class PythonRegexParser
 
     private PythonRegexNode Parse(bool verbose, int nested, bool first)
     {
+        // Both alternation and conditional branches enter here before descending again.
+        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            throw Error("maximum recursion depth exceeded");
         CheckBudget();
         var nodes = new List<PythonRegexNode>();
         while (true)

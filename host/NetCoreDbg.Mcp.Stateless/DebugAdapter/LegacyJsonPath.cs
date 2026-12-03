@@ -60,8 +60,10 @@ internal static class LegacyJsonPath
             budget.Step();
             if (match is null) throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "AttributeError",
                 "'NoneType' object has no attribute 'value'");
+            if (match.Wrapped) budget.ReserveOutput(null); // The synthetic array itself.
             budget.ReserveOutput(match.Value);
-            values.Add(match.Value?.DeepClone());
+            var value = match.Value?.DeepClone();
+            values.Add(match.Wrapped ? new JsonArray(value) : value);
         }
         return values;
     }
@@ -75,7 +77,7 @@ internal static class LegacyJsonPath
                 {
                     Datum? top = datum;
                     while (top?.Parent is not null) top = top.Parent;
-                    return [new Datum(top?.Value, null)];
+                    return [top ?? new Datum(null, null)];
                 }
             case ThisNode:
                 return [datum ?? new Datum(null, null)];
@@ -130,6 +132,11 @@ internal static class LegacyJsonPath
     {
         budget.Enter(depth);
         Append(matches, Find(right, datum, budget, depth + 1));
+        if (datum.Wrapped)
+        {
+            Descend(right, new Datum(datum.Value, datum), matches, budget, depth + 1);
+            return;
+        }
         switch (datum.Value)
         {
             case JsonArray array:
@@ -151,7 +158,7 @@ internal static class LegacyJsonPath
 
     private static List<Datum?> FindFields(string[] fields, Datum datum, Budget budget)
     {
-        if (datum.Value is not JsonObject obj) return [];
+        if (datum.Wrapped || datum.Value is not JsonObject obj) return [];
         if (Array.IndexOf(fields, "*") >= 0)
         {
             if (obj.Count > MaxMatches) throw new LegacyJsonPathBoundException("match count", MaxMatches);
@@ -170,10 +177,10 @@ internal static class LegacyJsonPath
 
     private static List<Datum?> FindIndex(Number[] indices, Datum datum, Budget budget)
     {
-        if (!IsTruthy(datum.Value)) return [];
-        if (datum.Value is JsonValue scalar && scalar.TryGetValue<string>(out string? text))
+        if (!datum.Wrapped && !IsTruthy(datum.Value)) return [];
+        if (!datum.Wrapped && datum.Value is JsonValue scalar && scalar.TryGetValue<string>(out string? text))
             return FindStringIndex(text, indices, datum, budget);
-        if (datum.Value is not JsonArray array)
+        if (!datum.IsSequence)
         {
             // The reference indexes the mapping itself, so any index below its length is a
             // missing key rather than an out-of-range position.
@@ -187,7 +194,7 @@ internal static class LegacyJsonPath
             }
             return hits;
         }
-        int length = array.Count;
+        int length = datum.SequenceLength;
         var matches = new List<Datum?>(indices.Length);
         foreach (Number index in indices)
         {
@@ -201,7 +208,7 @@ internal static class LegacyJsonPath
             if (length <= index.Value) continue;
             if (index.Value < -(long)length)
                 throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "IndexError", "list index out of range");
-            matches.Add(new Datum(array[index.Value < 0 ? length + (int)index.Value : (int)index.Value], datum));
+            matches.Add(new Datum(datum.Item(index.Value < 0 ? length + (int)index.Value : (int)index.Value), datum));
         }
         return matches;
     }
@@ -258,8 +265,8 @@ internal static class LegacyJsonPath
         // The reference wraps a dictionary or scalar into a one-element list and recurses on that
         // list, so each match keeps the value but is parented by the synthetic wrapper, whose own
         // context is the sliced datum's context.
-        bool sequence = datum.Value is JsonArray;
-        int length = sequence ? ((JsonArray)datum.Value!).Count : 1;
+        bool sequence = datum.IsSequence;
+        int length = sequence ? datum.SequenceLength : 1;
         var matches = new List<Datum?>();
         long stride = slice.Step is not Number step ? 1 : step.Overflow
             ? (step.Negative ? long.MinValue : long.MaxValue) : step.Value;
@@ -274,10 +281,10 @@ internal static class LegacyJsonPath
             if (matches.Count == MaxMatches) throw new LegacyJsonPathBoundException("match count", MaxMatches);
             if (sequence)
             {
-                matches.Add(new Datum(((JsonArray)datum.Value!)[i], datum));
+                matches.Add(new Datum(datum.Item(i), datum));
                 continue;
             }
-            wrapper ??= Datum.Wrapper(datum.Value, datum.Parent);
+            wrapper ??= new Datum(datum.Value, datum.Parent, Wrapped: true);
             matches.Add(new Datum(datum.Value, wrapper));
         }
         return matches;
@@ -321,8 +328,9 @@ internal static class LegacyJsonPath
                     if (scalar.TryGetValue<bool>(out _))
                         throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "TypeError",
                             "object of type 'bool' has no len()");
-                    if (scalar.TryGetValue<string>(out string? text)) return CodePointCount(text);
-                    if (scalar.TryGetValue<int>(out _) || scalar.TryGetValue<long>(out _))
+                    if (scalar.TryGetValue<int>(out _) || scalar.TryGetValue<long>(out _) ||
+                        (scalar.TryGetValue<System.Text.Json.JsonElement>(out var raw) &&
+                         raw.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') < 0))
                         throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "TypeError",
                             "object of type 'int' has no len()");
                     throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "TypeError",
@@ -345,7 +353,7 @@ internal static class LegacyJsonPath
                 {
                     var scalar = (JsonValue)value!;
                     if (scalar.TryGetValue<bool>(out bool flag)) return flag;
-                    if (scalar.TryGetValue<string>(out string? text)) return CodePointCount(text) > 0;
+                    if (scalar.TryGetValue<string>(out string? text)) return text.Length != 0;
                     if (scalar.TryGetValue<int>(out int integer)) return integer != 0;
                     if (scalar.TryGetValue<long>(out long wide)) return wide != 0;
                     return scalar.TryGetValue<double>(out double number) && number != 0;
@@ -353,7 +361,7 @@ internal static class LegacyJsonPath
         }
     }
 
-    private static int CodePointCount(string text)
+    private static int CodePointCount(ReadOnlySpan<char> text)
     {
         int count = 0;
         for (int i = 0; i < text.Length; i++, count++)
@@ -412,32 +420,13 @@ internal static class LegacyJsonPath
     /// <summary>
     /// A match together with the context the reference would attach to it. A slice of a
     /// dictionary or scalar matches the value itself but its context is the synthetic
-    /// one-element list the reference wraps the value in, so that wrapper is built on demand.
+    /// one-element list the reference wraps the value in. Keep that list as a view until output.
     /// </summary>
-    private sealed class Datum
+    private sealed record Datum(JsonNode? Value, Datum? Parent, bool Wrapped = false)
     {
-        private readonly JsonNode? _value;
-        private readonly Func<JsonNode?>? _wrapper;
-        private JsonNode? _materialized;
-
-        internal Datum(JsonNode? value, Datum? parent)
-        {
-            _value = value;
-            Parent = parent;
-        }
-
-        private Datum(Datum? parent, Func<JsonNode?> wrapper)
-        {
-            _wrapper = wrapper;
-            Parent = parent;
-        }
-
-        internal JsonNode? Value => _wrapper is null ? _value : _materialized ??= _wrapper();
-
-        internal Datum? Parent { get; }
-
-        internal static Datum Wrapper(JsonNode? value, Datum? context) =>
-            new(context, () => new JsonArray(value?.DeepClone()));
+        internal bool IsSequence => Wrapped || Value is JsonArray;
+        internal int SequenceLength => Wrapped ? 1 : ((JsonArray)Value!).Count;
+        internal JsonNode? Item(int index) => Wrapped ? Value : ((JsonArray)Value!)[index];
     }
 
     private readonly record struct Number(string Canonical, long Value, bool Negative, bool Overflow);
@@ -744,7 +733,13 @@ internal static class LegacyJsonPath
             var tokens = new List<Token>();
             int line = 1;
             int latestNewline = 0;
-            int position = 0;
+            int position = 0, measured = 0, offset = 0;
+            int ScalarOffset(int end)
+            {
+                offset += CodePointCount(expression.AsSpan(measured, end - measured));
+                measured = end;
+                return offset;
+            }
             while (position < expression.Length)
             {
                 char current = expression[position];
@@ -756,22 +751,23 @@ internal static class LegacyJsonPath
                 if (current is '\n')
                 {
                     line++;
-                    latestNewline = position;
+                    latestNewline = ScalarOffset(position);
                     position++;
                     continue;
                 }
-                int column = position - latestNewline;
+                int startOffset = ScalarOffset(position);
+                int column = startOffset - latestNewline;
                 if (current == '.' && position + 1 < expression.Length && expression[position + 1] == '.')
                 {
-                    tokens.Add(new Token(TokenKind.DoubleDot, "..", default, line, position, column));
+                    tokens.Add(new Token(TokenKind.DoubleDot, "..", default, line, startOffset, column));
                     position += 2;
                     continue;
                 }
                 if (current is '\'' or '"' or '`')
                 {
                     (string value, int next, int closing) = ReadQuoted(expression, position, current, line, column);
-                    tokens.Add(new Token(current is '`' ? TokenKind.Named : TokenKind.Identifier, value, default, line, closing,
-                        closing - latestNewline));
+                    tokens.Add(new Token(current is '`' ? TokenKind.Named : TokenKind.Identifier, value, default, line, ScalarOffset(closing),
+                        offset - latestNewline));
                     position = next;
                     continue;
                 }
@@ -787,12 +783,11 @@ internal static class LegacyJsonPath
                         "where" => TokenKind.Where,
                         "wherenot" => TokenKind.WhereNot,
                         _ => TokenKind.Identifier
-                    }, identifier, default, line, start, column));
+                    }, identifier, default, line, startOffset, column));
                     continue;
                 }
                 if (current is '-' || TryDigit(expression, position, out _, out _))
                 {
-                    int start = position;
                     bool negative = current is '-';
                     if (negative) position++;
                     if (position >= expression.Length || !TryDigit(expression, position, out int digit, out int width))
@@ -805,7 +800,7 @@ internal static class LegacyJsonPath
                         canonical.Append((char)('0' + digit));
                         position += width;
                     }
-                    tokens.Add(new Token(TokenKind.Number, "", MakeNumber(negative, canonical.ToString()), line, start, column));
+                    tokens.Add(new Token(TokenKind.Number, "", MakeNumber(negative, canonical.ToString()), line, startOffset, column));
                     continue;
                 }
                 tokens.Add(new Token(current switch
@@ -823,10 +818,10 @@ internal static class LegacyJsonPath
                     '&' => TokenKind.Amp,
                     '~' => TokenKind.Tilde,
                     _ => throw LexerError(line, column, current)
-                }, current.ToString(), default, line, position, column));
+                }, current.ToString(), default, line, startOffset, column));
                 position++;
             }
-            tokens.Add(new Token(TokenKind.End, "", default, line, expression.Length, expression.Length - latestNewline));
+            tokens.Add(new Token(TokenKind.End, "", default, line, ScalarOffset(expression.Length), offset - latestNewline));
             return tokens;
         }
 
@@ -860,7 +855,7 @@ internal static class LegacyJsonPath
                 {
                     if (index + 1 >= expression.Length)
                         throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Lexer, "JsonPathLexerError",
-                            $"Error on line {line}, col {index - (position - column)} while lexing {state} field: Unexpected character: \\ ");
+                            $"Error on line {line}, col {column + CodePointCount(expression.AsSpan(position, index - position))} while lexing {state} field: Unexpected character: \\ ");
                     value.Append(expression[index + 1]);
                     index += 2;
                     continue;
@@ -889,19 +884,8 @@ internal static class LegacyJsonPath
             ReadOnlySpan<char> significant = digits.AsSpan(offset);
             bool zero = significant.Length == 1 && significant[0] == '0';
             string canonical = negative && !zero ? "-" + significant.ToString() : significant.ToString();
-            long value = 0;
-            bool overflow = false;
-            foreach (char digit in significant)
-            {
-                int next = digit - '0';
-                if (value > (long.MaxValue - next) / 10)
-                {
-                    overflow = true;
-                    break;
-                }
-                value = (value * 10) + next;
-            }
-            return new Number(canonical, overflow ? 0 : negative ? -value : value, negative, overflow);
+            bool fits = long.TryParse(canonical, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long value);
+            return new Number(canonical, value, negative, !fits);
         }
 
         private static bool IsIdentifierStart(string expression, int position)
