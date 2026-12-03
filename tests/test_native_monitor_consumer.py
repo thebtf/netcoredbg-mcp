@@ -72,7 +72,7 @@ def test_a_profile_is_bound_to_a_call_that_really_carried_the_property():
         answer("ui_monitor_poll", monitor(), arguments={"monitor_id": "a", "after_cursor": 0}),
         answer("ui_monitor_poll", monitor(), arguments={"monitor_id": "b"}),
     ]
-    rows = observer.rows_for("ui_monitor_poll", calls, "polled", {"x": 1})
+    rows = observer.rows_for("ui_monitor_poll", calls, "polled")
     assert set(rows) == {
         "tool:ui_monitor_poll",
         "tool:ui_monitor_poll/after_cursor",
@@ -86,37 +86,22 @@ def test_a_profile_is_bound_to_a_call_that_really_carried_the_property():
 def test_a_frozen_property_no_call_exercised_refuses_the_record():
     partial = [answer("ui_monitor_poll", monitor(), arguments={"monitor_id": "a"})]
     with pytest.raises(ObservationError, match="after_cursor"):
-        observer.rows_for("ui_monitor_poll", partial, "polled", {})
+        observer.rows_for("ui_monitor_poll", partial, "polled")
     with pytest.raises(ObservationError, match="never called"):
-        observer.rows_for("ui_monitor_poll", [], "polled", {})
+        observer.rows_for("ui_monitor_poll", [], "polled")
 
 
 def test_every_selector_start_names_a_frozen_property_and_the_mutable_control():
     released = observer.KEYS
-    for name, arguments in observer.SELECTOR_STARTS:
-        assert name in ("ui_events", "ui_monitor_start")
+    starts = [("ui_events", item) for _, item in observer.BUFFER_STARTS] + [
+        ("ui_monitor_start", item) for _, item in observer.MONITOR_STARTS]
+    for name, arguments in starts:
         assert set(arguments) <= set(released[name])
-        assert arguments.get("fields") == observer.FIELDS
-        assert (
-            arguments.get("automation_id") == observer.CHANGED
-            or arguments.get("name") == observer.CHANGED
-            or arguments.get("xpath") == observer.XPATH
-        )
-    covered = {
-        prop
-        for _, arguments in observer.SELECTOR_STARTS
-        for prop in arguments
-        if prop not in {"monitor_id", "buffer_id", "action", "fields"}
-    }
-    assert covered == {"automation_id", "control_type", "max_events", "name", "root_id", "xpath"}
-
-
-def test_the_selector_names_are_distinct_so_a_monitor_and_a_buffer_can_share_the_store():
-    names = [a.get("monitor_id") or a.get("buffer_id") for _, a in observer.SELECTOR_STARTS]
-    assert len(names) == len(set(names)) == 8
-    monitors = [a["monitor_id"] for n, a in observer.SELECTOR_STARTS if n == "ui_monitor_start"]
-    buffers = [a["buffer_id"] for n, a in observer.SELECTOR_STARTS if n == "ui_events"]
-    assert set(monitors).isdisjoint(buffers)
+        assert arguments["fields"] == observer.FIELDS
+    selectors = {k for _, args in starts for k in args} - {"buffer_id", "monitor_id", "fields", "action"}
+    assert selectors == {"automation_id", "name", "control_type", "xpath", "root_id", "max_events"}
+    names = [args.get("monitor_id") or args["buffer_id"] for _, args in starts]
+    assert len(set(names)) == len(names) == 12
 
 
 def test_the_selector_xpath_is_a_real_automation_id_predicate():

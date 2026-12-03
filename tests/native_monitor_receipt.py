@@ -438,7 +438,7 @@ def _events(body):
     events = body.get("events")
     require(isinstance(events, list), "the reply carries no event list")
     require(body.get("event_count") == len(events), "the reported event count differs from the list")
-    shapes, deltas, seen, sequence = [], {}, set(), 0
+    shapes, deltas, membership, previous_values, sequence = [], {}, {}, {}, 0
     for event in events:
         require(isinstance(event, dict), "malformed event")
         kind = event.get("kind")
@@ -454,14 +454,21 @@ def _events(body):
                     and delta["before"] != delta["after"],
                     "a changed event reports no transition",
                 )
-            deltas[identity] = changes
+            for field, delta in changes.items():
+                key = (identity, field)
+                require(key not in previous_values or previous_values[key] == delta["before"],
+                        f"a duplicated or discontinuous change for {identity}.{field}")
+                previous_values[key] = delta["after"]
+            deltas.setdefault(identity, []).append(changes)
         else:
             element = event.get("element")
             require(isinstance(element, dict), "a membership event has no element")
             identity = element.get("element_id")
             require(isinstance(identity, str) and identity, "a membership event has no reported id")
-        require((kind, identity) not in seen, f"a duplicated {kind} event for {identity}")
-        seen.add((kind, identity))
+            require(membership.get(identity) != kind, f"a duplicated {kind} event for {identity}")
+            membership[identity] = kind
+            for key in [key for key in previous_values if key[0] == identity]:
+                del previous_values[key]
         if "sequence" in event:
             require(
                 type(event["sequence"]) is int and event["sequence"] > sequence,
@@ -977,7 +984,7 @@ def _explained(cell, side, states, pages, transitions, *, forward):
         for page in pages:
             if page["request"] < transition["request"]:
                 continue
-            if page["deltas"].get(CHANGED) != delta:
+            if delta not in page["deltas"].get(CHANGED, []):
                 continue
             if not any(
                 label == f"{membership}:{ADDED}" for label in page.get("shapes") or ()
@@ -995,12 +1002,9 @@ def _explained(cell, side, states, pages, transitions, *, forward):
         for label in page.get("shapes") or ():
             kind, _, identity = label.partition(":")
             if kind == "changed":
-                delta = page["deltas"].get(identity)
-                require(
-                    any(item["changed"].get(identity) == delta for item in states),
-                    f"{cell}/{side}: request {page['request']} reported a change the fixture never made: "
-                    f"{label} {delta}",
-                )
+                for delta in page["deltas"][identity]:
+                    require(any(item["request"] <= page["request"] and item["changed"].get(identity) == delta
+                                for item in states), f"{cell}/{side}: event has no earlier fixture transition: {delta}")
             else:
                 require(
                     any(identity in item[kind] for item in states),
@@ -1121,6 +1125,23 @@ def _case_boundaries(capture, cell, side):
     calls = capture.peer_calls(cell, side)
     require(calls, f"{cell}/{side}: the case recorded no reply")
     facts = [(call, shape(call, cell)) for call in calls]
+    wire, frames = capture.wire(cell, side)
+    stops = [key for (direction, key), msg in wire.items() if direction == "sent"
+             and msg.get("method") == "tools/call" and msg.get("params", {}).get("name") == "stop_debug"]
+    require(len(stops) == 1, f"{cell}/{side}: no unique stop boundary")
+    stop = stops[0]
+    response = wire.get(("received", stop), {})
+    stopped_call = Call("stop_debug", {}, wire[("sent", stop)], response)
+    require(outcome(stopped_call)["kind"] == "body" and stopped_call.body.get("success") is True,
+            f"{cell}/{side}: session retirement was not confirmed")
+    returned = next(i for i, frame in enumerate(frames) if frame["direction"] == "received"
+                    and json.loads(frame["text"]).get("id") == stop)
+    subsequent = {json.loads(frame["text"]).get("id") for frame in frames[returned + 1:]
+                  if frame["direction"] == "sent"}
+    for field, kind in (("available_buffers", "missing-name"), ("available_snapshots", "missing-capture")):
+        require(any(call.request["id"] in subsequent and item["kind"] == kind
+                    and item["body"].get(field) == [] for call, item in facts),
+                f"{cell}/{side}: no post-stop empty {field}")
     if cell == "fallback":
         require(
             all(item["kind"] in REFUSALS for _, item in facts),

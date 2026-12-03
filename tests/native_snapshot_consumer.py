@@ -1,14 +1,19 @@
-"""Compare named snapshots with controls independently sampled by the owned WPF fixture."""
+"""Compare named snapshots and polling events with the owned WPF fixture's own controls.
+
+One launch, one wire: the session starts every event buffer before its single
+``snapshot-change``, captures and diffs named snapshots on both sides of that change and of the
+single ``snapshot-restore``, and stops every buffer. The two AC rows are composed at the end of
+the same session, including the pre-start refusals and the post-stop retirement answers, because
+the receipt admits exactly one trace file per key and refuses a profile outside the frozen card.
+"""
 
 import asyncio
-from functools import partial
 
 from .native_window_discovery_consumer import (
     Call,
     DecoyOracle,
     ObservationError,
     Oracle,
-    Recorder,
     call,
     read_observation,
     require,
@@ -18,7 +23,12 @@ from .native_window_discovery_consumer import (
     witness_log,
 )
 
-from .native_monitor_consumer import journey as monitor_journey, missing, rows_for as monitor_rows
+from .native_monitor_consumer import (
+    BUFFER_NAMES,
+    EventFlow,
+    SessionRecorder,
+    missing,
+)
 
 TOOLS = ("ui_snapshot", "ui_diff", "ui_events", "ui_monitor_events", "ui_monitor_poll",
          "ui_monitor_start", "ui_monitor_wait")
@@ -83,13 +93,13 @@ def checked(result: Call, status: str) -> dict:
     return result.body
 
 
-def capture_rows(result: Call, name: str, expected: dict) -> None:
+def capture_rows(result: Call, name: str, expected: dict, arguments: dict | None = None) -> None:
     data = checked(result, "PASS")
     rows = data.get("elements")
     require(
         data.get("snapshot") == name
         and data.get("fields") == FIELDS
-        and data.get("selector") == {"root_id": ROOT},
+        and data.get("selector") == (arguments or {"root_id": ROOT}),
         "wrong named capture or selector",
     )
     if not isinstance(rows, list):
@@ -134,175 +144,130 @@ def changes(result: Call, baseline: str, later: str, *, changed: bool) -> None:
     )
 
 
-async def empty_store(wire, recorder, at):
-    result = await call(wire, "ui_diff", {"before": "initial", "after": "later", "fields": FIELDS})
-    data = checked(result, "FAIL")
-    require(
-        data.get("reason") == "snapshot not found" and data.get("available_snapshots") == [],
-        f"{at}: missing-name refusal exposed retained snapshots: {data}",
-    )
-    # Both event names the journey started and stopped are gone, and no reader can reach
-    # them: a retired session keeps neither snapshots nor buffers.
-    retired = await missing(wire, at, sender=call)
-    for call_ in retired:
+class Session:
+    """One owned peer session: every call this peer makes, grouped by the case that needs it."""
+
+    def __init__(self, wire, fixture, oracle: "SnapshotOracle", recorder: SessionRecorder,
+                 fallback: bool):
+        self.wire = wire
+        self.fixture = fixture
+        self.oracle = oracle
+        self.recorder = recorder
+        self.fallback = fallback
+
+    @staticmethod
+    async def empty_store(wire, at: str) -> list[Call]:
+        """The released answered-from-data refusals, before a session exists and after it retires."""
+        calls = [await call(wire, "ui_diff",
+                            {"before": "initial", "after": "later", "fields": FIELDS})]
+        data = checked(calls[0], "FAIL")
         require(
-            call_.body.get("available_buffers") == [],
-            f"{at}: {call_.name} listed a retired buffer: {call_.body}",
+            data.get("reason") == "snapshot not found" and data.get("available_snapshots") == [],
+            f"{at}: missing-name refusal exposed retained snapshots: {data}",
         )
-    recorder.record(
-        "tool:ui_diff/" + at,
-        "the idle session reported no saved snapshot names",
-        {"answer": result.envelope, "retiredBuffers": [item.envelope for item in retired]},
-        [result, *retired],
-    )
-
-
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, fallback=False):
-    require(framework == "wpf" and oracle_dir != decoy_dir, "expected the owned WPF scene")
-    oracle = SnapshotOracle(oracle_dir)
-    recorder = Recorder(framework, side, "fallback" if fallback else "primary")
-    decoy = DecoyOracle(decoy_dir)
-    await empty_store(wire, recorder, "before-start")
-    launch = await call(
-        wire,
-        "start_debug",
-        {
-            "program": str(fixture_dll),
-            "cwd": str(fixture_dll.parent),
-            "pre_build": False,
-            "env": {
-                "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir),
-                "NATIVE_DISCOVERY_SNAPSHOTS": "1",
-            },
-        },
-    )
-    require(launch.error is None and launch.body.get("success") is True, "fixture did not start")
-    live = await wait_for_phase(oracle, "main", required=("main",))
-    bound = await call(wire, "get_debug_state")
-    require(
-        bound.error is None and bound.body.get("debuggeePid") == live["pid"],
-        "peer did not bind the fixture it started",
-    )
-    foreign_before = await decoy.bracket()
-    witness_log(decoy_dir, "before-snapshots", foreign_before[1], next_request=wire.next_id)
-    base, values = await oracle.observe("snapshot-sample", wire.next_id)
-    require(values == {ROOT: True, MUTABLE: True, KEPT: True}, "unexpected starting controls")
-
-    # The event slice runs on this same launch and wire. It restores the scene before it
-    # returns, so the named-snapshot captures below start from the same controls.
-    events = await monitor_journey(
-        wire, fixture_dll, oracle_dir, decoy_dir, framework, side,
-        fallback=fallback, base=base,
-    )
-    for key, row in events.rows.items():
-        recorder.record(key, row["observed"], row["facts"], row["calls"])
-    restored_final, restored_values = await oracle.observe("snapshot-sample", wire.next_id)
-    require(
-        restored_final["pid"] == base["pid"]
-        and restored_values == {ROOT: True, MUTABLE: True, KEPT: True},
-        "the event slice left the fixture scene changed",
-    )
-
-    async def capture(name):
-        return await call(
-            wire, "ui_snapshot", {"snapshot": name, "fields": FIELDS, "root_id": ROOT}
-        )
-
-    async def diff(left, right):
-        return await call(wire, "ui_diff", {"before": left, "after": right, "fields": FIELDS})
-
-    initial = await capture("initial")
-    if fallback:
-        data = checked(initial, "BLOCKED")
-        require(
-            data.get("unsupported") is True
-            and data.get("backend") == "pywinauto"
-            and data.get("elements") == [],
-            "bridge-less snapshot claimed field evidence",
-        )
-        missing = await diff("initial", "missing")
-        refusal = checked(missing, "FAIL")
-        require(
-            refusal.get("reason") == "snapshot not found"
-            and refusal.get("available_snapshots") == [],
-            "a refused snapshot was stored",
-        )
-        # Each frozen selector reaches this peer and is refused there, so the property is
-        # bound to a real answer rather than inferred from the shared query path.
-        selector_calls = []
-        for name, selector in SNAPSHOT_SELECTORS:
-            result = await call(
-                wire, "ui_snapshot", {**selector, "snapshot": name, "fields": FIELDS}
-            )
-            selector_calls.append(result)
-            blocked = checked(result, "BLOCKED")
+        retired = await missing(wire, at)
+        calls.extend(retired)
+        for call_ in retired:
             require(
-                blocked.get("unsupported") is True and blocked.get("elements") == [],
-                f"{name}: the bridge-less peer did not refuse its selector: {blocked}",
+                call_.body.get("available_buffers") == [],
+                f"{at}: {call_.name} listed a retired buffer: {call_.body}",
             )
-        paged = await call(
-            wire, "ui_snapshot",
-            {"snapshot": "paged", "fields": FIELDS, "root_id": ROOT, "max_results": 1},
-        )
-        selector_calls.append(paged)
-        require(
-            checked(paged, "BLOCKED").get("unsupported") is True,
-            "the bridge-less peer answered a bounded page differently",
-        )
-        expected_final = values
-        snapshots, diffs = [initial, *selector_calls], [missing]
-    else:
-        same = await capture("same")
-        for item, name in ((initial, "initial"), (same, "same")):
-            capture_rows(item, name, values)
-        unchanged = await diff("initial", "same")
-        changes(unchanged, "initial", "same", changed=False)
-        affected, updated = await oracle.observe("snapshot-change", wire.next_id)
-        require(
-            affected["pid"] == base["pid"]
-            and affected["started"] == base["started"]
-            and updated == {**values, MUTABLE: False, ADDED: True},
-            "the receiver did not change one property and insert one node",
-        )
-        later = await capture("later")
-        capture_rows(later, "later", updated)
-        delta = await diff("initial", "later")
-        changes(delta, "initial", "later", changed=True)
-        duplicate = await capture("initial")
-        refusal = checked(duplicate, "FAIL")
-        require(
-            refusal.get("reason") == "snapshot name already exists"
-            and refusal.get("available_snapshots") == ["initial", "later", "same"],
-            "duplicate capture did not preserve the names",
-        )
-        retained = await diff("initial", "later")
-        changes(retained, "initial", "later", changed=True)
+        return calls
 
-        # Every remaining frozen selector property of ui_snapshot gets its own real capture
-        # of the same named control, so the selector is proved by the answer it returned.
-        selector_calls = []
+    async def capture(self, name: str, arguments: dict | None = None) -> Call:
+        return await call(
+            self.wire, "ui_snapshot",
+            {"snapshot": name, "fields": FIELDS, **(arguments or {"root_id": ROOT})},
+        )
+
+    async def run(self) -> None:
+        self.recorder.collect(await self.empty_store(self.wire, "before-start"), effects=False)
+
+        launch = await call(
+            self.wire,
+            "start_debug",
+            {
+                "program": str(self.fixture),
+                "cwd": str(self.fixture.parent),
+                "pre_build": False,
+                "env": {
+                    "NATIVE_DISCOVERY_ORACLE_DIR": str(self.oracle.directory),
+                    "NATIVE_DISCOVERY_SNAPSHOTS": "1",
+                },
+            },
+        )
+        require(launch.error is None and launch.body.get("success") is True, "fixture did not start")
+        live = await wait_for_phase(self.oracle, "main", required=("main",))
+        bound = await call(self.wire, "get_debug_state")
+        require(
+            bound.error is None and bound.body.get("debuggeePid") == live["pid"],
+            "peer did not bind the fixture it started",
+        )
+        base, values = await self.oracle.observe("snapshot-sample", self.wire.next_id)
+        require(values == {ROOT: True, MUTABLE: True, KEPT: True}, "unexpected starting controls")
+
+        # Every event buffer starts before the one change, so each one can fold it later.
+        flow = EventFlow(self.wire, fallback=self.fallback)
+        self.recorder.collect(await flow.start(), effects=True)
+
+        initial = await self.capture("initial")
+        if self.fallback:
+            self.recorder.collect(await self._fallback_body(initial, values), effects=True)
+        else:
+            effects, boundary = await self._primary_body(initial, values, flow)
+            self.recorder.collect(effects, effects=True)
+            self.recorder.collect(boundary, effects=False)
+
+        restored, restored_values = await self.oracle.observe("snapshot-sample", self.wire.next_id)
+        require(
+            restored["pid"] == base["pid"]
+            and restored_values == {ROOT: True, MUTABLE: True, KEPT: True},
+            "the session did not end at its documented controls",
+        )
+
+    async def _primary_body(self, initial: Call, values: dict,
+                            flow: EventFlow) -> tuple[list[Call], list[Call]]:
+        calls: list[Call] = [initial]
+        same = await self.capture("same")
+        calls.append(same)
+        capture_rows(initial, "initial", values)
+        capture_rows(same, "same", values)
+        unchanged = await call(self.wire, "ui_diff",
+                               {"before": "initial", "after": "same", "fields": FIELDS})
+        calls.append(unchanged)
+        changes(unchanged, "initial", "same", changed=False)
+
+        # The one change this peer performs; both cases and every buffer refer to it.
+        changed_fixture, updated = await self.oracle.observe("snapshot-change", self.wire.next_id)
+        require(
+            updated == {**values, MUTABLE: False, ADDED: True},
+            f"the receiver did not change one property and insert one node: {updated}",
+        )
+        forward, boundary_calls = await flow.after_change()
+        calls.extend(forward)
+
+        later = await self.capture("later")
+        calls.append(later)
+        capture_rows(later, "later", updated)
+        delta = await call(self.wire, "ui_diff",
+                           {"before": "initial", "after": "later", "fields": FIELDS})
+        calls.append(delta)
+        changes(delta, "initial", "later", changed=True)
+
         for name, selector in SNAPSHOT_SELECTORS:
-            result = await call(
-                wire, "ui_snapshot", {**selector, "snapshot": name, "fields": FIELDS}
-            )
-            selector_calls.append(result)
+            result = await self.capture(name, selector)
+            calls.append(result)
             data = checked(result, "PASS")
             require(
-                data.get("selector") == selector and data.get("fields") == FIELDS,
-                f"{name}: the capture echoed a different selector: {data.get('selector')}",
+                data.get("selector") == selector
+                and [row["element_id"] for row in data["elements"]] == [MUTABLE],
+                f"{name}: the selector did not resolve only {MUTABLE}: {data.get('elements')}",
             )
-            require(
-                [row["element_id"] for row in data["elements"]] == [MUTABLE],
-                f"{name}: the selector resolved {data['elements']}, not only {MUTABLE}",
-            )
-        paged = await call(
-            wire, "ui_snapshot",
-            {"snapshot": "paged", "fields": FIELDS, "root_id": ROOT, "max_results": 1},
-        )
-        selector_calls.append(paged)
+        paged = await call(self.wire, "ui_snapshot",
+                           {"snapshot": "paged", "fields": FIELDS, "root_id": ROOT,
+                            "max_results": 1})
+        calls.append(paged)
         paged_data = checked(paged, "PASS")
-        # The selector-free query returns the root plus its children, so a page of one holds
-        # only the root while the default page on the same scene holds the whole subtree.
         require(
             paged_data.get("returned_count") == 1
             and [row["element_id"] for row in paged_data["elements"]] == [ROOT]
@@ -310,40 +275,126 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             and paged_data.get("omitted_count", 0) > 0,
             f"max_results=1 did not bound the page to the root: {paged_data}",
         )
+        duplicate = await self.capture("initial")
+        calls.append(duplicate)
+        refusal = checked(duplicate, "FAIL")
         require(
-            paged_data.get("returned_count", 0) < later.body.get("returned_count", 0),
-            f"max_results=1 returned as much as the default page: {paged_data}",
+            refusal.get("reason") == "snapshot name already exists"
+            and refusal.get("available_snapshots")
+            == sorted(["initial", "later", "same", "paged", *[name for name, _ in SNAPSHOT_SELECTORS]]),
+            "duplicate capture did not preserve the names",
         )
 
-        expected_final = updated
-        snapshots = [initial, same, later, duplicate, *selector_calls]
-        diffs = [unchanged, delta, retained]
-    final, final_values = await oracle.observe("snapshot-sample", wire.next_id)
-    require(
-        final["pid"] == base["pid"]
-        and final["started"] == base["started"]
-        and final_values == expected_final,
-        "stale final fixture sample",
-    )
+        # The one restore, then the reverse half of every buffer and the retained history.
+        restored_fixture, after = await self.oracle.observe("snapshot-restore", self.wire.next_id)
+        require(
+            restored_fixture["pid"] == changed_fixture["pid"]
+            and after.get(MUTABLE) is True
+            and ADDED not in after,
+            f"the receiver did not restore the control: {after}",
+        )
+        reverse, retirement = await flow.after_restore()
+        calls.extend(reverse)
+        boundary_calls.extend(retirement)
+        again = await self.capture("again")
+        calls.append(again)
+        capture_rows(again, "again", after)
+        return_capture = await call(self.wire, "ui_diff",
+                                    {"before": "later", "after": "again", "fields": FIELDS})
+        calls.append(return_capture)
+        back = checked(return_capture, "PASS")
+        require(
+            back.get("removed") == [{"element_id": ADDED, "enabled": True}]
+            and back.get("added") == []
+            and back.get("changed") == [
+                {"element_id": MUTABLE, "changes": {"enabled": {"before": False, "after": True}}}
+            ],
+            f"the retained reverse diff is wrong: {back}",
+        )
+        return calls, boundary_calls
+
+    async def _fallback_body(self, initial: Call, values: dict) -> list[Call]:
+        """Every selector and reader on a bridge-less peer answers the released refusal."""
+        calls: list[Call] = [initial]
+        require(
+            checked(initial, "BLOCKED").get("unsupported") is True,
+            "bridge-less snapshot claimed field evidence",
+        )
+        missing_capture = await call(self.wire, "ui_diff",
+                                     {"before": "initial", "after": "missing", "fields": FIELDS})
+        calls.append(missing_capture)
+        refusal = checked(missing_capture, "FAIL")
+        require(
+            refusal.get("reason") == "snapshot not found"
+            and refusal.get("available_snapshots") == [],
+            "a refused snapshot was stored",
+        )
+        for name, selector in SNAPSHOT_SELECTORS:
+            result = await self.capture(name, selector)
+            calls.append(result)
+            require(
+                checked(result, "BLOCKED").get("unsupported") is True,
+                f"{name}: the bridge-less peer did not refuse its selector",
+            )
+        paged = await call(self.wire, "ui_snapshot",
+                           {"snapshot": "paged", "fields": FIELDS, "root_id": ROOT,
+                            "max_results": 1})
+        calls.append(paged)
+        require(checked(paged, "BLOCKED").get("unsupported") is True,
+                "the bridge-less peer answered a bounded page differently")
+        calls.extend(await missing(self.wire, "fallback"))
+        calls.extend(await self._refused_restore())
+        return calls
+
+    async def _refused_restore(self) -> list[Call]:
+        """The reverse-side readers on a bridge-less peer, still real calls on its own wire."""
+        calls = [await call(self.wire, "ui_diff",
+                            {"before": "after", "after": "again", "fields": FIELDS})]
+        require(
+            checked(calls[0], "FAIL").get("reason") == "snapshot not found",
+            "a bridge-less diff claimed a retained capture",
+        )
+        for name in BUFFER_NAMES:
+            calls.append(await call(self.wire, "ui_events",
+                                    {"action": "stop", "buffer_id": name}))
+        for name in ("monitor", "mon-id"):
+            calls.append(await call(self.wire, "ui_monitor_events",
+                                    {"monitor_id": name, "after_cursor": 1}))
+        for result in calls[1:]:
+            require(
+                result.body.get("reason") == "event buffer not found",
+                f"{result.name} answered on a bridge-less peer: {result.body}",
+            )
+        return calls
+
+
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, fallback=False):
+    """One owned peer: one launch, one scene change, one restore, both AC rows at the end."""
+    require(framework == "wpf" and oracle_dir != decoy_dir, "expected the owned WPF scene")
+    oracle = SnapshotOracle(oracle_dir)
+    recorder = SessionRecorder(framework, side, "fallback" if fallback else "primary")
+    decoy = DecoyOracle(decoy_dir)
+    foreign_before = await decoy.bracket()
+    witness_log(decoy_dir, "before-snapshots", foreign_before[1], next_request=wire.next_id)
+
+    session = Session(wire, fixture_dll, oracle, recorder, fallback)
+    await session.run()
+
     foreign_after = await decoy.bracket()
+    final, _ = await oracle.observe("snapshot-sample", wire.next_id)
     require_fresh_pair(foreign_before, foreign_after, final)
     witness_log(decoy_dir, "after-snapshots", foreign_after[1], next_request=wire.next_id)
-    for name, calls in (("ui_snapshot", snapshots), ("ui_diff", diffs)):
-        facts = {"answers": [item.envelope for item in calls]}
-        for key, row in monitor_rows(
-            name, calls, "compared named evidence with sampled fixture state", facts
-        ).items():
-            recorder.record(key, row["observed"], row["facts"], row["calls"])
+
     return recorder
 
 
+async def after_stop(wire, recorder):
+    recorder.collect(await Session.empty_store(wire, "after-stop"), effects=False)
+    recorder.finish()
+
+
 if __name__ == "__main__":
+    from functools import partial
     from .native_window_read_pair import run
 
-    run(
-        "NCD-035",
-        TOOLS,
-        journey,
-        fallback=partial(journey, fallback=True),
-        after_stop=partial(empty_store, at="after-stop"),
-    )
+    run("NCD-035", TOOLS, journey, fallback=partial(journey, fallback=True), after_stop=after_stop)

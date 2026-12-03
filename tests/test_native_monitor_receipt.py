@@ -356,6 +356,8 @@ def primary_journey():
     wire.call("ui_monitor_events", {"monitor_id": "monitor", "after_cursor": 4},
               monitor("monitor", cursor=4, next_cursor=4, retained=4))
     # The session retires, so every store it held is gone and nothing is listed.
+    stop, _ = wire.begin("stop_debug", {})
+    wire.reply(stop, {"success": True})
     wire.call("ui_events", {"action": "read", "buffer_id": "absent-buffer"}, {
         "status": "FAIL", "reason": "event buffer not found", "buffer_id": "absent-buffer",
         "available_buffers": [],
@@ -382,6 +384,8 @@ def fallback_journey():
               {"monitor_id": "by-id", "fields": FIELDS, "automation_id": CHANGED}, blocked)
     wire.call("ui_events", {"action": "start", "buffer_id": "flow", "fields": FIELDS,
                             "root_id": ROOT}, blocked)
+    stop, _ = wire.begin("stop_debug", {})
+    wire.reply(stop, {"success": True})
     for name, arguments in (
         ("ui_monitor_poll", {"monitor_id": "monitor", "after_cursor": 0}),
         ("ui_monitor_wait", {"monitor_id": "monitor", "timeout_ms": 0, "poll_interval_ms": 5}),
@@ -902,7 +906,7 @@ def test_the_boundary_case_cannot_be_claimed_from_the_snapshot_slice(tmp_path):
     output, stamp = archived(tmp_path)
     capture = Capture(output, stamp)
     sides, _ = capture.sides("primary", "tool:ui_diff")
-    with pytest.raises(ValueError, match="no bounded wait timeout"):
+    with pytest.raises(ValueError, match="no post-stop empty available_buffers"):
         _case_boundaries(capture, "primary", "candidate")
 
 
@@ -1225,6 +1229,39 @@ def test_a_monitor_cannot_deliver_at_or_below_its_cursor():
     page = delivery("mon-a", [5], ["added:SnapshotAdded"], cursor=5, next_cursor=5)
     with pytest.raises(ValueError, match="at or below its cursor"):
         _deduplicated("primary", "candidate", [page])
+
+
+@pytest.mark.parametrize("cell", ("primary", "fallback"))
+def test_actual_collector_finishes_the_frozen_rows_from_each_peers_own_calls(cell):
+    from .native_monitor_consumer import SessionRecorder, reply
+    from .native_window_discovery_consumer import Call
+
+    wire = _peer_journey(cell)
+    recorder = SessionRecorder("wpf", "reference", cell)
+    for packet, entry in zip(wire.rows, wire.calls, strict=True):
+        item = Call(entry["name"], entry["arguments"], packet["request"], packet["response"])
+        recorder.collect([item], effects=entry["name"] not in ("ui_diff", "ui_monitor_wait"))
+    recorder.finish()
+    assert len(recorder.rows) == 45
+    for key in ("tool:ui_monitor_wait", "AC-035-2"):
+        row = recorder.rows[key]
+        assert row["facts"]["answers"] == [reply(call_) for call_ in row["calls"]]
+        assert [c.request["id"] for c in row["calls"]] == sorted(c.request["id"] for c in row["calls"])
+
+
+def test_plain_buffer_history_keeps_both_directions_of_a_property():
+    from .native_monitor_receipt import _events
+
+    def delta(before, after):
+        return {"kind": "changed", "element_id": CHANGED,
+                "changes": {"enabled": {"before": before, "after": after}}}
+
+    page = {"events": [delta(True, False), delta(False, True)], "event_count": 2}
+    _, changes = _events(page)
+    assert [row["enabled"]["after"] for row in changes[CHANGED]] == [False, True]
+    page["events"][1] = page["events"][0]
+    with pytest.raises(ValueError, match="duplicated or discontinuous"):
+        _events(page)
 
 
 def test_a_control_that_changes_back_is_not_a_duplicate_event():

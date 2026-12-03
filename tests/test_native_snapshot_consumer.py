@@ -20,7 +20,7 @@ async def test_retirement_with_a_visible_old_name_is_not_an_empty_store(monkeypa
 
     monkeypatch.setattr(observer, "call", visible_old_name)
     with pytest.raises(ObservationError, match="after-stop"):
-        await observer.empty_store(None, None, "after-stop")
+        await observer.Session.empty_store(None, "after-stop")
 
 
 def test_a_capture_must_match_the_fixtures_own_fields_and_count():
