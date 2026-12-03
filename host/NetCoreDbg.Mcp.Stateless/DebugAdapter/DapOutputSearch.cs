@@ -1,39 +1,66 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using NetCoreDbg.Mcp.CodeSearch.Core;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal enum DapOutputSearchStatus { Success, InvalidPattern, Timeout, TooLarge }
 
-internal sealed record DapOutputSearchResult(DapOutputSearchStatus Status, string? SerializedContent);
+internal sealed record DapOutputSearchResult(DapOutputSearchStatus Status, string? SerializedContent, string? PatternError = null);
 
 internal static class DapOutputSearch
 {
     internal const int MaximumSerializedBytes = 256 * 1024;
+    // The legacy operation echoes the caller's pattern beside bounded evidence instead of inside it,
+    // so the echo does not consume the generated-evidence budget. The echo is admitted by its exact
+    // serialized JSON size, because escaping can expand it past its own UTF-8 length.
+    internal const int LegacyMaximumPatternBytes = 1024 * 1024;
+    // An allowance for the fixed legacy envelope (state, message and the catalog's next_actions names),
+    // which the caller does not control. The pattern echo and the evidence have their own exact bounds.
+    internal const int LegacyMaximumEnvelopeBytes = 16 * 1024;
+    internal const int LegacyMaximumResponseBytes = LegacyMaximumPatternBytes + MaximumSerializedBytes + LegacyMaximumEnvelopeBytes;
     private const int MaximumMatches = 50;
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan TotalTimeout = TimeSpan.FromSeconds(2);
 
-    internal static DapOutputSearchResult Search(string snapshot, string pattern, long contextLines, CancellationToken cancellationToken)
+    /// <param name="echoPattern">
+    /// The modern result carries the pattern inside its 256 KiB bound. The legacy result echoes it
+    /// beside bounded evidence, so it bounds the echo's exact serialized size and keeps 256 KiB for
+    /// generated evidence only.
+    /// </param>
+    internal static DapOutputSearchResult Search(string snapshot, string pattern, long contextLines,
+        CancellationToken cancellationToken, bool echoPattern = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (pattern.Length > MaximumSerializedBytes - 2)
+        if (echoPattern)
+        {
+            // The pattern travels inside the modern 256 KiB result, so it cannot exceed that budget.
+            if (pattern.Length > MaximumSerializedBytes - 2)
+            {
+                return new(DapOutputSearchStatus.TooLarge, null);
+            }
+        }
+        else if (!LegacyPatternFits(pattern))
         {
             return new(DapOutputSearchStatus.TooLarge, null);
         }
 
         var budget = new WorkBudget(cancellationToken);
-        Regex regex;
+        PythonRegex regex;
         try
         {
-            regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+            regex = PythonRegex.Compile(pattern, PythonRegexOptions.IgnoreCase, RegexTimeout);
         }
-        catch (RegexParseException)
+        catch (PythonRegexException error)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return new(DapOutputSearchStatus.InvalidPattern, null);
+            return new(DapOutputSearchStatus.InvalidPattern, null, error.Message);
+        }
+        catch (PythonRegexTimeoutException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new(DapOutputSearchStatus.Timeout, null);
         }
 
         try
@@ -46,7 +73,7 @@ internal static class DapOutputSearch
             while (cursor.MoveNext(out var line))
             {
                 budget.Check();
-                if (regex.IsMatch(snapshot.AsSpan(line.Start, line.Length)))
+                if (regex.IsMatch(snapshot.Substring(line.Start, line.Length), 0, RegexTimeout))
                 {
                     matchCount++;
                     if (selected.Count < MaximumMatches)
@@ -59,7 +86,10 @@ internal static class DapOutputSearch
 
             budget.Check();
             long minimumBytes = 0;
-            CheckStringSize(pattern.Length, ref minimumBytes);
+            if (echoPattern)
+            {
+                CheckStringSize(pattern.Length, ref minimumBytes);
+            }
             var matches = new List<SearchMatch>(selected.Count);
             foreach (var line in selected)
             {
@@ -106,7 +136,10 @@ internal static class DapOutputSearch
             using var writer = new Utf8JsonWriter(stream);
             writer.WriteStartObject();
             writer.WriteString("kind", "output_search_success");
-            writer.WriteString("pattern", pattern);
+            if (echoPattern)
+            {
+                writer.WriteString("pattern", pattern);
+            }
             writer.WriteNumber("matchCount", matchCount);
             writer.WriteStartArray("matches");
             CheckOutput(writer, stream, budget);
@@ -136,7 +169,7 @@ internal static class DapOutputSearch
             budget.Check();
             return new(DapOutputSearchStatus.Success, content);
         }
-        catch (RegexMatchTimeoutException)
+        catch (PythonRegexTimeoutException)
         {
             cancellationToken.ThrowIfCancellationRequested();
             return new(DapOutputSearchStatus.Timeout, null);
@@ -151,6 +184,29 @@ internal static class DapOutputSearch
             cancellationToken.ThrowIfCancellationRequested();
             return new(DapOutputSearchStatus.TooLarge, null);
         }
+    }
+
+    // The legacy echo is admitted by its exact serialized JSON size, measured with the same serializer
+    // the response uses, so escaping cannot push it past the declared bound.
+    private static bool LegacyPatternFits(string pattern)
+    {
+        // A code unit costs at least one UTF-8 byte, so this length cannot fit however it escapes.
+        if (pattern.Length > LegacyMaximumPatternBytes)
+        {
+            return false;
+        }
+
+        // Every UTF-16 code unit needs at most six bytes of escaped JSON, plus the two quotes.
+        if (6L * pattern.Length + 2 <= LegacyMaximumPatternBytes)
+        {
+            return true;
+        }
+
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>((int)Math.Min(6L * pattern.Length + 2, LegacyMaximumPatternBytes + 1));
+        using var writer = new Utf8JsonWriter(buffer);
+        writer.WriteStringValue(pattern);
+        writer.Flush();
+        return buffer.WrittenCount <= LegacyMaximumPatternBytes;
     }
 
     private static void CheckStringSize(int length, ref long minimumBytes)
