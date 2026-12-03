@@ -5975,6 +5975,7 @@ internal static partial class Program
                     throw;
                 }
 
+                if (!SettleRemainingShimStage()) cleanupComplete = false;
                 if (LegacyCompat && NativeStartupDiagnostic.LegacyRefusal(exception, cleanupComplete) is { } refusal)
                     return Error("start_debug_dap_refused", refusal);
                 // The start was attempted and failed. Without confirmed cleanup the host still
@@ -5996,11 +5997,7 @@ internal static partial class Program
             {
                 try
                 {
-                    if (shimStage is not null)
-                    {
-                        try { shimStage.Cleanup(); }
-                        catch (Exception) { RetainShimStage(shimStage, cleanupAuthority); }
-                    }
+                    SettleRemainingShimStage();
                     startupCancellation?.Dispose();
                 }
                 finally
@@ -6014,6 +6011,14 @@ internal static partial class Program
                         }
                     }
                 }
+            }
+
+            bool SettleRemainingShimStage()
+            {
+                if (shimStage is not { } stage) return true;
+                shimStage = null;
+                try { stage.Cleanup(); return true; }
+                catch (Exception) { RetainShimStage(stage, cleanupAuthority); return false; }
             }
         }
 

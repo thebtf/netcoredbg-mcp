@@ -3278,6 +3278,50 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyStart_UnadoptedStageSettlesBeforeFailureIsReported(bool refuseCleanup)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var layout = new NativeShimStageTests.Fixture();
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(),
+            debuggerPathFactory: _ => layout.DebuggerPath,
+            provisioner: _ => throw new InvalidOperationException("The debugger is already staged."),
+            diagnostic: text =>
+            {
+                // The stage exists but the adapter has not started: no child can own it yet.
+                if (text.StartsWith("Debugger shim stage is owned at ", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Controlled failure before session creation.");
+            });
+        harness.SetProjectRoot(layout.Scratch);
+        harness.EnableLegacyCompat();
+        string? stagedPath = null;
+        int attempts = 0;
+        layout.OnCleanup(path =>
+        {
+            stagedPath = path;
+            attempts++;
+            if (refuseCleanup) throw new IOException("Controlled stage retention.");
+        });
+        try
+        {
+            var result = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
+            {
+                ["program"] = layout.ProgramPath,
+                ["pre_build"] = false,
+            }, "failed-before-launch").WaitAsync(ObservationTimeout));
+            Assert.Equal(refuseCleanup ? "DEBUG_SESSION_CLEANUP_UNCONFIRMED" : "DEBUG_SESSION_NOT_FOUND",
+                result["error"]?.GetValue<string>());
+            Assert.Equal(1, attempts);
+            Assert.NotNull(stagedPath);
+            Assert.Equal(refuseCleanup, Directory.Exists(stagedPath));
+        }
+        finally { layout.OnCleanup(null); }
+        await harness.StopAsync(CancellationToken.None);
+        Assert.False(Directory.Exists(stagedPath));
+    }
+
     [Fact]
     public async Task LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession()
     {
