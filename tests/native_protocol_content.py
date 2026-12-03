@@ -1032,7 +1032,12 @@ def compare_resources(expected, actual, findings):
             continue
         if reference["error"] or candidate["error"]:
             row["error"] = {"reference": reference["error"], "candidate": candidate["error"]}
-            findings.append(f"resource {uri}: read refused: {row['error']}")
+            # The thread list needs a live DAP session. An identical idle rejection
+            # is error parity here, never evidence for a successful active read.
+            row["matchedIdleRefusal"] = (uri == "debug://threads" and reference["error"] == candidate["error"] == {
+                "code": 0, "message": "Error reading resource debug://threads: DAP client not running"})
+            if not row["matchedIdleRefusal"]:
+                findings.append(f"resource {uri}: read refused: {row['error']}")
             continue
         before_contents = reference["contents"]
         after_contents = candidate["contents"]

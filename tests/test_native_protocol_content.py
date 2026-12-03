@@ -19,6 +19,7 @@ from .native_protocol_content import (
     catalog_view,
     compare,
     compare_references,
+    compare_resources,
     deduplicated,
     prompt_variants,
     references,
@@ -565,6 +566,18 @@ def test_relabeling_a_record_cannot_claim_another_obligation():
     first["label"], second["label"] = second["label"], first["label"]
     with pytest.raises(ValueError, match="does not carry the label its request produces"):
         verify_capture(swapped, wire.exchanges)
+
+
+@pytest.mark.parametrize(("uri", "candidate_code", "matched"), [
+    ("debug://threads", 0, True), ("debug://threads", -32600, False), ("debug://state", 0, False),
+])
+def test_idle_error_parity_does_not_claim_a_resource_value(uri, candidate_code, matched):
+    original = {"key": uri, "uri": uri, "error": {"code": 0, "message": "Error reading resource debug://threads: DAP client not running"}}
+    candidate = {**original, "error": {**original["error"], "code": candidate_code}}
+    findings = []
+    row, = compare_resources([original], [candidate], findings)
+    assert row["matchedIdleRefusal"] is matched and not row["value_match"]
+    assert bool(findings) is not matched
 
 
 def test_a_substituted_resource_uri_is_refused():

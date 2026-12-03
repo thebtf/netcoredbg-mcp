@@ -35,6 +35,7 @@ from pathlib import Path, PurePosixPath
 import psutil
 
 from . import native_protocol_content as content
+from . import native_protocol_subscriptions as subscriptions
 from .installed_python_reference import (
     DIGEST,
     RELEASE,
@@ -45,7 +46,6 @@ from .installed_python_reference import (
     release_dependencies,
 )
 from .installed_reference_consumer import PROTOCOL, require
-from .native_replacement_probe import RecordingWire
 
 CARD = "NCD-043"
 SLICE = "read-only prompt and resource content (AC-043-2 component)"
@@ -325,7 +325,7 @@ async def capture(
         owner = psutil.Process(process.pid)
         observed = {owner}
         failure = None
-        wire = RecordingWire(process)
+        wire = subscriptions.NotificationWire(process)
         try:
             async with asyncio.timeout(SESSION_TIMEOUT):
                 init = await wire.request(
@@ -341,6 +341,11 @@ async def capture(
                     f"protocol negotiation returned {init.get('protocolVersion')!r}",
                 )
                 await wire.send(method="notifications/initialized", params={})
+                live = await subscriptions.capture(wire, fixture / "Marker.cs")
+                save(evidence.with_name(executable.name + "-subscriptions.json"), {
+                    "capture": live, "frames": wire.frames,
+                    "observed": subscriptions.summarize(live, wire.frames, fixture / "Marker.cs"),
+                })
                 catalog = {"initialize": init, "order": {}, "pages": {}}
                 for method, field, key in content.FAMILIES:
                     (
@@ -401,6 +406,7 @@ async def capture(
         "arguments": arguments,
         "protocol": init["protocolVersion"],
         "catalog": catalog,
+        "subscriptions": subscriptions.summarize(live, wire.frames, fixture / "Marker.cs"),
         "capture": record,
         "binding": binding,
         "exchanges": wire.exchanges,
@@ -511,8 +517,7 @@ def differences(report: dict) -> dict:
 
     A resource refused by *both* installed peers is a shared idle characteristic,
     not a candidate regression, so it is named apart from a one-sided refusal. It
-    still blocks ``contentComplete`` in :func:`tests.native_protocol_content.compare`;
-    this module only makes the reason readable in the archive.
+    remains an observed refusal, not an observation of live thread data.
     """
     references = report["references"]
     refused = [row for row in report["resources"] if row["error"] is not None]
@@ -722,6 +727,7 @@ def compare_sides(stamp, hashes, recorded, frames, output):
     report = content.compare(recorded["reference"]["capture"], recorded["candidate"]["capture"])
     save(output / "comparison.json", report)
     summary = summarize(stamp, hashes, counts, report, frames)
+    summary["subscriptions"] = {side: row["subscriptions"] for side, row in recorded.items()}
     save(output / "summary.json", summary)
     return summary
 

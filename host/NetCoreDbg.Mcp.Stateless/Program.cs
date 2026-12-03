@@ -727,7 +727,8 @@ internal static partial class Program
                 sessionId = _legacySessionId;
                 if (sessionId is null)
                 {
-                    if (uri == "debug://threads") throw new McpProtocolException("No active debug session.", McpErrorCode.InvalidRequest);
+                    // The installed legacy server returns code 0 for this idle resource read (not an invalid request).
+                    if (uri == "debug://threads") throw new McpProtocolException("Error reading resource debug://threads: DAP client not running", (McpErrorCode)0);
                     return new ReadResourceResult { Contents = [new TextResourceContents { Uri = uri, MimeType = "text/plain", Text = string.Empty }] };
                 }
             }
@@ -4280,7 +4281,9 @@ internal static partial class Program
             var observed = new JsonObject
             {
                 ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate", ["status"] = "BLOCKED", ["value"] = null,
+                ["kind"] = "debug.evaluate",
+                ["status"] = "BLOCKED",
+                ["value"] = null,
             };
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;
