@@ -1,0 +1,753 @@
+{
+  "jsonpath": {
+    "bare-field-union": {
+      "matches": [
+        1,
+        2
+      ],
+      "status": "selected",
+      "value": [
+        1,
+        2
+      ]
+    },
+    "descendants-array-root": {
+      "matches": [
+        "Ada"
+      ],
+      "status": "selected",
+      "value": "Ada"
+    },
+    "descendants-json-null-child": {
+      "matches": [
+        null,
+        1
+      ],
+      "status": "selected",
+      "value": [
+        null,
+        1
+      ]
+    },
+    "descendants-null-root": {
+      "matches": [],
+      "status": "selected",
+      "value": null
+    },
+    "descendants-right-parent": {
+      "errorType": "AttributeError",
+      "message": "'NoneType' object has no attribute 'value'",
+      "status": "invalid"
+    },
+    "descendants-scalar-root": {
+      "matches": [],
+      "status": "selected",
+      "value": null
+    },
+    "descendants-slice-scalar": {
+      "matches": [],
+      "status": "selected",
+      "value": null
+    },
+    "dotted": {
+      "matches": [
+        "ok"
+      ],
+      "status": "selected",
+      "value": "ok"
+    },
+    "field-union": {
+      "matches": [
+        2,
+        1
+      ],
+      "status": "selected",
+      "value": [
+        2,
+        1
+      ]
+    },
+    "filter-dialect": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 8: Unexpected character: ? ",
+      "status": "invalid"
+    },
+    "first-token-before-lexer": {
+      "errorType": "JsonPathParserError",
+      "message": "Parse error at 1:0 near token ] (])",
+      "status": "invalid"
+    },
+    "index": {
+      "matches": [
+        2
+      ],
+      "status": "selected",
+      "value": 2
+    },
+    "invalid-bracket": {
+      "errorType": "JsonPathParserError",
+      "message": "Parse error near the end of string!",
+      "status": "invalid"
+    },
+    "lexer-before-grammar": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 0: Unexpected character: ? ",
+      "status": "invalid"
+    },
+    "matched-null": {
+      "matches": [
+        null
+      ],
+      "status": "selected",
+      "value": null
+    },
+    "minimum-signed-index": {
+      "errorType": "IndexError",
+      "message": "list index out of range",
+      "status": "invalid"
+    },
+    "missing": {
+      "matches": [],
+      "status": "selected",
+      "value": null
+    },
+    "named-lexer-lookahead": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 6: Unexpected character: ? ",
+      "status": "invalid"
+    },
+    "named-parser-lookahead": {
+      "errorType": "JsonPathParserError",
+      "message": "Parse error at 1:6 near token ] (])",
+      "status": "invalid"
+    },
+    "named-reduces-before-later-error": {
+      "errorType": "JsonPathParserError",
+      "message": "Unknown named operator `oops` at 1:5",
+      "status": "invalid"
+    },
+    "negative-index": {
+      "matches": [
+        3
+      ],
+      "status": "selected",
+      "value": 3
+    },
+    "parent-descendants-null-document": {
+      "errorType": "AttributeError",
+      "message": "'NoneType' object has no attribute 'value'",
+      "status": "invalid"
+    },
+    "parent-missing-descendants-right-error": {
+      "errorType": "NotImplementedError",
+      "message": "",
+      "status": "invalid"
+    },
+    "parent-missing-then-descendants": {
+      "errorType": "AttributeError",
+      "message": "'NoneType' object has no attribute 'value'",
+      "status": "invalid"
+    },
+    "quoted-astral-token-column": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 6: Unexpected character: ? ",
+      "status": "invalid"
+    },
+    "quoted-dot-key": {
+      "matches": [
+        "\u2603"
+      ],
+      "status": "selected",
+      "value": "\u2603"
+    },
+    "quoted-eof-backtick": {
+      "errorType": "JsonPathLexerError",
+      "message": "Unexpected EOF in string literal or identifier",
+      "status": "invalid"
+    },
+    "quoted-eof-single": {
+      "errorType": "JsonPathLexerError",
+      "message": "Unexpected EOF in string literal or identifier",
+      "status": "invalid"
+    },
+    "quoted-escape-astral": {
+      "matches": [
+        9
+      ],
+      "status": "selected",
+      "value": 9
+    },
+    "quoted-escape-backslash": {
+      "matches": [
+        7
+      ],
+      "status": "selected",
+      "value": 7
+    },
+    "quoted-escape-cr": {
+      "matches": [
+        10
+      ],
+      "status": "selected",
+      "value": 10
+    },
+    "quoted-escape-crlf": {
+      "matches": [
+        11
+      ],
+      "status": "selected",
+      "value": 11
+    },
+    "quoted-escape-eof": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-eof-backtick": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing backquoted operator: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-after-astral": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-after-astral-prefix": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 9 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-after-raw-lf": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 5 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-backtick": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing backquoted operator: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-double": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing doublequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-second-line": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 2, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-lf-single": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 4 while lexing singlequoted field: Unexpected character: \\ ",
+      "status": "invalid"
+    },
+    "quoted-escape-quote": {
+      "matches": [
+        5
+      ],
+      "status": "selected",
+      "value": 5
+    },
+    "quoted-escape-quote-double": {
+      "matches": [
+        6
+      ],
+      "status": "selected",
+      "value": 6
+    },
+    "quoted-escape-tab": {
+      "matches": [
+        8
+      ],
+      "status": "selected",
+      "value": 8
+    },
+    "quoted-escaped-backslash-then-raw-lf": {
+      "matches": [
+        1
+      ],
+      "status": "selected",
+      "value": 1
+    },
+    "quoted-raw-cr-single": {
+      "matches": [
+        3
+      ],
+      "status": "selected",
+      "value": 3
+    },
+    "quoted-raw-crlf-single": {
+      "matches": [
+        4
+      ],
+      "status": "selected",
+      "value": 4
+    },
+    "quoted-raw-lf-double": {
+      "matches": [
+        2
+      ],
+      "status": "selected",
+      "value": 2
+    },
+    "quoted-raw-lf-single": {
+      "matches": [
+        1
+      ],
+      "status": "selected",
+      "value": 1
+    },
+    "quoted-raw-lf-token-column": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 8: Unexpected character: ? ",
+      "status": "invalid"
+    },
+    "quoted-single-in-double": {
+      "matches": [
+        2
+      ],
+      "status": "selected",
+      "value": 2
+    },
+    "recursive-descent": {
+      "matches": [
+        1,
+        2,
+        3
+      ],
+      "status": "selected",
+      "value": [
+        1,
+        2,
+        3
+      ]
+    },
+    "root": {
+      "matches": [
+        {
+          "a": 1
+        }
+      ],
+      "status": "selected",
+      "value": {
+        "a": 1
+      }
+    },
+    "slice": {
+      "matches": [
+        1,
+        2
+      ],
+      "status": "selected",
+      "value": [
+        1,
+        2
+      ]
+    },
+    "surrogate-key": {
+      "matches": [
+        7
+      ],
+      "status": "selected",
+      "value": 7
+    },
+    "surrogate-value": {
+      "matches": [
+        "\udfff"
+      ],
+      "status": "selected",
+      "value": "\udfff"
+    },
+    "undefined-intersection": {
+      "errorType": "NotImplementedError",
+      "message": "",
+      "status": "invalid"
+    },
+    "unsupported-astral-token": {
+      "errorType": "JsonPathLexerError",
+      "message": "Error on line 1, col 2: Unexpected character: \ud83d\udef0 ",
+      "status": "invalid"
+    },
+    "wildcard": {
+      "matches": [
+        "\ud83d\udef0",
+        "other"
+      ],
+      "status": "selected",
+      "value": [
+        "\ud83d\udef0",
+        "other"
+      ]
+    }
+  },
+  "regex": {
+    "algorithmic-cjk": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        2
+      ],
+      "status": "match",
+      "text": "\ud840\udc00"
+    },
+    "algorithmic-hangul": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        1
+      ],
+      "status": "match",
+      "text": "\uac01"
+    },
+    "ascii-word-mode": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        4
+      ],
+      "status": "match",
+      "text": "_42"
+    },
+    "astral-capture-offsets": {
+      "groupSpans": [
+        [
+          1,
+          3
+        ]
+      ],
+      "groups": [
+        "\ud83d\udef0\ud83d\udef0"
+      ],
+      "named": {
+        "name": "\ud83d\udef0\ud83d\udef0"
+      },
+      "span": [
+        1,
+        4
+      ],
+      "status": "match",
+      "text": "\ud83d\udef0\ud83d\udef0z"
+    },
+    "astral-dot-one-scalar": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        1
+      ],
+      "status": "match",
+      "text": "\ud83d\udef0"
+    },
+    "astral-group-name": {
+      "groupSpans": [
+        [
+          0,
+          1
+        ]
+      ],
+      "groups": [
+        "x"
+      ],
+      "named": {
+        "\ud801\udc00": "x"
+      },
+      "span": [
+        0,
+        2
+      ],
+      "status": "match",
+      "text": "xx"
+    },
+    "atomic-group": {
+      "status": "no_match"
+    },
+    "case-sensitive": {
+      "status": "no_match"
+    },
+    "finite-upper-bound-above-int32": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        3
+      ],
+      "status": "match",
+      "text": "aaa"
+    },
+    "first-empty-match": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        1
+      ],
+      "status": "match",
+      "text": ""
+    },
+    "fixed-groupref-lookbehind": {
+      "groupSpans": [
+        [
+          0,
+          2
+        ]
+      ],
+      "groups": [
+        "ab"
+      ],
+      "named": {},
+      "span": [
+        0,
+        3
+      ],
+      "status": "match",
+      "text": "abc"
+    },
+    "fixed-lookbehind-rejection": {
+      "message": "look-behind requires fixed-width pattern",
+      "position": null,
+      "status": "invalid"
+    },
+    "global-verbose-flag": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        1
+      ],
+      "status": "match",
+      "text": "a"
+    },
+    "ignore-case-ascii": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        5
+      ],
+      "status": "match",
+      "text": "TOKEN"
+    },
+    "invalid-symbol-id-start": {
+      "message": "bad character in group name '\ud83d\udef0'",
+      "position": 4,
+      "status": "invalid"
+    },
+    "lookbehind": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        4,
+        6
+      ],
+      "status": "match",
+      "text": "42"
+    },
+    "middle-dot-id-continue": {
+      "groupSpans": [
+        [
+          0,
+          1
+        ]
+      ],
+      "groups": [
+        "x"
+      ],
+      "named": {
+        "a\u00b7b": "x"
+      },
+      "span": [
+        0,
+        2
+      ],
+      "status": "match",
+      "text": "xx"
+    },
+    "negated-trailing-class-hyphen": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        2,
+        4
+      ],
+      "status": "match",
+      "text": "XY"
+    },
+    "negative-wide-lookbehind": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        2
+      ],
+      "status": "match",
+      "text": "x"
+    },
+    "plain": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        4,
+        9
+      ],
+      "status": "match",
+      "text": "token"
+    },
+    "possessive-iteration-commits": {
+      "status": "no_match"
+    },
+    "possessive-repeat": {
+      "status": "no_match"
+    },
+    "python-anchor-end": {
+      "status": "no_match"
+    },
+    "python-named-group-backref": {
+      "groupSpans": [
+        [
+          2,
+          7
+        ]
+      ],
+      "groups": [
+        "alpha"
+      ],
+      "named": {
+        "word": "alpha"
+      },
+      "span": [
+        2,
+        13
+      ],
+      "status": "match",
+      "text": "alpha=alpha"
+    },
+    "surrogate-literal": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        2
+      ],
+      "status": "match",
+      "text": "\ud800"
+    },
+    "surrogate-not-astral": {
+      "status": "no_match"
+    },
+    "trailing-class-hyphen": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        1,
+        3
+      ],
+      "status": "match",
+      "text": "-a"
+    },
+    "unclosed-group": {
+      "message": "missing ), unterminated subpattern",
+      "position": 0,
+      "status": "invalid"
+    },
+    "unicode-ignore-case": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        4
+      ],
+      "status": "match",
+      "text": "\u0130\u0131\u017f\u212a"
+    },
+    "unicode-name": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        1
+      ],
+      "status": "match",
+      "text": "\u2603"
+    },
+    "unicode-name-alias": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        0,
+        3
+      ],
+      "status": "match",
+      "text": "a\nb"
+    },
+    "unknown-unicode-name": {
+      "message": "undefined character name 'NONEXISTENT PARITY CHARACTER'",
+      "position": 0,
+      "status": "invalid"
+    },
+    "unmatched-optional-group": {
+      "groupSpans": [
+        [
+          -1,
+          -1
+        ]
+      ],
+      "groups": [
+        null
+      ],
+      "named": {
+        "a": null
+      },
+      "span": [
+        0,
+        1
+      ],
+      "status": "match",
+      "text": "b"
+    },
+    "variable-groupref-lookbehind": {
+      "message": "look-behind requires fixed-width pattern",
+      "position": null,
+      "status": "invalid"
+    },
+    "word-boundary": {
+      "groupSpans": [],
+      "groups": [],
+      "named": {},
+      "span": [
+        6,
+        10
+      ],
+      "status": "match",
+      "text": "word"
+    }
+  },
+  "sourceSha256": "285542c0c7abdc4d0e3ff1bafeeb20e6e74ce8af6fe6123eff646a038ed5c793",
+  "versions": {
+    "interpreter": "cpython",
+    "jsonpath-ng": "1.8.0",
+    "python": "3.12.12",
+    "unicode": "15.0.0"
+  }
+}

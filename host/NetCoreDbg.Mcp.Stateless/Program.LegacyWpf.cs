@@ -61,7 +61,7 @@ internal static partial class Program
                         "fields" => IsLegacyUiFields(pair.Value),
                         "automation_id" or "control_type" or "name" or "root_id" or "xpath" =>
                             pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
-                        "max_results" => TryReadOutputLineCount(pair.Value, out _),
+                        "max_results" => JsonIntegerInput.TryRead(pair.Value, out _),
                         _ => false,
                     });
             if (name == "ui_query" && !args.ContainsKey("fields")) return false;
@@ -71,8 +71,8 @@ internal static partial class Program
                 "name" or "automation_id" => name != "ui_get_window_tree" && pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
                 "root_id" or "control_type" or "xpath" => name is ("ui_find_element" or "ui_query" or "ui_wait_for") &&
                     pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
-                "max_depth" or "max_children" => name == "ui_get_window_tree" && TryReadOutputLineCount(pair.Value, out _),
-                "max_results" => name == "ui_query" && TryReadOutputLineCount(pair.Value, out _),
+                "max_depth" or "max_children" => name == "ui_get_window_tree" && JsonIntegerInput.TryRead(pair.Value, out _),
+                "max_results" => name == "ui_query" && JsonIntegerInput.TryRead(pair.Value, out _),
                 "fields" => name == "ui_query" && IsLegacyUiFields(pair.Value),
                 "timeout" => name == "ui_wait_for" && pair.Value.ValueKind == JsonValueKind.Number &&
                     pair.Value.TryGetDouble(out var timeout) && double.IsFinite(timeout),
@@ -94,7 +94,7 @@ internal static partial class Program
                     args.All(pair => pair.Key switch
                     {
                         "monitor_id" => IsNonEmptyString(pair.Value),
-                        "after_cursor" => TryReadOutputLineCount(pair.Value, out _),
+                        "after_cursor" => JsonIntegerInput.TryRead(pair.Value, out _),
                         _ => false,
                     });
             if (name == "ui_monitor_wait")
@@ -102,7 +102,7 @@ internal static partial class Program
                     args.All(pair => pair.Key switch
                     {
                         "monitor_id" => IsNonEmptyString(pair.Value),
-                        "after_cursor" or "timeout_ms" or "poll_interval_ms" => TryReadOutputLineCount(pair.Value, out _),
+                        "after_cursor" or "timeout_ms" or "poll_interval_ms" => JsonIntegerInput.TryRead(pair.Value, out _),
                         _ => false,
                     });
             var identifier = name == "ui_monitor_start" ? "monitor_id" : "buffer_id";
@@ -115,7 +115,7 @@ internal static partial class Program
                 "fields" => pair.Value.ValueKind == JsonValueKind.Null || IsLegacyUiFields(pair.Value),
                 "automation_id" or "control_type" or "name" or "root_id" or "xpath" =>
                     pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
-                "max_events" => TryReadOutputLineCount(pair.Value, out _),
+                "max_events" => JsonIntegerInput.TryRead(pair.Value, out _),
                 _ => false,
             });
         }
@@ -127,7 +127,7 @@ internal static partial class Program
         {
             width = 1568;
             if (!args.TryGetValue("max_width", out var raw)) return true;
-            if (!TryReadOutputLineCount(raw, out var exact) || exact is < 1 or > 1568) return false;
+            if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > 1568) return false;
             width = (int)exact;
             return true;
         }
@@ -163,7 +163,7 @@ internal static partial class Program
         private static JsonObject LegacySnapshotArguments(Dictionary<string, JsonElement> args)
         {
             var arguments = JsonSerializer.SerializeToNode(args)!.AsObject();
-            if (args.TryGetValue("max_results", out var raw) && TryReadOutputLineCount(raw, out var integer))
+            if (args.TryGetValue("max_results", out var raw) && JsonIntegerInput.TryRead(raw, out var integer))
                 arguments["max_results"] = integer;
             return arguments;
         }
@@ -430,7 +430,7 @@ internal static partial class Program
         {
             var arguments = JsonSerializer.SerializeToNode(args)!.AsObject();
             foreach (var key in new[] { "max_depth", "max_children", "max_results" })
-                if (args.TryGetValue(key, out var raw) && TryReadOutputLineCount(raw, out var integer))
+                if (args.TryGetValue(key, out var raw) && JsonIntegerInput.TryRead(raw, out var integer))
                     arguments[key] = integer;
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;

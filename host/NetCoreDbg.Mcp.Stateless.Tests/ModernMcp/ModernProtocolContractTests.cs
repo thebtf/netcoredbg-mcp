@@ -2204,6 +2204,101 @@ public sealed class ModernProtocolContractTests
         finally { if (active) await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner)); }
     }
 
+    [Fact]
+    public async Task LegacyCompat_OutputEvidence_DeclaredMatchCountAndBoundedPatternEcho()
+    {
+        // 257 real matching lines exist, so a declared 257 cannot be satisfied by the 256 stored cap.
+        var many = string.Concat(Enumerable.Range(0, 257).Select(static index => $"hit [{index}]\n"));
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop"),
+            AdditionalEnvironment: new Dictionary<string, string?>
+            {
+                ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = new JsonObject
+                {
+                    ["launch"] = new JsonArray(new JsonObject { ["category"] = "stdout", ["output"] = many }),
+                }.ToJsonString(),
+            }));
+        var owner = new JsonObject { ["muxSessionId"] = "bounded-output-owner" };
+        Assert.Equal("PASS", (await LegacyConsoleCallAsync(driver, "output_checkpoint", new JsonObject { ["name"] = "before" }, owner))["data"]?["status"]?.GetValue<string>());
+
+        try
+        {
+            var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true,
+            }, owner);
+            Assert.True(started["data"]?["success"]?.GetValue<bool>());
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+
+            // A declared count above the stored one is accepted when the real match count allows it.
+            var declared = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
+            {
+                ["checkpoint"] = "before",
+                ["required"] = new JsonArray("hit [0]"),
+                ["regex"] = false,
+                ["max_matches"] = 257,
+            }, owner);
+            Assert.Null(declared["error"]);
+            Assert.Equal("PASS", declared["data"]?["status"]?.GetValue<string>());
+            Assert.Single(Assert.IsType<JsonArray>(declared["data"]?["matches"]));
+
+            // A negative bound disables retained examples, not the required match itself.
+            var noExamples = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
+            {
+                ["checkpoint"] = "before",
+                ["required"] = new JsonArray("hit [0]"),
+                ["regex"] = false,
+                ["max_matches"] = (long)int.MinValue - 1,
+            }, owner);
+            Assert.Equal("PASS", noExamples["data"]?["status"]?.GetValue<string>());
+            Assert.Empty(Assert.IsType<JsonArray>(noExamples["data"]?["matches"]));
+
+            // 257 real matches cannot be stored under the 256 cap, so this fails instead of passing with 256.
+            var overflow = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
+            {
+                ["checkpoint"] = "before",
+                ["required"] = new JsonArray("hit ["),
+                ["regex"] = false,
+                ["max_matches"] = 257,
+            }, owner);
+            Assert.Equal("OUTPUT_ASSERT_TOO_LARGE", overflow["error"]?.GetValue<string>());
+
+            // The same assertion inside the cap still passes and reports its stored evidence.
+            var capped = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
+            {
+                ["checkpoint"] = "before",
+                ["required"] = new JsonArray("hit ["),
+                ["regex"] = false,
+                ["max_matches"] = 256,
+            }, owner);
+            Assert.Null(capped["error"]);
+            Assert.Equal("PASS", capped["data"]?["status"]?.GetValue<string>());
+            Assert.Equal(256, Assert.IsType<JsonArray>(capped["data"]?["matches"]).Count);
+
+            // The echo is bounded by its exact serialized size, so a pattern beyond 1 MiB still refuses.
+            var refused = await LegacyConsoleCallAsync(driver, "search_output", new JsonObject
+            {
+                ["pattern"] = new string('x', 1024 * 1024 + 1),
+            }, owner);
+            Assert.Equal("OUTPUT_SEARCH_TOO_LARGE", refused["error"]?.GetValue<string>());
+
+            // A pattern that does fit is echoed and searched instead of being refused at 256 KiB.
+            var admitted = await LegacyConsoleCallAsync(driver, "search_output", new JsonObject
+            {
+                ["pattern"] = new string('y', 300 * 1024),
+            }, owner);
+            Assert.Null(admitted["error"]);
+            Assert.Equal(300 * 1024, admitted["data"]?["pattern"]?.GetValue<string>()?.Length);
+            Assert.Empty(Assert.IsType<JsonArray>(admitted["data"]?["matches"]));
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

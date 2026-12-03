@@ -17,6 +17,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\NetCoreDbg.Mcp.CodeSearch.Core\NetCoreDbg.Mcp.CodeSearch.Core.csproj" />
+    <None Include="../../tests/fixtures/native_expression_cases.json;../../tests/fixtures/native_expression_expected.json"
+          Link="tests/fixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

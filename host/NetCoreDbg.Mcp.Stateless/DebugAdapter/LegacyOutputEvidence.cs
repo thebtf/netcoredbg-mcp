@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
+using NetCoreDbg.Mcp.CodeSearch.Core;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
@@ -10,6 +10,8 @@ internal sealed class LegacyOutputEvidence
     private const int MaxCheckpoints = 1024;
     private const int MaxPatterns = 256;
     private const int MaxTextLength = 2 * 1024 * 1024;
+    private const int MaxEvidenceMatches = 256;
+    private static readonly TimeSpan PatternTimeout = TimeSpan.FromMilliseconds(100);
     private readonly Dictionary<string, DapOutputBuffer.Position> _checkpoints = new(StringComparer.Ordinal);
     private readonly HashSet<string> _incomplete = new(StringComparer.Ordinal);
 
@@ -45,7 +47,7 @@ internal sealed class LegacyOutputEvidence
         };
     }
 
-    internal object Assert(string checkpoint, string[] required, string[] forbidden, bool regex, int maxMatches, DapOutputBuffer? buffer, CancellationToken cancellationToken)
+    internal object Assert(string checkpoint, string[] required, string[] forbidden, bool regex, long maxMatches, DapOutputBuffer? buffer, CancellationToken cancellationToken)
     {
         var timer = Stopwatch.StartNew();
         CheckBudget(timer, cancellationToken);
@@ -57,16 +59,21 @@ internal sealed class LegacyOutputEvidence
         if (!range.Complete)
             return new { status = "FAIL", reason = "output checkpoint range trimmed", checkpoint };
         if (range.Text.Length > MaxTextLength || required.Length + forbidden.Length > MaxPatterns ||
-            required.Concat(forbidden).Any(static pattern => pattern.Length > 4096) || maxMatches > 256)
+            required.Concat(forbidden).Any(static pattern => pattern.Length > 4096))
             throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
         long evidenceLength = required.Sum(static value => (long)value.Length) + forbidden.Sum(static value => (long)value.Length);
         if (evidenceLength > 256 * 1024) throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
-        var compiled = new List<Regex>(required.Length + forbidden.Length);
+        var storedEvidence = Math.Clamp(maxMatches, 0, MaxEvidenceMatches);
+        var compiled = new List<PythonRegex>(required.Length + forbidden.Length);
         foreach (var pattern in required.Concat(forbidden))
         {
             CheckBudget(timer, cancellationToken);
-            try { compiled.Add(new Regex(regex ? pattern : Regex.Escape(pattern), RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100))); }
-            catch (ArgumentException ex)
+            try
+            {
+                compiled.Add(PythonRegex.Compile(regex ? pattern : PythonRegex.Escape(pattern),
+                    PythonRegexOptions.None, PatternTimeout));
+            }
+            catch (PythonRegexException ex)
             {
                 return new
                 {
@@ -78,12 +85,17 @@ internal sealed class LegacyOutputEvidence
                     forbidden_matches = Array.Empty<object>()
                 };
             }
+            catch (PythonRegexTimeoutException)
+            {
+                throw new InvalidOperationException("OUTPUT_ASSERT_TIMEOUT");
+            }
         }
         var lines = SplitLines(range.Text, timer, cancellationToken);
         var matches = new List<object>();
         var forbiddenMatches = new List<object>();
         var missing = new List<string>();
         var forbiddenCount = 0;
+        var requiredCount = 0;
         try
         {
             for (var i = 0; i < compiled.Count; i++)
@@ -94,11 +106,19 @@ internal sealed class LegacyOutputEvidence
                 for (var line = 0; line < lines.Count; line++)
                 {
                     CheckBudget(timer, cancellationToken);
-                    if (!compiled[i].IsMatch(lines[line])) continue;
+                    if (!compiled[i].IsMatch(lines[line], 0, PatternTimeout)) continue;
                     found = true;
                     if (!isRequired) forbiddenCount++;
+                    if (isRequired)
+                    {
+                        // The caller asked for more stored matches than the cap allows and another real
+                        // match exists, so the capped list would be a silent partial success.
+                        if (requiredCount == storedEvidence && maxMatches > MaxEvidenceMatches)
+                            throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
+                        requiredCount++;
+                    }
                     var evidence = isRequired ? matches : forbiddenMatches;
-                    if (evidence.Count < maxMatches)
+                    if (evidence.Count < storedEvidence)
                     {
                         evidenceLength += pattern.Length + lines[line].Length;
                         if (evidenceLength > 256 * 1024) throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
@@ -108,7 +128,7 @@ internal sealed class LegacyOutputEvidence
                 if (isRequired && !found) missing.Add(pattern);
             }
         }
-        catch (RegexMatchTimeoutException) { throw new InvalidOperationException("OUTPUT_ASSERT_TIMEOUT"); }
+        catch (PythonRegexTimeoutException) { throw new InvalidOperationException("OUTPUT_ASSERT_TIMEOUT"); }
         CheckBudget(timer, cancellationToken);
         var pass = missing.Count == 0 && forbiddenCount == 0;
         return new

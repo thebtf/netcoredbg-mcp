@@ -64,7 +64,7 @@ MONITOR_STARTS = (
     ("mon-type", {"monitor_id": "mon-type", "fields": FIELDS, "control_type": CONTROL_TYPE,
                   "name": CHANGED, "root_id": ROOT}),
     ("mon-xpath", {"monitor_id": "mon-xpath", "fields": FIELDS, "xpath": XPATH}),
-    ("mon-page", {"monitor_id": "mon-page", "fields": FIELDS, "root_id": ROOT,
+    ("mon-page", {"monitor_id": "mon-page", "fields": FIELDS, "automation_id": CHANGED,
                   "max_events": PAGE}),
 )
 BUFFER_STARTS = (
@@ -75,7 +75,7 @@ BUFFER_STARTS = (
     ("ev-type", {"buffer_id": "ev-type", "action": "start", "fields": FIELDS,
                  "control_type": CONTROL_TYPE, "name": CHANGED, "root_id": ROOT}),
     ("ev-xpath", {"buffer_id": "ev-xpath", "action": "start", "fields": FIELDS, "xpath": XPATH}),
-    ("ev-page", {"buffer_id": "ev-page", "action": "start", "fields": FIELDS, "root_id": ROOT,
+    ("ev-page", {"buffer_id": "ev-page", "action": "start", "fields": FIELDS, "automation_id": CHANGED,
                  "max_events": PAGE}),
 )
 MONITOR_NAMES = tuple(name for name, _ in MONITOR_STARTS)
@@ -372,10 +372,10 @@ class EventFlow:
                            {"monitor_id": "mon-page", "after_cursor": 0})
         calls.append(paged)
         page = checked(paged, "PASS")
-        monitor_body(page, monitor="mon-page", cursor=0, event_count=1, oldest=2, next_cursor=2,
-                     stale=True, dropped=1, retained=1)
+        monitor_body(page, monitor="mon-page", cursor=0, event_count=1, oldest=1, next_cursor=1,
+                     stale=False, dropped=0, retained=1)
         require(
-            event_shapes(page, kind="mon-page") == [f"added:{ADDED}"],
+            event_shapes(page, kind="mon-page") == [f"{CHANGED}:enabled"],
             f"the paged monitor kept the wrong event: {page.get('events')}",
         )
 
@@ -390,9 +390,9 @@ class EventFlow:
                                {"action": "read", "buffer_id": "ev-page"})
         calls.append(paged_read)
         paged_body = checked(paged_read, "PASS")
-        flow_body(paged_body, buffer="ev-page", event_count=1, dropped=1)
+        flow_body(paged_body, buffer="ev-page", event_count=1, dropped=0)
         require(
-            event_shapes(paged_body, kind="ev-page") == [f"added:{ADDED}"],
+            event_shapes(paged_body, kind="ev-page") == [f"{CHANGED}:enabled"],
             f"the paged buffer kept the wrong event: {paged_body.get('events')}",
         )
 
@@ -442,10 +442,10 @@ class EventFlow:
                            {"monitor_id": "mon-page", "after_cursor": 0})
         calls.append(stale)
         stale_body = checked(stale, "PASS")
-        monitor_body(stale_body, monitor="mon-page", cursor=0, event_count=1, oldest=4,
-                     next_cursor=4, stale=True, dropped=3, retained=1)
+        monitor_body(stale_body, monitor="mon-page", cursor=0, event_count=1, oldest=2,
+                     next_cursor=2, stale=True, dropped=1, retained=1)
         require(
-            event_shapes(stale_body, kind="mon-page") == [f"removed:{ADDED}"],
+            event_shapes(stale_body, kind="mon-page") == [f"{CHANGED}:enabled"],
             f"the paged monitor kept the wrong reverse event: {stale_body.get('events')}",
         )
 
@@ -461,7 +461,7 @@ class EventFlow:
 
         ev_page = await call(self.wire, "ui_events", {"action": "read", "buffer_id": "ev-page"})
         calls.append(ev_page)
-        flow_body(checked(ev_page, "PASS"), buffer="ev-page", event_count=1, dropped=3)
+        flow_body(checked(ev_page, "PASS"), buffer="ev-page", event_count=1, dropped=1)
 
         boundaries: list[Call] = []
         for name in BUFFER_NAMES:
@@ -470,7 +470,7 @@ class EventFlow:
             stopped = checked(result, "PASS")
             require(
                 stopped.get("buffer_id") == name
-                and stopped.get("dropped_count") == (3 if name == "ev-page" else 0),
+                and stopped.get("dropped_count") == (1 if name == "ev-page" else 0),
                 f"{name}: wrong stop envelope: {stopped}",
             )
 
