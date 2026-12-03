@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from .native_foreground_consumer import classify, compare_foreground, native_receipt
+from .native_foreground_consumer import classify, compare_foreground, native_receipt, provider_root
 from .native_window_discovery_consumer import ObservationError
 
 
@@ -20,7 +20,8 @@ def evidence(target, front, api, *, pre='A', witness=None):
         'activated': matches, 'stealth_mode': False,
     }
     sampled = front if witness is None else witness
-    return classify(report, PID, HANDLES, pre, {
+    start = next(int(h) for h, role in HANDLES.items() if role == pre)
+    return classify(report, PID, HANDLES, {'foregroundRole': pre, 'observedForegroundHwnd': start, 'observedForegroundPid': PID}, {
         'foregroundRole': HANDLES[str(sampled)], 'observedForegroundHwnd': sampled, 'observedForegroundPid': PID,
     })
 
@@ -44,6 +45,27 @@ def test_api_return_is_independent_of_witnessed_transition_and_refusal():
 def test_comparison_refuses_a_different_target_missing_api_result_or_stale_witness(target, front, api, witness):
     with pytest.raises(ObservationError):
         pair(evidence(23, 23, True), evidence(target, front, api, witness=witness))
+
+
+def test_real_later_transition_is_not_an_exact_postcondition_match():
+    early = evidence(23, 17, True, witness=23)
+    late = evidence(23, 23, True)
+    result = pair(early, late)['maintained']
+    assert result['transitionObserved'] and not result['naturalRefusalObserved']
+    assert result['facts']['earlierSample'] and not result['facts']['corroborated'] and not result['facts']['activated']
+    with pytest.raises(ObservationError):
+        pair(evidence(23, 17, False, witness=23), late)
+
+
+def test_tree_root_and_foreground_target_are_separate():
+    windows = [{'automationId': 'DiscoveryFocusSecondWindow', 'name': 'Discovery Focus Second'},
+               {'automationId': 'DiscoveryMainWindow', 'name': 'Discovery Main'}]
+    tree = {'count': 2, 'windows': windows, 'primary': 'Discovery Main'}
+    reference = {**evidence(23, 23, True), 'providerRoot': provider_root(tree)}
+    with pytest.raises(ObservationError, match='different primary'):
+        pair(reference, {**reference, 'providerRoot': provider_root({**tree, 'primary': 'Discovery Focus Second'})})
+    with pytest.raises(ObservationError):
+        provider_root({**tree, 'windows': [windows[1], windows[1]]})
 
 
 def test_private_receipt_must_name_the_public_request_and_the_same_owned_window():

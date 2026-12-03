@@ -73,14 +73,25 @@ def classify(data, pid, handles, before, after):
     role = handles[str(hwnd)]; reported_role = handles.get(str(front)) if owner == pid else None
     witnessed = (front is not None and owner is not None and after['foregroundRole'] == reported_role and
                  after['observedForegroundHwnd'] == front and after['observedForegroundPid'] == owner)
+    before_role = before['foregroundRole']
+    start_hwnd = before['observedForegroundHwnd']
+    start_pid = before['observedForegroundPid']
+    transition = (attempted and observed == pid and before_role != role and after['foregroundRole'] == role and
+                  after['observedForegroundHwnd'] == hwnd and after['observedForegroundPid'] == pid and
+                  type(start_hwnd) is int and start_hwnd != hwnd and type(start_pid) is int and start_pid > 0 and
+                  (handles.get(str(start_hwnd)) if start_pid == pid else None) == before_role)
+    earlier_sample = (transition and api is True and match is False and not data['activated'] and
+                      front == start_hwnd and owner == start_pid)
     if match is None: outcome = 'unknown-postcondition'
+    elif earlier_sample: outcome = 'transition-between-fixture-samples'
     elif not witnessed: outcome = 'postcondition-not-corroborated'
-    elif not attempted: outcome = 'not-dispatched'
-    elif data['activated'] and before != role: outcome = 'witnessed-transition'
+    elif not attempted: outcome = 'activation-not-attempted'
+    elif transition: outcome = 'witnessed-transition'
     elif data['activated']: outcome = 'already-foreground'
     elif api is False and match is False and observed == pid: outcome = 'natural-refusal'
     else: outcome = 'postcondition-not-established'
-    return {'outcome':outcome, 'role':role, 'before':before, 'after':after['foregroundRole'], 'corroborated':witnessed,
+    return {'outcome':outcome, 'role':role, 'before':before_role, 'after':after['foregroundRole'], 'corroborated':witnessed,
+            'earlierSample':earlier_sample, 'receiverTransition':transition,
             'attempted':attempted,'apiResult':api,'matches':match,'activated':data['activated']}
 
 
@@ -93,19 +104,28 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
     after = snapshot(raw)
     require(result.error is None and after == before, f'foreground request failed or changed the original geometry: {result.envelope}')
     handles = {w['hwnd']:role for role,w in before['windows'].items()}
-    facts = classify(result.body, before['pid'], handles, prior['focus']['foregroundRole'], raw['focus'])
+    facts = classify(result.body, before['pid'], handles, prior['focus'], raw['focus'])
     end = await decoy.bracket()
     require_fresh_pair(guard, end, before)
     witness_log(decoy.directory, 'before-foreground',guard[1]); witness_log(decoy.directory,'after-foreground',end[1])
     calls = [result]
     if profile == 'primary':
-        from .native_window_focus_consumer import WINDOW_IDS
         tree = await call(wire, 'ui_get_window_tree', {'max_depth': 1, 'max_children': 2})
-        require(tree.error is None and tree.body.get('automationId') in WINDOW_IDS.values(), 'primary provider could not read an owned window after activation')
-        facts['providerRoot'] = tree.body['automationId']
+        require(tree.error is None, 'primary provider could not read the owned windows after activation')
+        facts['providerRoot'] = provider_root(tree.body)
         calls.append(tree)
     recorder.record('tool:ui_bring_to_front','one ordinary OS request, independently sampled once before and after',facts,calls)
     return recorder
+
+
+def provider_root(body):
+    from .native_window_focus_consumer import WINDOW_IDS
+    from .native_window_state_consumer import TITLES
+    windows = body.get('windows')
+    require(isinstance(windows, list) and body.get('count') == len(windows) == len(TITLES) and
+            {(w['automationId'], w['name']) for w in windows} == {(WINDOW_IDS[r], t) for r, t in TITLES.items()} and
+            body.get('primary') in TITLES.values(), 'primary provider returned an incomplete or foreign window tree')
+    return body['primary']
 
 
 def compare_foreground(left, right):
@@ -113,11 +133,12 @@ def compare_foreground(left, right):
     require(left.side == 'reference' and right.side == 'candidate' and left.rows.keys() == right.rows.keys() == {key}, 'incomplete foreground captures')
     result = {side: {k: item[k] for k in ('facts','raw')} for side,item in [('maintained',left.rows[key]),('candidate',right.rows[key])]}
     require(left.rows[key]['facts']['role'] == right.rows[key]['facts']['role'], 'installed peers targeted different owned windows')
-    require(all(cell['facts']['attempted'] and type(cell['facts']['apiResult']) is bool and cell['facts']['corroborated']
+    require(left.rows[key]['facts'].get('providerRoot') == right.rows[key]['facts'].get('providerRoot'), 'installed providers selected different primary windows after activation')
+    require(all(cell['facts']['attempted'] and type(cell['facts']['apiResult']) is bool and (cell['facts']['corroborated'] or cell['facts']['earlierSample'])
                 for cell in result.values()), 'missing OS return or independently observed foreground postcondition')
     for cell in result.values():
         cell['naturalRefusalObserved'] = cell['facts']['outcome'] == 'natural-refusal'
-        cell['transitionObserved'] = cell['facts']['outcome'] == 'witnessed-transition'
+        cell['transitionObserved'] = cell['facts']['receiverTransition']
     return result
 
 

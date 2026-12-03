@@ -189,7 +189,7 @@ internal static partial class Program
             {
                 var elapsed = Stopwatch.GetElapsedTime(start);
                 var result = await binding.ObserveLegacyDiscoveryAsync(waiting ? "ui_find_element" : name, arguments,
-                    name == "ui_get_focused_element" && !scope.WindowExplicitlySelected ? null : scope.Window, current, token).ConfigureAwait(false);
+                    name == "ui_get_focused_element" && !scope.WindowExplicitlySelected ? null : scope.Window, scope.InitialStateWindow, current, token).ConfigureAwait(false);
                 if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
                 {
                     scope.Selection = null;

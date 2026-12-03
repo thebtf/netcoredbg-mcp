@@ -220,8 +220,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     /// but unusable or failing bridge stays fail-closed and never reaches the fallback.
     /// </summary>
     internal Task<JsonObject> ObserveLegacyDiscoveryAsync(string tool, JsonObject arguments, JsonObject? selectedWindow,
-        Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
-            tool, arguments, selectedWindow, isSessionCurrent, cancellationToken);
+        InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
+            tool, arguments, selectedWindow, initial, isSessionCurrent, cancellationToken);
 
     private async Task<JsonObject> ObserveBoundAsync(Func<bool> isSessionCurrent, CancellationToken cancellationToken,
         Func<string, NativeSceneTargetIdentity, long, Func<bool>, Task<JsonObject>> observe, bool allowUnconfiguredBridge = false)
