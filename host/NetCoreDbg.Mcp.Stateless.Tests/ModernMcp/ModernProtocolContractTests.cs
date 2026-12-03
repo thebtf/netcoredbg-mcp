@@ -6512,7 +6512,10 @@ public sealed class ModernProtocolContractTests
             var initialData = Assert.IsType<JsonObject>(initialState["data"]);
             Assert.Equal(initialState["state"]?.GetValue<string>(), initialData["state"]?.GetValue<string>());
             Assert.True(initialData.ContainsKey("debuggeeAlive"));
-            Assert.Null(initialData["debuggeeAlive"]);
+            // This adapter script publishes no process event, so no debuggee PID is bound and
+            // the field reports false - as the released wheel does when it holds no PID. It is
+            // never null here: null is reserved for an unknown execution outcome.
+            Assert.False(initialData["debuggeeAlive"]?.GetValue<bool>() ?? true);
             Assert.Equal("initial", Assert.Single(Assert.IsType<JsonArray>(initialData["modules"]))?["name"]?.GetValue<string>());
             Assert.Equal(20, initialData["activeProgress"]?["build"]?["percentage"]?.GetValue<int>());
             var before = (await driver.ReadNativeActionsAsync()).Count;

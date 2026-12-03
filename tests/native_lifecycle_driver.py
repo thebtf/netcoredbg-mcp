@@ -380,12 +380,19 @@ def observation_coverage(evidence: dict | None) -> dict:
             and entry_state.get("execState") == "stopped-at-breakpoint"
             and entry.get("pid")
             and entry_state.get("debuggeePid") == entry.get("pid")
+            # Run 47140543404-1: the old native projection answered null here. A session
+            # holding a live PID must report it alive; null is only for an unknown outcome.
+            and entry_state.get("debuggeeAlive") is True
         ),
         "resumed": bool(
             resume_state.get("state") == "running"
             and resume_state.get("debuggeePid") == resume.get("pid")
+            and resume_state.get("debuggeeAlive") is True
             and resume.get("pid") == entry.get("pid")
-            and resume_call.get("state") in {"running", "unknown"}
+            # The resume's own reply must name the running program and carry no stale
+            # thread from the stop it left; an unknown or stale answer is not coverage.
+            and resume_call.get("state") == "running"
+            and resume_call.get("timedOut") is True
         ),
         "freshness": bool(
             freshness.get("status") in {"PASS", "WARN"}

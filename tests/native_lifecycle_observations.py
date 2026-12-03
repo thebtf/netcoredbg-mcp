@@ -33,18 +33,19 @@ STATE = "get_debug_state"
 ENTRY_STOP_REASON = "entry"
 ENTRY_EXEC_STATE = "stopped-at-breakpoint"
 
-# Both peers were measured on a live session (run 47115760563-1). The released wheel reports
-# ``debuggeeAlive: true``; the native host reports ``null`` for every non-idle state and only
-# writes a boolean on the idle projection. So "the debuggee is alive" is expressed by a real
-# PID that is not reported dead, never by requiring the wheel's ``true`` from both peers.
-LIVE_ALIVENESS = (None, True)
+# The public liveness contract, measured on a live session in run 47140543404-1: a session
+# that holds a debuggee PID and is neither idle nor terminated reports ``debuggeeAlive: true``
+# on both peers, and ``null`` only while the execution outcome itself is unknown. This fixture
+# is always a known live console here, so the strict judge admits exactly ``true``; a ``null``
+# is now a peer defect rather than an accepted variant.
+LIVE_ALIVENESS = (True,)
 
 # Resuming a fixture that never returns to a breakpoint cannot produce a stop, so the
-# ordinary continue call ends in its own bounded wait. The two peers report that ending
-# differently and both honestly: the released wheel returns the live state it still sees
-# (``running``), the native host reports that it could not confirm one (``unknown``). Both
-# carry ``timed_out`` true. The caller then re-reads the state, which is what decides.
-RESUMED_STATES = frozenset({"running", "unknown"})
+# ordinary continue call ends in its own bounded wait. That ending is the live program, not an
+# unknown one: run 47140543404-1 showed the released wheel reporting ``running``, and the
+# native host is expected to project the same observed state. Only a session that genuinely
+# could not say may report ``unknown``, and that is not the case for this known live fixture.
+RESUMED_STATES = frozenset({"running"})
 
 # A label that is not a process name anywhere: comparing it against the owned target
 # produces a mismatch inside that target, never a lookup of somebody else's process.
@@ -296,6 +297,10 @@ def resume_outcome(payload: dict[str, Any]) -> dict[str, Any]:
         "threadId": data.get("thread_id", data.get("threadId")),
         "exitCode": data.get("exit_code", data.get("exitCode")),
         "message": data.get("message"),
+        # The actions the reply itself offers. A program that is still running can be
+        # paused, so the reply advertising only reads and a stop is a defect the archive
+        # shows: the released wheel offers pause_execution here.
+        "nextActions": payload.get("next_actions", data.get("next_actions")),
     }
 
 
@@ -474,26 +479,49 @@ def require_entry_stop(
 
 
 def require_resume(outcome: dict[str, Any]) -> dict[str, Any]:
-    """The resume was accepted and did not end in a terminal or unconfirmed session.
+    """The resume's own reply names the live program it actually left running.
 
     A fixture that never returns to a breakpoint cannot produce a stop, so the bounded wait
-    inside the resume call may elapse. That is not a failure of the call: it means the
-    program is still executing, which the caller then re-reads. A terminal state here means
-    the fixture exited instead of resuming, and an unknown state without a timeout means
-    the peer did not know what happened - both are refused.
+    inside the resume call elapses. That ending is reported as the state the session reached
+    - ``running`` for a program that is still executing - and never as ``unknown``, which is
+    reserved for a session that genuinely could not say. The reply must also carry the
+    original field set: no invented fields, and no stale thread for a running program.
     """
     require(
         outcome["state"] in RESUMED_STATES,
-        f"The resume reported state {outcome['state']!r}",
+        f"The resume reported state {outcome['state']!r} for a program its own wait observed "
+        f"still running",
     )
-    if outcome["state"] == "unknown":
-        require(
-            outcome["timedOut"] is True,
-            "The resume reported an unknown state without its bounded wait having elapsed",
-        )
+    require(
+        outcome["timedOut"] is True,
+        f"The resume reported timed_out={outcome['timedOut']!r}; this fixture cannot stop "
+        f"within the wait",
+    )
+    require(
+        outcome["threadId"] is None,
+        f"The resume reported thread_id={outcome['threadId']!r} for a running program; that "
+        f"thread belonged to the stop it just left",
+    )
+    require(
+        outcome["reason"] is None,
+        f"The resume reported reason={outcome['reason']!r} for a running program",
+    )
     require(
         outcome["exitCode"] is None,
         f"The resume reported exit code {outcome['exitCode']!r}; the fixture exited",
+    )
+    require(
+        isinstance(outcome["message"], str) and outcome["message"].strip(),
+        f"The resume carried no message: {outcome['message']!r}",
+    )
+    require(
+        "pause_execution" in (outcome["nextActions"] or ()),
+        f"The resume offers {outcome['nextActions']!r} for a program that is still running; "
+        f"it can be paused",
+    )
+    require(
+        "get_debug_state" in (outcome["nextActions"] or ()),
+        f"The resume offers {outcome['nextActions']!r} without a way to re-read the state",
     )
     return outcome
 

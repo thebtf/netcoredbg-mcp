@@ -812,6 +812,8 @@ internal static partial class Program
             } : lifecycle.State;
             var frame = !idle && _legacyInspectionSessionId == _legacySessionId && _legacyInspectionContextId is { } context
                 && session!.CaptureInspectionState(context) is not null ? _legacyCurrentFrameId : null;
+            var debuggeePid = idle ? null : state.ProcessId;
+            var debuggeeAlive = LegacyAliveness(lifecycle.State, debuggeePid);
             var payload = new
             {
                 state = lifecycle.State,
@@ -825,8 +827,8 @@ internal static partial class Program
                 exceptionInfo = idle ? null : state.ExceptionInfo,
                 processId = idle ? null : state.ProcessId,
                 processName = idle ? null : state.ProcessName,
-                debuggeePid = idle ? null : state.ProcessId,
-                debuggeeAlive = idle ? (bool?)false : null,
+                debuggeePid,
+                debuggeeAlive,
                 lastResumeAt = idle ? null : state.LastResumeAt,
                 lastStopAt = idle ? null : state.LastStopAt,
                 modules,
@@ -3232,7 +3234,13 @@ internal static partial class Program
                     return LegacyExecution("terminated", null, null, false,
                         content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null);
                 if (name == ContinueExecution && kind == "continue_timed_out")
-                    return LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null);
+                {
+                    var observed = LegacySnapshot(sessionId);
+                    var timedOut = ProjectLegacyTimedOutExecution(
+                        observed.State, observed.Reason, observed.ThreadId, observed.ExitCode);
+                    return LegacyExecution(timedOut.State, timedOut.Reason, timedOut.ThreadId, true,
+                        timedOut.ExitCode, timedOut.Message);
+                }
                 return LegacyError($"Native operation outcome: {kind ?? "unknown"}.", observedState);
             }
             finally
@@ -5049,6 +5057,49 @@ internal static partial class Program
             return ("unknown", null, null, null);
         }
 
+        /// <summary>
+        /// Whether the public state may claim the debuggee is alive, from this session's own
+        /// retained state only - never from a fresh process inspection.
+        ///
+        /// The released wheel (src/netcoredbg_mcp/session/state.py, SessionState.to_dict)
+        /// reports alive whenever it holds a debuggee PID and the session is neither idle nor
+        /// terminated, and null only while the execution outcome is itself unknown. An idle
+        /// or terminated session is dead. Projecting null for a live PID is a defect, not a
+        /// variant: a caller cannot tell a running console from an unknown one.
+        /// </summary>
+        internal static bool? LegacyAliveness(string state, int? debuggeePid) => state switch
+        {
+            "unknown" => null,
+            "idle" or "terminated" => false,
+            _ => debuggeePid is not null,
+        };
+
+        /// <summary>
+        /// The public reply for a resume whose bounded wait ended without a stop.
+        ///
+        /// The wait's own addressee thread is stale once execution resumed, so it is not
+        /// echoed back. What the caller may rely on is the state this session actually
+        /// reached, read from the same retained snapshot every other reply uses. A running
+        /// program is reported running; an unknown state is reported only when the session
+        /// itself could not say, and never optimistically as running.
+        /// </summary>
+        internal static (string State, string? Reason, int? ThreadId, int? ExitCode, string Message)
+            ProjectLegacyTimedOutExecution(string observedState, string? observedReason, int? observedThreadId, int? observedExitCode) =>
+            observedState switch
+            {
+                // A running session has no current stopped thread, so ``observedThreadId`` is
+                // null here by construction (continued clears it). The thread the wait was
+                // addressed to is never an input to this projection.
+                "running" => ("running", null, observedThreadId, observedExitCode,
+                    "Program is still running after timeout. No subsequent stop was observed."),
+                "stopped" => ("stopped", observedReason, observedThreadId, observedExitCode,
+                    "Program stopped after timeout."),
+                "terminated" => ("terminated", null, null, observedExitCode,
+                    "Program terminated after timeout."),
+                _ => ("unknown", null, null, null,
+                    "The execution wait timed out; current state is unknown."),
+            };
+
         private static (string State, int? ThreadId, string? Reason, int? ExitCode) ProjectLegacyState(DapSessionState state)
         {
             if (state.Event == "stopped" && state.CurrentThreadId is null)
@@ -5335,6 +5386,10 @@ internal static partial class Program
         }
 
         private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode) =>
+            LegacyExecution(state, reason, threadId, timedOut, exitCode,
+                timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.");
+
+        private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode, string message) =>
             Result(new
             {
                 state,
@@ -5342,7 +5397,7 @@ internal static partial class Program
                 thread_id = threadId,
                 timed_out = timedOut,
                 exit_code = exitCode,
-                message = timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
+                message,
                 next_actions = LegacyActions(state)
             }, false);
         private ProjectRootResolver? _projectRootResolver;

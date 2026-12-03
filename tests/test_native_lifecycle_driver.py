@@ -561,16 +561,18 @@ def observed(**overrides) -> dict:
                 "stopReason": "entry",
                 "threadId": 7,
                 "debuggeePid": 4242,
+                "debuggeeAlive": True,
                 "program": "/run/project/bin/Debug/net8.0/NativePauseApp.dll",
             },
         },
         "resume": {
             "pid": 4242,
-            "call": {"state": "unknown", "timedOut": True, "reason": None, "exitCode": None},
+            "call": {"state": "running", "timedOut": True, "reason": None, "exitCode": None},
             "state": {
                 "state": "running",
                 "execState": "running",
                 "debuggeePid": 4242,
+                "debuggeeAlive": True,
                 "program": "/run/project/bin/Debug/net8.0/NativePauseApp.dll",
             },
         },
@@ -728,6 +730,44 @@ def test_a_resume_that_replaced_the_lifetime_is_not_coverage():
     evidence["resume"] = {
         **evidence["resume"],
         "state": {**evidence["resume"]["state"], "debuggeePid": 99},
+    }
+    assert driver.observation_coverage(evidence)["resumed"] is False
+
+
+def test_a_null_liveness_on_the_entry_stop_is_not_coverage():
+    """Run 47140543404-1: the old native entry stop reported debuggeeAlive null."""
+    evidence = observed()
+    evidence["entry"] = {
+        **evidence["entry"],
+        "state": {**evidence["entry"]["state"], "debuggeeAlive": None},
+    }
+    assert driver.observation_coverage(evidence)["entry"] is False
+
+
+def test_a_null_liveness_after_resume_is_not_coverage():
+    evidence = observed()
+    evidence["resume"] = {
+        **evidence["resume"],
+        "state": {**evidence["resume"]["state"], "debuggeeAlive": None},
+    }
+    assert driver.observation_coverage(evidence)["resumed"] is False
+
+
+def test_an_unknown_resume_reply_is_not_coverage():
+    """The old native answer reported unknown with the stale stopped thread."""
+    evidence = observed()
+    evidence["resume"] = {
+        **evidence["resume"],
+        "call": {"state": "unknown", "timedOut": True, "reason": None, "exitCode": None},
+    }
+    assert driver.observation_coverage(evidence)["resumed"] is False
+
+
+def test_a_resume_reply_that_did_not_pass_its_wait_is_not_coverage():
+    evidence = observed()
+    evidence["resume"] = {
+        **evidence["resume"],
+        "call": {"state": "running", "timedOut": False, "reason": None, "exitCode": None},
     }
     assert driver.observation_coverage(evidence)["resumed"] is False
 

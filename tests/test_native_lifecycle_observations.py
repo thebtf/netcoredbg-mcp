@@ -819,11 +819,13 @@ def resume_body(
     state: str = "running",
     timed_out: bool = True,
     exit_code: int | None = None,
-    thread: int | None = 7,
+    thread: int | None = None,
 ) -> dict[str, Any]:
     """The ordinary resume reply, in both peers' spellings (they differ only in keys)."""
+    actions = ["get_output", "pause_execution", "get_debug_state", "stop_debug"]
     return {
         "state": state,
+        "next_actions": actions,
         "data": {
             "state": state,
             "reason": None,
@@ -870,12 +872,16 @@ def test_a_running_session_is_not_an_entry_stop(tmp_path: Path) -> None:
         observations.require_entry_stop(record, 4242, tmp_path / "a.dll")
 
 
-def test_the_native_null_aliveness_on_a_live_session_is_accepted(tmp_path: Path) -> None:
-    """Run 47115760563-1: the native host reports debuggeeAlive null while running."""
+def test_a_null_aliveness_on_a_live_session_is_refused(tmp_path: Path) -> None:
+    """Run 47140543404-1: the old native answer was null for a live, PID-bound session.
+
+    The public contract reports a live debuggee as true; null is reserved for an unknown
+    execution outcome. Accepting null here would let the defect through unobserved.
+    """
     program = tmp_path / "NativePauseApp.dll"
     record = observations.stopped_state(stopped_body(alive=None))
-    judged = observations.require_entry_stop(record, 4242, program)
-    assert judged["debuggeeAlive"] is None
+    with pytest.raises(ValueError, match="debuggeeAlive=None"):
+        observations.require_entry_stop(record, 4242, program)
 
 
 def test_an_entry_stop_reported_dead_is_refused(tmp_path: Path) -> None:
@@ -895,27 +901,64 @@ def test_a_resume_that_keeps_running_is_accepted() -> None:
     assert outcome["state"] == "running"
 
 
-def test_an_unconfirmed_resume_with_its_wait_elapsed_is_accepted() -> None:
-    """The native host reports unknown when it could not observe a stop: that is honest."""
-    outcome = observations.require_resume(
-        observations.resume_outcome(resume_body(state="unknown", timed_out=True))
-    )
-    assert outcome["state"] == "unknown"
-    assert outcome["timedOut"] is True
+def test_an_unknown_resume_is_refused_for_a_known_live_fixture() -> None:
+    """Run 47140543404-1: the old native answer was unknown with the stop's thread.
 
-
-def test_an_unknown_resume_that_did_not_time_out_is_refused() -> None:
-    with pytest.raises(ValueError, match="bounded wait having elapsed"):
+    The program's own wait observed it still running, so the public state is ``running``.
+    An ``unknown`` here is the session failing to project a state it holds, not real
+    indeterminacy, and it must not pass the strict observer.
+    """
+    with pytest.raises(ValueError, match="its own wait observed still running"):
         observations.require_resume(
-            observations.resume_outcome(resume_body(state="unknown", timed_out=False))
+            observations.resume_outcome(
+                resume_body(state="unknown", timed_out=True, thread=6980)
+            )
         )
 
 
+def test_a_resume_that_kept_the_stale_stopped_thread_is_refused() -> None:
+    """The thread id from the stop it left is stale once the program runs again."""
+    with pytest.raises(ValueError, match="thread_id=6980"):
+        observations.require_resume(
+            observations.resume_outcome(resume_body(state="running", thread=6980))
+        )
+
+
+def test_a_resume_that_reports_a_stop_reason_while_running_is_refused() -> None:
+    body = resume_body(state="running")
+    body["data"]["reason"] = "entry"
+    with pytest.raises(ValueError, match="reason='entry'"):
+        observations.require_resume(observations.resume_outcome(body))
+
+
+def test_a_resume_without_its_wait_having_elapsed_is_refused() -> None:
+    with pytest.raises(ValueError, match="cannot stop within the wait"):
+        observations.require_resume(
+            observations.resume_outcome(resume_body(state="running", timed_out=False))
+        )
+
+
+def test_a_resume_without_a_message_is_refused() -> None:
+    body = resume_body(state="running")
+    body["data"]["message"] = ""
+    with pytest.raises(ValueError, match="carried no message"):
+        observations.require_resume(observations.resume_outcome(body))
+
+
 def test_a_resume_that_terminated_the_fixture_is_refused() -> None:
-    with pytest.raises(ValueError, match="exited"):
+    with pytest.raises(ValueError, match="state 'terminated'"):
         observations.require_resume(
             observations.resume_outcome(
-                resume_body(state="running", timed_out=False, exit_code=1)
+                resume_body(state="terminated", timed_out=True, exit_code=1)
+            )
+        )
+
+
+def test_a_running_resume_that_reports_an_exit_code_is_refused() -> None:
+    with pytest.raises(ValueError, match="exit code 1"):
+        observations.require_resume(
+            observations.resume_outcome(
+                resume_body(state="running", timed_out=True, exit_code=1)
             )
         )
 
@@ -991,4 +1034,82 @@ def test_the_entry_stop_carries_its_own_bounded_waits() -> None:
     assert observations.request_continue() == {}
     assert observations.request_state() == {}
     assert observations.ENTRY_STOP_REASON == "entry"
-    assert observations.RESUMED_STATES == {"running", "unknown"}
+    assert observations.RESUMED_STATES == {"running"}
+    assert observations.LIVE_ALIVENESS == (True,)
+
+
+# ------------------------------------------------- archived frames, replayed offline
+#
+# These payloads are copied verbatim from lifecycle run 47140543404-1, where the two peers
+# disagreed on public semantics rather than being unable to observe. Replaying the recorded
+# text is the proof that the strict judges now reject the old native answers without running
+# anything: no peer, adapter, debugger or target is created.
+
+# The native host's timed-out ordinary continue, identical on both OSes apart from the
+# thread id of the stop it never left.
+ARCHIVED_NATIVE_TIMED_OUT_CONTINUE = (
+    '{"state":"unknown","reason":null,"thread_id":6980,"timed_out":true,"exit_code":null,'
+    '"message":"The execution wait timed out; current state is unknown.",'
+    '"next_actions":["get_debug_state","get_output","get_output_tail","stop_debug"]}'
+)
+
+# The released wheel's answer to the same call on the same still-running console.
+ARCHIVED_WHEEL_TIMED_OUT_CONTINUE = (
+    '{"state":"running","reason":null,"thread_id":null,"timed_out":true,'
+    '"message":"Program is still running after timeout. Breakpoint may not have been reached.",'
+    '"next_actions":["get_output","pause_execution","get_debug_state","stop_debug"],'
+    '"description":"","text":""}'
+)
+
+
+def archived_continue(text: str) -> dict[str, Any]:
+    """A recorded reply in the modern envelope both peers wrap their payload in."""
+    payload = json.loads(text)
+    return {
+        "state": payload["state"],
+        "next_actions": payload.get("next_actions", []),
+        "message": "",
+        "data": payload,
+    }
+
+
+def test_the_archived_native_timed_out_continue_is_now_refused() -> None:
+    with pytest.raises(ValueError, match="its own wait observed still running"):
+        observations.require_resume(
+            observations.resume_outcome(archived_continue(ARCHIVED_NATIVE_TIMED_OUT_CONTINUE))
+        )
+
+
+def test_the_archived_wheel_timed_out_continue_is_accepted() -> None:
+    judged = observations.require_resume(
+        observations.resume_outcome(archived_continue(ARCHIVED_WHEEL_TIMED_OUT_CONTINUE))
+    )
+    assert judged["state"] == "running"
+    assert judged["threadId"] is None
+    assert judged["timedOut"] is True
+
+
+def test_the_archived_native_liveness_on_a_live_session_is_now_refused(tmp_path: Path) -> None:
+    """Run 47140543404-1: the native host answered null for a live PID on both OSes.
+
+    The recorded entry stop named debuggeePid 2824 on Windows and 3040 on Linux, claimed
+    ``stopped-at-breakpoint`` with reason ``entry``, and still reported the liveness of that
+    live console as null. That is the defect this judge now refuses.
+    """
+    program = tmp_path / "NativePauseApp.dll"
+    for pid in (2824, 3040):
+        record = observations.stopped_state(stopped_body(alive=None, pid=pid))
+        with pytest.raises(ValueError, match="debuggeeAlive=None"):
+            observations.require_entry_stop(record, pid, program)
+
+
+def test_the_archived_wheel_liveness_on_the_same_sessions_is_accepted(tmp_path: Path) -> None:
+    """The wheel reported the same live consoles as alive, at the stop and while running."""
+    program = tmp_path / "NativePauseApp.dll"
+    for pid in (5328, 3104):
+        at_entry = observations.require_entry_stop(
+            observations.stopped_state(stopped_body(alive=True, pid=pid)), pid, program
+        )
+        assert at_entry["debuggeeAlive"] is True
+        running = observations.stopped_state(stopped_body(state="running", pid=pid, alive=True))
+        assert observations.require_resumed_lifetime(running, pid, program)["debuggeeAlive"] is True
