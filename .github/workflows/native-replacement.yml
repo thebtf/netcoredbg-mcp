@@ -340,7 +340,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
           if-no-files-found: warn
           overwrite: false
 
