@@ -185,10 +185,13 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return Deny("The original window could not be verified for control focus.");
             selected = initial.Window;
         }
+        if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _)) return Deny("The selected window identity is unavailable.");
+        bool AnchorCurrent() => TryGetBoundWindowHandle(out var now) && (now == hwnd || primary && now == selectedHwnd &&
+            GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId);
         if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged control focus helper is unavailable.");
         return _uiInvoke.FocusAsync(launch, target, hwnd, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
-                TryGetBoundWindowHandle(out var now) && now == hwnd, token);
+                AnchorCurrent(), token);
     }
 
     internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected,

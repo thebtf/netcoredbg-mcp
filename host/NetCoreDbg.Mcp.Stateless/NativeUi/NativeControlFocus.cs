@@ -80,11 +80,13 @@ internal static class NativeControlFocus
             using var retained = Process.GetProcessById(launch.ProcessId);
             _ = retained.SafeHandle;
             var anchor = new IntPtr(launch.RootHwnd);
+            Func<IntPtr, bool>? preparedRank = null;
             bool SessionHolds()
             {
                 retained.Refresh();
                 return !retained.HasExited && retained.StartTime.ToUniversalTime().Ticks == NativeUiFallbackDiscovery.StartTicks(launch.ProcessIdentity, launch.ProcessId) &&
-                    retained.MainWindowHandle == anchor && OwnedHandle(anchor, launch.ProcessId);
+                    OwnedHandle(anchor, launch.ProcessId) &&
+                    (retained.MainWindowHandle == anchor || preparedRank?.Invoke(retained.MainWindowHandle) == true);
             }
             var handle = launch.RootHwnd;
             int[]? required = null;
@@ -124,7 +126,8 @@ internal static class NativeControlFocus
             }
             IUIAutomationElement? Resolve(IUIAutomationElement top)
             {
-                var scope = rootKey is null ? top : Find(top, rootKey, null, null);
+                var scope = rootKey is null || string.Equals(top.CurrentAutomationId, rootKey, StringComparison.Ordinal)
+                    ? top : Find(top, rootKey, null, null);
                 if (scope is null || autoId is null && name is null && type is null) return scope;
                 var ordinary = Find(scope, autoId, name, type);
                 if (ordinary is null || attribute is null) return ordinary;
@@ -161,10 +164,28 @@ internal static class NativeControlFocus
                     !JsonNode.DeepEquals(window, permission["window"])) return 1;
                 bool SameRoot() => SessionHolds() && HoldsRoot(root) && rootId.AsSpan().SequenceEqual(root.GetRuntimeId());
                 if (!SameRoot()) return Fail("The selected window changed before it could be restored.");
+                if (hwnd != anchor)
+                {
+                    // Restoring A can put it ahead of B in EnumWindows. Pin both original UIA roots;
+                    // a third main window or a replaced anchor still invalidates this operation.
+                    var anchorElement = automation.ElementFromHandle(anchor);
+                    var anchorId = anchorElement.GetRuntimeId();
+                    if (anchorId is not { Length: > 0 and <= 64 } || anchorElement.CurrentProcessId != launch.ProcessId ||
+                        new IntPtr(anchorElement.CurrentNativeWindowHandle) != anchor || !SameRoot())
+                        return Fail("The original window anchor changed before preparation.");
+                    preparedRank = ranked =>
+                    {
+                        if (ranked != hwnd || !OwnedHandle(hwnd, launch.ProcessId)) return false;
+                        var liveAnchor = automation.ElementFromHandle(anchor);
+                        return liveAnchor.CurrentProcessId == launch.ProcessId && new IntPtr(liveAnchor.CurrentNativeWindowHandle) == anchor &&
+                            anchorId.AsSpan().SequenceEqual(liveAnchor.GetRuntimeId()) && automation.CompareElements(anchorElement, liveAnchor) != 0;
+                    };
+                }
                 if (IsIconic(hwnd) && !ShowWindowAsync(hwnd, 9)) return Fail("Windows did not accept the restore request.");
                 var settle = Stopwatch.StartNew();
                 while (IsIconic(hwnd) && SameRoot() && settle.ElapsedMilliseconds < 750) Thread.Sleep(15);
-                if (!SameRoot() || IsIconic(hwnd)) return Fail("The original window did not confirm restoration.");
+                if (!SameRoot()) return Fail("The original window identity changed during restoration.");
+                if (IsIconic(hwnd)) return Fail("The original window remained minimized after restoration.");
                 if (GetForegroundWindow() != hwnd)
                 {
                     _ = SetForegroundWindow(hwnd);

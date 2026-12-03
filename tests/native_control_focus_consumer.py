@@ -155,7 +155,7 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
     if profile == 'fallback':
         return await observe_optional(wire, recorder, oracle, decoy, before)
     current = CONTROL_A
-    cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2, 'xpath':f"//*[@AutomationId='{CONTROL_A2}']"}, CONTROL_A2),
+    cases = [('tool:ui_set_focus', {'root_id':'DiscoveryMainWindow', 'automation_id':CONTROL_A2, 'xpath':f"//*[@AutomationId='{CONTROL_A2}']"}, CONTROL_A2),
                                 ('focus-by-name', {'name':NAME_A}, CONTROL_A),
                                 ('focus-inside-root', {'root_id':MAIN_ROOT_ID, 'automation_id':CONTROL_A2, 'control_type':'Edit'}, CONTROL_A2)]
     for key, args, expected in cases:
