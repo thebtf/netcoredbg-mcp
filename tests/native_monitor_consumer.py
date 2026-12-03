@@ -516,12 +516,12 @@ async def page_flow(wire, oracle: EventOracle, base: dict) -> tuple[dict, list[C
     monitor_body(checked(current, "PASS"), monitor="paged", cursor=2, event_count=0, oldest=2,
                  next_cursor=2, stale=False, dropped=1, retained=1)
 
-    stopped = await call(wire, "ui_events", {"action": "stop", "buffer_id": "page"})
-    calls.append(stopped)
-    checked(stopped, "PASS")
-    stopped = await call(wire, "ui_monitor_poll", {"monitor_id": "paged", "after_cursor": 2})
-    calls.append(stopped)
-    refusal(stopped, "event buffer not found")
+    page_stop = await call(wire, "ui_events", {"action": "stop", "buffer_id": "page"})
+    calls.append(page_stop)
+    checked(page_stop, "PASS")
+    paged_poll = await call(wire, "ui_monitor_poll", {"monitor_id": "paged", "after_cursor": 2})
+    calls.append(paged_poll)
+    refusal(paged_poll, "event buffer not found")
     # A stopped name is gone, so it cannot be resurrected by a later start of another name.
     revived = await call(wire, "ui_monitor_events", {"monitor_id": "page"})
     calls.append(revived)
@@ -609,15 +609,9 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         recorder.record(
             "AC-035-1",
             "two independent buffers on one window reported the receiver's forward and reverse "
-            "transition",
-            facts,
-            calls,
-        )
-        recorder.record(
-            "AC-035-2",
-            "a one-event page dropped and counted its older cursor",
-            page_facts,
-            page_calls,
+            "transitions, and a one-event page dropped and flagged its older cursor",
+            {**facts, **page_facts},
+            calls + page_calls,
         )
         cancellation = await cancelled_wait(wire, recorder)
         facts = {**facts, **page_facts, **cancellation}

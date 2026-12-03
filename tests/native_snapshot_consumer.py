@@ -30,7 +30,15 @@ FIELDS = ["enabled"]
 
 
 class SnapshotOracle(Oracle):
-    commands = ("snapshot-sample", "snapshot-change")
+    commands = ("snapshot-sample", "snapshot-change", "snapshot-restore")
+
+    def send(self, action: str) -> int:
+        """Continue the published sequence, so a prior observer cannot make this one stale."""
+        raw = read_observation(self.directory)
+        latest = raw.get("seq") if isinstance(raw, dict) else None
+        if type(latest) is int and latest >= self.sequence:
+            self.sequence = latest
+        return super().send(action)
 
     async def observe(self, action, next_request):
         seq = self.send(action)
