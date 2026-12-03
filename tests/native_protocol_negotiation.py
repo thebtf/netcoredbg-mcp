@@ -195,7 +195,7 @@ async def legacy(wire, markers):
             "unansweredOnClose": {"clientRequest": seq, "rootsRequest": key}}
 
 
-async def capture(peer, arguments, workspace, env):
+async def capture(peer, arguments, workspace, env, *, encoding_fixture=None):
     """Exercise independent first-wire clients only on the disposable project runner."""
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "hosted project runner required")
@@ -212,14 +212,22 @@ async def capture(peer, arguments, workspace, env):
             "only the two installed MCP registration entries may be observed")
     workspace.mkdir(parents=True)
     markers = []
-    for name in ("First", "Second"):
-        root = workspace / name
-        root.mkdir()
-        line = f"public class {name}OwnedRoot {{}}"
-        (root / "Marker.cs").write_text(line + "\n", encoding="utf-8")
-        markers.append((root, line))
+    if encoding_fixture is None:
+        for name in ("First", "Second"):
+            root = workspace / name
+            root.mkdir()
+            line = f"public class {name}OwnedRoot {{}}"
+            (root / "Marker.cs").write_text(line + "\n", encoding="utf-8")
+            markers.append((root, line))
+        dialects = (("modern", observe_modern), ("legacy", legacy))
+    else:
+        from . import native_protocol_encoding as encoding
+        require(encoding_fixture.resolve(strict=True) == work / "fixture", "encoding requires the owned source fixture")
+        arguments = [*arguments, "--project", str(encoding_fixture)]
+        dialects = (("modern", lambda wire, _: encoding.observe(wire, True)),
+                    ("legacy", lambda wire, _: encoding.observe(wire, False)))
     outcomes = {}
-    for dialect, observe in (("modern", observe_modern), ("legacy", legacy)):
+    for dialect, observe in dialects:
         stderr = workspace / (dialect + ".stderr")
         with stderr.open("xb") as log:
             proc = await asyncio.create_subprocess_exec(str(peer), *arguments, cwd=workspace, env=env,

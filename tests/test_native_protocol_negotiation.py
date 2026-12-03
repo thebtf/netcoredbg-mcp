@@ -123,6 +123,21 @@ def test_legacy_recovery_uses_a_new_callback_and_observes_eof_boundary(tmp_path,
         assert result["unansweredOnClose"] == {"clientRequest": 5, "rootsRequest": 34}
 
 
+def test_encoding_uses_the_wire_channel_not_an_application_error_key():
+    from tests.native_protocol_encoding import outcome
+    req = {"id": 10, "jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_source_context"}}
+    def see(**reply):
+        return outcome({"request": req, "response": {"id": 10, "jsonrpc": "2.0", **reply}})
+    body = {"state": "idle", "error": "missing file"}
+    content = [{"type": "text", "text": json.dumps(body)}]
+    typed = see(result={"content": content, "structuredContent": body, "isError": False})
+    assert typed["channel"] == "tool-result" and typed["decoded"] == body
+    assert see(result={"content": [{"type": "text", "text": "No such tool"}], "isError": True})["channel"] == "tool-error"
+    assert see(error={"code": -32601, "message": "unknown method"})["channel"] == "protocol-error"
+    with pytest.raises(ValueError, match="differs from text"):
+        see(result={"content": content, "structuredContent": None, "isError": False})
+
+
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"

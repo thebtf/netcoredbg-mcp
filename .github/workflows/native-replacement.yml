@@ -2,6 +2,7 @@ name: Native replacement
 
 run-name: >-
   ${{ inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'encoding' && 'MCP encoding without a target / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
@@ -27,9 +28,9 @@ on:
         default: qualification
         required: true
       mcp_journey:
-        description: Run the combined MCP diagnostic or only two registered mux clients
+        description: Combined, isolated mux, or raw result encoding without a target
         type: choice
-        options: [full, mux]
+        options: [full, mux, encoding]
         default: full
       mcp_platform:
         description: Run both systems or only the affected MCP consumer
@@ -607,9 +608,14 @@ jobs:
           python -m pip install uv==0.13.5 psutil==7.2.2
 
       - name: Verify the affected resource consumers on isolated Windows
-        if: runner.os == 'Windows' && inputs.mcp_journey != 'mux'
+        if: runner.os == 'Windows' && inputs.mcp_journey == 'full'
         shell: pwsh
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_BreakpointInspection_IdleListClearAndSubscription|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList|FullyQualifiedName~LegacyCompat_StateResource_ExitedThreadEventPrunesRetainedList|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchProgressTests|FullyQualifiedName~LegacyBuildLogRelayTests|FullyQualifiedName~NetCoreDbgSessionTests.BuildRunner_'
+
+      - name: Check released completion accounting without opening a target
+        if: runner.os == 'Windows' && inputs.mcp_journey == 'encoding'
+        shell: pwsh
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~LegacyResultEncodingTests'
 
       - name: Run the installed content diagnostic
         shell: pwsh

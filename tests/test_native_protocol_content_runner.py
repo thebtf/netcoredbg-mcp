@@ -224,7 +224,7 @@ class AdmissionHandedOffError(Exception):
     """Raised by the fake run so this test stops before any peer could start."""
 
 
-@pytest.mark.parametrize("journey", ["full", "mux"])
+@pytest.mark.parametrize("journey", ["full", "mux", "encoding"])
 def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch, journey):
     """The runner no longer repeats the hosted checks; it hands them to the shared admission."""
     admitted = {}
@@ -256,7 +256,7 @@ def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch
     assert admitted["card"] == "NCD-043"
     assert admitted["platform_key"] == "linux-x64"
     assert admitted["run_id"] == 7 and admitted["attempt"] == 2
-    assert admitted["owned_children"] == (runner.OWNED_CHILDREN if journey == "full" else 10)
+    assert admitted["owned_children"] == {"full": runner.OWNED_CHILDREN, "mux": 10, "encoding": 4}[journey]
 
 
 @pytest.mark.parametrize("occupied", ["scratch", "evidence"])

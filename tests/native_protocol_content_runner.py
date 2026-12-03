@@ -37,6 +37,7 @@ import psutil
 from . import native_installed_pair as pair
 from . import native_protocol_active as active_stage
 from . import native_protocol_content as content
+from . import native_protocol_encoding as encoding
 from . import native_protocol_mux as mux
 from . import native_protocol_mux_journey as mux_journey
 from . import native_protocol_negotiation as negotiation
@@ -507,6 +508,20 @@ def run_owned(args, checkout, scratch, output):
         "candidate": (executable, ["--legacy-compat"], work / "run" / "candidate"),
     }
     try:
+        if args.journey == "encoding":
+            records = {}
+            for side, (peer, argv, workspace) in sides.items():
+                env = pair.environment(workspace, peer, adapter)
+                if side == "candidate":
+                    pair.require_no_python(env)
+                records[side] = asyncio.run(negotiation.capture(peer, argv, workspace, env, encoding_fixture=fixture))
+                pair.save(output / "raw" / f"{side}-encoding.json", records[side])
+            measured = encoding.compare(records)
+            require((fixture / "Marker.cs").read_bytes() == FIXTURE, "read-only source marker changed")
+            result = {**args.stamp, "slice": "encoding", "hashes": hashes, "encoding": measured,
+                      "productStatus": "NOT_QUALIFIED", "receipt": None}
+            pair.save(output / "summary.json", result)
+            return result
         if full:
             recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active)
         mux_results = capture_mux(args.platform, sides, adapter, work, output)
@@ -515,7 +530,7 @@ def run_owned(args, checkout, scratch, output):
         try:
             gap = gap_summary(args.stamp, hashes, error)
             if not full:
-                gap.update(slice="mux-only", contentComplete=None)
+                gap.update(slice="mux-only" if args.journey == "mux" else "encoding", contentComplete=None)
             pair.save(output / "summary.json", gap)
         except ValueError:
             pass
@@ -680,7 +695,7 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
-    parser.add_argument("--journey", choices=("full", "mux"), default="full")
+    parser.add_argument("--journey", choices=("full", "mux", "encoding"), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
@@ -702,10 +717,16 @@ def main() -> None:
         args.source_sha,
         run_id=args.run_id,
         attempt=args.attempt,
-        owned_children=(OWNED_CHILDREN if args.journey == "full" else len(SIDES) * sum(mux.OWNED_PER_SIDE.values())),
+        owned_children={"full": OWNED_CHILDREN, "mux": len(SIDES) * sum(mux.OWNED_PER_SIDE.values()),
+                        "encoding": len(SIDES) * NEGOTIATION_DIALECTS}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)
+    if args.journey == "encoding":
+        print("NCD-043 ENCODING DIAGNOSTIC " + json.dumps(summary["encoding"], separators=(",", ":")))
+        require(not summary["encoding"]["schemaDifferences"] and not summary["encoding"]["encodingDifferences"],
+                "the installed released wire shapes differ; see the retained original frames")
+        return
     if args.journey == "mux":
         print("NCD-043 MUX DIAGNOSTIC " + json.dumps(summary["muxClients"], separators=(",", ":")))
         require(all(side["observedIsolation"] for side in summary["muxClients"].values()),

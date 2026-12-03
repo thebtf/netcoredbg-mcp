@@ -60,6 +60,28 @@ public class ModernMcpLegacyCleanupAccountingTests
         Assert.False(ModernMcpProcessDriver.IsLegacyCleanupRecovery(start, stop, cleanup));
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task TextOnlyCleanupRequiresTheReleasedWireAndConfirmedCompletion(bool released, bool confirmed)
+    {
+        var (start, stop, cleanup) = History();
+        start.Result = StartedResult();
+        foreach (var row in new[] { start, stop, cleanup })
+        {
+            row.ReleasedEncoding = released;
+            row.Result = new JsonObject
+            {
+                ["isError"] = false,
+                ["content"] = new JsonArray(new JsonObject
+                { ["type"] = "text", ["text"] = row.Result!["structuredContent"]!.ToJsonString() })
+            };
+        }
+        Assert.Equal(confirmed, await ReconstructCleanupAsync(start, stop, cleanup));
+        cleanup.Result!["isError"] = true;
+        Assert.False(await ReconstructCleanupAsync(start, stop, cleanup));
+    }
+
     [Fact]
     public async Task LifecycleRecoveryAcceptsCleanupAfterRestart()
     {
@@ -70,7 +92,8 @@ public class ModernMcpLegacyCleanupAccountingTests
             ["name"] = "restart_debug",
             ["arguments"] = new JsonObject(),
             ["_meta"] = new JsonObject { ["muxSessionId"] = "owner" },
-        }) { StartedOrder = 3, CompletedOrder = 4, Result = StartedResult() };
+        })
+        { StartedOrder = 3, CompletedOrder = 4, Result = StartedResult() };
         stop.StartedOrder = 5;
         stop.CompletedOrder = 6;
         cleanup.StartedOrder = 7;
@@ -125,7 +148,8 @@ public class ModernMcpLegacyCleanupAccountingTests
                 ["name"] = name,
                 ["arguments"] = arguments ?? new JsonObject(),
                 ["_meta"] = new JsonObject { ["muxSessionId"] = "owner" },
-            }) { StartedOrder = started, CompletedOrder = completed };
+            })
+            { StartedOrder = started, CompletedOrder = completed };
         var start = Request("start_debug", 1, 2);
         var stop = Request("stop_debug", 3, 4);
         stop.Result = new JsonObject
