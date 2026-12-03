@@ -109,7 +109,7 @@ jobs:
         if: matrix.platform == 'windows-x64'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -c Release --filter 'FullyQualifiedName~LegacyStart_UnadoptedStageSettlesBeforeFailureIsReported|FullyQualifiedName~LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_StartupProtocolFailureIsNotSessionNotFound|FullyQualifiedName~FailedWindowsLaunch_UnconfirmedExitWait_RetainsAssignedCreationHandles'
+          -c Release --filter 'FullyQualifiedName~ConfigurationRoundTripDescribesOnlyWhatThisClientSaw|FullyQualifiedName~LegacyStart_UnadoptedStageSettlesBeforeFailureIsReported|FullyQualifiedName~LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_StartupProtocolFailureIsNotSessionNotFound|FullyQualifiedName~FailedWindowsLaunch_UnconfirmedExitWait_RetainsAssignedCreationHandles'
       - name: Configure installed clients and debug the owned console project
         shell: pwsh
         run: python -m tests.native_install_runner capture $env:INSTALL_PLATFORM

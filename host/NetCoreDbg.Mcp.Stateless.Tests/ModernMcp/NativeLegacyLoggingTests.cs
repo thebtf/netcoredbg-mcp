@@ -138,18 +138,21 @@ public sealed class NativeLegacyLoggingTests
     }
 
     [Theory]
-    [InlineData(true, "yes")]
-    [InlineData(false, "no")]
-    [InlineData(null, "not recorded")]
-    public void ConfigurationRoundTripDescribesOnlyWhatThisClientSaw(bool? seen, string expected)
+    [InlineData(true, "yes", null, true, "not decoded / accepted")]
+    [InlineData(false, "no", false, false, "refused / refused")]
+    [InlineData(null, "not recorded", null, null, "not decoded / not decoded")]
+    [InlineData(false, "no", true, true, "accepted / accepted")]
+    public void ConfigurationRoundTripDescribesOnlyWhatThisClientSaw(bool? seen, string expected,
+        bool? beforeSend, bool? afterRefusal, string responses)
     {
         var failure = Refusal("configurationDone", 0x80004005);
         var diagnostics = RegistryType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeStartupDiagnostic", true)!;
         diagnostics.GetMethod("RecordConfigurationWindow", BindingFlags.NonPublic | BindingFlags.Static)!
-            .Invoke(null, [failure, TimeSpan.FromMilliseconds(4980.25), seen]);
+            .Invoke(null, [failure, TimeSpan.FromMilliseconds(4980.25), seen, beforeSend, afterRefusal]);
         var message = Describe(failure);
         Assert.Contains("configuration round trip: 4980.250 ms", message, StringComparison.Ordinal);
         Assert.Contains("DAP process event observed: " + expected, message, StringComparison.Ordinal);
+        Assert.Contains("launch reply before configuration send / at refusal: " + responses, message, StringComparison.Ordinal);
         Assert.DoesNotContain("timed out", message, StringComparison.OrdinalIgnoreCase);
     }
 

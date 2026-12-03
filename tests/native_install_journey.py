@@ -458,7 +458,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
         runtime_env = {**env, **config.get('env', {})}
         params = StdioServerParameters(command=config['command'], args=config['args'], env=runtime_env, cwd=cwd)
         target = project.parent / 'bin/Debug/net8.0/NativePauseApp.dll'
-        markers, undiscovered = [], None
+        markers, undiscovered, failed_entry = [], None, None
         try:
             # Windows resolves an unqualified console script using the client's PATH. This
             # is the disposable SDK client's environment; the emitted command is unchanged.
@@ -515,6 +515,8 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                         await asyncio.gather(pending, return_exceptions=True)
                                 event(**start_window(family, receipt, marker, failure, start,
                                                      wall_requested, time.monotonic(), time.time()))
+                                if receipt is not None and (failure is not None or start.get('success') is not True):
+                                    failed_entry = (marker, receipt)
                                 if failure is not None:
                                     raise failure
                                 require(start.get('success') is True, f'{label}: launch failed: {start}')
@@ -524,6 +526,9 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                         family.sample(target)
                                         lines = (await call('get_output_tail', lines=30)).get('output', '').splitlines()
                                         if 'NATIVE_PAUSE_READY' in lines and f'NATIVE_INSTALL_PROFILE={marker}' in lines:
+                                            if receipt is not None:
+                                                event(kind='managed-entry', boundary='ready-output', launch=marker,
+                                                      entry=entry_observed(receipt, family))
                                             break
                                         require(time.monotonic() < until, f'{label}: target output did not confirm {marker}: {lines}')
                                         await asyncio.sleep(.25)
@@ -537,6 +542,10 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                         family.sample()
         finally:
             cleanup = await family.closed()
+            if failed_entry is not None:
+                marker, receipt = failed_entry
+                event(kind='managed-entry', boundary='after-cleanup-observation', launch=marker,
+                      entry=entry_observed(receipt, family))
             event(cleanup=cleanup)
         rows = cleanup['observed']
         # Partial or failed enumeration is not evidence that nothing is left running.
@@ -572,7 +581,7 @@ def failed_peer_drained(trace: Path, entry: Path) -> bool:
     if last is None:
         return False
     cleanup = json.loads(last).get('cleanup', {})
-    return (cleanup.get('remaining') == [] and
+    return (cleanup.get('complete') is True and cleanup.get('remaining') == [] and
             any(row.get('image') and same_file(row['image'], entry) for row in cleanup.get('observed', [])))
 
 
@@ -620,6 +629,12 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             if os.name == 'nt':
                 require(same_file(config['env']['FLAUI_BRIDGE_PATH'], host.parent / 'bridge/FlaUIBridge.exe'), 'bundled bridge not selected')
         adapter_hash = sha256(stock)
+        if platform == 'macos-x64':
+            adjacent = stock.with_name('libdbgshim.dylib')
+            save(output / f'{side}-stock-layout.json', {
+                'adapterSha256': adapter_hash, 'adjacentName': adjacent.name,
+                'adjacentSha256': sha256(adjacent) if adjacent.is_file() else None,
+            })
         cached = work / 'home/.netcoredbg-mcp/dbgshim' / VERSION / shim_name
         require(cached.read_bytes() == shim.read_bytes(), f'{side} did not cache the controlled runtime shim')
         cached_write = cached.stat().st_mtime_ns
@@ -671,7 +686,7 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
                                                    launches=((False, 'from-tool'), (True, 'from-profile')) if name == 'emitted' else (),
                                                    bare=bare_path if native and name == 'cwd' else None)
             except Exception as failure:
-                if native and name == 'emitted':
+                if native and name == 'emitted' and failed_peer_drained(output / 'candidate-emitted-sdk.jsonl', host):
                     # A version query of the installed stock binary separates loader failure from DAP failure.
                     try:
                         version = await run(stock, ['--version'], cwd=work, env=env, timeout=10)
@@ -680,10 +695,8 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
                     save(output / 'failed-launch-adapter-version.json', version)
                     # Observe the reference once too if the original SDK process family is gone.
                     # It gets a separate root/registration; a passing reference never waives this failure.
-                    trace = output / 'candidate-emitted-sdk.jsonl'
-                    if failed_peer_drained(trace, host):
-                        candidate_launch_failure = failure
-                        break
+                    candidate_launch_failure = failure
+                    break
                 raise
             content = log.read_bytes()
             require(content.startswith(prefix_bytes), f'{side}-{name}: the existing log was overwritten')

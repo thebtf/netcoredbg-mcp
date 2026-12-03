@@ -276,14 +276,18 @@ def test_require_names_what_failed() -> None:
         require(False, "store changed: {'added': ['x']}")
 
 
-@pytest.mark.parametrize(('remaining', 'expected'), [([], True), ([12], False)])
-def test_failed_install_keeps_its_own_result_before_observing_the_reference(tmp_path, remaining, expected):
+@pytest.mark.parametrize(('complete', 'remaining', 'expected'), [
+    (True, [], True), (True, [12], False), (False, [], False), (None, [], False), (1, [], False),
+])
+def test_failed_install_keeps_its_own_result_before_observing_the_reference(tmp_path, complete, remaining, expected):
     from tests.native_install_journey import failed_peer_drained
 
     trace = tmp_path / 'candidate-emitted-sdk.jsonl'
     host = tmp_path / 'installed-host'
     assert not failed_peer_drained(trace, host)
     record = {'remaining': remaining, 'observed': [{'pid': 12, 'image': str(host)}]}
+    if complete is not None:
+        record['complete'] = complete
     trace.write_text(json.dumps({'cleanup': record}) + '\n', encoding='utf-8')
     assert failed_peer_drained(trace, host) is expected
     assert not failed_peer_drained(trace, tmp_path / 'other-host')

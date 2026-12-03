@@ -74,15 +74,25 @@ internal static class NativeStartupDiagnostic
                 System.Globalization.CultureInfo.InvariantCulture, out var code) ? code : null;
     }
 
-    internal static void RecordConfigurationWindow(Exception failure, TimeSpan roundTrip, bool? processEventSeen) =>
-        failure.Data[ConfigurationWindowKey] = (roundTrip, processEventSeen);
+    private sealed record ConfigurationWindow(TimeSpan RoundTrip, bool? ProcessEventSeen, bool? LaunchBefore, bool? LaunchAfter);
+
+    internal static void RecordConfigurationWindow(Exception failure, TimeSpan roundTrip, bool? processEventSeen,
+        bool? launchBefore, bool? launchAfter) =>
+        failure.Data[ConfigurationWindowKey] = new ConfigurationWindow(roundTrip, processEventSeen, launchBefore, launchAfter);
+
+    private static string LaunchReply(bool? accepted) => accepted switch
+    {
+        true => "accepted",
+        false => "refused",
+        null => "not decoded",
+    };
 
     internal static string Describe(Exception failure)
     {
         var root = StartupRoot(failure);
         var code = root.Data[HResultKey] is uint value ? $"; HRESULT: 0x{value:X8}" : "";
-        var window = root.Data[ConfigurationWindowKey] is ValueTuple<TimeSpan, bool?> sample
-            ? FormattableString.Invariant($"; configuration round trip: {sample.Item1.TotalMilliseconds:F3} ms; DAP process event observed: {sample.Item2 switch { true => "yes", false => "no", _ => "not recorded" }}")
+        var window = root.Data[ConfigurationWindowKey] is ConfigurationWindow sample
+            ? FormattableString.Invariant($"; configuration round trip: {sample.RoundTrip.TotalMilliseconds:F3} ms; DAP process event observed: {sample.ProcessEventSeen switch { true => "yes", false => "no", _ => "not recorded" }}; launch reply before configuration send / at refusal: {LaunchReply(sample.LaunchBefore)} / {LaunchReply(sample.LaunchAfter)}")
             : "";
         return $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {root.GetType().Name}{code}{window}).";
     }

@@ -2305,6 +2305,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (_supportsConfigurationDone)
             {
                 _startupPhase = NativeStartupDiagnostic.PhaseConfigurationDone;
+                bool? LaunchReply() => launch.Completion.Task is { IsCompletedSuccessfully: true } reply ? reply.Result.Success : null;
+                var launchBefore = LaunchReply();
                 var sent = Stopwatch.GetTimestamp();
                 try
                 {
@@ -2316,7 +2318,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     var roundTrip = Stopwatch.GetElapsedTime(sent);
                     bool? processEvent;
                     lock (_stateGate) processEvent = _resourceEventObserver is null ? null : _legacyProcessObservations?.Count > 0;
-                    NativeStartupDiagnostic.RecordConfigurationWindow(refused, roundTrip, processEvent);
+                    NativeStartupDiagnostic.RecordConfigurationWindow(refused, roundTrip, processEvent, launchBefore, LaunchReply());
                     throw;
                 }
             }
