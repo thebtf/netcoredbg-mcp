@@ -6768,6 +6768,10 @@ public sealed class ModernProtocolContractTests
                 {
                     ["event"] = "thread",
                     ["body"] = new JsonObject { ["reason"] = "exited", ["threadId"] = 2 },
+                }, new JsonObject
+                {
+                    ["event"] = "stopped",
+                    ["body"] = new JsonObject { ["reason"] = "breakpoint", ["threadId"] = 1, ["allThreadsStopped"] = true },
                 }),
             },
         };
@@ -6788,8 +6792,11 @@ public sealed class ModernProtocolContractTests
             var observed = await ReadLegacyStateResourceAsync(driver, "state-before-thread-exit");
             Assert.Equal(2, observed["threadCount"]?.GetValue<int>());
 
-            Assert.True((await LegacyConsoleCallAsync(driver, "continue_execution",
-                new JsonObject { ["thread_id"] = 1 }, owner))["data"]?["success"]?.GetValue<bool>());
+            var resumed = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject { ["thread_id"] = 1 }, owner);
+            Assert.Equal("stopped", (string?)resumed["state"]);
+            Assert.Equal("breakpoint", (string?)resumed["reason"]);
+            Assert.Equal(1, (int?)resumed["thread_id"]);
+            Assert.False((bool?)resumed["timed_out"]);
 
             // The second thread reported "exited" with no later threads read: the released server
             // drops the reported thread and keeps the rest instead of discarding the whole list.
