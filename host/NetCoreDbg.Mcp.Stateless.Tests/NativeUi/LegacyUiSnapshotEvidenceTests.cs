@@ -1,0 +1,330 @@
+using System.Collections;
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+/// <summary>
+/// Model checks for the released named-snapshot pair. Every member under test is pure
+/// payload bookkeeping — argument validation, projection, diff and bounded storage — so
+/// no UI Automation provider, window, helper process or debug session is opened.
+/// </summary>
+public sealed class LegacyUiSnapshotEvidenceTests
+{
+    private const string AssemblyName = "NetCoreDbg.Mcp.Stateless";
+    private const string RegistryTypeName = AssemblyName + ".Program+DebugSessionRegistry";
+
+    private static readonly Assembly Host = AssemblyLoadContext.Default.LoadFromAssemblyPath(
+        TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root, Path.Combine("host", AssemblyName), AssemblyName));
+
+    private static readonly Type Projection = Host.GetType(AssemblyName + ".NativeUi.LegacyUiSnapshotProjection", throwOnError: true)!;
+    private static readonly Type Store = Host.GetType(AssemblyName + ".NativeUi.LegacyUiSnapshotStore", throwOnError: true)!;
+    private static readonly Type Registry = Host.GetType(RegistryTypeName, throwOnError: true)!;
+
+    private static MethodInfo Method(Type owner, string name) =>
+        owner.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public)
+        ?? throw new InvalidOperationException($"{owner.Name}.{name} is missing.");
+
+    private static JsonObject Call(Type owner, string name, params object?[] arguments)
+    {
+        try
+        {
+            return Assert.IsType<JsonObject>(Method(owner, name).Invoke(null, arguments));
+        }
+        catch (TargetInvocationException failure)
+        {
+            throw failure.InnerException ?? failure;
+        }
+    }
+
+    private static object NewStore() => Activator.CreateInstance(Store, nonPublic: true)!;
+
+    private static bool TrySave(object store, JsonObject snapshot, int maximum) =>
+        (bool)Method(Store, "TrySave").Invoke(store, [snapshot, maximum])!;
+
+    private static JsonObject? Get(object store, string name) =>
+        (JsonObject?)Method(Store, "Get").Invoke(store, [name]);
+
+    private static string[] Names(object store) =>
+        (string[])Method(Store, "Names").Invoke(store, [])!;
+
+    private static JsonObject Capture(string name, params (string Id, JsonObject Fields)[] elements)
+    {
+        var array = new JsonArray();
+        foreach (var (id, fields) in elements)
+        {
+            var element = (JsonObject)fields.DeepClone();
+            element["element_id"] = id;
+            array.Add(element);
+        }
+
+        return new JsonObject
+        {
+            ["status"] = "PASS",
+            ["fields"] = new JsonArray("text", "value"),
+            ["elements"] = array,
+            ["element_count"] = elements.Length,
+            ["returned_count"] = elements.Length,
+            ["omitted_count"] = 0,
+            ["snapshot"] = name,
+        };
+    }
+
+    [Fact]
+    public void Diff_MatchesByReportedElementIdAndProjectsOnlyNamedFields()
+    {
+        var before = Capture("before",
+            ("b", new JsonObject { ["text"] = "same", ["value"] = "old", ["window"] = "main" }),
+            ("z", new JsonObject { ["text"] = "gone" }));
+        var after = Capture("after",
+            ("a", new JsonObject { ["text"] = "fresh" }),
+            ("b", new JsonObject { ["text"] = "same", ["value"] = "new", ["window"] = "main" }));
+
+        var diff = Call(Projection, "Diff", before, after, "before", "after", new[] { "text", "value" });
+
+        Assert.Equal("PASS", diff["status"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"element_id":"a","text":"fresh"}]"""), diff["added"]));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"element_id":"z","text":"gone"}]"""), diff["removed"]));
+        Assert.True(JsonNode.DeepEquals(
+            JsonNode.Parse("""[{"element_id":"b","changes":{"value":{"before":"old","after":"new"}}}]"""),
+            diff["changed"]));
+        var evidence = Assert.Single(diff["evidence_refs"]!.AsArray());
+        Assert.Equal("ui_diff", evidence!["kind"]!.GetValue<string>());
+        Assert.Equal("ui_diff:before->after", evidence["ref"]!.GetValue<string>());
+        Assert.Equal("added=1 removed=1 changed=1", evidence["summary"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Diff_SortsIdsAndSkipsUnidentifiedAndUnchangedRecords()
+    {
+        var before = Capture("before",
+            ("b", new JsonObject { ["text"] = "one" }),
+            ("", new JsonObject { ["text"] = "unidentified" }),
+            ("a", new JsonObject { ["text"] = "two" }));
+        var after = Capture("after",
+            ("b", new JsonObject { ["text"] = "one" }),
+            ("a", new JsonObject { ["text"] = "two" }),
+            ("c", new JsonObject { ["text"] = "three" }));
+
+        var diff = Call(Projection, "Diff", before, after, "before", "after", new[] { "text" });
+
+        Assert.Equal(new[] { "c" }, diff["added"]!.AsArray().Select(node => node!["element_id"]!.GetValue<string>()));
+        Assert.Empty(diff["removed"]!.AsArray());
+        Assert.Empty(diff["changed"]!.AsArray());
+        Assert.Equal(new[] { "text" }, diff["fields"]!.AsArray().Select(node => node!.GetValue<string>()));
+    }
+
+    [Fact]
+    public void Capture_AddsNameAndOnlyNonEmptySelectorKeys()
+    {
+        var query = new JsonObject { ["status"] = "PASS", ["elements"] = new JsonArray() };
+        var selector = Call(Projection, "Selector", new JsonObject
+        {
+            ["name"] = "marker",
+            ["automation_id"] = "",
+            ["xpath"] = "/Window[1]",
+            ["root_id"] = null,
+        });
+        var snapshot = Call(Projection, "Snapshot", query, "first", selector);
+
+        Assert.Equal("first", snapshot["snapshot"]!.GetValue<string>());
+        Assert.Equal("PASS", snapshot["status"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(
+            JsonNode.Parse("""{"name":"marker","xpath":"/Window[1]"}"""), snapshot["selector"]));
+        Assert.False(query.ContainsKey("snapshot"));
+        Assert.False(query.ContainsKey("selector"));
+    }
+
+    [Fact]
+    public void Refusals_ReportReleasedReasonsAndSortedAvailableNames()
+    {
+        var store = NewStore();
+        Assert.True(TrySave(store, Capture("beta"), 20));
+        Assert.True(TrySave(store, Capture("alpha"), 20));
+
+        var duplicate = Call(Projection, "Duplicate", "beta", store);
+        Assert.Equal("FAIL", duplicate["status"]!.GetValue<string>());
+        Assert.Equal("snapshot name already exists", duplicate["reason"]!.GetValue<string>());
+        Assert.Equal("beta", duplicate["snapshot"]!.GetValue<string>());
+        Assert.Equal(new[] { "alpha", "beta" },
+            duplicate["available_snapshots"]!.AsArray().Select(node => node!.GetValue<string>()));
+
+        var missing = Call(Projection, "Missing", "alpha", "gamma", store);
+        Assert.Equal("snapshot not found", missing["reason"]!.GetValue<string>());
+        Assert.Equal("alpha", missing["before"]!.GetValue<string>());
+        Assert.Equal("gamma", missing["after"]!.GetValue<string>());
+        Assert.Equal(new[] { "alpha", "beta" },
+            missing["available_snapshots"]!.AsArray().Select(node => node!.GetValue<string>()));
+    }
+
+    [Fact]
+    public void Store_KeepsStoredCapturesImmutableAndNeverReplacesAName()
+    {
+        var store = NewStore();
+        var original = Capture("kept");
+        Assert.True(TrySave(store, original, 20));
+
+        original["status"] = "CHANGED";
+        Assert.Equal("PASS", Get(store, "kept")!["status"]!.GetValue<string>());
+
+        var read = Get(store, "kept")!;
+        read["status"] = "MUTATED";
+        Assert.Equal("PASS", Get(store, "kept")!["status"]!.GetValue<string>());
+
+        Assert.False(TrySave(store, Capture("kept"), 20));
+        Assert.Single(Names(store));
+    }
+
+    [Fact]
+    public void Store_EvictsOldestNamesAtTheBoundedLimit()
+    {
+        var store = NewStore();
+        Assert.True(TrySave(store, Capture("one"), 2));
+        Assert.True(TrySave(store, Capture("two"), 2));
+        Assert.True(TrySave(store, Capture("three"), 2));
+        Assert.Equal(new[] { "three", "two" }, Names(store));
+        Assert.Null(Get(store, "one"));
+    }
+
+    [Fact]
+    public void SnapshotAndDiffArguments_MatchTheReleasedRequiredAndOptionalKeys()
+    {
+        Assert.True(Valid("ui_snapshot", """{"snapshot":"a","fields":["text"]}"""));
+        Assert.True(Valid("ui_snapshot",
+            """{"snapshot":"a","fields":["text","value"],"automation_id":"A","name":null,"control_type":"Button","root_id":null,"xpath":"/Window[1]","max_results":5}"""));
+        Assert.False(Valid("ui_snapshot", """{"fields":["text"]}"""));
+        Assert.False(Valid("ui_snapshot", """{"snapshot":"a"}"""));
+        Assert.False(Valid("ui_snapshot", """{"snapshot":"a","fields":[7]}"""));
+        Assert.False(Valid("ui_snapshot", """{"snapshot":"a","fields":[],"max_results":1.5}"""));
+        Assert.False(Valid("ui_snapshot", """{"snapshot":"a","fields":["text"],"hwnd":"1"}"""));
+
+        Assert.True(Valid("ui_diff", """{"before":"a","after":"b","fields":["text"]}"""));
+        Assert.False(Valid("ui_diff", """{"before":"a","fields":["text"]}"""));
+        Assert.False(Valid("ui_diff", """{"before":"a","after":"b","fields":["text"],"snapshot":"c"}"""));
+        Assert.False(Valid("ui_diff", """{"before":"a","after":"b"}"""));
+    }
+
+    [Fact]
+    public void SnapshotRefusesUnknownFieldsBeforeTheNameDuplicate()
+    {
+        var store = NewStore();
+        Assert.True(TrySave(store, Capture("taken"), 20));
+        var arguments = new JsonObject { ["fields"] = new JsonArray("text", "bogus") };
+
+        var refusal = Assert.IsType<JsonObject>(Method(Registry, "LegacySnapshotRefusalData")
+            .Invoke(null, ["ui_snapshot", "taken", arguments, store]));
+
+        Assert.Equal("FAIL", refusal["status"]!.GetValue<string>());
+        Assert.Equal("unknown UI fields", refusal["reason"]!.GetValue<string>());
+        Assert.Equal(new[] { "bogus" }, refusal["invalid_fields"]!.AsArray().Select(node => node!.GetValue<string>()));
+
+        var duplicate = Assert.IsType<JsonObject>(Method(Registry, "LegacySnapshotRefusalData")
+            .Invoke(null, ["ui_snapshot", "taken", new JsonObject { ["fields"] = new JsonArray("text") }, store]));
+        Assert.Equal("snapshot name already exists", duplicate["reason"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task SnapshotRefusalsSettleBeforeTheWindowIsRead()
+    {
+        // The window binding is deliberately absent: a refusal that reads the bound
+        // window would throw instead of answering, so this also pins the released order.
+        var pending = Assert.IsAssignableFrom<Task<CallToolResult>>(Method(Registry, "CallLegacySnapshotAsync").Invoke(null,
+            [new JsonObject { ["snapshot"] = "taken", ["fields"] = new JsonArray("text") }, "idle", Scope(Capture("taken")),
+                null!, new Func<bool>(() => true), CancellationToken.None]));
+        var duplicate = await pending;
+
+        Assert.Equal("snapshot name already exists", Envelope(duplicate)["data"]!["reason"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void DiffRefusesAnUnknownSnapshotWithoutTouchingTheWindow()
+    {
+        var arguments = new JsonObject { ["before"] = "alpha", ["after"] = "beta", ["fields"] = new JsonArray("text") };
+
+        var result = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null,
+            [arguments, "idle", Scope(Capture("alpha"))])!;
+        var data = Envelope(result)["data"]!;
+
+        Assert.Equal("FAIL", data["status"]!.GetValue<string>());
+        Assert.Equal("snapshot not found", data["reason"]!.GetValue<string>());
+        Assert.Equal(new[] { "alpha" },
+            data["available_snapshots"]!.AsArray().Select(node => node!.GetValue<string>()));
+    }
+
+    [Fact]
+    public void DiffPublishesTheReleasedDiffForStoredCaptures()
+    {
+        var arguments = new JsonObject { ["before"] = "before", ["after"] = "after", ["fields"] = new JsonArray("text") };
+
+        var result = (CallToolResult)Method(Registry, "LegacyUiDiff").Invoke(null, [arguments, "idle",
+            Scope(Capture("before", ("x", new JsonObject { ["text"] = "old" })),
+                Capture("after", ("x", new JsonObject { ["text"] = "new" })))])!;
+        var data = Envelope(result)["data"]!;
+
+        Assert.Equal("PASS", data["status"]!.GetValue<string>());
+        Assert.Equal("before", data["before"]!.GetValue<string>());
+        Assert.Equal("after", data["after"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(
+            JsonNode.Parse("""[{"element_id":"x","changes":{"text":{"before":"old","after":"new"}}}]"""),
+            data["changed"]));
+    }
+
+    /// <summary>An owner scope with its own released-order store, seeded with the given captures.</summary>
+    private static object Scope(params JsonObject[] captures)
+    {
+        var type = Registry.GetNestedType("LegacyWpfScope", BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("LegacyWpfScope is missing.");
+        var scope = Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null, args: ["session", "owner"], culture: null)!;
+        var store = type.GetProperty("Snapshots", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scope)!;
+        foreach (var capture in captures)
+            Assert.True(TrySave(store, capture, 20));
+        return scope;
+    }
+
+    private static JsonObject Envelope(CallToolResult result) =>
+        JsonNode.Parse(result.StructuredContent!.Value.GetRawText())!.AsObject();
+
+    [Fact]
+    public void LegacyCatalogPublishesTheReleasedSnapshotAndDiffSchemas()
+    {
+        var released = JsonNode.Parse(File.ReadAllText(Path.Combine(RepositoryLayout.Root,
+            "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!["catalog"]!["tools"]!;
+        var listed = Method(Host.GetType(AssemblyName + ".Program+ToolCatalog", throwOnError: true)!, "LegacyList")
+            .Invoke(null, null)!;
+
+        foreach (var name in new[] { "ui_snapshot", "ui_diff", "ui_query" })
+        {
+            var tool = Assert.Single(((IEnumerable)listed.GetType().GetProperty("Tools")!.GetValue(listed)!)
+                .Cast<object>(), entry => Text(entry, "Name") == name);
+            Assert.True(JsonNode.DeepEquals(released[name]!["inputSchema"],
+                JsonNode.Parse(((JsonElement)tool.GetType().GetProperty("InputSchema")!.GetValue(tool)!).GetRawText())), name);
+
+            var annotations = tool.GetType().GetProperty("Annotations")!.GetValue(tool)!;
+            Assert.Equal(true, (bool?)annotations.GetType().GetProperty("ReadOnlyHint")!.GetValue(annotations));
+            Assert.Equal(false, (bool?)annotations.GetType().GetProperty("OpenWorldHint")!.GetValue(annotations));
+            Assert.Null(annotations.GetType().GetProperty("IdempotentHint")!.GetValue(annotations));
+
+            // The existing native ui_query text was published by NCD-028 and is left alone;
+            // the two new tools carry the released description verbatim.
+            if (name != "ui_query")
+                Assert.Equal(released[name]!["description"]!.GetValue<string>(), Text(tool, "Description"));
+        }
+    }
+
+    private static bool Valid(string name, string arguments)
+    {
+        var values = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var pair in JsonNode.Parse(arguments)!.AsObject())
+            values[pair.Key] = JsonDocument.Parse(pair.Value?.ToJsonString() ?? "null").RootElement.Clone();
+        return (bool)Method(Registry, "ValidLegacyWpfArguments").Invoke(null, [name, values])!;
+    }
+
+    private static string Text(object instance, string property) =>
+        instance.GetType().GetProperty(property)!.GetValue(instance) as string ?? string.Empty;
+}
