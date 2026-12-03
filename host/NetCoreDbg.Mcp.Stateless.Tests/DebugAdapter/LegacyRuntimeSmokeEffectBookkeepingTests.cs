@@ -187,11 +187,13 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
     }
 
     [Fact]
-    public async Task APlanWithTwoRowsForOneKeyIsRefusedSoTheTwoProjectionsCannotDiverge()
+    public async Task TwoRowsForOneProjectionKeyAreRefusedBeforeProjection()
     {
-        // Two rows can only share an `after`/`diff` key when they share a probe name, and the v2
-        // contract refuses that plan, so one rule over both map updates is never exercised with
-        // divergent rows. This pins the refusal that keeps the two projections in step.
+        // Source-backed false positive for the duplicate-name finding. The v2 contract builds a
+        // probe path from `kind` and `name` (`kind + "." + name`) and refuses a second path in the
+        // same phase; the runner derives the after/diff key from the same two fields the same way.
+        // A native plan accepts only the after phase, so two rows can never reach the projection
+        // with one key and one rule over both maps is enough. No per-row bookkeeping is added.
         var plan = Plan(Evaluate("6 * 7"), Evaluate("6 * 8"));
         var run = Runner.GetMethod("RunAsync", BindingFlags.Static | BindingFlags.NonPublic, null,
             [typeof(JsonNode), typeof(CancellationToken), typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>), Effect], null)!;
@@ -200,6 +202,9 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal("INVALID_SETUP", (string?)result["status"]);
         Assert.Contains("duplicate probe path", string.Concat(result["validation_errors"]!.AsArray().Select(Text)), StringComparison.Ordinal);
         Assert.Null(result["cases"]);
+        // And the key the validator refuses is the key the projection would have used.
+        Assert.Equal("debug.evaluate.evaluation", Runner.GetMethod("ProbeKey", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [Evaluate("6 * 7")]));
     }
 
     private static object NewEffect() => Activator.CreateInstance(Effect, nonPublic: true)!;

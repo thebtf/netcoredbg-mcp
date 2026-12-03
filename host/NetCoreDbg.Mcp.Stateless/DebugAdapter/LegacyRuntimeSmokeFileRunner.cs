@@ -292,17 +292,12 @@ internal static class LegacyRuntimeSmokeFileRunner
                 string name = Text(probe["name"]) is string n && n.Length > 0 ? n : kind;
                 string key = ProbeKey(probe);
                 observation["path"] = key;
-                // A row that lost its value to the evidence budget says nothing about the value,
-                // so it must not rewrite or erase what an earlier row already projected.
-                if (observation.ContainsKey("value"))
-                {
-                    JsonNode? value = observation["value"];
-                    after[key] = value?.DeepClone();
-                    // A null after value is a difference from the initial state, and the diff must
-                    // say so instead of keeping the previous row's `to` beside a null `after`.
-                    if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
-                    else diff.Remove(key);
-                }
+                // One rule for both maps is enough: the v2 contract refuses a plan with two
+                // after-phase probes whose path is `kind` and `name` joined the same way, so no
+                // earlier row can hold a key this loop writes again.
+                JsonNode? value = observation["value"];
+                after[key] = value?.DeepClone();
+                if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
                 if (Text(observation["evidence_ref"]) is string evidence)
                     refs.Add(new JsonObject { ["case_id"] = item["id"]?.DeepClone(), ["phase"] = "after", ["probe"] = name, ["evidence_ref"] = evidence });
             }
