@@ -552,6 +552,28 @@ def observed(**overrides) -> dict:
             "cachedCandidate": {"status": "no_match", "selection": "no_match"},
             "warning": None,
         },
+        "entry": {
+            "pid": 4242,
+            "birth": 1796304523.88,
+            "state": {
+                "state": "stopped",
+                "execState": "stopped-at-breakpoint",
+                "stopReason": "entry",
+                "threadId": 7,
+                "debuggeePid": 4242,
+                "program": "/run/project/bin/Debug/net8.0/NativePauseApp.dll",
+            },
+        },
+        "resume": {
+            "pid": 4242,
+            "call": {"state": "unknown", "timedOut": True, "reason": None, "exitCode": None},
+            "state": {
+                "state": "running",
+                "execState": "running",
+                "debuggeePid": 4242,
+                "program": "/run/project/bin/Debug/net8.0/NativePauseApp.dll",
+            },
+        },
         "running": {
             "pid": 4242,
             "freshness": {
@@ -597,6 +619,8 @@ def observed(**overrides) -> dict:
 def test_all_three_observations_count_from_one_sides_own_evidence():
     assert driver.observation_coverage(observed()) == {
         "inspection": True,
+        "entry": True,
+        "resumed": True,
         "freshness": True,
         "mismatch": True,
         "activity": True,
@@ -613,6 +637,8 @@ def test_an_inspection_that_mutated_is_not_coverage():
 def test_a_side_with_no_observation_claims_nothing():
     assert driver.observation_coverage(None) == {
         "inspection": False,
+        "entry": False,
+        "resumed": False,
         "freshness": False,
         "mismatch": False,
         "activity": False,
@@ -655,6 +681,8 @@ def test_the_summary_carries_the_observations_and_still_no_receipt():
     )
     assert summary["observations"]["covered"]["candidate"] == {
         "inspection": True,
+        "entry": True,
+        "resumed": True,
         "freshness": True,
         "mismatch": True,
         "activity": True,
@@ -664,6 +692,8 @@ def test_the_summary_carries_the_observations_and_still_no_receipt():
     # A side that reached nothing keeps its own gap instead of borrowing the other's.
     assert summary["observations"]["covered"]["reference"] == {
         "inspection": False,
+        "entry": False,
+        "resumed": False,
         "freshness": False,
         "mismatch": False,
         "activity": False,
@@ -672,6 +702,43 @@ def test_the_summary_carries_the_observations_and_still_no_receipt():
     assert summary["productStatus"] == "NOT_QUALIFIED"
     assert summary["receipt"] is None
     assert "PRODUCT_WORKS" not in json.dumps(summary)
+
+
+def test_an_entry_stop_is_only_coverage_on_the_stopped_pid():
+    evidence = observed()
+    evidence["entry"] = {
+        **evidence["entry"],
+        "pid": 4242,
+        "state": {**evidence["entry"]["state"], "debuggeePid": 99},
+    }
+    assert driver.observation_coverage(evidence)["entry"] is False
+
+
+def test_a_breakpoint_stop_is_not_an_entry_stop():
+    evidence = observed()
+    evidence["entry"] = {
+        **evidence["entry"],
+        "state": {**evidence["entry"]["state"], "stopReason": "breakpoint"},
+    }
+    assert driver.observation_coverage(evidence)["entry"] is False
+
+
+def test_a_resume_that_replaced_the_lifetime_is_not_coverage():
+    evidence = observed()
+    evidence["resume"] = {
+        **evidence["resume"],
+        "state": {**evidence["resume"]["state"], "debuggeePid": 99},
+    }
+    assert driver.observation_coverage(evidence)["resumed"] is False
+
+
+def test_a_resume_back_to_a_stop_is_not_coverage():
+    evidence = observed()
+    evidence["resume"] = {
+        **evidence["resume"],
+        "state": {**evidence["resume"]["state"], "state": "stopped"},
+    }
+    assert driver.observation_coverage(evidence)["resumed"] is False
 
 
 def test_the_observation_evidence_reads_named_or_partial_stages():

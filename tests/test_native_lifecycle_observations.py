@@ -780,3 +780,215 @@ def test_the_module_imports_without_touching_a_process() -> None:
     for forbidden in ("subprocess", "psutil", "asyncio", "socket"):
         assert f"import {forbidden}" not in source
     assert json.dumps(observations.request_activity()) == '{"window_ms": 2500}'
+
+
+# ------------------------------------------------------- entry stop and resume
+
+
+def stopped_body(
+    *,
+    state: str = "stopped",
+    reason: str | None = "entry",
+    exec_state: str = "stopped-at-breakpoint",
+    pid: int | None = 4242,
+    alive: bool | None = True,
+    thread: int | None = 7,
+) -> dict[str, Any]:
+    """The public state envelope both peers return, with only the judged fields set."""
+    return {
+        "state": state,
+        "next_actions": [],
+        "message": "",
+        "data": {
+            "state": state,
+            # A running session projects its own state as the exec state; only a stop has
+            # a stop-derived exec state.
+            "execState": exec_state if state == "stopped" else state,
+            "stopReason": reason,
+            "debuggeePid": pid,
+            "debuggeeAlive": alive,
+            "currentThreadId": thread,
+            "processName": "dotnet" if pid else None,
+            "exitCode": None,
+        },
+    }
+
+
+def resume_body(
+    *,
+    state: str = "running",
+    timed_out: bool = True,
+    exit_code: int | None = None,
+    thread: int | None = 7,
+) -> dict[str, Any]:
+    """The ordinary resume reply, in both peers' spellings (they differ only in keys)."""
+    return {
+        "state": state,
+        "data": {
+            "state": state,
+            "reason": None,
+            "timed_out": timed_out,
+            "thread_id": thread,
+            "exit_code": exit_code,
+            "message": "still running",
+        },
+    }
+
+
+def test_the_public_entry_stop_on_the_owned_pid_is_accepted(tmp_path: Path) -> None:
+    program = tmp_path / "NativePauseApp.dll"
+    record = observations.stopped_state(stopped_body())
+    judged = observations.require_entry_stop(record, 4242, program)
+    assert judged["state"] == "stopped"
+    assert judged["stopReason"] == "entry"
+    assert judged["execState"] == "stopped-at-breakpoint"
+    assert judged["debuggeePid"] == 4242
+    assert judged["threadId"] == 7
+
+
+def test_an_entry_stop_without_a_pid_is_refused(tmp_path: Path) -> None:
+    record = observations.stopped_state(stopped_body(pid=None, alive=None))
+    with pytest.raises(ValueError, match="not the owned 4242"):
+        observations.require_entry_stop(record, 4242, tmp_path / "a.dll")
+
+
+def test_an_entry_stop_on_another_pid_is_refused(tmp_path: Path) -> None:
+    record = observations.stopped_state(stopped_body(pid=99))
+    with pytest.raises(ValueError, match="not the owned 4242"):
+        observations.require_entry_stop(record, 4242, tmp_path / "a.dll")
+
+
+def test_a_breakpoint_stop_is_not_an_entry_stop(tmp_path: Path) -> None:
+    record = observations.stopped_state(stopped_body(reason="breakpoint"))
+    with pytest.raises(ValueError, match="not 'entry'"):
+        observations.require_entry_stop(record, 4242, tmp_path / "a.dll")
+
+
+def test_a_running_session_is_not_an_entry_stop(tmp_path: Path) -> None:
+    record = observations.stopped_state(stopped_body(state="running"))
+    with pytest.raises(ValueError, match="not stopped"):
+        observations.require_entry_stop(record, 4242, tmp_path / "a.dll")
+
+
+def test_the_native_null_aliveness_on_a_live_session_is_accepted(tmp_path: Path) -> None:
+    """Run 47115760563-1: the native host reports debuggeeAlive null while running."""
+    program = tmp_path / "NativePauseApp.dll"
+    record = observations.stopped_state(stopped_body(alive=None))
+    judged = observations.require_entry_stop(record, 4242, program)
+    assert judged["debuggeeAlive"] is None
+
+
+def test_an_entry_stop_reported_dead_is_refused(tmp_path: Path) -> None:
+    record = observations.stopped_state(stopped_body(alive=False))
+    with pytest.raises(ValueError, match="debuggeeAlive=False"):
+        observations.require_entry_stop(record, 4242, tmp_path / "a.dll")
+
+
+def test_the_entry_reason_must_project_to_the_shared_exec_state(tmp_path: Path) -> None:
+    record = observations.stopped_state(stopped_body(exec_state="stopped-at-pause"))
+    with pytest.raises(ValueError, match="stopped-at-breakpoint"):
+        observations.require_entry_stop(record, 4242, tmp_path / "a.dll")
+
+
+def test_a_resume_that_keeps_running_is_accepted() -> None:
+    outcome = observations.require_resume(observations.resume_outcome(resume_body()))
+    assert outcome["state"] == "running"
+
+
+def test_an_unconfirmed_resume_with_its_wait_elapsed_is_accepted() -> None:
+    """The native host reports unknown when it could not observe a stop: that is honest."""
+    outcome = observations.require_resume(
+        observations.resume_outcome(resume_body(state="unknown", timed_out=True))
+    )
+    assert outcome["state"] == "unknown"
+    assert outcome["timedOut"] is True
+
+
+def test_an_unknown_resume_that_did_not_time_out_is_refused() -> None:
+    with pytest.raises(ValueError, match="bounded wait having elapsed"):
+        observations.require_resume(
+            observations.resume_outcome(resume_body(state="unknown", timed_out=False))
+        )
+
+
+def test_a_resume_that_terminated_the_fixture_is_refused() -> None:
+    with pytest.raises(ValueError, match="exited"):
+        observations.require_resume(
+            observations.resume_outcome(
+                resume_body(state="running", timed_out=False, exit_code=1)
+            )
+        )
+
+
+def test_a_resume_that_reports_a_down_state_is_refused() -> None:
+    with pytest.raises(ValueError, match="state 'idle'"):
+        observations.require_resume(
+            observations.resume_outcome(resume_body(state="idle", timed_out=False))
+        )
+
+
+def test_the_resumed_lifetime_must_be_the_entry_stopped_pid(tmp_path: Path) -> None:
+    program = tmp_path / "NativePauseApp.dll"
+    record = observations.stopped_state(stopped_body(state="running", reason=None, alive=True))
+    judged = observations.require_resumed_lifetime(record, 4242, program)
+    assert judged["debuggeePid"] == 4242
+    assert judged["state"] == "running"
+
+
+def test_a_resumed_session_on_another_pid_is_refused(tmp_path: Path) -> None:
+    record = observations.stopped_state(stopped_body(state="running", reason=None, pid=99))
+    with pytest.raises(ValueError, match="not 4242"):
+        observations.require_resumed_lifetime(record, 4242, tmp_path / "a.dll")
+
+
+def test_a_facts_line_from_another_lifetime_is_refused(tmp_path: Path) -> None:
+    program = tmp_path / "bin" / "Debug" / "net8.0" / "NativePauseApp.dll"
+    facts = {
+        "generation": "abc-g1",
+        "pid": 99,
+        "startedUnixMs": 1_700_000_000_000,
+        "cwd": str(tmp_path),
+        "argv": [str(program), "ncd037-arg-alpha"],
+        "env": {"NCD037_ENV_A": "a", "NCD037_ENV_B": "b", "NCD037_ENV_C": "c"},
+    }
+    with pytest.raises(ValueError, match="not the entry-stopped 4242"):
+        observations.require_same_lifetime(facts, 4242, program)
+
+
+def test_a_facts_line_naming_another_program_is_refused(tmp_path: Path) -> None:
+    facts = {
+        "generation": "abc-g1",
+        "pid": 4242,
+        "startedUnixMs": 1_700_000_000_000,
+        "cwd": str(tmp_path),
+        "argv": [str(tmp_path / "Other.dll")],
+        "env": {},
+    }
+    with pytest.raises(ValueError, match="does not name"):
+        observations.require_same_lifetime(
+            facts, 4242, tmp_path / "NativePauseApp.dll"
+        )
+
+
+def test_a_facts_line_without_a_start_time_is_refused(tmp_path: Path) -> None:
+    program = tmp_path / "NativePauseApp.dll"
+    facts = {
+        "generation": "abc-g1",
+        "pid": 4242,
+        "startedUnixMs": 0,
+        "cwd": str(tmp_path),
+        "argv": [str(program)],
+        "env": {},
+    }
+    with pytest.raises(ValueError, match="start time"):
+        observations.require_same_lifetime(facts, 4242, program)
+
+
+def test_the_entry_stop_carries_its_own_bounded_waits() -> None:
+    """The resume and its re-reads are single round trips, not an unbounded wait."""
+    assert observations.CONTINUE == "continue_execution"
+    assert observations.STATE == "get_debug_state"
+    assert observations.request_continue() == {}
+    assert observations.request_state() == {}
+    assert observations.ENTRY_STOP_REASON == "entry"
+    assert observations.RESUMED_STATES == {"running", "unknown"}

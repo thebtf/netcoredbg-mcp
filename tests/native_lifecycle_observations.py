@@ -23,6 +23,28 @@ from typing import Any
 INSPECT = "inspect_debug_launch_compatibility"
 FRESHNESS = "verify_debug_freshness"
 ACTIVITY = "debuggee_activity"
+CONTINUE = "continue_execution"
+STATE = "get_debug_state"
+
+# An entry stop is the one stop this fixture can guarantee before it prints anything: the
+# assembly's entry point runs before ``RunLoop`` writes the facts line. Both peers project
+# that stop as ``stopped`` with reason ``entry`` and exec state ``stopped-at-breakpoint``,
+# because each maps the DAP entry reason into its breakpoint bucket.
+ENTRY_STOP_REASON = "entry"
+ENTRY_EXEC_STATE = "stopped-at-breakpoint"
+
+# Both peers were measured on a live session (run 47115760563-1). The released wheel reports
+# ``debuggeeAlive: true``; the native host reports ``null`` for every non-idle state and only
+# writes a boolean on the idle projection. So "the debuggee is alive" is expressed by a real
+# PID that is not reported dead, never by requiring the wheel's ``true`` from both peers.
+LIVE_ALIVENESS = (None, True)
+
+# Resuming a fixture that never returns to a breakpoint cannot produce a stop, so the
+# ordinary continue call ends in its own bounded wait. The two peers report that ending
+# differently and both honestly: the released wheel returns the live state it still sees
+# (``running``), the native host reports that it could not confirm one (``unknown``). Both
+# carry ``timed_out`` true. The caller then re-reads the state, which is what decides.
+RESUMED_STATES = frozenset({"running", "unknown"})
 
 # A label that is not a process name anywhere: comparing it against the owned target
 # produces a mismatch inside that target, never a lookup of somebody else's process.
@@ -99,6 +121,15 @@ def request_freshness(
 
 def request_activity(window_ms: int = ACTIVITY_WINDOW_MS) -> dict[str, Any]:
     return {"window_ms": window_ms}
+
+
+def request_continue() -> dict[str, Any]:
+    """Resume the stopped thread both peers already selected; no thread id is guessed."""
+    return {}
+
+
+def request_state() -> dict[str, Any]:
+    return {}
 
 
 # --------------------------------------------------------------- normalizers
@@ -238,6 +269,36 @@ def activity(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def stopped_state(payload: dict[str, Any]) -> dict[str, Any]:
+    """The public stopped state, read from the envelope both peers nest it in."""
+    data = _data(payload)
+    state = data.get("state")
+    require(isinstance(state, str) and state, f"The reply carries no state: {payload!r}")
+    return {
+        "state": state,
+        "execState": data.get("execState"),
+        "stopReason": data.get("stopReason"),
+        "debuggeePid": data.get("debuggeePid"),
+        "debuggeeAlive": data.get("debuggeeAlive"),
+        "currentThreadId": data.get("currentThreadId"),
+        "processName": data.get("processName"),
+        "exitCode": data.get("exitCode"),
+    }
+
+
+def resume_outcome(payload: dict[str, Any]) -> dict[str, Any]:
+    """What the ordinary resume call itself reported, before any later state read."""
+    data = _data(payload)
+    return {
+        "state": data.get("state"),
+        "reason": data.get("reason", data.get("stopReason")),
+        "timedOut": data.get("timed_out", data.get("timedOut")),
+        "threadId": data.get("thread_id", data.get("threadId")),
+        "exitCode": data.get("exit_code", data.get("exitCode")),
+        "message": data.get("message"),
+    }
+
+
 # ------------------------------------------------------------------- judges
 
 
@@ -366,6 +427,140 @@ def require_inspection(
         "willMutateSharedDebugger": record["willMutateSharedDebugger"],
         "mutationPerformed": record["mutationPerformed"],
         "warning": record["warning"],
+    }
+
+
+def require_entry_stop(
+    record: dict[str, Any], pid: int, program: Path
+) -> dict[str, Any]:
+    """The launch stopped at entry on this target, before the fixture printed its facts.
+
+    An entry stop is only usable if it is the real public stop of the lifetime this run
+    owns: the reported debuggee PID is the one the OS shows running the staged assembly,
+    the state is ``stopped``, and the reason is the DAP ``entry`` reason. A stop without
+    that PID is not bound to this target and is refused rather than accepted on shape.
+    """
+    require(
+        record["state"] == "stopped",
+        f"stop_at_entry reported state {record['state']!r}, not stopped",
+    )
+    require(
+        record["stopReason"] == ENTRY_STOP_REASON,
+        f"stop_at_entry stopped for {record['stopReason']!r}, not {ENTRY_STOP_REASON!r}",
+    )
+    require(
+        record["execState"] == ENTRY_EXEC_STATE,
+        f"An entry stop reported execState {record['execState']!r}, not "
+        f"{ENTRY_EXEC_STATE!r}",
+    )
+    require(
+        record["debuggeePid"] == pid,
+        f"The entry stop names debuggeePid {record['debuggeePid']!r}, not the owned {pid}",
+    )
+    require(
+        record["debuggeeAlive"] in LIVE_ALIVENESS,
+        f"The entry stop reports debuggeeAlive={record['debuggeeAlive']!r} for a live "
+        f"debuggee PID",
+    )
+    return {
+        "state": record["state"],
+        "execState": record["execState"],
+        "stopReason": record["stopReason"],
+        "threadId": record["currentThreadId"],
+        "debuggeePid": record["debuggeePid"],
+        "debuggeeAlive": record["debuggeeAlive"],
+        "program": str(program),
+    }
+
+
+def require_resume(outcome: dict[str, Any]) -> dict[str, Any]:
+    """The resume was accepted and did not end in a terminal or unconfirmed session.
+
+    A fixture that never returns to a breakpoint cannot produce a stop, so the bounded wait
+    inside the resume call may elapse. That is not a failure of the call: it means the
+    program is still executing, which the caller then re-reads. A terminal state here means
+    the fixture exited instead of resuming, and an unknown state without a timeout means
+    the peer did not know what happened - both are refused.
+    """
+    require(
+        outcome["state"] in RESUMED_STATES,
+        f"The resume reported state {outcome['state']!r}",
+    )
+    if outcome["state"] == "unknown":
+        require(
+            outcome["timedOut"] is True,
+            "The resume reported an unknown state without its bounded wait having elapsed",
+        )
+    require(
+        outcome["exitCode"] is None,
+        f"The resume reported exit code {outcome['exitCode']!r}; the fixture exited",
+    )
+    return outcome
+
+
+def require_resumed_lifetime(
+    record: dict[str, Any], pid: int, program: Path
+) -> dict[str, Any]:
+    """After the entry stop cleared, the same lifetime is executing this target."""
+    require(
+        record["state"] == "running",
+        f"The session after resume is {record['state']!r}, not running",
+    )
+    require(
+        record["debuggeePid"] == pid,
+        f"The resumed session names debuggeePid {record['debuggeePid']!r}, not {pid}",
+    )
+    require(
+        record["debuggeeAlive"] in LIVE_ALIVENESS,
+        f"The resumed session reports debuggeeAlive={record['debuggeeAlive']!r} for a live "
+        f"debuggee PID",
+    )
+    require(
+        record["execState"] == "running",
+        f"The resumed lifetime reports execState {record['execState']!r}",
+    )
+    return {
+        "state": record["state"],
+        "execState": record["execState"],
+        "debuggeePid": record["debuggeePid"],
+        "debuggeeAlive": record["debuggeeAlive"],
+        "program": str(program),
+    }
+
+
+def require_same_lifetime(
+    facts: dict[str, Any], at_entry: int, program: Path
+) -> dict[str, Any]:
+    """The facts line belongs to the PID the entry stop named, not a replacement.
+
+    The fixture prints its facts only after resuming, so this is the first proof that the
+    lifetime which stopped at entry is the one now running. The PID is compared exactly;
+    the start time it reports is carried for the caller's OS check.
+    """
+    require(
+        facts["pid"] == at_entry,
+        f"The fixture reports PID {facts['pid']}, not the entry-stopped {at_entry}",
+    )
+    require(
+        isinstance(facts["startedUnixMs"], int) and facts["startedUnixMs"] > 0,
+        f"The fixture reported start time {facts['startedUnixMs']!r}",
+    )
+    require(
+        isinstance(facts["argv"], list) and facts["argv"],
+        f"The fixture reported no argv: {facts['argv']!r}",
+    )
+    require(
+        any(
+            isinstance(argument, str) and same_path(argument, program)
+            for argument in facts["argv"][:1]
+        ),
+        f"The fixture's own argv does not name {program}: {facts['argv'][:1]!r}",
+    )
+    return {
+        "pid": facts["pid"],
+        "startedUnixMs": facts["startedUnixMs"],
+        "generation": facts["generation"],
+        "program": str(program),
     }
 
 

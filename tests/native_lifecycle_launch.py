@@ -120,9 +120,11 @@ EXIT_TIMEOUT = 60.0
 # A restart that rebuilds runs restore and build inside the reply, so it is allowed the
 # build budget the peers use instead of the ordinary call budget.
 RESTART_TIMEOUT = 420.0
-# Two activity windows of at most 30 s each are the only calls with their own delay;
-# everything else is a single round trip under CALL_TIMEOUT.
-JOURNEY_TIMEOUT = BOOT_TIMEOUT + 8 * CALL_TIMEOUT + 2 * RESTART_TIMEOUT + 62.0
+# Two activity windows of at most 30 s each are the only calls with their own delay.
+# The observations journey also waits out one entry stop and one resume: the resume's own
+# bounded wait is 30 s and each of the two state polls stops at STATE_TIMEOUT, so one more
+# CALL_TIMEOUT covers that route without changing what any other route may spend.
+JOURNEY_TIMEOUT = BOOT_TIMEOUT + 9 * CALL_TIMEOUT + 2 * RESTART_TIMEOUT + 62.0
 
 
 def require(condition: bool, message: str) -> None:
@@ -422,13 +424,22 @@ def facts_line(text: str, facts: dict[str, Any]) -> str:
 
 
 def launch_request(
-    program: Path, cwd: Path, generation: str, project: Path | None = None
+    program: Path,
+    cwd: Path,
+    generation: str,
+    project: Path | None = None,
+    stop_at_entry: bool = False,
 ) -> dict[str, Any]:
     """The snake_case launch both released peers accept on the implicit route.
 
     ``pre_build`` stays false, so this is still the plain fresh launch. ``build_project``
     is only a saved setting for a later restart: with ``pre_build`` false neither peer
     builds it now, and both require it before a restart may rebuild.
+
+    ``stop_at_entry`` is a per-call flag with the same default the peers use. Only the
+    observations journey sets it, and only on the one launch it will resume; every other
+    launch keeps the plain behaviour and the restart that follows reuses whatever this
+    launch saved.
     """
     request: dict[str, Any] = {
         "program": str(program),
@@ -441,7 +452,7 @@ def launch_request(
         },
         "launch_profile": PROFILE_NAME,
         "pre_build": False,
-        "stop_at_entry": False,
+        "stop_at_entry": stop_at_entry,
     }
     if project is not None:
         request["build_project"] = str(project / PROJECT_FILE)
@@ -759,6 +770,34 @@ class Owned:
         self.generations[generation] = (row["pid"], row["birth"])
         return row
 
+    def admit_bound(self, pid: int) -> dict[str, Any] | None:
+        """The already-admitted row for ``pid``, proven to be this run's own fixture.
+
+        ``stop_at_entry`` stops before the fixture prints its facts, so the PID can only
+        come from the public stopped state. This method supplies the identity proof that
+        the facts line would otherwise carry: the row must have been admitted as a
+        descendant of this run's peer, must still be alive at the same identity, must run
+        the staged assembly, and must still be linked to the peer's ancestry.
+        """
+        row = self.known.get(pid)
+        if row is None or row["role"] != "fixture":
+            return None
+        candidate = (row["pid"], row["birth"])
+        if live(*candidate) is None:
+            return None
+        process = need(live(*candidate), "The bound fixture died during verification")
+        arguments = [str(item) for item in row["arguments"]]
+        if not self.names_program(process, arguments):
+            return None
+        # ``names_program`` accepts a relative argument from the program's own directory,
+        # which is how the assembly is launched. The staged program itself must also be
+        # named by the image the OS reports, so a same-named assembly elsewhere cannot pass.
+        if not any(same_program(argument, self.program) for argument in arguments):
+            return None
+        if not self.ancestry(candidate):
+            return None
+        return row
+
     def remaining(self) -> list[dict[str, Any]]:
         return [
             {
@@ -1054,6 +1093,30 @@ async def await_facts(
     raise ValueError(f"Generation {generation} never reported its facts; tail {text[-800:]!r}")
 
 
+async def state_body(peer: Peer) -> dict[str, Any]:
+    """One public state read, with a refusal reported rather than folded into the record."""
+    is_error, body = await peer.call(observations.STATE, observations.request_state())
+    require(not is_error, f"get_debug_state refused: {body}")
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"get_debug_state was refused: {refusal}")
+    return body
+
+
+async def await_state(
+    peer: Peer, wanted: str, timeout: float = STATE_TIMEOUT
+) -> dict[str, Any]:
+    """Poll the public state until it names ``wanted``, or refuse with the last one."""
+    deadline = time.monotonic() + timeout
+    observed = "absent"
+    while time.monotonic() < deadline:
+        body = await state_body(peer)
+        observed = observations.stopped_state(body)["state"]
+        if observed == wanted:
+            return body
+        await asyncio.sleep(0.1)
+    raise ValueError(f"The session never reached {wanted!r}; last state was {observed!r}")
+
+
 async def await_idle(peer: Peer, timeout: float = STATE_TIMEOUT) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1085,24 +1148,124 @@ async def await_running(peer: Peer, generation: str, timeout: float = STATE_TIME
     )
 
 
-async def launch_and_observe(
+async def start_session(
+    peer: Peer, program: Path, cwd: Path, generation: str, project: Path | None = None,
+    stop_at_entry: bool = False,
+) -> dict[str, Any]:
+    """Issue one launch and admit the processes it creates while they are alive."""
+    is_error, body = await peer.call(
+        "start_debug", launch_request(program, cwd, generation, project, stop_at_entry)
+    )
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"Launch {generation} was refused: {refusal}")
+    return body
+
+
+async def entry_stop(
+    peer: Peer, owned: Owned, program: Path
+) -> dict[str, Any]:
+    """The launch's real entry stop, bound to the fixture process this run owns.
+
+    ``stop_at_entry`` stops the debuggee before its first managed instruction, so the
+    fixture has printed nothing and no facts line exists yet. The PID therefore comes from
+    the public stopped state, and it is checked against the OS: exactly one new descendant
+    of this run's peer is running the staged assembly, and it is that PID. A reply that
+    names no PID, or one the OS shows running something else, is refused here rather than
+    accepted on shape.
+    """
+    # The stopped event lands after the launch reply and the fixture process is created
+    # between two reads, so both are re-taken together until the state is a stop *and* the
+    # PID it names has been admitted as this run's own descendant.
+    deadline = time.monotonic() + STATE_TIMEOUT
+    record: dict[str, Any] | None = None
+    row: dict[str, Any] | None = None
+    pid: int | None = None
+    last = "absent"
+    while time.monotonic() < deadline:
+        owned.sample()
+        body = await state_body(peer)
+        record = observations.stopped_state(body)
+        last = record["state"]
+        if record["state"] != "stopped":
+            await asyncio.sleep(0.1)
+            continue
+        candidate = record["debuggeePid"]
+        if type(candidate) is not int or candidate <= 0:
+            raise ValueError(
+                f"The entry stop names no debuggee PID ({candidate!r}); "
+                "it cannot be bound to this target"
+            )
+        pid = candidate
+        row = owned.admit_bound(pid)
+        if row is not None:
+            break
+        await asyncio.sleep(0.1)
+    require(
+        record is not None and record["state"] == "stopped",
+        f"The launch never reported an entry stop; last state was {last!r}",
+    )
+    require(
+        row is not None and pid is not None,
+        f"The entry-stopped PID {pid!r} is not a descendant of this run running {program}",
+    )
+    stopped = observations.require_entry_stop(record, pid, program)
+    return {
+        "pid": pid,
+        "birth": row["birth"],
+        "state": stopped,
+        "image": row["image"],
+        "arguments": [str(item) for item in row["arguments"]],
+    }
+
+
+async def resume_to_running(
+    peer: Peer, program: Path, at_entry: dict[str, Any]
+) -> dict[str, Any]:
+    """Resume through the ordinary tool, then read the state that actually follows.
+
+    The fixture never returns to a breakpoint, so the resume call's own bounded wait can
+    elapse. Its reply is judged for what it says, and the session state is then re-read:
+    the same owned PID must be executing this target.
+    """
+    pid = int(at_entry["pid"])
+    is_error, body = await peer.call(observations.CONTINUE, observations.request_continue())
+    require(not is_error, f"continue_execution refused: {body}")
+    refusal = refusal_of(is_error, body)
+    require(refusal is None, f"continue_execution was refused: {refusal}")
+    outcome = observations.require_resume(observations.resume_outcome(body))
+    # One bounded poll, then the record that actually satisfied it: a second read would be
+    # a different observation and could disagree with the one that was judged.
+    body = await await_state(peer, "running")
+    record = observations.stopped_state(body)
+    resumed = observations.require_resumed_lifetime(record, pid, program)
+    return {"call": outcome, "state": resumed, "pid": pid}
+
+
+async def collect_lifetime(
+    peer: Peer,
+    owned: Owned,
+    program: Path,
+    generation: str,
+    at_entry: dict[str, Any],
+) -> dict[str, Any]:
+    """The facts and identity of the lifetime that stopped at entry and then resumed."""
+    facts, text = await await_facts(peer, generation)
+    owned.sample()
+    same = observations.require_same_lifetime(facts, int(at_entry["pid"]), program)
+    return {"facts": facts, "text": text, "identity": same}
+
+
+async def finish_launch(
     peer: Peer,
     owned: Owned,
     program: Path,
     cwd: Path,
     generation: str,
-    project: Path | None = None,
+    collected: dict[str, Any],
+    body: dict[str, Any],
 ) -> dict[str, Any]:
-    is_error, body = await peer.call(
-        "start_debug", launch_request(program, cwd, generation, project)
-    )
-    refusal = refusal_of(is_error, body)
-    require(refusal is None, f"Launch {generation} was refused: {refusal}")
-    # Admit the adapter and the fixture while both are alive: a later read cannot prove it.
-    owned.sample()
-    facts, text = await await_facts(peer, generation)
-    owned.sample()
-
+    """Retain the proven lifetime and record the launch both routes return."""
+    facts, text = collected["facts"], collected["text"]
     row = owned.retain(facts, generation)
     process = need(live(row["pid"], row["birth"]), "The retained fixture identity is not live")
 
@@ -1160,6 +1323,25 @@ async def launch_and_observe(
         "state": state,
         "factsLine": facts_line(text, facts),
     }
+
+
+async def launch_and_observe(
+    peer: Peer,
+    owned: Owned,
+    program: Path,
+    cwd: Path,
+    generation: str,
+    project: Path | None = None,
+) -> dict[str, Any]:
+    """The plain fresh launch: start, wait for the facts, then prove the lifetime."""
+    body = await start_session(peer, program, cwd, generation, project)
+    # Admit the adapter and the fixture while both are alive: a later read cannot prove it.
+    owned.sample()
+    facts, text = await await_facts(peer, generation)
+    owned.sample()
+    return await finish_launch(
+        peer, owned, program, cwd, generation, {"facts": facts, "text": text}, body
+    )
 
 
 def build_report(body: dict[str, Any]) -> dict[str, Any]:
@@ -1682,7 +1864,24 @@ async def journey(
     stages["inspection"] = await inspect_before_start(peer, program, inputs)
 
     nonce = secrets.token_hex(6)
-    first = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g1")
+    if inputs.journey == "observations":
+        # One launch, stopped at entry and resumed: the entry stop is the first real public
+        # stop this fixture can produce, and every later read addresses the same lifetime.
+        body = await start_session(
+            peer, program, cwd, f"{nonce}-g1", stop_at_entry=True
+        )
+        at_entry = await entry_stop(peer, owned, program)
+        stages["entry"] = at_entry
+        resumed = await resume_to_running(peer, program, at_entry)
+        stages["resume"] = resumed
+        collected = await collect_lifetime(peer, owned, program, f"{nonce}-g1", at_entry)
+        first = await finish_launch(
+            peer, owned, program, cwd, f"{nonce}-g1", collected, body
+        )
+    else:
+        first = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g1")
+        stages["entry"] = None
+        stages["resume"] = None
     stages["launches"].append(first)
     # Freshness and a bounded activity window on this already-launched console, not a
     # third start: the identity compared is the one this run retained from its own facts.
@@ -1742,6 +1941,8 @@ async def journey(
         "tools": tools,
         "refusals": stages["refusals"],
         "inspection": stages["inspection"],
+        "entry": stages["entry"],
+        "resume": stages["resume"],
         "observations": stages["observations"],
         "stopped": stages["stopped"],
         "launches": stages["launches"],
@@ -1789,6 +1990,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         "refusals": [],
         "stops": [],
         "inspection": None,
+        "entry": None,
+        "resume": None,
         "observations": None,
         "stopped": None,
     }

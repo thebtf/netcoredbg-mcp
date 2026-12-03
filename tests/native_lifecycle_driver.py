@@ -47,9 +47,10 @@ CARD = "NCD-037"
 LABEL = "037-lifecycle"
 SLICE = (
     "owned fixture launch, refusal, stop and second generation, plus restart with and "
-    "without rebuild on the same owned console, and the three ordinary read-only "
-    "observations (launch compatibility, freshness, bounded debuggee activity) on that "
-    "same first launch and after its existing stop, through each installed peer"
+    "without rebuild on the same owned console, and the ordinary public reads on that "
+    "same first launch: launch compatibility, an entry stop resumed through "
+    "continue_execution, freshness, a bounded debuggee-activity window, and the same two "
+    "again after its existing stop, through each installed peer"
 )
 OBSERVER = "tests.native_lifecycle_launch"
 PLATFORMS = ("windows-x64", "linux-x64")
@@ -195,6 +196,8 @@ def failure_record(label: str, plan: dict, error: BaseException, identity: dict)
         "evidence": {},
         "observations": {
             "inspection": None,
+            "entry": None,
+            "resume": None,
             "running": None,
             "stopped": None,
         },
@@ -298,6 +301,8 @@ def observation_evidence(observation: dict) -> dict:
         return value
 
     inspection = stage("inspection")
+    entry = stage("entry")
+    resume = stage("resume")
     running = stage("observations")
     stopped = stage("stopped")
     return {
@@ -315,6 +320,8 @@ def observation_evidence(observation: dict) -> dict:
             if isinstance(inspection, dict)
             else None
         ),
+        "entry": entry if isinstance(entry, dict) else None,
+        "resume": resume if isinstance(resume, dict) else None,
         "running": (
             {
                 "pid": running.get("pid"),
@@ -347,6 +354,11 @@ def observation_coverage(evidence: dict | None) -> dict:
     """Which of the three observations one side actually proved, from its own record."""
     evidence = evidence or {}
     inspection = evidence.get("inspection") or {}
+    entry = evidence.get("entry") or {}
+    resume = evidence.get("resume") or {}
+    entry_state = entry.get("state") or {}
+    resume_state = resume.get("state") or {}
+    resume_call = resume.get("call") or {}
     running = evidence.get("running") or {}
     stopped = evidence.get("stopped") or {}
     activity = running.get("activity") or {}
@@ -361,6 +373,19 @@ def observation_coverage(evidence: dict | None) -> dict:
             inspection.get("verdict")
             and inspection.get("mutationPerformed") is False
             and inspection.get("program")
+        ),
+        "entry": bool(
+            entry_state.get("state") == "stopped"
+            and entry_state.get("stopReason") == "entry"
+            and entry_state.get("execState") == "stopped-at-breakpoint"
+            and entry.get("pid")
+            and entry_state.get("debuggeePid") == entry.get("pid")
+        ),
+        "resumed": bool(
+            resume_state.get("state") == "running"
+            and resume_state.get("debuggeePid") == resume.get("pid")
+            and resume.get("pid") == entry.get("pid")
+            and resume_call.get("state") in {"running", "unknown"}
         ),
         "freshness": bool(
             freshness.get("status") in {"PASS", "WARN"}
@@ -566,6 +591,8 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         "observations": {
             "tools": [
                 observations_module.INSPECT,
+                observations_module.STATE,
+                observations_module.CONTINUE,
                 observations_module.FRESHNESS,
                 observations_module.ACTIVITY,
             ],
@@ -577,11 +604,16 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 label: record.get("observations") for label, record in records.items()
             },
             "note": (
-                "The inspection verdict is read before that side starts anything; freshness "
-                "and the bounded activity window run on the first launch this run already "
-                "made, and the same two tools run again after its existing stop. The only "
-                "deliberate mismatch compares a harmless label with that same owned target. "
-                "A side that did not reach a stage reports it as a gap for that side."
+                "The inspection verdict is read before that side starts anything. The one "
+                "launch then stops at entry, which is the first real public stop this "
+                "fixture can produce: the fixture prints nothing before its entry point, so "
+                "the stopped PID is bound to this run's own process by an OS read of the "
+                "descendants it spawned. That same lifetime is resumed through the ordinary "
+                "continue tool, proves its facts nonce/argv/env and heartbeat, and is stopped "
+                "once. Freshness and the bounded activity window run on it before that stop, "
+                "and the same two tools run again after it. The only deliberate mismatch "
+                "compares a harmless label with that same owned target. A side that did not "
+                "reach a stage reports it as a gap for that side."
             ),
         },
         "restart": {
