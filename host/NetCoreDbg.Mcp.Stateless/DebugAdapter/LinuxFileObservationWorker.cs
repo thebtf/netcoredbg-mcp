@@ -32,13 +32,19 @@ internal static class LinuxFileObservationWire
 
     internal static byte[] Request(string path, int maximumBytes)
     {
-        var pathBytes = Encoding.UTF8.GetBytes(path);
-        if (pathBytes.Length is 0 or > MaximumPathBytes)
+        // The byte count is checked before the frame exists, so a path that cannot fit the wire
+        // allocates nothing on either side of the exchange.
+        int pathLength = Encoding.UTF8.GetByteCount(path);
+        if (pathLength is 0 or > MaximumPathBytes)
             throw new IOException("The JSON path exceeds the file observation frame bound.");
-        var frame = new byte[8 + pathBytes.Length];
-        BinaryPrimitives.WriteInt32LittleEndian(frame, pathBytes.Length);
+        // The budget is part of the frame: refusing it here keeps it from becoming a request the
+        // worker drops, which would only surface later as an unanswered reply.
+        if (maximumBytes is <= 0 or > MaximumFileBytes)
+            throw new IOException("The JSON file budget exceeds the file observation frame bound.");
+        var frame = new byte[8 + pathLength];
+        BinaryPrimitives.WriteInt32LittleEndian(frame, pathLength);
         BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4), maximumBytes);
-        pathBytes.CopyTo(frame, 8);
+        Encoding.UTF8.GetBytes(path, frame.AsSpan(8));
         return frame;
     }
 
@@ -48,24 +54,34 @@ internal static class LinuxFileObservationWire
         await replies.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
         var status = header[0];
         int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(1));
-        if (length < 0 || length > 4 + MaximumPathBytes + maximumBytes)
+        if (length < 0)
             throw new IOException("The file observation reply exceeded its bound.");
         if (status != Ok)
         {
-            // A failure reply carries only its bounded message.
+            // A failure reply carries only its bounded message, so its cap is the message cap and
+            // not the file bound: a claimed length above it is refused before anything is allocated.
+            if (length > MaximumMessageBytes)
+                throw new IOException("The file observation reply exceeded its message bound.");
             var message = new byte[length];
             if (length != 0) await replies.ReadExactlyAsync(message, cancellationToken).ConfigureAwait(false);
             return new Reply(status, [], message);
         }
+        if (length < 4 + 1 || length > 4 + MaximumPathBytes + maximumBytes)
+            throw new IOException("The file observation reply exceeded its bound.");
         // Sized from the declared lengths before allocation: one array per piece, no body copy.
         var pathLength = new byte[4];
         await replies.ReadExactlyAsync(pathLength, cancellationToken).ConfigureAwait(false);
         int resolvedLength = BinaryPrimitives.ReadInt32LittleEndian(pathLength);
         if (resolvedLength is <= 0 or > MaximumPathBytes || resolvedLength > length - 4)
             throw new IOException("The file observation reply carried an invalid path.");
+        int contentLength = length - 4 - resolvedLength;
+        // The content is bounded on its own, not only through its sum with the path, so a file of
+        // exactly maximumBytes passes both checks and one byte above it fails the second.
+        if (contentLength > maximumBytes)
+            throw new IOException("The file observation reply exceeded its content bound.");
         var resolved = new byte[resolvedLength];
         await replies.ReadExactlyAsync(resolved, cancellationToken).ConfigureAwait(false);
-        var content = new byte[length - 4 - resolvedLength];
+        var content = new byte[contentLength];
         if (content.Length != 0) await replies.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
         return new Reply(status, resolved, content);
     }
@@ -139,18 +155,8 @@ internal static class LinuxFileObservationWire
             var resolvedBytes = Encoding.UTF8.GetBytes(resolved);
             if (resolvedBytes.Length > MaximumPathBytes)
                 return FailedReply("The resolved JSON path exceeded its bound.");
-            if (stream.Length > maximumBytes)
-                return FailedReply($"File exceeds {maximumBytes} bytes.");
-            var content = new byte[stream.Length];
-            int read = 0;
-            while (read < content.Length)
-            {
-                int count = stream.Read(content, read, content.Length - read);
-                if (count <= 0) break;
-                read += count;
-            }
-            if (read != content.Length) Array.Resize(ref content, read);
-            else if (stream.ReadByte() >= 0) return FailedReply($"File exceeds {maximumBytes} bytes.");
+            if (!TryReadBounded(stream, maximumBytes, out var content, out var refusal))
+                return FailedReply(refusal);
             return (Ok, resolvedBytes, content);
         }
         catch (NotRegularJsonFileException) { return (NotRegular, [], []); }
@@ -161,6 +167,86 @@ internal static class LinuxFileObservationWire
         {
             return FailedReply(exception.Message);
         }
+    }
+
+    /// <summary>
+    /// Reads the file to EOF inside the budget. The size is sampled once and used only as the
+    /// first capacity, so a file that changes after the sample is still observed for what it
+    /// really holds: appending bytes below the budget is content, and only a real length above
+    /// the budget is an oversized file.
+    /// </summary>
+    private static bool TryReadBounded(Stream stream, int maximumBytes, out byte[] content, out string refusal)
+    {
+        content = [];
+        refusal = string.Empty;
+        // One sample, and it is checked before it is used as an allocation size.
+        long sampled = stream.Length;
+        if (sampled > maximumBytes)
+        {
+            refusal = $"File exceeds {maximumBytes} bytes.";
+            return false;
+        }
+        var buffer = new byte[sampled];
+        int read = Fill(stream, buffer);
+        if (read < buffer.Length)
+        {
+            // The file shrank after the sample: the bytes it held are the whole content.
+            Array.Resize(ref buffer, read);
+            content = buffer;
+            return true;
+        }
+        // The sampled length was consumed in full. An unchanged file ends here with the single
+        // allocation above and no copy; one byte that is actually present means it grew.
+        int probe = stream.ReadByte();
+        if (probe < 0)
+        {
+            content = buffer;
+            return true;
+        }
+        if (read == maximumBytes)
+        {
+            refusal = $"File exceeds {maximumBytes} bytes.";
+            return false;
+        }
+        // Growth after the sample is the only path that copies, and it copies once per resize.
+        Array.Resize(ref buffer, (int)Math.Min(maximumBytes, Math.Max(4096L, (long)read * 2)));
+        buffer[read++] = (byte)probe;
+        while (true)
+        {
+            if (read == maximumBytes)
+            {
+                // At the budget, a single byte decides between "exactly full" and "oversized".
+                if (stream.ReadByte() >= 0)
+                {
+                    refusal = $"File exceeds {maximumBytes} bytes.";
+                    return false;
+                }
+                content = buffer;
+                return true;
+            }
+            if (read == buffer.Length)
+                Array.Resize(ref buffer, (int)Math.Min(maximumBytes, (long)read * 2));
+            int count = stream.Read(buffer, read, buffer.Length - read);
+            if (count <= 0)
+            {
+                if (read != buffer.Length) Array.Resize(ref buffer, read);
+                content = buffer;
+                return true;
+            }
+            read += count;
+        }
+    }
+
+    private static int Fill(Stream stream, byte[] buffer)
+    {
+        int read = 0;
+        while (read < buffer.Length)
+        {
+            int count = stream.Read(buffer, read, buffer.Length - read);
+            if (count <= 0) break;
+            read += count;
+        }
+        return read;
     }
 
     private static (byte Status, byte[] Resolved, byte[] Content) FailedReply(string message)
@@ -303,11 +389,15 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
                 throw new LinuxFileObservationUnavailableException(
                     $"No Linux file observation worker can be created while an earlier one is still owned: {unresolved}");
             if (_unavailable) throw Unavailable(_startFailure);
+            // The frame is settled before any worker exists and outside the transport handler
+            // below: a path that cannot be a request must not abandon a worker that is still able
+            // to serve the next, ordinary probe.
+            var request = LinuxFileObservationWire.Request(path, maximumBytes);
             if (_replies is null) StartChild();
             cancellationToken.ThrowIfCancellationRequested();
             // The wait for the reply is bounded by racing it, not by asking a blocked pipe read
             // to notice a token: a kernel-side wait cannot be interrupted from managed code.
-            var exchange = ExchangeAsync(path, maximumBytes);
+            var exchange = ExchangeAsync(request, maximumBytes);
             try
             {
                 await exchange.WaitAsync(_observationDeadline, cancellationToken).ConfigureAwait(false);
@@ -342,9 +432,9 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         }
     }
 
-    private async Task<LinuxFileObservationWire.Reply> ExchangeAsync(string path, int maximumBytes)
+    private async Task<LinuxFileObservationWire.Reply> ExchangeAsync(byte[] request, int maximumBytes)
     {
-        await _requests!.WriteAsync(LinuxFileObservationWire.Request(path, maximumBytes)).ConfigureAwait(false);
+        await _requests!.WriteAsync(request).ConfigureAwait(false);
         await _requests.FlushAsync().ConfigureAwait(false);
         return await LinuxFileObservationWire.ReadReplyAsync(_replies!, maximumBytes, CancellationToken.None).ConfigureAwait(false);
     }

@@ -195,7 +195,9 @@ public sealed class LinuxFileObservationWorkerTests
         using var cancelled = new CancellationTokenSource();
 
         var observation = Observe(session, "/dev/shm/state.json", 4096, cancelled.Token);
-        await WaitForCaptured(requests);
+        // The signal is raised by CaptureStream after the whole frame has been written, so this
+        // test cannot pass when the request was never sent: a missing signal fails here first.
+        await requests.Written.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => observation);
         Assert.NotNull(UnresolvedReason(ownership));
@@ -346,6 +348,143 @@ public sealed class LinuxFileObservationWorkerTests
     }
 
     [Fact]
+    public void ThePathBoundCountsUtf8BytesNotCharacters()
+    {
+        // 4097 characters would fit a character bound of 8192; its 8193 UTF-8 bytes do not.
+        var refused = Assert.Throws<TargetInvocationException>(() => Request("/" + new string('я', 4096), 4096));
+        Assert.IsType<IOException>(refused.InnerException);
+        // One multi-byte character fewer stays inside the same bound and still builds a frame.
+        var accepted = Request("/" + new string('я', 4095), 4096);
+        Assert.Equal(8 + 8191, accepted.Length);
+    }
+
+    [Fact]
+    public void ABudgetOutsideTheFrameBoundIsRefusedRatherThanSent()
+    {
+        Assert.IsType<IOException>(Assert.Throws<TargetInvocationException>(() => Request("/tmp/state.json", 0)).InnerException);
+        Assert.IsType<IOException>(Assert.Throws<TargetInvocationException>(
+            () => Request("/tmp/state.json", 16 * 1024 * 1024 + 1)).InnerException);
+    }
+
+    [Fact]
+    public void AnUnchangedFileIsReadAtItsSampledSizeWithoutASecondRead()
+    {
+        var bytes = """{"state":1}"""u8.ToArray();
+        var (ok, content, refusal) = ReadBounded(new MemoryStream(bytes), 4096);
+        Assert.True(ok);
+        Assert.Empty(refusal);
+        Assert.Equal(bytes.Length, content.Length);
+        Assert.Equal(bytes, content);
+    }
+
+    [Fact]
+    public void ANewlineAppendedWithinTheBudgetIsContentNotAnOversizedFile()
+    {
+        // The sampled size is one byte short of what the stream really holds: an ordinary writer
+        // appended a newline after the sample. That byte is content, not an oversized file.
+        var actual = """{"state":1}\n"""u8.ToArray();
+        var (ok, content, _) = ReadBounded(new SampleLengthStream(actual, actual.Length - 1), 4096);
+        Assert.True(ok);
+        Assert.Equal(actual, content);
+    }
+
+    [Fact]
+    public void AFileExactlyAtTheBudgetIsAcceptedAndOneByteMoreIsRefused()
+    {
+        var atBudget = new byte[64];
+        Array.Fill(atBudget, (byte)' ');
+        var (ok, content, _) = ReadBounded(new MemoryStream(atBudget), 64);
+        Assert.True(ok);
+        Assert.Equal(atBudget, content);
+
+        // The stream reports the budget but holds one more byte: the extra byte is what decides.
+        var (refused, _, refusal) = ReadBounded(new SampleLengthStream(new byte[65], 64), 64);
+        Assert.False(refused);
+        Assert.Contains("exceeds 64 bytes", refusal, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AFileThatGrowsAfterTheSampleIsReadToItsRealEnd()
+    {
+        var grown = new byte[9000];
+        Array.Fill(grown, (byte)'x');
+        var (ok, content, _) = ReadBounded(new SampleLengthStream(grown, 32), 16384);
+        Assert.True(ok);
+        Assert.Equal(9000, content.Length);
+        Assert.Equal(grown, content);
+    }
+
+    [Fact]
+    public void ASampledSizeAboveTheBudgetIsRefusedBeforeTheAllocation()
+    {
+        // The sampled length itself is above the budget, so nothing is allocated for content.
+        var (ok, content, refusal) = ReadBounded(new SampleLengthStream(new byte[4097], 4097), 4096);
+        Assert.False(ok);
+        Assert.Empty(content);
+        Assert.Contains("exceeds 4096 bytes", refusal, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AReplyWhoseContentExactlyFillsTheBudgetIsAccepted()
+    {
+        var content = new byte[64];
+        var reply = await ReadReply(new StaticStream(OkReply("/dev/shm/a.json", content)), 64);
+        Assert.Equal(0, ReplyStatus(reply));
+        Assert.Equal(content, ReplyContent(reply));
+    }
+
+    [Fact]
+    public async Task AReplyWhoseContentExceedsTheBudgetIsRefusedBeforeItsBodyIsRead()
+    {
+        // Header and path are present, the body is not: only the content bound can refuse this,
+        // so a body read attempted first would surface as a truncated stream instead.
+        var failure = await Assert.ThrowsAsync<IOException>(() =>
+            ReadReply(new StaticStream(OkHeaderOnly("/dev/shm/a.json", contentLength: 65)), 64));
+        Assert.Contains("content bound", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AFailureMessageIsBoundedByTheMessageCapNotTheFileBudget()
+    {
+        var accepted = await ReadReply(new StaticStream(FailureReply(new byte[512])), 16 * 1024 * 1024);
+        Assert.Equal(4, ReplyStatus(accepted));
+        Assert.Equal(512, ReplyMessage(accepted).Length);
+
+        var refused = await Assert.ThrowsAsync<IOException>(() =>
+            ReadReply(new StaticStream(FailureReplyHeader(513)), 16 * 1024 * 1024));
+        Assert.Contains("message bound", refused.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ARefusedOversizedPathDoesNotPoisonTheNextOrdinaryRead()
+    {
+        const string resolved = "/dev/shm/state.json";
+        var requests = new CaptureStream();
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        requests.OnDispose = () => exit.TrySetResult();
+        var ownership = NewOwnership();
+        var session = CreateSession(requests, new StaticStream(OkReply(resolved, """{"state":1}"""u8)), exit.Task,
+            terminate: null, () => { }, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), ownership);
+
+        var refused = await Assert.ThrowsAnyAsync<Exception>(() =>
+            Observe(session, "/" + new string('a', 8192), 4096, CancellationToken.None));
+        Assert.Equal("System.IO.IOException", refused.GetType().FullName);
+        // The worker was neither written to nor closed by the refused path.
+        Assert.Empty(requests.Captured.ToArray());
+        Assert.False(requests.Disposed);
+        Assert.Null(UnresolvedReason(ownership));
+
+        var (bytes, path) = await Observe(session, resolved, 4096, CancellationToken.None);
+        Assert.Equal("""{"state":1}"""u8.ToArray(), bytes);
+        Assert.Equal(resolved, path);
+        // Exactly one frame reached the pipe, and it was the valid one.
+        var written = requests.Captured.ToArray();
+        Assert.Equal(8 + Encoding.UTF8.GetByteCount(resolved), written.Length);
+        Assert.Null(ReadCleanupFailure(session));
+        await DisposeAsync(session);
+    }
+
+    [Fact]
     public async Task TheWorkerBodyExitsOnParentShutdownWithoutWritingAValue()
     {
         await using var input = new MemoryStream();
@@ -384,6 +523,59 @@ public sealed class LinuxFileObservationWorkerTests
     }
 
     private static object NewOwnership() => Activator.CreateInstance(Ownership, nonPublic: true)!;
+
+    /// <summary>Invokes the worker's bounded read directly, so the sampled size and the budget are pinned without a real file.</summary>
+    private static (bool Ok, byte[] Content, string Refusal) ReadBounded(Stream stream, int maximumBytes)
+    {
+        var arguments = new object?[] { stream, maximumBytes, null, null };
+        bool ok = (bool)Wire.GetMethod("TryReadBounded", Static)!.Invoke(null, arguments)!;
+        return (ok, (byte[])arguments[2]!, (string)arguments[3]!);
+    }
+
+    private static async Task<object> ReadReply(Stream replies, int maximumBytes)
+    {
+        var read = (Task)Wire.GetMethod("ReadReplyAsync", Static)!
+            .Invoke(null, [replies, maximumBytes, CancellationToken.None])!;
+        await read.ConfigureAwait(false);
+        return read.GetType().GetProperty("Result")!.GetValue(read)!;
+    }
+
+    private static byte ReplyStatus(object reply) => (byte)ReplyType().GetProperty("Status")!.GetValue(reply)!;
+
+    private static byte[] ReplyContent(object reply) => (byte[])ReplyType().GetProperty("Content")!.GetValue(reply)!;
+
+    private static byte[] ReplyMessage(object reply) => (byte[])ReplyType().GetProperty("Message", Instance)!.GetValue(reply)!;
+
+    private static Type ReplyType() => Wire.GetNestedType("Reply", BindingFlags.NonPublic | BindingFlags.Public)!;
+
+    /// <summary>A success reply header and path with a declared body the stream does not hold.</summary>
+    private static byte[] OkHeaderOnly(string resolvedPath, int contentLength)
+    {
+        var resolved = Encoding.UTF8.GetBytes(resolvedPath);
+        var frame = new byte[5 + 4 + resolved.Length];
+        frame[0] = 0;
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1), 4 + resolved.Length + contentLength);
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(5), resolved.Length);
+        resolved.CopyTo(frame, 9);
+        return frame;
+    }
+
+    private static byte[] FailureReply(byte[] message)
+    {
+        var frame = new byte[5 + message.Length];
+        frame[0] = 4;
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1), message.Length);
+        message.CopyTo(frame, 5);
+        return frame;
+    }
+
+    private static byte[] FailureReplyHeader(int declaredLength)
+    {
+        var frame = new byte[5];
+        frame[0] = 4;
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1), declaredLength);
+        return frame;
+    }
 
     private static string? UnresolvedReason(object ownership) =>
         (string?)Ownership.GetProperty("UnresolvedReason", Instance)!.GetValue(ownership);
@@ -431,13 +623,6 @@ public sealed class LinuxFileObservationWorkerTests
         Assert.Equal(expected, read());
     }
 
-    private static async Task WaitForCaptured(CaptureStream requests)
-    {
-        var clock = Stopwatch.StartNew();
-        while (!requests.Disposed && requests.Captured.Length < 8 && clock.Elapsed < TimeSpan.FromSeconds(5))
-            await Task.Delay(10);
-    }
-
     private sealed class WorkerReleases
     {
         internal int DisposeCount;
@@ -449,6 +634,8 @@ public sealed class LinuxFileObservationWorkerTests
         private readonly MemoryStream _written = new();
 
         internal Action? OnDispose { get; set; }
+        /// <summary>Completes once one whole request frame has been written through this pipe.</summary>
+        internal TaskCompletionSource Written { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int DisposeCount { get; private set; }
         internal bool Disposed => DisposeCount != 0;
         internal ReadOnlySpan<byte> Captured => _written.GetBuffer().AsSpan(0, (int)_written.Length);
@@ -462,12 +649,26 @@ public sealed class LinuxFileObservationWorkerTests
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => _written.Write(buffer, offset, count);
-        public override void Write(ReadOnlySpan<byte> buffer) => _written.Write(buffer);
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            _written.Write(buffer, offset, count);
+            Written.TrySetResult();
+        }
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            _written.Write(buffer);
+            Written.TrySetResult();
+        }
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        { _written.Write(buffer, offset, count); return Task.CompletedTask; }
+        {
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
+        }
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        { _written.Write(buffer.Span); return ValueTask.CompletedTask; }
+        {
+            Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
 
         protected override void Dispose(bool disposing)
         {
@@ -519,6 +720,36 @@ public sealed class LinuxFileObservationWorkerTests
         public override int Read(Span<byte> buffer) => _inner.Read(buffer);
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
             => ValueTask.FromResult(_inner.Read(buffer.Span));
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// A read-only stream whose reported length is deliberately not the number of bytes it holds,
+    /// which is what a file changed between the sample and the read looks like to the reader.
+    /// </summary>
+    private sealed class SampleLengthStream(byte[] data, long reportedLength) : Stream
+    {
+        private int _offset;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => reportedLength;
+        public override long Position { get => _offset; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            int count = Math.Min(buffer.Length, data.Length - _offset);
+            if (count <= 0) return 0;
+            data.AsSpan(_offset, count).CopyTo(buffer);
+            _offset += count;
+            return count;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(Read(buffer.Span));
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
