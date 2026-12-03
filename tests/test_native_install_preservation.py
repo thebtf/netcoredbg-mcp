@@ -20,6 +20,7 @@ from tests.native_install_preservation import (
     RUNTIME_ASSEMBLY,
     Endpoint,
     Recorder,
+    _interrupt_held_setup,
     attribute_stop,
     config_delta,
     compare,
@@ -725,6 +726,50 @@ def test_stop_on_connection_windows_path_never_forces_a_known_exited_child() -> 
     assert forced == [] and child.calls == []
     assert detail["forced"] is False and detail["attributed"] is False
     assert detail["observedExit"] == 0
+
+
+@pytest.mark.parametrize("code,initial,after,exception", [
+    (0, 0, 0, ProcessLookupError),
+    (259, 0, 0, ProcessLookupError),  # A signalled handle can itself have exited with 259.
+    (259, 258, 0, ProcessLookupError),
+    (259, 258, 258, PermissionError),
+])
+def test_retained_handle_distinguishes_exit_from_genuine_denial(code, initial, after, exception):
+    class Api:
+        WAIT_OBJECT_0 = 0
+        waits = iter((initial, after))
+        attempts = []
+
+        @classmethod
+        def WaitForSingleObject(cls, handle, timeout):
+            assert (handle, timeout) == (11, 0)
+            return next(cls.waits)
+
+        @staticmethod
+        def GetExitCodeProcess(handle):
+            assert handle == 11
+            return code
+
+        @classmethod
+        def TerminateProcess(cls, handle, value):
+            cls.attempts.append((handle, value))
+            error = PermissionError("access denied")
+            error.winerror = 5
+            raise error
+
+    with pytest.raises(exception):
+        _interrupt_held_setup(Api, 11)
+    assert Api.attempts == ([(11, PRIVATE_EXIT_CODE)] if initial == 258 else [])
+
+
+def test_private_exit_without_a_force_is_not_credited():
+    async def scenario():
+        return await stop_on_connection(InertChild(PRIVATE_EXIT_CODE), Path("setup"),
+                                        ReadyEndpoint().ready(), windows=True)
+
+    detail = asyncio.run(scenario())
+    assert detail["observedExit"] == PRIVATE_EXIT_CODE
+    assert not detail["forced"] and not detail["attributed"] and detail["signal"] is None
 
 
 def test_stop_on_connection_windows_path_credits_only_its_private_exit_code() -> None:

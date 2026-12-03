@@ -638,6 +638,19 @@ PRIVATE_EXIT_CODE = 0xC0DE01  # Test-only marker: no product path returns this v
 CANCELLATION_FAILURES = ("OperationCanceledException", "TaskCanceledException")
 
 
+def _interrupt_held_setup(api, handle: int) -> int:
+    running = api.GetExitCodeProcess(handle)
+    if running != 259 or api.WaitForSingleObject(handle, 0) == api.WAIT_OBJECT_0:
+        raise ProcessLookupError("the retained setup already exited")
+    try:
+        api.TerminateProcess(handle, PRIVATE_EXIT_CODE)
+    except PermissionError as error:
+        if getattr(error, "winerror", None) == 5 and api.WaitForSingleObject(handle, 0) == api.WAIT_OBJECT_0:
+            raise ProcessLookupError("the retained setup exited before interruption") from error
+        raise
+    return running
+
+
 def _windows_force(process, executable: Path) -> dict:
     """Force the exact child through a retained handle and prove it by the exit code."""
     import ctypes
@@ -657,10 +670,7 @@ def _windows_force(process, executable: Path) -> dict:
         raise ctypes.WinError(ctypes.get_last_error())
     image = buffer.value
     require(os.path.samefile(image, executable), "the held child is not the installed setup")
-    running = _winapi.GetExitCodeProcess(handle)
-    require(running == 259, f"setup exited with {running} before interruption")
-    _winapi.TerminateProcess(handle, PRIVATE_EXIT_CODE)
-    return {"image": image, "wasRunning": running}
+    return {"image": image, "wasRunning": _interrupt_held_setup(_winapi, handle)}
 
 
 def attribute_stop(attempts: list, observed_exit: int | None) -> dict:
@@ -765,7 +775,7 @@ async def stop_on_connection(process, executable: Path, endpoint: Endpoint, *,
         detail["observedExit"] = process.returncode
         # Only the private code proves the force ended this child; any other exit is an
         # ambiguity and no mechanism is claimed.
-        credited = detail["observedExit"] == PRIVATE_EXIT_CODE
+        credited = forced and detail["observedExit"] == PRIVATE_EXIT_CODE
         detail["attributed"] = credited
         detail["signal"] = "terminate" if credited else None
         return detail
