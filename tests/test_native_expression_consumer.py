@@ -342,6 +342,16 @@ def test_grammar_refusal_on_the_candidate_is_not_expression_agreement() -> None:
     assert notes == ["candidate refused the grammar, not the expression"]
 
 
+def test_generic_failures_cannot_replace_a_syntax_diagnostic():
+    same_generic = {"outcome": "refused", "detail": "not supported"}
+    assert consumer.regex_case_status(_golden_regex("unclosed-group"), {"blockers": []}, same_generic, same_generic)[0] == "PARTIAL"
+    case = next(row for row in _corpus()["jsonpath"] if row["id"] == "invalid-bracket")
+    golden = _golden_jsonpath(case["id"])
+    exact = {"outcome": "invalid_expression", "error": golden["message"], "expression": case["expression"]}
+    assert consumer.jsonpath_case_status(golden, exact, exact, True, case)[0] == "AGREE"
+    assert consumer.jsonpath_case_status(golden, exact, {**exact, "error": "invalid"}, True, case)[0] == "DIVERGENT"
+
+
 def test_missing_smoke_route_is_unavailable_on_both_sides() -> None:
     golden = _golden_jsonpath("root")
     missing = {"outcome": "unavailable", "detail": "run_runtime_smoke is not advertised"}
@@ -382,14 +392,14 @@ def _output_facts(**overrides) -> dict:
                        "smoke_default": "PASS", "smoke_count": 1, "smoke_literal": "FAIL",
                        "smoke_literal_missing": [consumer.EXPRESSION_OUTPUT_PATTERN]},
         "checkpoint": {"status": "PASS"},
-        "search_output": {"match_count": 2, "line_numbers": [1, 2], "refused_invalid": True},
+        "search_output": {"match_count": 2, "line_numbers": [1, 2], "refused_invalid": True, "invalid_error": "Invalid regex: missing ), unterminated subpattern at position 0"},
         "assert_required": {"status": "PASS", "matched_line_count": 1, "missing_count": 0},
         "assert_forbidden": {"status": "FAIL", "forbidden_count": 1},
         "assert_missing": {"status": "FAIL", "missing_count": 1},
-        "assert_invalid": {"refused": True, "reason": "invalid regex"},
+        "assert_invalid": {"refused": True, "reason": "invalid regex", "regex_error": "missing ), unterminated subpattern at position 0"},
         "assert_oversized_matches": {"refused": False, "error": None, "matched": True},
         "search_output_oversized": {"refused": False, "error": None, "echo_and_no_matches": True},
-        "search_source_zero_timeout": {"refused": True, "detail": None},
+        "search_source_zero_timeout": {"refused": True, "detail": "timeout_seconds must be positive"},
     }
     facts.update(overrides)
     return facts

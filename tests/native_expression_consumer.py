@@ -567,11 +567,11 @@ def regex_case_status(
             return "PARTIAL", [
                 "both refuse, but only one as a pattern error: " + ", ".join(sorted(kinds))
             ]
-        # The dialect wordings differ by design; the refusal kind is the route fact.
-        return "AGREE", [
-            f"{label} refused as {facts['outcome']}: {facts.get('detail')}"
-            for label, facts in sides
-        ]
+        if reference["outcome"] != "invalid_pattern":
+            return "PARTIAL", ["neither side produced a regex diagnostic"]
+        if reference.get("detail") != candidate.get("detail") or golden.get("message") not in (reference.get("detail") or ""):
+            return "DIVERGENT", ["public regex reason or offset differs from the released diagnostic"]
+        return "AGREE", []
     for label, facts in sides:
         if facts["outcome"] != expected:
             notes.append(f"{label} {facts['outcome']} != golden {expected}")
@@ -634,7 +634,7 @@ def jsonpath_route_norm(result: dict | None) -> dict[str, Any]:
     if "unpaired Unicode surrogate" in reason:
         return {"outcome": "unicode_transport_refusal", "detail": reason}
     if "jsonpath evaluation failed" in reason:
-        return {"outcome": "invalid_expression", "detail": reason}
+        return {"outcome": "invalid_expression", "detail": reason, "error": probe.get("error"), "expression": probe.get("jsonpath")}
     if "only simple dotted identifier JSONPath" in reason:
         return {"outcome": "unsupported_expression", "detail": reason}
     if "Windows-only" in reason or "Windows drive" in reason:
@@ -701,6 +701,10 @@ def jsonpath_case_status(
             return "PARTIAL", [
                 f"both refuse, as {reference['outcome']} vs {candidate['outcome']}"
             ]
+        if reference.get("error") != golden.get("message") or candidate.get("error") != reference.get("error"):
+            return "DIVERGENT", ["public JSONPath diagnostic differs from the frozen parser"]
+        if case and any(side.get("expression") != case["expression"] for side in (reference, candidate)):
+            return "DIVERGENT", ["public error identifies a different JSONPath expression"]
         return "AGREE", []
     notes: list[str] = []
     if reference["outcome"] != "accepted":
@@ -1307,6 +1311,7 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
             "smoke_literal_missing": (smoke_probe("smoke_literal").get("value") or {}).get("missing_required"),
         },
         "search_output": {
+            "invalid_error": invalid_search.get("error"),
             "match_count": search.get("match_count"),
             "line_numbers": [
                 row.get("line_number") for row in matches or [] if isinstance(row, dict)
@@ -1333,6 +1338,7 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
                 invalid_assert.get("error") or invalid_assert.get("reason") == "invalid regex"
             ),
             "reason": invalid_assert.get("reason") or invalid_assert.get("error"),
+            "regex_error": invalid_assert.get("regex_error"),
         },
         "assert_oversized_matches": {
             "refused": bool(oversized_assert.get("error")),
@@ -1413,6 +1419,9 @@ def output_journey_status(
         "assert_missing.missing_count": 1,
         "assert_invalid.refused": True,
         "search_output.refused_invalid": True,
+        "search_output.invalid_error": "Invalid regex: missing ), unterminated subpattern at position 0",
+        "assert_invalid.regex_error": "missing ), unterminated subpattern at position 0",
+        "search_source_zero_timeout.detail": "timeout_seconds must be positive",
         "search_output_oversized.refused": False,
         "search_output_oversized.echo_and_no_matches": True,
         "assert_oversized_matches.refused": False,
