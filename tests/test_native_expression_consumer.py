@@ -172,6 +172,7 @@ def test_regex_norm_reads_both_envelope_shapes() -> None:
     assert match == {
         "outcome": "match",
         "count": 1,
+        "rows": [{"file": "plain.cs", "line": 1, "context": "two token values"}],
         "line": 1,
         "context": "two token values",
     }
@@ -328,7 +329,7 @@ def test_null_selection_is_partial_because_the_route_cannot_distinguish_it() -> 
     golden = _golden_jsonpath("missing")
     matched = {"outcome": "accepted", "value": None}
     status, notes = consumer.jsonpath_case_status(golden, matched, matched, True)
-    assert status == "PARTIAL"
+    assert status == "ROUTE_ONLY"
     assert "no selection from a selected null" in notes[0]
 
 
@@ -376,15 +377,18 @@ def _output_facts(**overrides) -> dict:
         "missingTools": None,
         "launched": True,
         "output_ready": True,
-        "stop": {"call_observed": True, "error": None},
+        "stop": {"call_observed": True, "success": True, "error": None},
+        "expression": {"search_lines": [consumer.EXPRESSION_OUTPUT_LINE], "assert_lines": [consumer.EXPRESSION_OUTPUT_LINE],
+                       "smoke_default": "PASS", "smoke_count": 1, "smoke_literal": "FAIL",
+                       "smoke_literal_missing": [consumer.EXPRESSION_OUTPUT_PATTERN]},
         "checkpoint": {"status": "PASS"},
         "search_output": {"match_count": 2, "line_numbers": [1, 2], "refused_invalid": True},
         "assert_required": {"status": "PASS", "matched_line_count": 1, "missing_count": 0},
         "assert_forbidden": {"status": "FAIL", "forbidden_count": 1},
         "assert_missing": {"status": "FAIL", "missing_count": 1},
         "assert_invalid": {"refused": True, "reason": "invalid regex"},
-        "assert_oversized_matches": {"refused": True, "error": None},
-        "search_output_oversized": {"refused": True, "error": None},
+        "assert_oversized_matches": {"refused": False, "error": None, "matched": True},
+        "search_output_oversized": {"refused": False, "error": None, "echo_and_no_matches": True},
         "search_source_zero_timeout": {"refused": True, "detail": None},
     }
     facts.update(overrides)
@@ -398,6 +402,15 @@ def test_output_journey_agrees_on_the_full_journey() -> None:
         [],
         [],
     )
+
+
+@pytest.mark.parametrize("bad", ["search_lines", "assert_lines", "smoke_count", "smoke_literal_missing"])
+def test_a_different_native_expression_observation_cannot_pass(bad):
+    expected = _output_facts()
+    actual = copy.deepcopy(expected)
+    actual["expression"][bad] = None
+    status, notes, _ = consumer.output_journey_status(expected, actual, [1, 2])
+    assert status == "DIVERGENT" and any("expression." + bad in note for note in notes)
 
 
 def test_output_journey_never_agrees_when_a_tool_is_absent() -> None:
@@ -443,31 +456,13 @@ def test_output_journey_reports_a_real_fact_mismatch() -> None:
     assert "candidate search_output.match_count=1 != 2" in notes
 
 
-def test_output_journey_records_a_documented_guard_delta_without_failing_the_journey() -> None:
-    reference = _output_facts(search_output_oversized={"refused": False, "error": None})
-    candidate = _output_facts()
-    status, notes, guards = consumer.output_journey_status(reference, candidate, [1, 2])
-    assert (status, notes) == ("AGREE", [])
-    assert guards == [
-        {
-            "pointer": "search_output_oversized.refused",
-            "reference": False,
-            "candidate": True,
-            "documented": "candidate refuses a search_output pattern above 256 KiB",
-            "allowed": True,
-        }
-    ]
-
-
-def test_output_journey_downranks_an_undocumented_guard_difference() -> None:
+@pytest.mark.parametrize("section", ["search_output_oversized", "assert_oversized_matches"])
+def test_one_sided_limit_cannot_be_reported_as_parity(section):
     reference = _output_facts()
-    candidate = _output_facts(
-        assert_oversized_matches={"refused": False, "error": None}
-    )
-    status, notes, guards = consumer.output_journey_status(reference, candidate, [1, 2])
-    assert status == "PARTIAL"
-    assert "outside the documented limits" in notes[0]
-    assert [guard["allowed"] for guard in guards] == [False]
+    candidate = copy.deepcopy(reference)
+    candidate[section]["refused"] = True
+    status, notes, _ = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "DIVERGENT" and any(section in reason for reason in notes)
 
 
 # ---------------------------------------------------------------------- infrastructure
@@ -514,6 +509,41 @@ def test_remaining_processes_walks_nested_cleanup_reports() -> None:
         "candidate/output": {"remaining": 0},
     }
     assert consumer.remaining_processes(report) == 3
+
+
+def test_unanswered_key_needs_a_sent_request_an_actual_server_error_and_no_reply():
+    case = next(row for row in _corpus()["jsonpath"] if row["id"] == "surrogate-key")
+    params = {"name": "run_runtime_smoke", "arguments": {"plan": consumer.file_json_plan(case, Path("doc.json"))}}
+    def frame(direction, **message):
+        return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})}
+    sent = frame("sent", id=12, method="tools/call", params=params)
+    notification = frame("received", method="notifications/message", params={
+        "level": "error", "logger": "mcp.server.exception_handler", "data": "Internal Server Error"})
+    observed = consumer.interrupted_json_call(case, params, [sent, notification], TimeoutError())
+    assert observed["request"]["id"] == 12 and observed["norm"]["outcome"] == "unanswered_unicode_request"
+    assert observed["inbound"] == [json.loads(notification["text"])]
+    for frames in ([sent], [notification], [sent, notification, frame("received", id=12, error={"code": -32603})]):
+        assert consumer.interrupted_json_call(case, params, frames, TimeoutError())["norm"]["outcome"] == "transport_error"
+    golden = _golden_jsonpath(case["id"])
+    explicit = {"outcome": "unicode_transport_refusal", "detail": "unpaired Unicode surrogate"}
+    assert consumer.jsonpath_case_status(golden, observed["norm"], explicit, True, case)[0] == "ROUTE_ONLY"
+    assert consumer.jsonpath_case_status(golden, {"outcome": "transport_error"}, explicit, True, case)[0] != "ROUTE_ONLY"
+
+
+@pytest.mark.parametrize("fault", ["absent", "forced", "unknown_exit", "lost_debuggee", "open_stderr"])
+def test_missing_cleanup_or_process_evidence_cannot_pass(fault):
+    def closed(roles):
+        return {"exit_code": 0, "stderr_closed": True, "forced_terminations": 0, "remaining": 0,
+                "remaining_identities": [], "roles": roles, "observed": [{"role": r} for r in roles], "observed_total": len(roles)}
+    reports = {"candidate/source": closed(["server"]), "candidate/jsonpath": {"cleanup": closed(["server"]), "restarts": []},
+               "candidate/output": closed(["server", "debugger", "debuggee"])}
+    assert consumer.complete_cleanup(["candidate"], reports)
+    if fault == "absent": del reports["candidate/source"]
+    if fault == "forced": reports["candidate/output"]["forced_terminations"] = 1
+    if fault == "unknown_exit": reports["candidate/source"]["exit_code"] = None
+    if fault == "lost_debuggee": reports["candidate/output"]["roles"].remove("debuggee")
+    if fault == "open_stderr": reports["candidate/jsonpath"]["cleanup"]["stderr_closed"] = False
+    assert not consumer.complete_cleanup(["candidate"], reports)
 
 
 def test_written_evidence_keeps_surrogates_and_round_trips(tmp_path: Path) -> None:
