@@ -269,6 +269,107 @@ public sealed class LegacyDiscoveryFocusTests
         }
     }
 
+    [Fact]
+    public void LegacyObservation_AcceptsAnAttestedAlternatePrimaryForAReadOnlyFocusCall()
+    {
+        foreach (var tool in new[] { "ui_focus", "ui_get_focused_element" })
+        {
+            var request = new JsonObject { ["tool"] = tool, ["selectedWindow"] = null };
+            var response = new JsonObject
+            {
+                ["kind"] = "legacy_discovery",
+                ["window"] = new JsonObject { ["hwnd"] = "205", ["runtimeId"] = new JsonArray(9) },
+                ["data"] = new JsonObject { ["status"] = "PASS" },
+            };
+            // The release resolves an implicit read against its primary window, so a
+            // different owned root is a real answer — but only after the host proved it.
+            Assert.False(AcceptObservation(response, request));
+            Assert.False(AcceptObservation(response, request, attestedOwnedWindow: 206L));
+            Assert.True(AcceptObservation(response, request, attestedOwnedWindow: 205L));
+            response["window"] = new JsonObject { ["hwnd"] = "100", ["runtimeId"] = new JsonArray(1) };
+            Assert.True(AcceptObservation(response, request));
+        }
+    }
+
+    [Fact]
+    public void LegacyObservation_RefusesAnAttestedAlternateRootWithAnActionTarget()
+    {
+        var request = new JsonObject { ["tool"] = "ui_get_focused_element", ["selectedWindow"] = null };
+        var response = new JsonObject
+        {
+            ["kind"] = "legacy_discovery",
+            ["window"] = new JsonObject { ["hwnd"] = "205", ["runtimeId"] = new JsonArray(9) },
+            ["data"] = new JsonObject { ["status"] = "PASS" },
+            ["target"] = new JsonObject
+            {
+                ["processIdentity"] = "process_4242_start_1",
+                ["hwnd"] = "205",
+                ["rootRuntimeId"] = new JsonArray(9),
+                ["elementRuntimeId"] = new JsonArray(4),
+            },
+        };
+        Assert.False(AcceptObservation(response, request, attestedOwnedWindow: 205L));
+    }
+
+    [Fact]
+    public void LegacyObservation_AttestationDoesNotReachAnyOtherTool()
+    {
+        var response = new JsonObject
+        {
+            ["kind"] = "legacy_discovery",
+            ["window"] = new JsonObject { ["hwnd"] = "205", ["runtimeId"] = new JsonArray(9) },
+            ["data"] = new JsonObject { ["count"] = 0 },
+        };
+        foreach (var tool in new[] { "ui_query", "ui_get_window_tree", "ui_find_element" })
+        {
+            var request = new JsonObject { ["tool"] = tool, ["selectedWindow"] = null };
+            Assert.False(AcceptObservation(response, request, attestedOwnedWindow: 205L));
+        }
+    }
+
+    [Fact]
+    public void AlternateRootClaim_IsReadOnlyForAnImplicitReadOfTheTwoFocusTools()
+    {
+        JsonObject Answer(string hwnd) => new()
+        {
+            ["kind"] = "legacy_discovery",
+            ["window"] = new JsonObject { ["hwnd"] = hwnd, ["runtimeId"] = new JsonArray(9) },
+            ["data"] = new JsonObject { ["status"] = "PASS" },
+        };
+        foreach (var tool in new[] { "ui_focus", "ui_get_focused_element" })
+        {
+            // Nothing to ask the operating system about: no window, no handle.
+            var windowless = new JsonObject { ["kind"] = "legacy_discovery", ["data"] = new JsonObject() };
+            Assert.False(TryAlternateRoot(new JsonObject { ["tool"] = tool }, windowless, out var absent));
+            Assert.Equal(0L, absent);
+            // The launch window is never an alternate claim.
+            Assert.False(TryAlternateRoot(new JsonObject { ["tool"] = tool }, Answer("205"), out _, mainHwnd: 205L));
+            // A caller selection is answered as a selection, never as a claim.
+            var selected = new JsonObject
+            {
+                ["tool"] = tool,
+                ["selectedWindow"] = new JsonObject { ["hwnd"] = "205", ["runtimeId"] = new JsonArray(9) },
+            };
+            Assert.False(TryAlternateRoot(selected, Answer("205"), out _));
+            // The real claim: a different, well-formed handle for an implicit read.
+            Assert.True(TryAlternateRoot(new JsonObject { ["tool"] = tool }, Answer("205"), out var claimed));
+            Assert.Equal(205L, claimed);
+            // Every other route keeps the launch-window rule.
+            Assert.False(TryAlternateRoot(new JsonObject { ["tool"] = "ui_query" }, Answer("205"), out _));
+            Assert.False(TryAlternateRoot(new JsonObject { ["tool"] = "ui_get_window_tree" }, Answer("205"), out _));
+            // A malformed handle is not a claim either.
+            Assert.False(TryAlternateRoot(new JsonObject { ["tool"] = tool }, Answer("0"), out _));
+        }
+    }
+
+    private static bool TryAlternateRoot(JsonObject request, JsonObject result, out long hwnd, long mainHwnd = 100L)
+    {
+        object?[] values = [request, result, mainHwnd, 0L];
+        var accepted = (bool)Method(DiscoveryContract, "TryReadAlternateRoot").Invoke(null, values)!;
+        hwnd = (long)values[3]!;
+        return accepted;
+    }
+
     /// <summary>Whether the named route would admit this tool name at all.</summary>
     private static bool AdmitsTool(Type route, string tool)
     {
@@ -301,9 +402,9 @@ public sealed class LegacyDiscoveryFocusTests
             .Invoke(null, values)!;
     }
 
-    private static bool AcceptObservation(JsonObject response, JsonObject request) =>
+    private static bool AcceptObservation(JsonObject response, JsonObject request, long? attestedOwnedWindow = null) =>
         (bool)Method(DiscoveryContract, "IsLegacyObservation")
-            .Invoke(null, [response, request, "process_4242_start_1", 100L])!;
+            .Invoke(null, [response, request, "process_4242_start_1", 100L, attestedOwnedWindow])!;
 
     private static bool FitsFocusArguments(JsonObject arguments) =>
         (bool)Method(HostContract, "FitsFocusArguments").Invoke(null, [arguments])!;

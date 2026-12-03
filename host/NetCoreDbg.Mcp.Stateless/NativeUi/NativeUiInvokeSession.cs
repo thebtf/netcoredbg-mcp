@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
@@ -142,7 +143,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                         result = Refused("UNREADABLE");
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
                         ((fallback.HasValue && result.ContainsKey("target")) ||
-                         !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd)))
+                         !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd,
+                             fallback is null ? AttestedOwnedWindow(request, result, target, hwnd) : null)))
                     {
                         FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(
                             FlaUIBridge.Commands.NativeWindowReadDiagnostic.Code(FlaUIBridge.Commands.WindowReadStage.HostEnvelope));
@@ -251,6 +253,29 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// The handle the host itself re-proves for an implicit focus read, or null.
+    ///
+    /// The helper resolves an implicit read against its released primary window, which is
+    /// not always the window the process was launched with. The host therefore accepts a
+    /// different handle only after proving it independently of the helper's claim: the
+    /// window exists, it belongs to the bound process, and it is its own top-level root.
+    /// The handle comes from the answer and is never taken from a caller, and the tool is
+    /// limited to the two read-only focus routes so no action can reach an implicit
+    /// alternate root.
+    /// </summary>
+    private static long? AttestedOwnedWindow(JsonObject request, JsonObject result,
+        NativeSceneTargetIdentity target, long boundHwnd)
+    {
+        if (!NativeUiDiscoveryContract.TryReadAlternateRoot(request, result, boundHwnd, out var hwnd))
+            return null;
+        var handle = new IntPtr(hwnd);
+        if (!IsWindow(handle) || GetWindowThreadProcessId(handle, out var owner) == 0 ||
+            owner != (uint)target.ProcessId || GetAncestor(handle, GetAncestorRoot) != handle)
+            return null;
+        return hwnd;
+    }
+
     private static async Task CompleteDrainsAsync(Task drains, Func<Task, Task> drainCompletion)
     {
         await drains.ConfigureAwait(false);
@@ -272,4 +297,16 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
     };
 
     private static string CreateToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+    /// <summary>The top-level ancestor request used to prove a window owns its own root.</summary>
+    private const uint GetAncestorRoot = 2;
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
 }

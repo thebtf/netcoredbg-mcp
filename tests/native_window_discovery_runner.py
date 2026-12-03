@@ -262,6 +262,8 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
+        if os.environ.get("PARITY_MODE") == "owned-reads":
+            env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [host, "--project", fixture.parent]
     shares = {"peer": {}, "decoy": {}}

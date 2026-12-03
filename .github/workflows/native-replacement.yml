@@ -493,6 +493,12 @@ jobs:
             dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
           }
 
+      - name: Check legacy focus response and root identity contracts
+        if: env.PARITY_MODE == 'owned-reads'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyDiscoveryFocusTests|FullyQualifiedName~LegacyDiscoveryContractTests'
+
       - name: Compare installed focus reads against the WPF fixture's own keyboard focus
         if: env.PARITY_MODE == 'owned-reads'
         env:

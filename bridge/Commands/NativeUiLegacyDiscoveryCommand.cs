@@ -96,7 +96,8 @@ internal static class NativeUiLegacyDiscoveryCommand
             }
 
             stage = WindowReadStage.SelectedScope;
-            var scopeFailure = TryResolveScope(envelope.SelectedWindow, windows, boundProcessId,
+            var scopeFailure = TryResolveScope(envelope.SelectedWindow, main, windows, boundProcessId,
+                envelope.Tool is ToolFocus or ToolFocusedElement,
                 out var scope);
             if (scopeFailure is not null)
                 return Refused(scopeFailure);
@@ -1382,13 +1383,33 @@ internal static class NativeUiLegacyDiscoveryCommand
         }
     }
 
+    /// <summary>
+    /// Resolve the root a read is answered under. An explicit selection must be a live
+    /// owned top-level window. An implicit read keeps the released launch-window rule,
+    /// except for the two read-only focus observations: the release answers those against
+    /// its primary window, so they use the same released score over the same owned list,
+    /// and the host independently re-proves the resulting handle before accepting it.
+    /// A miss never re-selects, so a focused element outside the chosen root stays absence
+    /// rather than quietly moving the answer to another window.
+    /// </summary>
     private static string? TryResolveScope(
         JsonObject? selectedWindow,
+        AutomationElement main,
         List<AutomationElement> windows,
         int pid,
+        bool implicitFocusRead,
         out WindowScope scope)
     {
         scope = default;
+        if (selectedWindow is null && !implicitFocusRead)
+        {
+            var mainHandle = ElementCommands.SafeHandle(main);
+            scope = new WindowScope(main, mainHandle.ToInt64(),
+                mainHandle.ToInt64().ToString(CultureInfo.InvariantCulture),
+                NativeUiInvokeCommand.ReadRuntimeId(main));
+            return null;
+        }
+
         if (selectedWindow is null)
         {
             var primary = ElementCommands.SelectPrimaryWindow(windows);
