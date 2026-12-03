@@ -821,19 +821,12 @@ def resume_body(
     exit_code: int | None = None,
     thread: int | None = None,
 ) -> dict[str, Any]:
-    """The ordinary resume reply, in both peers' spellings (they differ only in keys)."""
-    actions = ["get_output", "pause_execution", "get_debug_state", "stop_debug"]
     return {
-        "state": state,
-        "next_actions": actions,
-        "data": {
-            "state": state,
-            "reason": None,
-            "timed_out": timed_out,
-            "thread_id": thread,
-            "exit_code": exit_code,
-            "message": "still running",
-        },
+        "state": state, "reason": None, "timed_out": timed_out, "thread_id": thread,
+        "message": "Program is still running after timeout. Breakpoint may not have been reached.",
+        "next_actions": ["get_output", "pause_execution", "get_debug_state", "stop_debug"],
+        "description": "", "text": "",
+        **({"exit_code": exit_code} if exit_code is not None else {}),
     }
 
 
@@ -926,7 +919,7 @@ def test_a_resume_that_kept_the_stale_stopped_thread_is_refused() -> None:
 
 def test_a_resume_that_reports_a_stop_reason_while_running_is_refused() -> None:
     body = resume_body(state="running")
-    body["data"]["reason"] = "entry"
+    body["reason"] = "entry"
     with pytest.raises(ValueError, match="reason='entry'"):
         observations.require_resume(observations.resume_outcome(body))
 
@@ -940,7 +933,7 @@ def test_a_resume_without_its_wait_having_elapsed_is_refused() -> None:
 
 def test_a_resume_without_a_message_is_refused() -> None:
     body = resume_body(state="running")
-    body["data"]["message"] = ""
+    body["message"] = ""
     with pytest.raises(ValueError, match="carried no message"):
         observations.require_resume(observations.resume_outcome(body))
 
@@ -1063,14 +1056,22 @@ ARCHIVED_WHEEL_TIMED_OUT_CONTINUE = (
 
 
 def archived_continue(text: str) -> dict[str, Any]:
-    """A recorded reply in the modern envelope both peers wrap their payload in."""
-    payload = json.loads(text)
-    return {
-        "state": payload["state"],
-        "next_actions": payload.get("next_actions", []),
-        "message": "",
-        "data": payload,
-    }
+    return json.loads(text)
+
+
+@pytest.mark.parametrize("mutation", ["extra_exit", "lost_text", "wrong_advice", "reordered_actions"])
+def test_resume_preserves_the_received_field_set_and_recovery_order(mutation: str) -> None:
+    body = archived_continue(ARCHIVED_WHEEL_TIMED_OUT_CONTINUE)
+    if mutation == "extra_exit":
+        body["exit_code"] = None
+    elif mutation == "lost_text":
+        del body["text"]
+    elif mutation == "wrong_advice":
+        body["message"] = "Try again."
+    else:
+        body["next_actions"].reverse()
+    with pytest.raises(ValueError):
+        observations.require_resume(observations.resume_outcome(body))
 
 
 def test_the_archived_native_timed_out_continue_is_now_refused() -> None:

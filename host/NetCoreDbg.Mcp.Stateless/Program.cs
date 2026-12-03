@@ -3238,6 +3238,19 @@ internal static partial class Program
                     var observed = LegacySnapshot(sessionId);
                     var timedOut = ProjectLegacyTimedOutExecution(
                         observed.State, observed.Reason, observed.ThreadId, observed.ExitCode);
+                    if (timedOut.State == "running")
+                        return new CallToolResult
+                        {
+                            IsError = false,
+                            ResultType = context.JsonRpcRequest.Context?.ProtocolVersion == "2026-07-28" ? "complete" : null,
+                            Content = [new TextContentBlock { Text = JsonSerializer.Serialize(new
+                            {
+                                state = timedOut.State, reason = timedOut.Reason, thread_id = timedOut.ThreadId,
+                                timed_out = true, message = timedOut.Message,
+                                next_actions = new[] { "get_output", "pause_execution", "get_debug_state", "stop_debug" },
+                                description = "", text = "",
+                            }) }],
+                        };
                     return LegacyExecution(timedOut.State, timedOut.Reason, timedOut.ThreadId, true,
                         timedOut.ExitCode, timedOut.Message);
                 }
@@ -5087,11 +5100,8 @@ internal static partial class Program
             ProjectLegacyTimedOutExecution(string observedState, string? observedReason, int? observedThreadId, int? observedExitCode) =>
             observedState switch
             {
-                // A running session has no current stopped thread, so ``observedThreadId`` is
-                // null here by construction (continued clears it). The thread the wait was
-                // addressed to is never an input to this projection.
-                "running" => ("running", null, observedThreadId, observedExitCode,
-                    "Program is still running after timeout. No subsequent stop was observed."),
+                "running" => ("running", null, null, null,
+                    "Program is still running after timeout. Breakpoint may not have been reached."),
                 "stopped" => ("stopped", observedReason, observedThreadId, observedExitCode,
                     "Program stopped after timeout."),
                 "terminated" => ("terminated", null, null, observedExitCode,

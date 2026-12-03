@@ -605,6 +605,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install uv==0.13.5 psutil==7.2.2
 
+      - name: Check legacy liveness and resume contracts on the isolated Windows worker
+        if: matrix.platform == 'windows-x64' && inputs.lifecycle_journey == 'observations'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyPublicProjectionTests|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchCompatibility_InspectsWithoutClaimingAShimSwap'
+
       - name: Run the two-sided launch diagnostic
         env:
           LIFECYCLE_JOURNEY: ${{ inputs.lifecycle_journey || 'full' }}

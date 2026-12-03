@@ -300,7 +300,10 @@ def resume_outcome(payload: dict[str, Any]) -> dict[str, Any]:
         # The actions the reply itself offers. A program that is still running can be
         # paused, so the reply advertising only reads and a stop is a defect the archive
         # shows: the released wheel offers pause_execution here.
-        "nextActions": payload.get("next_actions", data.get("next_actions")),
+        "nextActions": data.get("next_actions"),
+        "fields": sorted(payload),
+        "description": data.get("description"),
+        "text": data.get("text"),
     }
 
 
@@ -523,6 +526,12 @@ def require_resume(outcome: dict[str, Any]) -> dict[str, Any]:
         "get_debug_state" in (outcome["nextActions"] or ()),
         f"The resume offers {outcome['nextActions']!r} without a way to re-read the state",
     )
+    require(outcome["message"] == "Program is still running after timeout. Breakpoint may not have been reached."
+            and outcome["nextActions"] == ["get_output", "pause_execution", "get_debug_state", "stop_debug"],
+            "The running timeout changed the released message or recovery action order")
+    require(outcome["fields"] == sorted(("state", "reason", "thread_id", "timed_out", "message", "next_actions",
+                                         "description", "text")) and outcome["description"] == outcome["text"] == "",
+            "The running timeout changed the released field set or last-stop text")
     return outcome
 
 
