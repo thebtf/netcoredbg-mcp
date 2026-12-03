@@ -89,7 +89,8 @@ def foreground_side(originals, frames, samples, file, profile, side, denied):
         witnesses = [json.loads(line) for line in file('decoy-witnesses.jsonl').read_text(encoding='utf-8').splitlines()]
         require([s['label'] for s in witnesses] == ['before-foreground','after-foreground','released-foreground'], 'missing ordered foreground guard witnesses')
         confirmed_guarded_refusal(data, pre, end, [s['observation'] for s in witnesses])
-        facts['guardedRefusal'] = True
+        facts.update(guardedRefusal=True, logicalTargetWindowBefore=pre['focus']['keyboardWindowRole'],
+                     logicalTargetWindowAfter=end['focus']['keyboardWindowRole'])
     else:
         require(facts['receiverTransition'], 'no actual foreground transition in the positive scene')
     if profile == 'primary':
@@ -130,7 +131,12 @@ def collect(output, stamp):
                 pool.append((stage, FRONT[0], {'observed': 'guarded OS refusal' if stage.endswith('denial') else 'witnessed foreground transition',
                                               'reference': cells['reference'], 'actual': cells['candidate']}))
             else:
-                for key, records in comparison.items():
+                from .native_window_life_replay import reconstruct
+                from .native_window_read_pair import compare_pair
+                original = {side: reconstruct(stage, profile, side, data[0], data[2], data[3]) for side, data in peers.items()}
+                rebuilt = compare_pair(original['reference'], original['candidate'], READS if stage == 'reads' else CONTROLS)
+                check_equal(comparison, rebuilt, 'window results replayed from original MCP and receiver journals')
+                for key, records in rebuilt.items():
                     require(len(records) == 1 and records[0]['framework'] == 'wpf', 'wrong window comparison')
                     row = records[0]
                     bind_pairs(row['reference']['calls'], peers['reference'][0]); bind_pairs(row['actual']['calls'], peers['candidate'][0])
@@ -165,7 +171,7 @@ def assemble(output, stamp, *, store):
             stage = 'reads' if tool in READS else 'foreground' if tool in FRONT else 'controls'
             for profile, pool in pools.items():
                 matches = [r for r in pool if r[0] == stage and any(p['request']['params']['name'] == tool and
-                           (arg is None or arg in p['request']['params']['arguments']) for p in r[2]['actual']['calls'])]
+                           (arg is None or p['request']['params']['arguments'].get(arg) is not None) for p in r[2]['actual']['calls'])]
                 require(matches, f'no paired {profile} call for {key}')
                 rows[profile] = sorted(matches, key=lambda r: (r[1] != key, not r[1].startswith('tool:'), r[1]))[:1]
             profiles.append(emit(key, rows))
@@ -175,7 +181,10 @@ def assemble(output, stamp, *, store):
         for profile, pool in pools.items():
             needed = ({'tool:ui_maximize_window','tool:ui_minimize_window','tool:ui_restore_window','tool:ui_move_window','tool:ui_resize_window',
                        'tool:ui_close_window','tool:ui_set_focus','tool:ui_get_focused_element','AC-029-1'} if case == CASES[0] else
-                      {'invalid-width', 'invalid-height', 'refused:Discovery Decoy', 'AC-029-2'})
+                      {'invalid-width', 'invalid-height', 'refused:Discovery', 'refused:Discovery Decoy', 'AC-029-2'})
+            if case == CASES[0] and profile == 'primary':
+                needed.update(('default-before-selection','initial/named-b','focus-before-default','initial/tool:ui_maximize_window',
+                               'initial/tool:ui_restore_window','initial/switched-b','initial/reselected-a'))
             if case == CASES[1] and profile == 'primary': needed.add('stale-secondary')
             selected = [r for r in pool if r[1] in needed]
             require({r[1] for r in selected} == needed, 'missing transition or refusal witnesses for ' + case)

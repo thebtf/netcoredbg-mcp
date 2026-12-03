@@ -94,6 +94,8 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     async with asyncio.timeout(40):
         while (raw := read_observation(oracle_dir)) is None or len((raw.get('focus') or {}).get('windows', [])) != 2:
             await asyncio.sleep(0.08)
+    witness_log(oracle_dir, 'initial-fixture', raw, next_request=wire.next_id)
+    witness_log(decoy_dir, 'initial-decoy', foreign)
     before = await sample(oracle, wire.next_id)
     require(foreign['pid'] != before['pid'] and all(w['hwnd'] != foreign['handle'] and w['state'] == 'Normal'
             for w in before['windows'].values()), 'expected two normal owned windows distinct from the decoy')
@@ -115,9 +117,6 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     recorder.record('default-before-selection', 'observed the untouched default and both initially normal windows',
                     {'reply': first.envelope, 'states': states}, [first])
     before = first_sample
-    if combined:
-        from .native_control_focus_consumer import observe as observe_control
-        await observe_control(wire, recorder, oracle, decoy, before, profile)
     if initial_only or combined and profile == 'primary':
         require(first.error is None and first.body == {'restored': True, 'window_title': TITLES['A']},
                 f'the first title-less request did not restore the released primary A: {first.envelope}')
@@ -145,7 +144,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             require(answer.error is None and answer.body == {FLAGS[name]: True, 'window_title': TITLES[role]}, f'{key}: {answer.envelope}')
             states = transition(before, after, role, wanted)
             recorder.record(('initial/' + key) if combined else key, 'both window identities, states and change counters were sampled',
-                            {'states': states, 'reply': answer.envelope}, [answer])
+                            {'states': states, 'reply': answer.envelope}, [switched, answer] if key == 'switched-b' else [answer])
             before = after
         end = await decoy.bracket()
         require_fresh_pair(guard, end, before)
@@ -155,6 +154,12 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         witness_log(decoy_dir, 'after-default-sequence', end[1])
         if initial_only:
             return recorder
+        reset = await call(wire, 'ui_switch_window', {'automation_id': WINDOW_IDS['A']})
+        require(reset.error is None and reset.body.get('switched') is True and reset.body.get('automationId') == WINDOW_IDS['A'], 'control focus requires the original A')
+        recorder.record('initial/reselected-a', 'explicitly selected A before the control focus sequence', reset.envelope, [reset])
+    if combined:
+        from .native_control_focus_consumer import observe as observe_control
+        await observe_control(wire, recorder, oracle, decoy, before, profile)
     cases = [('ui_maximize_window', {'window_title': 'oVeRy MaIn'}, 'A', 'Maximized', ''),
              ('ui_restore_window', {'window_title': TITLES['A']}, 'A', 'Normal', ''),
              ('ui_minimize_window', {'window_title': 'fOcUs SeCoNd'}, 'B', 'Minimized', ''),

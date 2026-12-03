@@ -73,12 +73,13 @@ def test_guarded_refusal_requires_an_actual_os_denial_unchanged_focus_and_releas
     from .native_window_state_consumer import snapshot
     from .test_native_control_focus_consumer import raw
 
-    start, end = raw('A'), raw('A')
+    start, end = raw(None), raw(None)
     before = snapshot(start)
     pid = before['pid']; target = int(before['windows']['B']['hwnd'])
     for seq, record in enumerate((start, end), 1):
         record['seq'] = seq
         record['focus'].update(foregroundRole=None, keyboardWindowRole=None, keyboard=None, observedForegroundPid=101, observedForegroundHwnd=909)
+    end['focus']['keyboardWindowRole'] = 'B'  # A dispatcher-local target is not foreground keyboard ownership.
     owners = [{'seq': n, 'handle': '909', 'pid': 101, 'foregroundGuard': {'state': guard, 'foregroundHwnd': 909, 'keyboardHwnd': 909}}
               for n, guard in enumerate(('locked', 'locked', 'released'), 1)]
     report = {'hwnd': target, 'target': {'hwnd': target, 'expected_pid': pid, 'observed_pid': pid}, 'foreground': {'hwnd': 909, 'pid': 101},

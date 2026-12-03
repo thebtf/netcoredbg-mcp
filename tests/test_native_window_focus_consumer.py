@@ -574,6 +574,35 @@ def _drive(peer: Peer, side: str, profile: str) -> Recorder:
     )
 
 
+@pytest.mark.parametrize('profile', ['primary', 'fallback'])
+def test_offline_replay_must_match_the_exact_request_and_receiver_samples(peer, tmp_path, profile):
+    from .native_window_life_replay import reconstruct
+
+    built = peer(tmp_path / profile, profile)
+    wire = built.wire
+    answer = wire.response
+    original = {}
+
+    async def recording_response(ident):
+        response = await answer(ident)
+        original[ident] = {'request': {'jsonrpc': '2.0', 'id': ident, **wire.requests[ident]}, 'response': response}
+        return response
+
+    wire.response = recording_response
+    live = _drive(built, 'reference', profile)
+    ident = wire.next_id
+    original[ident] = {'request': {'id': ident, 'params': {'name': 'stop_debug', 'arguments': {}}}, 'response': {'id': ident, 'result': {}}}
+    samples = [json.loads(line) for line in (built.oracle / 'witnesses.jsonl').read_text().splitlines()]
+    def file(suffix):
+        assert suffix == 'decoy-witnesses.jsonl'
+        return built.decoy / 'witnesses.jsonl'
+    saved = reconstruct('reads', profile, 'reference', original, samples, file)
+    assert saved.rows['AC-029-1']['facts'] == live.rows['AC-029-1']['facts']
+    samples[1]['nextRequest'] += 1
+    with pytest.raises(ValueError, match='receiver acknowledged a different'):
+        reconstruct('reads', profile, 'reference', original, samples, file)
+
+
 def test_journey_records_every_primary_row(peer, tmp_path):
     recorder = _drive(peer(tmp_path / "primary", "primary"), "reference", "primary")
 

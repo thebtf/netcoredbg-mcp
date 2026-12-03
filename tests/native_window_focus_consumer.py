@@ -402,6 +402,8 @@ async def journey(
                 if started is not None and initial is not None:
                     break
             await asyncio.sleep(0.08)
+    witness_log(oracle_dir, 'initial-fixture', raw, next_request=wire.next_id)
+    witness_log(decoy_dir, 'initial-decoy', witness)
     require(started is not None and initial is not None, f"{side} never published a focus scene")
     require(started["pid"] != witness["pid"], f"{side} bound a process that is also the decoy")
     require(

@@ -39,7 +39,7 @@ def test_historical_fallback_label_is_not_native_executor_evidence():
     item = {'requestId':'5','correlationId':'one','window':{'hwnd':'42','runtimeId':[1,2]},'helperPid':199,'elementRuntimeId':[1,9],'executor':'IUIAutomationElement.SetFocus'}
     def check(records):
         return verify_executions(frames, '\n'.join('NATIVE_CONTROL_FOCUS ' + json.dumps(r) for r in records),
-                                 [{'label':'confirmed-focus:5','observation':{'pid':170,'focus':{'keyboardWindowRole':'B','windows':[{'role':'B','visible':True,'handle':'42'}]}}}],
+                                 [{'label':'confirmed-focus:5','observation':{'pid':170,'focus':{'keyboardWindowRole':'B','keyboard':'unique-b','windows':[{'role':'B','visible':True,'handle':'42','controls':[{'automationId':'unique-b','value':'A','hasKeyboardFocus':True}]}]}}}],
                                  170, 'fallback')
     assert check([item]) == [item]
     for records in ([], [item, item], [{**item,'requestId':'8'}], [{**item, 'executor':'pywinauto'}], [{**item,'window':{'hwnd':'43','runtimeId':[1,2]}}]):

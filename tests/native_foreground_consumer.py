@@ -111,7 +111,8 @@ def confirmed_guarded_refusal(report, start, end, owner_samples):
     for raw in (start, end):
         focus = raw['focus']
         require(focus['observedForegroundHwnd'] == hwnd and focus['observedForegroundPid'] == owner and
-                focus['foregroundRole'] is None and focus['keyboardWindowRole'] is None and focus['keyboard'] is None,
+                focus['foregroundRole'] is None and focus['keyboard'] is None and
+                all(c['hasKeyboardFocus'] is False for w in focus['windows'] for c in w['controls']),
                 'the target acquired foreground or keyboard focus')
     target = report['target']; pid = before['pid']
     require(target['expected_pid'] == target['observed_pid'] == pid and target['hwnd'] == report['hwnd'] and
@@ -144,7 +145,8 @@ async def observe(wire, recorder, oracle, decoy, before, profile, *, denial=Fals
     facts = classify(result.body, before['pid'], handles, prior['focus'], raw['focus'])
     if denial:
         confirmed_guarded_refusal(result.body, prior, raw, [guard[1], end[1], released[1]])
-        facts['guardedRefusal'] = True
+        facts.update(guardedRefusal=True, logicalTargetWindowBefore=prior['focus']['keyboardWindowRole'],
+                     logicalTargetWindowAfter=raw['focus']['keyboardWindowRole'])
     calls = [result]
     if profile == 'primary':
         tree = await call(wire, 'ui_get_window_tree', {'max_depth': 1, 'max_children': 2})

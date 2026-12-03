@@ -50,6 +50,17 @@ def verify_executions(frames, diagnostics, witnesses, fixture_pid, profile):
         role = raw['focus']['keyboardWindowRole']
         window = next(w for w in raw['focus']['windows'] if w['role'] == role)
         require(ident not in roots and raw['pid'] == fixture_pid and window['visible'] is True, 'conflicting focus receiver')
+        req = requests[int(ident)]['params']['arguments']
+        if any(req.values()):
+            control_id = raw['focus']['keyboard']
+            held = [c for w in raw['focus']['windows'] for c in w['controls'] if c['hasKeyboardFocus']]
+            require(len(held) == 1 and held[0]['automationId'] == control_id and held[0] in window['controls'], 'receipt does not identify the receiving control')
+            actual = held[0]
+            require(not req.get('automation_id') or req['automation_id'] == control_id, 'wrong focused AutomationId')
+            require(not req.get('name') or req['name'] == actual['value' if profile == 'fallback' else 'name'], 'wrong focused name')
+            require(not req.get('control_type') or req['control_type'] == actual['controlType'], 'wrong focused control type')
+            if req.get('root_id') and not any(req.get(k) for k in ('name','automation_id','control_type')):
+                require(req['root_id'] == control_id, 'wrong focused root-only control')
         roots[ident] = window['handle']
     require(roots.keys() == successes, 'missing or unexpected independent focus receiver')
     require(len({r['correlationId'] for r in receipts}) == len(receipts), 'reused focus exchange')
@@ -130,6 +141,8 @@ async def observe_optional(wire, recorder, oracle, decoy, before):
     end = await decoy.bracket()
     require_fresh_pair(guard, end, before)
     witness_log(decoy.directory, 'before-control-focus', guard[1]); witness_log(decoy.directory, 'after-control-focus', end[1])
+    id_b = recorder.rows['optional-id-b']['facts']
+    require(id_b['beforeControl'] != CONTROL_B and id_b['afterControl'] == CONTROL_B, 'B-by-ID did not move focus')
     require(successful == {'id','name','scoped','root-only'} and transitions > 0,
             f'no complete positive fallback evidence: supported selector modes {sorted(successful)}, real transitions {transitions}')
     return recorder
@@ -142,7 +155,7 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
     if profile == 'fallback':
         return await observe_optional(wire, recorder, oracle, decoy, before)
     current = CONTROL_A
-    cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2, 'xpath':None}, CONTROL_A2),
+    cases = [('tool:ui_set_focus', {'automation_id':CONTROL_A2}, CONTROL_A2),
                                 ('focus-by-name', {'name':NAME_A}, CONTROL_A),
                                 ('focus-inside-root', {'root_id':MAIN_ROOT_ID, 'automation_id':CONTROL_A2, 'control_type':'Edit'}, CONTROL_A2)]
     for key, args, expected in cases:
@@ -155,6 +168,13 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         require(readback.error is None and readback.body.get('automationId') == expected, 'subsequent focused-element read did not identify the fixture receiver')
         recorder.record(key, 'requested the control once and confirmed its independent keyboard-focus event/state',
                         {'reply': reply.envelope, 'keyboard': current, 'publicRead': readback.body.get('automationId')}, [reply, readback])
+    # Both peers must refuse this absent control. Supplying an empty XPath is not an XPath observation.
+    selector = {'automation_id': 'MissingControlOutsideFocusScene', 'xpath': "//*[@AutomationId='MissingControlOutsideFocusScene']"}
+    refused = await call(wire, 'ui_set_focus', selector)
+    raw = await sample_raw(oracle, wire.next_id)
+    require(refused.error and snapshot(raw) == before and raw['focus']['keyboard'] == current, 'unresolvable XPath focus request was not refused without effects')
+    recorder.record('tool:ui_set_focus/xpath', 'a real XPath and missing ID did not move focus; retain both provider diagnostics',
+                    {'refused': True, 'keyboard': current}, [refused])
     if recorder.side == 'candidate':
         other = CONTROL_A if current == CONTROL_A2 else CONTROL_A2
         for field, value in [('root_id', 'ScopedFocusRootB'), ('control_type', 'Button'), ('name', 'No such edit name'), ('xpath', '//Button')]:
