@@ -143,7 +143,7 @@ public sealed class NativeLegacyLoggingTests
 
         Assert.Equal("channel-processing", Category(duringHandshake));
         Assert.Equal("process-startup", Category(beforeHandshake));
-        Assert.Equal("host-preparation", Category(unrecorded));
+        Assert.Equal("host-side", Category(unrecorded));
     }
 
     [Fact]

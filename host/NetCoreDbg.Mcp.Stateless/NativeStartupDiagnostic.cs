@@ -24,7 +24,7 @@ internal static class NativeStartupDiagnostic
     internal const string PhaseStarted = "started";
     internal const string PhaseUnrecorded = "unrecorded";
 
-    internal const string CategoryHostPreparation = "host-preparation";
+    internal const string CategoryHostSide = "host-side";
     internal const string CategoryProcessStartup = "process-startup";
     internal const string CategoryRefused = "dap-refused";
     internal const string CategoryProtocolShape = "dap-protocol-shape";
@@ -55,9 +55,9 @@ internal static class NativeStartupDiagnostic
         // A failure that already knows its category is not re-derived from its type.
         if (cause.Data[CategoryKey] is string recorded) return recorded;
         var phase = Phase(failure);
-        // No handshake step was recorded, so the failure belongs to host preparation
-        // (provisioning, staging, environment) and cannot be attributed to DAP.
-        if (phase == PhaseUnrecorded) return CategoryHostPreparation;
+        // No handshake step was recorded, so the failure belongs to host-side work
+        // (provisioning, staging, registration) and cannot be attributed to DAP.
+        if (phase == PhaseUnrecorded) return CategoryHostSide;
         return phase == PhaseProcessStartup
             ? CategoryBeforeProtocol(cause)
             : CategoryDuringHandshake(cause);
