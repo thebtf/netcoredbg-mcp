@@ -14,17 +14,26 @@ MAINTAINED = 'f20c843bb27d7721d5f813c7769a9a1f2c4f84e0'
 SOURCE = ('netcoredbg_mcp/ui/foreground.py', 'netcoredbg_mcp/tools/ui.py', 'netcoredbg_mcp/ui/flaui_client.py')
 
 
+def export_maintained(root, repo):
+    source = root / 'maintained-source'
+    source.mkdir()
+    archive = root / 'maintained-source.tar'
+    paths = ['pyproject.toml', 'README.md', 'LICENSE', 'src', 'bridge', 'scripts/build-netcoredbg-enc.ps1', 'tools/enc_compiler']
+    # git archive applies checkout EOL conversion. Package the committed bytes on Windows, too.
+    subprocess.run(['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=tar',
+                    f'--output={archive}', MAINTAINED, *paths], cwd=repo, check=True)
+    with tarfile.open(archive) as members:
+        members.extractall(source, filter='data')
+    return source
+
+
 def maintained_install(root, requirements, primary):
     """Build a separately named installation; never patch the frozen wheel or install over it."""
     repo = Path(__file__).resolve().parents[1]
     def blob(rev, path):
         return subprocess.check_output(['git','show',f'{rev}:{path}'], cwd=repo)
     require(blob(RELEASE, 'uv.lock') == blob(MAINTAINED, 'uv.lock') and blob(RELEASE, 'pyproject.toml') == blob(MAINTAINED, 'pyproject.toml'), 'maintained dependency inputs differ from the verified release inputs')
-    source = root / 'maintained-source'; source.mkdir()
-    archive = root / 'maintained-source.tar'
-    paths = ['pyproject.toml', 'README.md', 'LICENSE', 'src', 'bridge', 'scripts/build-netcoredbg-enc.ps1', 'tools/enc_compiler']
-    subprocess.run(['git','archive','--format=tar',f'--output={archive}',MAINTAINED,*paths], cwd=repo, check=True)
-    with tarfile.open(archive) as members: members.extractall(source, filter='data')
+    source = export_maintained(root, repo)
     dist = root / 'maintained-dist'
     subprocess.run(['uv','build','--wheel','--out-dir',dist], cwd=source, check=True, timeout=120)
     wheel, = dist.glob('*.whl')
@@ -88,7 +97,14 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
     end = await decoy.bracket()
     require_fresh_pair(guard, end, before)
     witness_log(decoy.directory, 'before-foreground',guard[1]); witness_log(decoy.directory,'after-foreground',end[1])
-    recorder.record('tool:ui_bring_to_front','one ordinary OS request, independently sampled once before and after',facts,[result])
+    calls = [result]
+    if profile == 'primary':
+        from .native_window_focus_consumer import WINDOW_IDS
+        tree = await call(wire, 'ui_get_window_tree', {'max_depth': 1, 'max_children': 2})
+        require(tree.error is None and tree.body.get('automationId') in WINDOW_IDS.values(), 'primary provider could not read an owned window after activation')
+        facts['providerRoot'] = tree.body['automationId']
+        calls.append(tree)
+    recorder.record('tool:ui_bring_to_front','one ordinary OS request, independently sampled once before and after',facts,calls)
     return recorder
 
 
