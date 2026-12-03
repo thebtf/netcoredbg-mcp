@@ -268,7 +268,37 @@ public static class ElementCommands
     internal static List<AutomationElement> GetProcessTopLevelWindows(UIA3Automation automation)
     {
         var pid = JsonRpcHandler.RequireOriginalConnectedProcess();
+        var windows = GetDesktopTopLevelWindows(automation, pid);
+        JsonRpcHandler.RequireOriginalConnectedProcess();
+        return windows;
+    }
 
+    /// <summary>
+    /// Enumerate live top-level windows for an explicitly bound process without
+    /// touching the retained JSON-RPC connection state. The native helper pipe
+    /// never calls <c>connect</c>, so it cannot use the retained-connection guard.
+    /// The list comes from the process's own native top-level windows: UIA presents
+    /// a Win32-owned dialog as a child of the window that owns it, so a desktop
+    /// child walk loses the dialog and hides its controls inside the owner's tree.
+    /// </summary>
+    internal static List<AutomationElement> GetProcessTopLevelWindows(UIA3Automation automation, int pid)
+    {
+        try
+        {
+            return NativeTopLevelWindowDiscovery.Enumerate(automation, pid);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"Unable to enumerate live top-level windows for connected process {pid}.", ex);
+        }
+    }
+
+    /// <summary>
+    /// The retained JSON-RPC route keeps its released desktop-child enumeration.
+    /// </summary>
+    private static List<AutomationElement> GetDesktopTopLevelWindows(UIA3Automation automation, int pid)
+    {
         var result = new List<AutomationElement>();
         var seen = new HashSet<IntPtr>();
         try
@@ -291,8 +321,6 @@ public static class ElementCommands
             throw new InvalidOperationException(
                 $"Unable to enumerate live top-level windows for connected process {pid}.", ex);
         }
-
-        JsonRpcHandler.RequireOriginalConnectedProcess();
 
         return result;
     }
@@ -1241,15 +1269,36 @@ public static class ElementCommands
             new(null, reason);
     }
 
+    /// <summary>
+    /// Unique match inside one root's own subtree. <paramref name="excluded"/> names
+    /// elements that belong to another live top-level window of the bound process:
+    /// UIA may nest such a window inside this root's control tree, and its contents
+    /// are that window's, so they neither match nor widen an ambiguity here.
+    /// <para>
+    /// <paramref name="maximumNodes"/> bounds the elements admitted as this root's own
+    /// content. <paramref name="maximumExcludedRoots"/> bounds the sibling roots that
+    /// may be stepped over; an excluded child is charged there and never against the
+    /// root's own budget. Every element dequeued still charges a single hard
+    /// inspection ceiling, so total provider work stays bounded. Any exhaustion
+    /// reports <see cref="GuardedSelectorOutcome.Unobservable"/>; nothing is skipped
+    /// as a success.
+    /// </para>
+    /// </summary>
     internal static GuardedSelectorResolution ResolveUniqueBoundElement(
         AutomationElement root,
         JsonObject selector,
         int boundProcessId,
         int maximumNodes,
-        bool requireReadableAutomationId = false)
+        bool requireReadableAutomationId = false,
+        Func<AutomationElement, bool>? excluded = null,
+        int maximumExcludedRoots = 0)
     {
         if (maximumNodes is < 1 or > 4_096)
             throw new ArgumentOutOfRangeException(nameof(maximumNodes));
+        if (maximumExcludedRoots is < 0 or > 4_096)
+            throw new ArgumentOutOfRangeException(nameof(maximumExcludedRoots));
+
+        var inspectionLimit = maximumNodes + maximumExcludedRoots;
 
         var automationId = ReadGuardedSelectorText(selector, "automationId");
         var name = ReadGuardedSelectorText(selector, "name");
@@ -1261,6 +1310,8 @@ public static class ElementCommands
         var queue = new Queue<AutomationElement>();
         queue.Enqueue(root);
         var visited = 0;
+        var inspections = 0;
+        var excludedRoots = 0;
         var matches = new List<AutomationElement>(2);
         var truncated = false;
 
@@ -1268,6 +1319,13 @@ public static class ElementCommands
         {
             var element = queue.Dequeue();
             visited++;
+            if (++inspections > inspectionLimit)
+            {
+                return new GuardedSelectorResolution(
+                    GuardedSelectorOutcome.Unobservable, null, matches.Count,
+                    "The bounded selector traversal exceeded its provider inspection limit.");
+            }
+
             var processId = TryReadProcessId(element);
             if (processId is null)
             {
@@ -1337,6 +1395,26 @@ public static class ElementCommands
 
                 foreach (var child in children)
                 {
+                    // Another live top-level window of the bound process owns its
+                    // own discovery root, so its controls are not this root's
+                    // matches. The sibling is charged to the excluded allowance
+                    // instead of this root's node budget: a window the caller
+                    // already enumerated cannot consume the result budget of the
+                    // root it is merely nested beside.
+                    if (excluded is not null && excluded(child))
+                    {
+                        if (excludedRoots >= maximumExcludedRoots || inspections >= inspectionLimit)
+                        {
+                            return new GuardedSelectorResolution(
+                                GuardedSelectorOutcome.Unobservable, null, matches.Count,
+                                "The bounded selector traversal could not step over every sibling root.");
+                        }
+
+                        excludedRoots++;
+                        inspections++;
+                        continue;
+                    }
+
                     if (visited + queue.Count >= maximumNodes)
                     {
                         truncated = true;

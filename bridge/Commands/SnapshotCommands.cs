@@ -22,6 +22,17 @@ public static class SnapshotCommands
         "window",
     };
 
+    internal static int QueryPageSize(JsonNode? supplied)
+    {
+        if (supplied is null) return 20;
+        // JsonNode.GetValue<int>() changed its exception on overflow between runtimes.
+        // Parse the wire number as Int32 before clamping, as the released bridge did.
+        var value = supplied.AsValue();
+        var size = value.TryGetValue<System.Text.Json.JsonElement>(out var number)
+            ? number.GetInt32() : value.GetValue<int>();
+        return Math.Clamp(size, 1, 20);
+    }
+
     public static JsonNode UiQuery(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
     {
         if (mainWindow is null)
@@ -29,10 +40,8 @@ public static class SnapshotCommands
 
         var selector = @params?["selector"] as JsonObject ?? new JsonObject();
         var fields = ReadFields(@params);
-        var maxResults = Math.Max(1, Math.Min(@params?["maxResults"]?.GetValue<int>() ?? 20, 20));
+        var maxResults = QueryPageSize(@params?["maxResults"]);
         var elements = ResolveElements(selector, automation, mainWindow, maxResults + 1);
-        var returned = elements.Take(maxResults).ToList();
-        var records = new JsonArray();
         Dictionary<IntPtr, AutomationElement>? windows = null;
         if (fields.Contains("window"))
         {
@@ -53,8 +62,15 @@ public static class SnapshotCommands
             }
         }
 
-        foreach (var element in returned)
-            records.Add(BuildRecord(element, fields, automation, windows));
+        return BuildQueryResult(fields, maxResults, elements, automation, windows, JsonRpcHandler.ProcessId);
+    }
+
+    internal static JsonObject BuildQueryResult(List<string> fields, int maxResults, IReadOnlyList<AutomationElement> elements,
+        UIA3Automation automation, Dictionary<IntPtr, AutomationElement>? windows, int boundProcessId)
+    {
+        var records = new JsonArray();
+        foreach (var element in elements.Take(maxResults))
+            records.Add(BuildRecord(element, fields, automation, windows, boundProcessId));
 
         return new JsonObject
         {
@@ -94,7 +110,7 @@ public static class SnapshotCommands
                selector.ContainsKey("xpath");
     }
 
-    private static List<string> ReadFields(JsonNode? @params)
+    internal static List<string> ReadFields(JsonNode? @params)
     {
         var fieldsNode = @params?["fields"] as JsonArray;
         if (fieldsNode is null || fieldsNode.Count == 0)
@@ -115,7 +131,8 @@ public static class SnapshotCommands
         AutomationElement element,
         List<string> fields,
         UIA3Automation automation,
-        Dictionary<IntPtr, AutomationElement>? windows)
+        Dictionary<IntPtr, AutomationElement>? windows,
+        int boundProcessId)
     {
         var record = new JsonObject
         {
@@ -144,7 +161,7 @@ public static class SnapshotCommands
                     record["visible"] = !SafeBool(() => element.Properties.IsOffscreen.ValueOrDefault);
                     break;
                 case "window":
-                    record["window"] = WindowState(element, windows);
+                    record["window"] = WindowState(element, windows, boundProcessId);
                     break;
             }
         }
@@ -231,7 +248,7 @@ public static class SnapshotCommands
     }
 
     private static JsonObject WindowState(
-        AutomationElement element, Dictionary<IntPtr, AutomationElement>? windows)
+        AutomationElement element, Dictionary<IntPtr, AutomationElement>? windows, int boundProcessId)
     {
         var state = new JsonObject
         {
@@ -242,7 +259,7 @@ public static class SnapshotCommands
             !ElementCommands.TryResolveOwningTopLevelHwnd(element, windows.Keys, out var handle) ||
             !windows.TryGetValue(handle, out var window) ||
             ElementCommands.GetWindowThreadProcessId(handle, out var nativeProcessId) == 0 ||
-            nativeProcessId != (uint)JsonRpcHandler.ProcessId)
+            nativeProcessId != (uint)boundProcessId)
             return state;
 
         state["title"] = SafeString(() => window.Name);
