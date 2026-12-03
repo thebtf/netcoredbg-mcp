@@ -301,18 +301,15 @@ internal static partial class Program
         /// </summary>
         private static JsonObject? LegacyEventFields(string name, JsonObject arguments)
         {
-            if (name is not ("ui_events" or "ui_monitor_start")) return null;
-            var requested = arguments["fields"] is JsonArray fields
-                ? fields.Select(static field => field?.GetValue<string>() ?? string.Empty).ToArray()
-                : NativeUi.LegacyUiEventBufferStore.DefaultFields;
-            var candidate = new JsonObject { ["fields"] = JsonSerializer.SerializeToNode(requested) };
+            if (name != "ui_monitor_start" && !(name == "ui_events" && arguments["action"]?.GetValue<string>() == "start")) return null;
+            var candidate = new JsonObject { ["fields"] = JsonSerializer.SerializeToNode(LegacyEventRequestedFields(arguments)) };
             return FlaUIBridge.Commands.LegacyQueryProjection.InvalidFields(candidate);
         }
 
         private static string[] LegacyEventRequestedFields(JsonObject arguments) =>
-            arguments["fields"] is JsonArray fields
+            arguments["fields"] is JsonArray { Count: > 0 } fields
                 ? [.. fields.Select(static field => field?.GetValue<string>() ?? string.Empty)]
-                : [.. NativeUi.LegacyUiEventBufferStore.DefaultFields];
+                : NativeUi.LegacyUiEventBufferStore.DefaultFields;
 
         /// <summary>The released start request: the selector, the requested fields and the page.</summary>
         private static JsonObject LegacyEventQuery(JsonObject arguments, int maximumEvents)

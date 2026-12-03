@@ -789,6 +789,22 @@ def test_the_forward_change_is_bound_to_the_fixture_witness_that_reported_it(tmp
     ]
 
 
+def test_removal_cannot_be_credited_before_the_fixture_removed_the_item():
+    from .native_monitor_receipt import _explained
+
+    changed = {"enabled": {"before": True, "after": False}}
+    forward = {"request": 25, "label": "snapshot-change", "added": [ADDED], "removed": [],
+               "changed": {CHANGED: changed}}
+    restore = {"request": 46, "label": "snapshot-restore", "added": [], "removed": [ADDED],
+               "changed": {CHANGED: {"enabled": {"before": False, "after": True}}}}
+    pages = [{"request": 26, "shapes": [f"added:{ADDED}", f"changed:{CHANGED}"], "deltas": {CHANGED: [changed]}},
+             {"request": 45, "shapes": [f"removed:{ADDED}"], "deltas": {}}]
+    with pytest.raises(ValueError, match="earlier fixture transition"):
+        _explained("primary", "candidate", [forward, restore], pages, [forward], forward=True)
+    pages[1]["request"] = 47
+    assert _explained("primary", "candidate", [forward, restore], pages, [forward], forward=True) == [26]
+
+
 def test_each_peer_has_its_own_fixture_and_its_own_witnesses(tmp_path):
     needs_archive()
     output, stamp = archived(tmp_path)

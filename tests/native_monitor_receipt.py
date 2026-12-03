@@ -992,8 +992,8 @@ def _explained(cell, side, states, pages, transitions, *, forward):
                                 for item in states), f"{cell}/{side}: event has no earlier fixture transition: {delta}")
             else:
                 require(
-                    any(identity in item[kind] for item in states),
-                    f"{cell}/{side}: request {page['request']} reported a {kind} the fixture never made: "
+                    any(item["request"] <= page["request"] and identity in item[kind] for item in states),
+                    f"{cell}/{side}: request {page['request']} reported a {kind} with no earlier fixture transition: "
                     f"{label}",
                 )
     return explained

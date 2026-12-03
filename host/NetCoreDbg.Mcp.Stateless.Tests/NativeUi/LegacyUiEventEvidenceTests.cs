@@ -438,6 +438,17 @@ public sealed class LegacyUiEventEvidenceTests
         }
     }
 
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"fields\":null}")]
+    [InlineData("{\"fields\":[]}")]
+    public void EmptyEventFieldListsObserveTheSamePropertiesAsOmission(string json)
+    {
+        var args = JsonNode.Parse(json)!.AsObject();
+        var query = (JsonObject)RegistryMethod("LegacyEventQuery").Invoke(null, [args, 20])!;
+        Assert.True(JsonNode.DeepEquals(new JsonArray("focus", "selection", "text"), query["fields"]));
+    }
+
     [Fact]
     public void Host_BuildsTheStartQueryFromItsOwnRequest()
     {
