@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Interop.UIAutomationClient;
+using NativeUiFocusObservation = FlaUIBridge.Commands.NativeUiFocusObservation;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
@@ -69,6 +70,7 @@ internal static class NativeUiFallbackReader
     private const int UiaHasKeyboardFocus = 30008;
     private const int UiaNativeWindowHandle = 30020;
     private const int UiaIsOffscreen = 30022;
+    private const int UiaValuePattern = 10002;
 
     private const int MaximumOwnerHops = 16;
     private const uint GetAncestorRoot = 2;
@@ -121,6 +123,8 @@ internal static class NativeUiFallbackReader
                     NativeUiFallbackDiscovery.ToolFind => FindWithinDeadline(automation, process, launch, top, envelope, window),
                     NativeUiFallbackDiscovery.ToolQuery => ObserveQuery(envelope, window),
                     NativeUiFallbackDiscovery.ToolSwitch => RefuseSwitch(envelope, window),
+                    NativeUiFallbackDiscovery.ToolFocus => RefuseFocus(envelope, window),
+                    NativeUiFallbackDiscovery.ToolFocusedElement => ObserveFocusedElement(automation, launch, envelope, window),
                     _ => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
                 };
             }
@@ -267,6 +271,82 @@ internal static class NativeUiFallbackReader
             selector = new JsonObject();
         return NativeUiFallbackDiscovery.Respond(window,
             NativeUiFallbackDiscovery.QueryBlocked(selector, fields), null);
+    }
+
+    /// <summary>
+    /// Released pywinauto <c>ui_focus(action="assert")</c>: the bridge-less backend cannot
+    /// prove focus containment, so every admitted call is refused with the released
+    /// UNSUPPORTED payload and no focus read is taken.
+    /// </summary>
+    private static JsonObject RefuseFocus(NativeUiFallbackEnvelope envelope, JsonObject window)
+    {
+        if (!NativeUiFocusObservation.FitsFocusArguments(envelope.Arguments))
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        return NativeUiFallbackDiscovery.Respond(window, NativeUiFocusObservation.UnsupportedAssert(), null);
+    }
+
+    /// <summary>
+    /// Released pywinauto <c>ui_get_focused_element</c>, scoped to the bound root. One
+    /// fresh OS focus read per call; an element that is not content of this root answers
+    /// with the released empty identity rather than naming whatever the desktop focused.
+    /// </summary>
+    private static JsonObject ObserveFocusedElement(CUIAutomation8Class automation, NativeUiFallbackLaunch launch,
+        NativeUiFallbackEnvelope envelope, JsonObject window)
+    {
+        if (envelope.Arguments.Count != 0)
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+
+        IUIAutomationElement? focused;
+        try { focused = automation.GetFocusedElement(); }
+        catch (COMException) { focused = null; }
+
+        // Containment is decided against the retained root handle, never against a handle
+        // the caller echoed. A proven foreign element answers with the released empty
+        // identity; an element whose own identity cannot be read refuses the observation
+        // instead of claiming the root holds no focus.
+        var context = new ReadContext(automation, envelope.ProcessId, new IntPtr(launch.RootHwnd));
+        NativeUiFocusObservation.FocusScope decision;
+        try
+        {
+            decision = focused is null
+                ? NativeUiFocusObservation.FocusScope.Absent
+                : NativeUiFocusObservation.ScopeOf(true, context.Classify(focused) == ElementScope.Content);
+        }
+        catch (InvalidOperationException)
+        {
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        }
+
+        if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        if (decision == NativeUiFocusObservation.FocusScope.Absent)
+            return NativeUiFallbackDiscovery.Respond(window,
+                NativeUiFocusObservation.FocusedElementFields(null, null, null, null), null);
+
+        return NativeUiFallbackDiscovery.Respond(window, NativeUiFocusObservation.FocusedElementFields(
+            ReadString(focused!, UiaName),
+            ReadString(focused!, UiaAutomationId),
+            ControlTypeName(ReadInt(focused!, UiaControlType)),
+            ReadFocusedValue(focused!)), null);
+    }
+
+    /// <summary>
+    /// The released focused value: the provider's ValuePattern text, and an empty string
+    /// when the pattern is unsupported or stale. An unreadable value never fails the
+    /// identity read.
+    /// </summary>
+    private static string ReadFocusedValue(IUIAutomationElement element)
+    {
+        try
+        {
+            return element.GetCurrentPattern(UiaValuePattern) is IUIAutomationValuePattern value
+                ? value.CurrentValue ?? string.Empty
+                : string.Empty;
+        }
+        catch (COMException)
+        {
+            return string.Empty;
+        }
     }
 
     /// <summary>

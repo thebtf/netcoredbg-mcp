@@ -27,7 +27,8 @@ internal static partial class Program
         private sealed record LegacyWpfSelection(string AutomationId, JsonObject Target, JsonObject Element);
 
         private static bool IsLegacyDiscoveryTool(string name) => name is
-            "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for";
+            "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for" or
+            "ui_focus" or "ui_get_focused_element";
 
         private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || name is "ui_invoke" or "ui_take_screenshot";
 
@@ -40,10 +41,14 @@ internal static partial class Program
                 return args.Keys.All(key => key is "format" or "max_width") && args.TryGetValue("format", out var format) &&
                     format.ValueKind == JsonValueKind.String && format.GetString() == "png" && TryReadLegacyWpfWidth(args, out _);
             if (name == "ui_query" && !args.ContainsKey("fields")) return false;
+            if (name == "ui_get_focused_element") return args.Count == 0;
+            if (name == "ui_focus" && (!args.TryGetValue("action", out var action) ||
+                action.ValueKind != JsonValueKind.String)) return false;
             return args.All(pair => pair.Key switch
             {
+                "action" => name == "ui_focus" && pair.Value.ValueKind == JsonValueKind.String,
                 "name" or "automation_id" => name != "ui_get_window_tree" && pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
-                "root_id" or "control_type" or "xpath" => name is ("ui_find_element" or "ui_query" or "ui_wait_for") &&
+                "root_id" or "control_type" or "xpath" => name is ("ui_find_element" or "ui_query" or "ui_wait_for" or "ui_focus") &&
                     pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
                 "max_depth" or "max_children" => name == "ui_get_window_tree" && TryReadOutputLineCount(pair.Value, out _),
                 "max_results" => name == "ui_query" && TryReadOutputLineCount(pair.Value, out _),
@@ -76,6 +81,47 @@ internal static partial class Program
             return null;
         }
 
+        /// <summary>
+        /// The released <c>ui_focus</c> input order: session access, then the action, then
+        /// the selector. Applied inside the owned-session path so an unknown action is never
+        /// reported in place of the released "owned local launch" refusal.
+        /// </summary>
+        private static CallToolResult? FocusInputResult(Dictionary<string, JsonElement> args, string state)
+        {
+            var action = args.TryGetValue("action", out var raw) && raw.ValueKind == JsonValueKind.String
+                ? raw.GetString() : null;
+            if (action != FlaUIBridge.Commands.NativeUiFocusObservation.AcceptedAction)
+                return LegacyResponse(FlaUIBridge.Commands.NativeUiFocusObservation.UnknownAction(action), state);
+            var selector = new JsonObject();
+            foreach (var key in FlaUIBridge.Commands.NativeUiFocusObservation.SelectorKeys)
+                if (args.TryGetValue(key, out var value) && value.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrEmpty(value.GetString()))
+                    selector[key] = value.GetString();
+            return selector.Count == 0
+                ? LegacyResponse(FlaUIBridge.Commands.NativeUiFocusObservation.InvalidSelector(), state)
+                : null;
+        }
+
+        /// <summary>
+        /// The released <c>ui_focus</c> public envelope: the bounded assert answer with the
+        /// caller's selector, or the released selector-blocked envelope when the backend
+        /// could not resolve the selector. Both are rebuilt from the shared contract, so a
+        /// backend object never decides which fields a client sees.
+        /// </summary>
+        private static JsonObject FocusResponse(JsonObject data, Dictionary<string, JsonElement> args)
+        {
+            var arguments = new JsonObject();
+            foreach (var key in FlaUIBridge.Commands.NativeUiFocusObservation.SelectorKeys)
+                if (args.TryGetValue(key, out var value) && value.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrEmpty(value.GetString()))
+                    arguments[key] = value.GetString();
+            var selector = FlaUIBridge.Commands.NativeUiFocusObservation.Selector(arguments);
+            var reason = data["reason"]?.GetValue<string>();
+            return FlaUIBridge.Commands.NativeUiFocusObservation.IsSelectorMiss(reason)
+                ? FlaUIBridge.Commands.NativeUiFocusObservation.SelectorMiss(selector, reason!)
+                : FlaUIBridge.Commands.NativeUiFocusObservation.Bounded(data, selector);
+        }
+
         private static async Task<CallToolResult> CallLegacyDiscoveryAsync(string name, Dictionary<string, JsonElement> args,
             string state, LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
         {
@@ -85,6 +131,7 @@ internal static partial class Program
                     arguments[key] = integer;
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
+            if (name == "ui_focus" && FocusInputResult(args, state) is { } focusInvalid) return focusInvalid;
             var waiting = name == "ui_wait_for";
             var seconds = waiting && args.TryGetValue("timeout", out var timeout) ? Math.Clamp(timeout.GetDouble(), 0.5, 30) : 5;
             arguments.Remove("timeout");
@@ -107,6 +154,8 @@ internal static partial class Program
                     if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
                         data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
                         scope.Selection = new(id, target, data);
+                    if (name == "ui_focus")
+                        return LegacyResponse(FocusResponse(data, args), state);
                     return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
                 }
                 lastError = result["error"]?.GetValue<string>() ?? "No observation was returned.";

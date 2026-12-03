@@ -56,7 +56,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
         NativeUiHelperLaunch? fallback = null)
     {
-        if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query") ||
+        if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query"
+                or "ui_focus" or "ui_get_focused_element") ||
             (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
         var request = TargetRequest("legacy_discovery", target, hwnd);

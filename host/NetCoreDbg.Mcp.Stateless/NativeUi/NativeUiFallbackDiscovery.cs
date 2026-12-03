@@ -30,6 +30,8 @@ internal static class NativeUiFallbackDiscovery
     internal const string ToolFind = "ui_find_element";
     internal const string ToolSwitch = "ui_switch_window";
     internal const string ToolQuery = "ui_query";
+    internal const string ToolFocus = FlaUIBridge.Commands.NativeUiFocusObservation.ToolFocus;
+    internal const string ToolFocusedElement = FlaUIBridge.Commands.NativeUiFocusObservation.ToolFocusedElement;
 
     internal const int MaximumNodes = 4_096;
     internal const int MaximumSelectorScalars = 256;
@@ -63,7 +65,8 @@ internal static class NativeUiFallbackDiscovery
 
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
 
-    internal static readonly string[] Tools = [ToolTree, ToolSwitch, ToolFind, ToolQuery];
+    internal static readonly string[] Tools =
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement];
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
     private static readonly string[] ElementArgumentProperties =

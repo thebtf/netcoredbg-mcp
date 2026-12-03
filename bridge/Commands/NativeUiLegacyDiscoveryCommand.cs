@@ -19,6 +19,8 @@ internal static class NativeUiLegacyDiscoveryCommand
     private const string ToolSwitch = "ui_switch_window";
     private const string ToolFind = "ui_find_element";
     private const string ToolQuery = "ui_query";
+    private const string ToolFocus = NativeUiFocusObservation.ToolFocus;
+    private const string ToolFocusedElement = NativeUiFocusObservation.ToolFocusedElement;
 
     private const string RefusedUnreadable = "UI_DISCOVERY_UNREADABLE";
     private const string RefusedTargetUnavailable = "UI_DISCOVERY_TARGET_UNAVAILABLE";
@@ -35,7 +37,8 @@ internal static class NativeUiLegacyDiscoveryCommand
     private const int MaximumSelectorScalars = 256;
     private const int MaximumRuntimeIdLength = 64;
 
-    private static readonly string[] Tools = [ToolTree, ToolSwitch, ToolFind, ToolQuery];
+    private static readonly string[] Tools =
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement];
 
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
@@ -107,6 +110,8 @@ internal static class NativeUiLegacyDiscoveryCommand
                 ToolTree => ObserveTree(windows, scope, boundProcessId, envelope.Arguments),
                 ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments, scope.Hwnd == envelope.Hwnd),
                 ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments),
+                ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
+                ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments),
                 _ => ToolOutcome.Refused(RefusedUnreadable),
             };
             if (outcome.Refusal is { } refusal)
@@ -1057,6 +1062,240 @@ internal static class NativeUiLegacyDiscoveryCommand
         }
 
         return copy;
+    }
+
+    /// <summary>
+    /// Released <c>ui_focus(action="assert")</c> on the scoped route. The selector is
+    /// resolved inside the selected owned root, one fresh OS focus read is taken, and the
+    /// answer is the released PASS/FAIL envelope. Nothing moves focus, and a focused
+    /// element outside the bound root never reaches <c>actual</c>: the released
+    /// <c>actual: null</c> stands instead, so another window's control identity has no
+    /// path to the caller.
+    /// </summary>
+    private static ToolOutcome ObserveFocus(
+        UIA3Automation automation, int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
+    {
+        // The host decides the action and the empty selector first, but the bridge enforces
+        // both again: an action outside the one released read, or a call with no criterion,
+        // never reaches a selector resolution here.
+        if (!NativeUiFocusObservation.FitsFocusArguments(arguments) ||
+            NativeUiFocusObservation.Selector(arguments).Count == 0)
+            return ToolOutcome.Refused(RefusedUnreadable);
+
+        var selector = NativeUiFocusObservation.Selector(arguments);
+
+        var rootFailure = ResolveSearchRoot(scope, RootIdOf(arguments), pid, windows, out var searchRoot, out var rootError);
+        if (rootFailure is not null)
+            return ToolOutcome.Refused(rootFailure);
+        if (rootError is not null)
+        {
+            // A root the scoped resolver could not find is a selector miss, not a transfer
+            // error: the released contract answers with the selector-blocked envelope.
+            return ToolOutcome.Success(new JsonObject
+            {
+                ["status"] = "FAIL",
+                ["reason"] = rootError,
+            }, null, null) with
+            { Window = scope };
+        }
+
+        var boundary = new NativeRootBoundary(windows, scope.Root);
+        var walk = DiscoveryWalk.For(windows.Count);
+
+        AutomationElement expected;
+        try
+        {
+            var bridgeSelector = BridgeSelector(arguments);
+            var xpath = Text(arguments, "xpath");
+            expected = xpath is not null && bridgeSelector.Count == 0
+                ? FirstBoundXPath(searchRoot, xpath, pid, boundary)
+                : CascadeMatch(searchRoot, bridgeSelector, xpath, pid, boundary, walk)
+                  ?? throw new InvalidOperationException(
+                      $"Element not found. Search: {ElementCommands.DescribeSearch(bridgeSelector)}");
+        }
+        catch (ArgumentException ex)
+        {
+            return ToolOutcome.Failed(ex.Message);
+        }
+        catch (InvalidOperationException ex) when (NativeUiFocusObservation.IsSelectorMiss(ex.Message))
+        {
+            // The released backend reports a miss as a failed assert whose reason is the
+            // search text; the caller-facing selector envelope is applied by the host.
+            return ToolOutcome.Success(new JsonObject
+            {
+                ["status"] = "FAIL",
+                ["reason"] = ex.Message,
+            }, null, null) with
+            { Window = scope };
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ToolOutcome.Failed(ex.Message);
+        }
+        catch (Exception)
+        {
+            return ToolOutcome.Refused(RefusedUnreadable);
+        }
+
+        JsonObject expectedInfo;
+        JsonObject? admitted;
+        bool matched;
+        try
+        {
+            expectedInfo = ElementCommands.BuildElementInfo(expected, includePatterns: false);
+            var focused = ReadFocused(automation);
+            var decision = ClassifyFocus(focused, boundary, pid, out admitted);
+            if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
+                return ToolOutcome.Refused(RefusedUnreadable);
+            matched = decision == NativeUiFocusObservation.FocusScope.Admitted &&
+                      ContainsRuntimeId(ReadRuntimeIdOrNull(expected), focused!);
+        }
+        catch (Exception)
+        {
+            return ToolOutcome.Refused(RefusedUnreadable);
+        }
+
+        return ToolOutcome.Success(NativeUiFocusObservation.AssertResult(expectedInfo, admitted, matched), null, null)
+            with
+        { Window = scope };
+    }
+
+    /// <summary>
+    /// Released <c>ui_get_focused_element</c> on the scoped route. One fresh OS focus read
+    /// per call, admitted only inside the selected owned root; every other case answers
+    /// with the released absence payload, which carries no identity at all.
+    /// </summary>
+    private static ToolOutcome ObserveFocusedElement(
+        UIA3Automation automation, int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
+    {
+        if (arguments.Count != 0)
+            return ToolOutcome.Refused(RefusedUnreadable);
+
+        var boundary = new NativeRootBoundary(windows, scope.Root);
+        JsonObject data;
+        try
+        {
+            var focused = ReadFocused(automation);
+            var decision = ClassifyFocus(focused, boundary, pid, out var admitted);
+            if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
+                return ToolOutcome.Refused(RefusedUnreadable);
+            data = admitted is null
+                ? NativeUiFocusObservation.EmptyFocusedElement()
+                : NativeUiFocusObservation.FocusedElement(admitted, FocusedValueOf(focused));
+        }
+        catch (Exception)
+        {
+            return ToolOutcome.Refused(RefusedUnreadable);
+        }
+
+        return ToolOutcome.Success(data, null, null) with { Window = scope };
+    }
+
+    /// <summary>
+    /// The released focused-element read. A provider that cannot answer is an empty
+    /// observation, not a refusal: the release treats an unavailable focused element as
+    /// absence, and no identity is inferred from it.
+    /// </summary>
+    private static AutomationElement? ReadFocused(UIA3Automation automation)
+    {
+        try { return automation.FocusedElement(); }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>
+    /// The focused element as this route may publish it. A proven foreign process or a
+    /// proven separate root is answered as absence, so another window's control identity
+    /// has no path to the caller; an element whose own identity cannot be read is
+    /// undecidable and refuses the observation rather than claiming there is no focus.
+    /// Nothing is taken from the caller's selection.
+    /// </summary>
+    private static NativeUiFocusObservation.FocusScope ClassifyFocus(
+        AutomationElement? focused, NativeRootBoundary boundary, int pid, out JsonObject? info)
+    {
+        info = null;
+        if (focused is null)
+            return NativeUiFocusObservation.FocusScope.Absent;
+        bool? inProcess = focused.Properties.ProcessId.TryGetValue(out var focusedPid) ? focusedPid == pid : null;
+        bool? content = null;
+        if (inProcess == true)
+        {
+            content = boundary.Classify(focused) switch
+            {
+                RootOwnership.Owned => true,
+                RootOwnership.SeparateRoot => false,
+                _ => null,
+            };
+        }
+
+        var scope = NativeUiFocusObservation.ScopeOf(inProcess, content);
+        if (scope == NativeUiFocusObservation.FocusScope.Admitted)
+            info = ElementCommands.BuildElementInfo(focused!, includePatterns: false);
+        return scope;
+    }
+
+    /// <summary>
+    /// Released focus containment: the expected element's runtime identity appears in the
+    /// focused element's own ancestor chain, bounded by
+    /// <see cref="NativeUiFocusObservation.MaximumAncestorDepth"/> and stopped at the
+    /// selected root so no read leaves it.
+    /// </summary>
+    private static bool ContainsRuntimeId(int[]? expected, AutomationElement focused)
+    {
+        if (expected is not { Length: > 0 })
+            return false;
+        var chain = new List<int[]>(NativeUiFocusObservation.MaximumAncestorDepth);
+        var current = focused;
+        for (var depth = 0; current is not null && depth < NativeUiFocusObservation.MaximumAncestorDepth; depth++)
+        {
+            if (ReadRuntimeIdOrNull(current) is { Length: > 0 } runtimeId)
+                chain.Add(runtimeId);
+            try { current = current.Parent; }
+            catch (Exception) { break; }
+        }
+
+        return NativeUiFocusObservation.IsSameOrDescendant(chain, expected);
+    }
+
+    private static int[]? ReadRuntimeIdOrNull(AutomationElement element)
+    {
+        try
+        {
+            return element.Properties.RuntimeId.TryGetValue(out var runtimeId) && runtimeId is { Length: >= 1 and <= MaximumRuntimeIdLength }
+                ? runtimeId
+                : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static string FocusedValueOf(AutomationElement? focused) =>
+        focused is null ? string.Empty : FocusCommands.FocusedValue(focused);
+
+    private static string? RootIdOf(JsonObject arguments) => Text(arguments, "root_id");
+
+    /// <summary>The released bridge selector: snake_case criteria mapped to the bridge's own keys.</summary>
+    private static JsonObject BridgeSelector(JsonObject arguments)
+    {
+        var selector = new JsonObject();
+        if (Text(arguments, "automation_id") is { } automationId)
+            selector["automationId"] = automationId;
+        if (Text(arguments, "name") is { } name)
+            selector["name"] = name;
+        if (Text(arguments, "control_type") is { } controlType)
+            selector["controlType"] = controlType;
+        return selector;
+    }
+
+    private static AutomationElement FirstBoundXPath(
+        AutomationElement root, string xpath, int pid, NativeRootBoundary boundary)
+    {
+        var matches = ScopedDiscoveryXPath.Select(root, pid, xpath, node => !boundary.IsContentOfRoot(node), firstOnly: true);
+        return matches.Count != 0
+            ? matches[0]
+            : throw new InvalidOperationException(
+                $"Element not found. Search: {ElementCommands.DescribeSearch(new JsonObject { ["xpath"] = xpath })}");
     }
 
     private static string? ResolveSearchRoot(
