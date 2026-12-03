@@ -18,7 +18,7 @@ from .native_window_discovery_consumer import (
     witness_log,
 )
 
-from .native_monitor_consumer import journey as monitor_journey, missing
+from .native_monitor_consumer import journey as monitor_journey, missing, rows_for as monitor_rows
 
 TOOLS = ("ui_snapshot", "ui_diff", "ui_events", "ui_monitor_events", "ui_monitor_poll",
          "ui_monitor_start", "ui_monitor_wait")
@@ -27,6 +27,14 @@ MUTABLE = "SnapshotChanged"
 KEPT = "SnapshotKept"
 ADDED = "SnapshotAdded"
 FIELDS = ["enabled"]
+#: Every frozen selector property of <c>ui_snapshot</c> bound to the same named control,
+#: so the primary and fallback peers each answer it rather than sharing one query path.
+SNAPSHOT_SELECTORS = (
+    ("by-id", {"automation_id": MUTABLE}),
+    ("by-name", {"name": MUTABLE}),
+    ("by-type", {"control_type": "Button", "name": MUTABLE, "root_id": ROOT}),
+    ("by-xpath", {"xpath": f"//*[@AutomationId='{MUTABLE}']"}),
+)
 
 
 class SnapshotOracle(Oracle):
@@ -219,8 +227,30 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             and refusal.get("available_snapshots") == [],
             "a refused snapshot was stored",
         )
+        # Each frozen selector reaches this peer and is refused there, so the property is
+        # bound to a real answer rather than inferred from the shared query path.
+        selector_calls = []
+        for name, selector in SNAPSHOT_SELECTORS:
+            result = await call(
+                wire, "ui_snapshot", {**selector, "snapshot": name, "fields": FIELDS}
+            )
+            selector_calls.append(result)
+            blocked = checked(result, "BLOCKED")
+            require(
+                blocked.get("unsupported") is True and blocked.get("elements") == [],
+                f"{name}: the bridge-less peer did not refuse its selector: {blocked}",
+            )
+        paged = await call(
+            wire, "ui_snapshot",
+            {"snapshot": "paged", "fields": FIELDS, "root_id": ROOT, "max_results": 1},
+        )
+        selector_calls.append(paged)
+        require(
+            checked(paged, "BLOCKED").get("unsupported") is True,
+            "the bridge-less peer answered a bounded page differently",
+        )
         expected_final = values
-        snapshots, diffs = [initial], [missing]
+        snapshots, diffs = [initial, *selector_calls], [missing]
     else:
         same = await capture("same")
         for item, name in ((initial, "initial"), (same, "same")):
@@ -247,8 +277,47 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         )
         retained = await diff("initial", "later")
         changes(retained, "initial", "later", changed=True)
+
+        # Every remaining frozen selector property of ui_snapshot gets its own real capture
+        # of the same named control, so the selector is proved by the answer it returned.
+        selector_calls = []
+        for name, selector in SNAPSHOT_SELECTORS:
+            result = await call(
+                wire, "ui_snapshot", {**selector, "snapshot": name, "fields": FIELDS}
+            )
+            selector_calls.append(result)
+            data = checked(result, "PASS")
+            require(
+                data.get("selector") == selector and data.get("fields") == FIELDS,
+                f"{name}: the capture echoed a different selector: {data.get('selector')}",
+            )
+            require(
+                [row["element_id"] for row in data["elements"]] == [MUTABLE],
+                f"{name}: the selector resolved {data['elements']}, not only {MUTABLE}",
+            )
+        paged = await call(
+            wire, "ui_snapshot",
+            {"snapshot": "paged", "fields": FIELDS, "root_id": ROOT, "max_results": 1},
+        )
+        selector_calls.append(paged)
+        paged_data = checked(paged, "PASS")
+        # The selector-free query returns the root plus its children, so a page of one holds
+        # only the root while the default page on the same scene holds the whole subtree.
+        require(
+            paged_data.get("returned_count") == 1
+            and [row["element_id"] for row in paged_data["elements"]] == [ROOT]
+            and paged_data.get("omitted_count") == paged_data.get("element_count", 0) - 1
+            and paged_data.get("omitted_count", 0) > 0,
+            f"max_results=1 did not bound the page to the root: {paged_data}",
+        )
+        require(
+            paged_data.get("returned_count", 0) < later.body.get("returned_count", 0),
+            f"max_results=1 returned as much as the default page: {paged_data}",
+        )
+
         expected_final = updated
-        snapshots, diffs = [initial, same, later, duplicate], [unchanged, delta, retained]
+        snapshots = [initial, same, later, duplicate, *selector_calls]
+        diffs = [unchanged, delta, retained]
     final, final_values = await oracle.observe("snapshot-sample", wire.next_id)
     require(
         final["pid"] == base["pid"]
@@ -260,12 +329,11 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     require_fresh_pair(foreign_before, foreign_after, final)
     witness_log(decoy_dir, "after-snapshots", foreign_after[1], next_request=wire.next_id)
     for name, calls in (("ui_snapshot", snapshots), ("ui_diff", diffs)):
-        recorder.record(
-            "tool:" + name,
-            "compared named evidence with sampled fixture state",
-            {"answers": [item.envelope for item in calls]},
-            calls,
-        )
+        facts = {"answers": [item.envelope for item in calls]}
+        for key, row in monitor_rows(
+            name, calls, "compared named evidence with sampled fixture state", facts
+        ).items():
+            recorder.record(key, row["observed"], row["facts"], row["calls"])
     return recorder
 
 

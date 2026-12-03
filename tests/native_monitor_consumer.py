@@ -45,10 +45,43 @@ CHANGED = "SnapshotChanged"
 KEPT = "SnapshotKept"
 ADDED = "SnapshotAdded"
 FIELDS = ["enabled"]
+#: The frozen <c>inputSchema.properties</c> of every tool this journey covers, in the
+#: pinned catalog's own order. A pure test reads the same catalog file and requires this
+#: table to match it exactly, so a missing or invented profile cannot pass silently.
+KEYS = {
+    "ui_diff": ("after", "before", "fields"),
+    "ui_events": ("action", "automation_id", "buffer_id", "control_type", "fields",
+                  "max_events", "name", "root_id", "xpath"),
+    "ui_monitor_events": ("after_cursor", "monitor_id"),
+    "ui_monitor_poll": ("after_cursor", "monitor_id"),
+    "ui_monitor_start": ("automation_id", "control_type", "fields", "max_events",
+                         "monitor_id", "name", "root_id", "xpath"),
+    "ui_monitor_wait": ("after_cursor", "monitor_id", "poll_interval_ms", "timeout_ms"),
+    "ui_snapshot": ("automation_id", "control_type", "fields", "max_results", "name",
+                    "root_id", "snapshot", "xpath"),
+}
 #: One named page on the changed selector: the diff then needs only that one control.
 PAGE = 1
 #: Long enough that only a cancel can end this wait before the journey does.
 CANCELLED_WAIT_MS = 30_000
+#: The control type and XPath the fixture scene really exposes for the named control.
+CONTROL_TYPE = "Button"
+XPATH = f"//*[@AutomationId='{CHANGED}']"
+#: Every selector start, so each frozen selector property of both start tools has a call.
+SELECTOR_STARTS = (
+    ("ui_monitor_start", {"monitor_id": "mon-id", "fields": FIELDS, "automation_id": CHANGED}),
+    ("ui_monitor_start", {"monitor_id": "mon-name", "fields": FIELDS, "name": CHANGED,
+                          "max_events": PAGE}),
+    ("ui_monitor_start", {"monitor_id": "mon-type", "fields": FIELDS, "control_type": CONTROL_TYPE,
+                           "name": CHANGED, "root_id": ROOT}),
+    ("ui_monitor_start", {"monitor_id": "mon-xpath", "fields": FIELDS, "xpath": XPATH}),
+    ("ui_events", {"action": "start", "buffer_id": "ev-id", "fields": FIELDS,
+                   "automation_id": CHANGED, "max_events": PAGE}),
+    ("ui_events", {"action": "start", "buffer_id": "ev-name", "fields": FIELDS, "name": CHANGED}),
+    ("ui_events", {"action": "start", "buffer_id": "ev-type", "fields": FIELDS,
+                   "control_type": CONTROL_TYPE, "name": CHANGED, "root_id": ROOT}),
+    ("ui_events", {"action": "start", "buffer_id": "ev-xpath", "fields": FIELDS, "xpath": XPATH}),
+)
 
 
 class EventOracle:
@@ -210,9 +243,10 @@ async def missing(wire, at: str, *, sender=None) -> list[Call]:
     invoke = sender or call
     monitor = "absent-monitor"
     calls = [
-        await invoke(wire, "ui_monitor_poll", {"monitor_id": monitor}),
-        await invoke(wire, "ui_monitor_events", {"monitor_id": monitor}),
-        await invoke(wire, "ui_monitor_wait", {"monitor_id": monitor, "timeout_ms": 0}),
+        await invoke(wire, "ui_monitor_poll", {"monitor_id": monitor, "after_cursor": 0}),
+        await invoke(wire, "ui_monitor_events", {"monitor_id": monitor, "after_cursor": 0}),
+        await invoke(wire, "ui_monitor_wait",
+                     {"monitor_id": monitor, "after_cursor": 0, "timeout_ms": 0}),
         await invoke(wire, "ui_events", {"action": "read", "buffer_id": "absent-buffer"}),
         await invoke(wire, "ui_events", {"action": "stop", "buffer_id": "absent-buffer"}),
     ]
@@ -350,7 +384,7 @@ async def monitor_flow(wire, oracle: EventOracle, base: dict) -> tuple[dict, lis
     monitor_body(first, monitor="monitor", cursor=0, event_count=2, oldest=1, next_cursor=2,
                  stale=False, dropped=0, retained=2)
     require(
-        event_shapes(first, kind="forward") == [f"{CHANGED}:enabled", f"{ADDED}:enabled"],
+        event_shapes(first, kind="forward") == [f"{CHANGED}:enabled", f"added:{ADDED}"],
         f"forward monitor events are wrong: {first.get('events')}",
     )
     require(
@@ -362,13 +396,14 @@ async def monitor_flow(wire, oracle: EventOracle, base: dict) -> tuple[dict, lis
     flow = checked(flow_read, "PASS")
     flow_body(flow, buffer="flow", event_count=2, dropped=0)
     require(
-        event_shapes(flow, kind="flow") == [f"{CHANGED}:enabled", f"{ADDED}:enabled"],
+        event_shapes(flow, kind="flow") == [f"{CHANGED}:enabled", f"added:{ADDED}"],
         f"flow events are wrong: {flow.get('events')}",
     )
 
     # A wait on a quiet cursor must time out, and must not borrow the retained events.
     quiet_wait = await call(
-        wire, "ui_monitor_wait", {"monitor_id": "monitor", "after_cursor": 2, "timeout_ms": 150}
+        wire, "ui_monitor_wait",
+        {"monitor_id": "monitor", "after_cursor": 2, "timeout_ms": 150, "poll_interval_ms": 5},
     )
     blocked = checked(quiet_wait, "BLOCKED")
     require(
@@ -523,10 +558,11 @@ async def page_flow(wire, oracle: EventOracle, base: dict) -> tuple[dict, list[C
     calls.append(paged_poll)
     refusal(paged_poll, "event buffer not found")
     # A stopped name is gone, so it cannot be resurrected by a later start of another name.
+    # The other live names are still listed, so the answer is the real sorted set, not one name.
     revived = await call(wire, "ui_monitor_events", {"monitor_id": "page"})
     calls.append(revived)
     require(
-        refusal(revived, "event buffer not found").get("available_buffers") == ["paged"],
+        refusal(revived, "event buffer not found").get("available_buffers") == ["monitor", "paged"],
         "the stopped page name was still listed",
     )
 
@@ -536,6 +572,75 @@ async def page_flow(wire, oracle: EventOracle, base: dict) -> tuple[dict, list[C
         "staleCursor": True,
         "pagedDropped": 1,
         "stoppedNameNotListed": True,
+    }, calls
+
+
+async def selector_flow(wire, oracle: EventOracle) -> tuple[dict, list[Call]]:
+    """Bind every frozen selector and page-limit property of both start tools to a real call.
+
+    Every buffer folds the same real transition of the same control through its own selector,
+    so a selector that resolved a neighbour would report that neighbour instead. The scene is
+    left changed; :func:`journey` completes the mirror transition before it ends.
+    A by-type selector is paired with the control's name, because a bare type in this window
+    would resolve whichever button comes first in document order.
+    """
+    calls: list[Call] = []
+    for name, arguments in SELECTOR_STARTS:
+        result = await call(wire, name, arguments)
+        calls.append(result)
+        start_body(checked(result, "PASS"),
+                   identifier=arguments.get("monitor_id") or arguments["buffer_id"],
+                   key="monitor_id" if name == "ui_monitor_start" else "buffer_id")
+
+    _, changed = await oracle.observe("snapshot-change", wire.next_id)
+    require(changed.get(CHANGED) is False, "the selector fixture did not change its control")
+
+    readers = (
+        [("ui_monitor_poll", {"monitor_id": arguments["monitor_id"], "after_cursor": 0})
+         for name, arguments in SELECTOR_STARTS if name == "ui_monitor_start"]
+        + [("ui_events", {"action": "read", "buffer_id": arguments["buffer_id"]})
+           for name, arguments in SELECTOR_STARTS if name == "ui_events"]
+    )
+    for name, arguments in readers:
+        result = await call(wire, name, arguments)
+        calls.append(result)
+        body = checked(result, "PASS")
+        identifier = arguments.get("monitor_id") or arguments["buffer_id"]
+        require(
+            event_shapes(body, kind=identifier) == [f"{CHANGED}:enabled"],
+            f"{identifier} did not observe the named control through its own selector: "
+            f"{body.get('events')}",
+        )
+        if name == "ui_monitor_poll":
+            monitor_body(body, monitor=identifier, cursor=0, event_count=1, oldest=1,
+                         next_cursor=1, stale=False, dropped=0, retained=1)
+        else:
+            flow_body(body, buffer=identifier, event_count=1, dropped=0)
+
+    # A page of one on the by-name monitor keeps the newest transition only.
+    _, restored = await oracle.observe("snapshot-restore", wire.next_id)
+    require(restored.get(CHANGED) is True, "the selector fixture did not restore its control")
+    paged = await call(wire, "ui_monitor_poll", {"monitor_id": "mon-name", "after_cursor": 1})
+    calls.append(paged)
+    monitor_body(checked(paged, "PASS"), monitor="mon-name", cursor=1, event_count=1, oldest=2,
+                 next_cursor=2, stale=False, dropped=1, retained=1)
+
+    for name, arguments in SELECTOR_STARTS:
+        if name != "ui_events":
+            # A monitor has no stop call; it is retired with the session, so it stays.
+            continue
+        result = await call(wire, "ui_events",
+                            {"action": "stop", "buffer_id": arguments["buffer_id"]})
+        calls.append(result)
+        require(
+            checked(result, "PASS").get("buffer_id") == arguments["buffer_id"],
+            "a selector buffer stopped under the wrong name",
+        )
+
+    return {
+        "selectors": sorted({prop for _, arguments in SELECTOR_STARTS for prop in arguments
+                             if prop not in {"monitor_id", "buffer_id", "action", "fields"}}),
+        "byNameDropped": 1,
     }, calls
 
 
@@ -562,6 +667,21 @@ async def fallback_flow(wire, oracle: EventOracle) -> tuple[dict, list[Call]]:
     )
     require(flow.body.get("status") == "BLOCKED", f"a bridge-less buffer started: {flow.body}")
 
+    # Every frozen selector of both start tools is sent to this peer and refused by the
+    # released optional-backend route. That proves the call reached the backend with that
+    # argument and answers the same way on both peers; it does not prove XPath resolution,
+    # which no bridge-less backend performs at all.
+    selectors = [monitor, flow]
+    for name, arguments in SELECTOR_STARTS:
+        result = await call(wire, name, arguments)
+        selectors.append(result)
+        require(
+            result.body.get("status") == "BLOCKED"
+            and result.body.get("unsupported") is True
+            and result.body.get("elements") == [],
+            f"{name} did not refuse its selector on the bridge-less peer: {result.body}",
+        )
+
     # A refused start stored nothing, so each reader sees no retained name at all.
     refused = await missing(wire, "fallback")
     for result in refused:
@@ -569,7 +689,16 @@ async def fallback_flow(wire, oracle: EventOracle) -> tuple[dict, list[Call]]:
             result.body.get("available_buffers") == [],
             f"{result.name} listed a name after a refused start: {result.body}",
         )
-    return {"pageControls": page, "blocked": True}, [monitor, flow] + refused
+    # The released wait also carries its interval on this peer, so the property is bound.
+    interval = await call(
+        wire, "ui_monitor_wait", {"monitor_id": "monitor", "timeout_ms": 0, "poll_interval_ms": 5}
+    )
+    require(
+        interval.body.get("reason") == "event buffer not found"
+        and interval.body.get("available_buffers") == [],
+        f"a bridge-less wait answered unexpectedly: {interval.body}",
+    )
+    return {"pageControls": page, "blocked": True}, selectors + refused + [interval]
 
 
 def verify_same_scene(values: dict, base: dict) -> None:
@@ -578,44 +707,50 @@ def verify_same_scene(values: dict, base: dict) -> None:
 
 
 def rows_for(name: str, calls: list[Call], observed: str, facts: dict) -> dict[str, dict]:
-    """One `tool:<name>` row plus one `tool:<name>/<input>` row for every input it was given."""
+    """One `tool:<name>` row plus one `tool:<name>/<property>` row for every frozen property.
+
+    Each property is bound to a call that really carried it and to the answer that call
+    produced, so a profile cannot be claimed from a shared query path alone. A property no
+    call exercised is a genuine gap and refuses the record instead of being skipped.
+    """
+    require(bool(calls), f"{name} was never called")
     rows = {f"tool:{name}": {"observed": observed, "facts": facts, "calls": calls}}
-    seen: dict[str, list[Call]] = {}
-    for item in calls:
-        key = f"tool:{name}/{','.join(sorted(item.arguments)) or 'default'}"
-        seen.setdefault(key, []).append(item)
-    for key, grouped in seen.items():
-        rows[key] = {
+    for prop in KEYS[name]:
+        bound = [item for item in calls if prop in item.arguments]
+        require(bool(bound), f"{name} never exercised the frozen property {prop!r}")
+        rows[f"tool:{name}/{prop}"] = {
             "observed": observed,
-            "facts": {**facts, "arguments": sorted(grouped[0].arguments)},
-            "calls": grouped,
+            "facts": {**facts, "argument": {prop: bound[0].arguments[prop]}},
+            "calls": bound,
         }
     return rows
 
 
 async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, fallback=False,
-                  base=None, catalog=None):
+                  base=None):
     require(framework == "wpf" and oracle_dir != decoy_dir, "expected the owned WPF scene")
     require(isinstance(base, dict), "the snapshot journey must supply its live fixture sample")
-    require(isinstance(catalog, dict), "the snapshot journey must supply the released catalog")
     oracle = EventOracle(oracle_dir)
     recorder = Recorder(framework, side, "fallback" if fallback else "primary")
 
     if fallback:
         facts, calls = await fallback_flow(wire, oracle)
+        selector_facts: dict = {}
     else:
         facts, calls = await monitor_flow(wire, oracle, base)
         page_facts, page_calls = await page_flow(wire, oracle, base)
+        selector_facts, selector_calls = await selector_flow(wire, oracle)
         recorder.record(
             "AC-035-1",
             "two independent buffers on one window reported the receiver's forward and reverse "
-            "transitions, and a one-event page dropped and flagged its older cursor",
-            {**facts, **page_facts},
-            calls + page_calls,
+            "transitions, a one-event page dropped and flagged its older cursor, and each "
+            "selector resolved the same control through its own call",
+            {**facts, **page_facts, **selector_facts},
+            calls + page_calls + selector_calls,
         )
         cancellation = await cancelled_wait(wire, recorder)
-        facts = {**facts, **page_facts, **cancellation}
-        calls = calls + page_calls
+        facts = {**facts, **page_facts, **selector_facts, **cancellation}
+        calls = calls + page_calls + selector_calls
 
     final, final_values = await oracle.observe("snapshot-sample", wire.next_id)
     verify_same_scene(final, base)
@@ -634,6 +769,6 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
 
 if __name__ == "__main__":
     raise SystemExit(
-        "tests/native_monitor_consumer.py is driven by tests/native_snapshot_consumer.py "
-        "on the same owned wire; it never launches or listens on its own."
+        "tests/native_monitor_consumer.py is driven by the hosted read runner "
+        "through tests/native_snapshot_consumer.py; it never launches or listens on its own."
     )

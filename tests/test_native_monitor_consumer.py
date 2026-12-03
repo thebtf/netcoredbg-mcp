@@ -1,11 +1,20 @@
+import json
+from pathlib import Path
+
 import pytest
 
 from . import native_monitor_consumer as observer
 from .native_window_discovery_consumer import Call, ObservationError
 
+CATALOG = Path(observer.__file__).resolve().parent / "fixtures/installed_python_0.23.17/catalog.json"
+COVERED = ("ui_diff", "ui_events", "ui_monitor_events", "ui_monitor_poll", "ui_monitor_start",
+           "ui_monitor_wait", "ui_snapshot")
 
-def answer(name, data, *, outer_error=False):
-    return Call(name, {}, {}, {"result": {"structuredContent": {"data": data}, "isError": outer_error}})
+
+def answer(name, data, *, outer_error=False, arguments=None):
+    return Call(
+        name, arguments or {}, {}, {"result": {"structuredContent": {"data": data}, "isError": outer_error}}
+    )
 
 
 def changed(identifier, before, after, field="enabled"):
@@ -39,6 +48,80 @@ def monitor(**overrides):
     }
     body.update(overrides)
     return body
+
+
+def frozen_properties(name):
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    return tuple(catalog["catalog"]["tools"][name]["inputSchema"]["properties"])
+
+
+@pytest.mark.parametrize("name", COVERED)
+def test_every_frozen_property_of_a_covered_tool_has_a_profile(name):
+    assert observer.KEYS[name] == frozen_properties(name)
+
+
+def test_the_profile_table_covers_exactly_the_released_evidence_tools():
+    assert set(observer.KEYS) == set(COVERED)
+    assert set(observer.KEYS) == set(observer.TOOLS) | {"ui_snapshot", "ui_diff"}
+    total = sum(len(properties) for properties in observer.KEYS.values())
+    assert total == 36
+
+
+def test_a_profile_is_bound_to_a_call_that_really_carried_the_property():
+    calls = [
+        answer("ui_monitor_poll", monitor(), arguments={"monitor_id": "a", "after_cursor": 0}),
+        answer("ui_monitor_poll", monitor(), arguments={"monitor_id": "b"}),
+    ]
+    rows = observer.rows_for("ui_monitor_poll", calls, "polled", {"x": 1})
+    assert set(rows) == {
+        "tool:ui_monitor_poll",
+        "tool:ui_monitor_poll/after_cursor",
+        "tool:ui_monitor_poll/monitor_id",
+    }
+    assert len(rows["tool:ui_monitor_poll"]["calls"]) == 2
+    assert rows["tool:ui_monitor_poll/after_cursor"]["facts"]["argument"] == {"after_cursor": 0}
+    assert rows["tool:ui_monitor_poll/after_cursor"]["calls"] == [calls[0]]
+
+
+def test_a_frozen_property_no_call_exercised_refuses_the_record():
+    partial = [answer("ui_monitor_poll", monitor(), arguments={"monitor_id": "a"})]
+    with pytest.raises(ObservationError, match="after_cursor"):
+        observer.rows_for("ui_monitor_poll", partial, "polled", {})
+    with pytest.raises(ObservationError, match="never called"):
+        observer.rows_for("ui_monitor_poll", [], "polled", {})
+
+
+def test_every_selector_start_names_a_frozen_property_and_the_mutable_control():
+    released = observer.KEYS
+    for name, arguments in observer.SELECTOR_STARTS:
+        assert name in ("ui_events", "ui_monitor_start")
+        assert set(arguments) <= set(released[name])
+        assert arguments.get("fields") == observer.FIELDS
+        assert (
+            arguments.get("automation_id") == observer.CHANGED
+            or arguments.get("name") == observer.CHANGED
+            or arguments.get("xpath") == observer.XPATH
+        )
+    covered = {
+        prop
+        for _, arguments in observer.SELECTOR_STARTS
+        for prop in arguments
+        if prop not in {"monitor_id", "buffer_id", "action", "fields"}
+    }
+    assert covered == {"automation_id", "control_type", "max_events", "name", "root_id", "xpath"}
+
+
+def test_the_selector_names_are_distinct_so_a_monitor_and_a_buffer_can_share_the_store():
+    names = [a.get("monitor_id") or a.get("buffer_id") for _, a in observer.SELECTOR_STARTS]
+    assert len(names) == len(set(names)) == 8
+    monitors = [a["monitor_id"] for n, a in observer.SELECTOR_STARTS if n == "ui_monitor_start"]
+    buffers = [a["buffer_id"] for n, a in observer.SELECTOR_STARTS if n == "ui_events"]
+    assert set(monitors).isdisjoint(buffers)
+
+
+def test_the_selector_xpath_is_a_real_automation_id_predicate():
+    assert observer.XPATH == f"//*[@AutomationId='{observer.CHANGED}']"
+    assert observer.CONTROL_TYPE == "Button"
 
 
 def test_a_changed_event_must_carry_the_reported_field_pair():
@@ -148,22 +231,3 @@ def test_an_outer_transport_error_is_never_a_pass_or_a_refusal():
         observer.checked(answer("ui_monitor_poll", body, outer_error=True), "PASS")
     with pytest.raises(ObservationError, match="refused with"):
         observer.refusal(answer("ui_monitor_poll", {"status": "FAIL", "reason": "event buffer not found"}), "snapshot not found")
-
-
-def test_rows_cover_the_tool_and_each_input_it_received():
-    calls = [
-        answer("ui_monitor_poll", {}),
-        answer("ui_monitor_poll", {}),
-        answer("ui_monitor_poll", {}),
-    ]
-    calls[0].arguments = {"monitor_id": "a", "after_cursor": 0}
-    calls[1].arguments = {"monitor_id": "a"}
-    calls[2].arguments = {"monitor_id": "b", "after_cursor": 2}
-    rows = observer.rows_for("ui_monitor_poll", calls, "polled", {"x": 1})
-    assert set(rows) == {
-        "tool:ui_monitor_poll",
-        "tool:ui_monitor_poll/after_cursor,monitor_id",
-        "tool:ui_monitor_poll/monitor_id",
-    }
-    assert len(rows["tool:ui_monitor_poll"]["calls"]) == 3
-    assert rows["tool:ui_monitor_poll/after_cursor,monitor_id"]["facts"]["x"] == 1

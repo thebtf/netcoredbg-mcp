@@ -23,6 +23,9 @@ internal sealed class SnapshotScene
     {
         var item = new Button { Content = id };
         AutomationProperties.SetAutomationId(item, id);
+        // Named explicitly so a `name` selector resolves the same control as `automation_id`,
+        // instead of depending on how WPF derives a button's accessible name from its content.
+        AutomationProperties.SetName(item, id);
         return item;
     }
 
