@@ -51,6 +51,13 @@ internal static partial class Program
             await RunUnixProcessGroupProxyAsync(arguments[1], arguments[2]).ConfigureAwait(false);
             return;
         }
+        if (!OperatingSystem.IsWindows()
+            && arguments.Length == 1
+            && string.Equals(arguments[0], LinuxFileObservationWire.WorkerArgument, StringComparison.Ordinal))
+        {
+            await LinuxFileObservationWire.RunAsync().ConfigureAwait(false);
+            return;
+        }
         if (await NativeCommandLine.HandleAsync(arguments).ConfigureAwait(false))
             return;
 
@@ -134,6 +141,13 @@ internal static partial class Program
                         sessions.CancelStepOver(requestId);
                         sessions.CancelUiInvoke(requestId);
                     }
+
+                    if (sessions.LegacyCompat && context.JsonRpcMessage is JsonRpcRequest { Method: "tools/call", Params: JsonObject invocation }
+                        && invocation["name"] is JsonValue smokeTool && smokeTool.TryGetValue<string>(out var smokeName)
+                        && smokeName is "run_runtime_smoke" or "runtime_smoke_validate_plan" or "runtime_smoke_run_plan" or "runtime_smoke_start" or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe"
+                        && invocation["arguments"] is JsonObject smokeArguments
+                        && !LegacySmokeJson.InputFitsWire(smokeArguments))
+                        throw new McpProtocolException("Runtime smoke input contains an unpaired Unicode surrogate.", McpErrorCode.InvalidParams);
 
                     if (context.JsonRpcMessage is JsonRpcRequest { Method: "tools/call", Params: JsonObject call }
                         && call["name"] is JsonValue toolName && toolName.TryGetValue<string>(out var name)
@@ -978,7 +992,7 @@ internal static partial class Program
                         || (categoryOption.ValueKind == JsonValueKind.String && categoryOption.GetString() == string.Empty));
                 var compositeMayEvaluate = name == GetExceptionContext
                     && (!arguments.TryGetValue("max_inner_exceptions", out var innerDepth)
-                        || !TryReadOutputLineCount(innerDepth, out var depth) || depth != 0);
+                        || !JsonIntegerInput.TryRead(innerDepth, out var depth) || depth != 0);
                 var mutation = name is StartDebug or AttachDebug or StopDebug or RestartDebug or TerminateDebug or StepOver or StepInto or StepOut or PauseExecution
                     or ContinueExecution or AddBreakpoint or RemoveBreakpoint or AddFunctionBreakpoint or RemoveFunctionBreakpoint or ClearBreakpoints or HygienePreflight or AddTracepoint or RemoveTracepoint or GroupCreate or GroupInspect or GroupClear or ClearTraceLog or EvaluateExpression or QuickEvaluate or SetVariable or ApplyCodeChange or WriteMemory or ConfigureExceptions or GetStepInTargets
                     or "create_snapshot" or "analyze_collection" or "summarize_object" or "output_checkpoint" or "output_assert_since" or RunRuntimeSmoke || IsLegacyWpfTool(name) || LegacyRuntimeSmokeFacade.RequiresOwner(name) || consumesOutput || compositeMayEvaluate;
@@ -1356,7 +1370,7 @@ internal static partial class Program
                         if (breakpointSourceValid && IsLegacyGroupSourceQuarantined(breakpointFile!))
                             return LegacyError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
                         if (!breakpointSourceValid || !arguments.TryGetValue("line", out var traceLine)
-                            || !TryReadOutputLineCount(traceLine, out var lineNumber) || lineNumber is < 1 or > int.MaxValue
+                            || !JsonIntegerInput.TryRead(traceLine, out var lineNumber) || lineNumber is < 1 or > int.MaxValue
                             || !arguments.TryGetValue("expression", out var expression) || expression.ValueKind != JsonValueKind.String
                             || expression.GetString() is not { } expressionText || Encoding.UTF8.GetByteCount(expressionText) > 4096)
                             return LegacyError("Invalid tracepoint source, line or expression.");
@@ -1594,7 +1608,7 @@ internal static partial class Program
                     if (!TryReadOptionalLegacyBreakpointOption(arguments, "condition", out breakpointCondition)
                         || !TryReadOptionalLegacyBreakpointOption(arguments, "hit_condition", out breakpointHitCondition))
                         return LegacyError("Invalid breakpoint condition.");
-                    if (!arguments.TryGetValue("line", out var line) || !TryReadOutputLineCount(line, out var lineNumber)
+                    if (!arguments.TryGetValue("line", out var line) || !JsonIntegerInput.TryRead(line, out var lineNumber)
                         || lineNumber is < 1 or > int.MaxValue)
                         return LegacyError("Invalid breakpoint line.");
                     if (!breakpointSourceValid) return LegacyError("Breakpoint source unavailable.");
@@ -2138,9 +2152,18 @@ internal static partial class Program
                             ? CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect) : null;
                         _legacyGate.Release();
                         gateHeld = false;
-                        data = name == RuntimeSmokeValidatePlan
-                            ? LegacyRuntimeSmokeFileRunner.Validate(plan)
-                            : await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            data = name == RuntimeSmokeValidatePlan
+                                ? LegacyRuntimeSmokeFileRunner.Validate(plan)
+                                : await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
+                        {
+                            await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                            gateHeld = true;
+                            return LegacySmokeApplicationError(ex.Message, LegacySnapshot().State);
+                        }
                         await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                         gateHeld = true;
                     }
@@ -2564,7 +2587,7 @@ internal static partial class Program
                     int? frameId = null;
                     if (arguments.TryGetValue("frame_id", out var frame) && frame.ValueKind != JsonValueKind.Null)
                     {
-                        if (!TryReadOutputLineCount(frame, out var number) || number is < int.MinValue or > int.MaxValue)
+                        if (!JsonIntegerInput.TryRead(frame, out var number) || number is < int.MinValue or > int.MaxValue)
                             return LegacyError("Invalid frame_id.");
                         frameId = (int)number;
                     }
@@ -2722,11 +2745,11 @@ internal static partial class Program
                 var targetedStep = false;
                 if (name == StepInto && arguments.Remove("target_id", out var target) && target.ValueKind != JsonValueKind.Null)
                 {
-                    if (!TryReadOutputLineCount(target, out var targetNumber) || targetNumber is < int.MinValue or > int.MaxValue)
+                    if (!JsonIntegerInput.TryRead(target, out var targetNumber) || targetNumber is < int.MinValue or > int.MaxValue)
                         return LegacyError("Invalid target_id.");
                     if (arguments.TryGetValue("thread_id", out var targetThread) && targetThread.ValueKind != JsonValueKind.Null)
                     {
-                        if (!TryReadOutputLineCount(targetThread, out var targetThreadNumber) || targetThreadNumber is < int.MinValue or > int.MaxValue)
+                        if (!JsonIntegerInput.TryRead(targetThread, out var targetThreadNumber) || targetThreadNumber is < int.MinValue or > int.MaxValue)
                             return LegacyError("Invalid thread_id.");
                         if (targetThreadNumber == 0) arguments["thread_id"] = JsonSerializer.SerializeToElement<int?>(null);
                     }
@@ -2741,7 +2764,7 @@ internal static partial class Program
                 {
                     if (pauseThread.ValueKind == JsonValueKind.Null)
                         arguments["threadId"] = pauseThread;
-                    else if (TryReadOutputLineCount(pauseThread, out var threadNumber) && threadNumber is >= int.MinValue and <= int.MaxValue)
+                    else if (JsonIntegerInput.TryRead(pauseThread, out var threadNumber) && threadNumber is >= int.MinValue and <= int.MaxValue)
                         arguments["threadId"] = JsonSerializer.SerializeToElement((int)threadNumber);
                     else return LegacyError("Invalid thread_id.");
                 }
@@ -2753,7 +2776,7 @@ internal static partial class Program
                     _legacyTracePauseRevision++;
                 }
                 if (name == GetExceptionInfo && arguments.TryGetValue("thread_id", out var exceptionThread)
-                    && TryReadOutputLineCount(exceptionThread, out var exceptionThreadNumber) && exceptionThreadNumber == 0)
+                    && JsonIntegerInput.TryRead(exceptionThread, out var exceptionThreadNumber) && exceptionThreadNumber == 0)
                     arguments["thread_id"] = JsonSerializer.SerializeToElement<int?>(null);
                 if (name == GetExceptionContext && !arguments.ContainsKey("max_inner_exceptions"))
                     arguments["max_inner_exceptions"] = JsonSerializer.SerializeToElement(5);
@@ -2779,7 +2802,7 @@ internal static partial class Program
                             return LegacyError("Variable filtering is not supported.");
                         arguments.Remove("filter");
                         if (!arguments.Remove("variables_reference", out var reference)
-                            || !TryReadOutputLineCount(reference, out var referenceNumber)
+                            || !JsonIntegerInput.TryRead(reference, out var referenceNumber)
                             || referenceNumber is < 1 or > int.MaxValue)
                             return LegacyError("A valid variables_reference is required.");
                         arguments["variablesReference"] = JsonSerializer.SerializeToElement((int)referenceNumber);
@@ -2789,7 +2812,7 @@ internal static partial class Program
                         var selectedFrame = _legacyCurrentFrameId.Value;
                         if (arguments.Remove("frame_id", out var frame) && frame.ValueKind != JsonValueKind.Null)
                         {
-                            if (!TryReadOutputLineCount(frame, out var frameNumber) || frameNumber is < int.MinValue or > int.MaxValue)
+                            if (!JsonIntegerInput.TryRead(frame, out var frameNumber) || frameNumber is < int.MinValue or > int.MaxValue)
                                 return LegacyError("Invalid frame_id.");
                             if (frameNumber != 0) selectedFrame = (int)frameNumber;
                         }
@@ -3719,7 +3742,7 @@ internal static partial class Program
                         || !fields.TryGetValue("file", out var fileValue) || fileValue.ValueKind != JsonValueKind.String
                         || string.IsNullOrWhiteSpace(fileValue.GetString())
                         || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(fileValue.GetString()!, out var file, requireExistingFile: true)
-                        || !fields.TryGetValue("line", out var lineValue) || !TryReadOutputLineCount(lineValue, out var line)
+                        || !fields.TryGetValue("line", out var lineValue) || !JsonIntegerInput.TryRead(lineValue, out var line)
                         || line is < 1 or > int.MaxValue
                         || !TryReadOptionalLegacyBreakpointOption(fields, "condition", out var condition)
                         || !TryReadOptionalLegacyBreakpointOption(fields, "hit_condition", out var hitCondition)) return false;
@@ -3906,7 +3929,7 @@ internal static partial class Program
             long? limit = null;
             if (arguments.TryGetValue("limit", out var limitValue) && limitValue.ValueKind != JsonValueKind.Null)
             {
-                if (!TryReadOutputLineCount(limitValue, out var count)) return LegacyError("Invalid trace limit.");
+                if (!JsonIntegerInput.TryRead(limitValue, out var count)) return LegacyError("Invalid trace limit.");
                 limit = count;
             }
             if (!_legacyTraceManagerCreated)
@@ -4060,7 +4083,7 @@ internal static partial class Program
         private static bool TryReadTraceInteger(JsonElement cursor, string key, out long result)
         {
             result = 0;
-            return !cursor.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null || TryReadOutputLineCount(value, out result);
+            return !cursor.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null || JsonIntegerInput.TryRead(value, out result);
         }
 
         private Dictionary<string, object?> BuildLegacyTraceCursor(LegacyTraceEntry[] entries, string? filter, LegacyTraceEntry[]? global = null)
@@ -4115,7 +4138,7 @@ internal static partial class Program
                 if (!arguments.TryGetValue("pattern", out var pattern) || pattern.ValueKind != JsonValueKind.String)
                     return LegacyError("Unsupported or invalid argument.");
                 long contextLines = 2;
-                if (arguments.TryGetValue("context_lines", out var context) && !TryReadOutputLineCount(context, out contextLines))
+                if (arguments.TryGetValue("context_lines", out var context) && !JsonIntegerInput.TryRead(context, out contextLines))
                     return LegacyError("Unsupported or invalid argument.");
                 string? category = null;
                 if (arguments.TryGetValue("category", out var categoryValue))
@@ -4123,8 +4146,8 @@ internal static partial class Program
                     if (categoryValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String)) return LegacyError("Unsupported or invalid argument.");
                     category = categoryValue.GetString();
                 }
-                var result = DapOutputSearch.Search(buffer?.Snapshot(false, category) ?? string.Empty, pattern.GetString()!, contextLines, cancellationToken);
-                if (result.Status == DapOutputSearchStatus.InvalidPattern) return Result(new { success = false, error = "Invalid regex" }, false);
+                var result = DapOutputSearch.Search(buffer?.Snapshot(false, category) ?? string.Empty, pattern.GetString()!, contextLines, cancellationToken, echoPattern: false);
+                if (result.Status == DapOutputSearchStatus.InvalidPattern) return Result(new { success = false, error = $"Invalid regex: {result.PatternError}" }, false);
                 if (result.Status != DapOutputSearchStatus.Success) return LegacyError(result.Status == DapOutputSearchStatus.Timeout ? "OUTPUT_SEARCH_TIMEOUT" : "OUTPUT_SEARCH_TOO_LARGE");
                 using var document = JsonDocument.Parse(result.SerializedContent!);
                 var root = document.RootElement;
@@ -4134,7 +4157,8 @@ internal static partial class Program
                     match = item.GetProperty("match").GetString(),
                     context = item.GetProperty("context").EnumerateArray().Select(static line => line.GetString()).ToArray()
                 }).ToArray();
-                return LegacyBoundedUtilityResponse(new { pattern = pattern.GetString(), match_count = root.GetProperty("matchCount").GetInt32(), matches }, LegacySnapshot().State);
+                var search = new { pattern = pattern.GetString(), match_count = root.GetProperty("matchCount").GetInt32(), matches };
+                return LegacySearchResponse(search);
             }
             var key = name == "output_checkpoint" ? "name" : "checkpoint";
             if (!arguments.TryGetValue(key, out var checkpoint) || checkpoint.ValueKind != JsonValueKind.String)
@@ -4149,12 +4173,14 @@ internal static partial class Program
                 regex = regexValue.GetBoolean();
             }
             long maxMatches = 20;
-            if (arguments.TryGetValue("max_matches", out var maxValue) && !TryReadOutputLineCount(maxValue, out maxMatches))
+            if (arguments.TryGetValue("max_matches", out var maxValue) && !JsonIntegerInput.TryRead(maxValue, out maxMatches))
                 return LegacyError("Unsupported or invalid argument.");
-            if (maxMatches > 256 || maxMatches < int.MinValue) return LegacyError("OUTPUT_ASSERT_TOO_LARGE");
             try
             {
-                var data = _legacyOutputEvidence.Assert(checkpoint.GetString()!, required, forbidden, regex, (int)maxMatches, buffer, cancellationToken);
+                // A declared count above the stored one is accepted; the stored count, the 256 KiB
+                // evidence budget and assertion truth still bound what is materialized.
+                var data = _legacyOutputEvidence.Assert(checkpoint.GetString()!, required, forbidden, regex,
+                    maxMatches, buffer, cancellationToken);
                 return LegacyEvidenceResponse(data, checkpoint: false);
             }
             catch (InvalidOperationException ex) { return LegacyError(ex.Message); }
@@ -4244,11 +4270,13 @@ internal static partial class Program
                 }
                 var required = probe["required"] is JsonArray requiredItems ? requiredItems.Select(item => item!.GetValue<string>()).ToArray() : [];
                 var forbidden = probe["forbidden"] is JsonArray forbiddenItems ? forbiddenItems.Select(item => item!.GetValue<string>()).ToArray() : [];
-                var maxMatches = probe["max_matches"]?.GetValue<int>() ?? 20;
+                var maxMatches = 20L;
+                if (probe.TryGetPropertyValue("max_matches", out var maxValue) && !JsonIntegerInput.TryRead(maxValue, out maxMatches))
+                    throw new InvalidOperationException("The validated output.since probe has no integral max_matches.");
                 JsonObject result;
                 try
                 {
-                    result = JsonSerializer.SerializeToNode(_legacyOutputEvidence.Assert(checkpoint, required, forbidden, false, maxMatches, buffer, cancellationToken))!.AsObject();
+                    result = JsonSerializer.SerializeToNode(_legacyOutputEvidence.Assert(checkpoint, required, forbidden, probe["regex"]?.GetValue<bool>() ?? true, maxMatches, buffer, cancellationToken))!.AsObject();
                 }
                 catch (InvalidOperationException exception)
                 {
@@ -4545,6 +4573,16 @@ internal static partial class Program
             var result = LegacyResponse(data, state);
             return result.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                 ? result : LegacyError("Inspection result exceeds 256 KiB.", state);
+        }
+
+        // search_output echoes the caller's bounded pattern, so its declared total bound exceeds the
+        // 256 KiB generated-evidence bound that LegacyBoundedUtilityResponse enforces.
+        private CallToolResult LegacySearchResponse(object data)
+        {
+            var state = LegacySnapshot().State;
+            var result = LegacyResponse(data, state);
+            return result.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= DapOutputSearch.LegacyMaximumResponseBytes
+                ? result : LegacyError("OUTPUT_SEARCH_TOO_LARGE", state);
         }
 
         private async Task<(object? Data, string? Error, string? Context, NetCoreDbgSession? Session)> LegacyWriteMemoryAsync(
@@ -4848,7 +4886,7 @@ internal static partial class Program
         {
             value = fallback;
             if (!arguments.TryGetValue(key, out var input)) return true;
-            if (!TryReadOutputLineCount(input, out var number) || number < minimum || number > maximum) return false;
+            if (!JsonIntegerInput.TryRead(input, out var number) || number < minimum || number > maximum) return false;
             value = (int)number;
             return true;
         }
@@ -5216,6 +5254,28 @@ internal static partial class Program
         private static CallToolResult LegacyResponseWithMessage(object data, string state, string message) =>
             Result(new { state, next_actions = LegacyActions(state), message, data }, false);
 
+        private static CallToolResult LegacySmokeApplicationError(string error, string state)
+        {
+            // The released direct runner uses its application error and recovery hints, not an MCP error.
+            string[] actions = state switch
+            {
+                "idle" => ["start_debug", "attach_debug", "get_progress"],
+                "initializing" => ["get_debug_state", "get_progress", "stop_debug"],
+                "configured" => ["get_debug_state", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
+                "running" => ["pause_execution", "get_output", "get_output_tail", "search_output", "get_debug_state", "debuggee_activity", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
+                "stopped" => ["get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "get_exception_info", "step_over", "step_into", "step_out", "continue_execution", "add_breakpoint", "add_function_breakpoint", "remove_breakpoint", "clear_breakpoints", "list_breakpoints", "set_variable", "get_progress", "read_memory", "write_memory", "stop_debug", "get_loaded_sources", "disassemble", "get_locations", "ui_get_window_tree", "ui_find_element", "ui_click", "ui_send_keys", "ui_send_keys_focused", "ui_set_focus", "apply_code_change"],
+                "applying_changes" => ["get_debug_state"],
+                "terminated" => ["get_output", "get_output_tail", "search_output", "get_progress", "get_loaded_sources", "stop_debug", "start_debug"],
+                _ => ["get_debug_state", "stop_debug"],
+            };
+            var payload = new { error, state, next_actions = actions, message = $"Error: {error}. Try one of the suggested next_actions." };
+            return new CallToolResult
+            {
+                IsError = false,
+                ResultType = "complete",
+                Content = [new TextContentBlock { Text = JsonSerializer.Serialize(payload) }]
+            };
+        }
         /// <summary>
         /// The released public shape for a legacy window tree: one text block holding the
         /// complete data envelope, and no structured content. A tree writes an object and a
@@ -9035,7 +9095,7 @@ internal static partial class Program
                 return false;
             }
 
-            if (arguments.TryGetValue("lines", out var linesElement) && !TryReadOutputLineCount(linesElement, out lines))
+            if (arguments.TryGetValue("lines", out var linesElement) && !JsonIntegerInput.TryRead(linesElement, out lines))
             {
                 return false;
             }
@@ -9077,7 +9137,7 @@ internal static partial class Program
                 return false;
             }
 
-            if (arguments.TryGetValue("contextLines", out var contextElement) && !TryReadOutputLineCount(contextElement, out contextLines))
+            if (arguments.TryGetValue("contextLines", out var contextElement) && !JsonIntegerInput.TryRead(contextElement, out contextLines))
             {
                 return false;
             }
@@ -9094,105 +9154,6 @@ internal static partial class Program
 
             sessionId = sessionIdElement.GetString()!;
             pattern = patternElement.GetString()!;
-            return true;
-        }
-
-        private static bool TryReadOutputLineCount(JsonElement element, out long lines)
-        {
-            lines = 0;
-            if (element.ValueKind != JsonValueKind.Number)
-            {
-                return false;
-            }
-
-            if (element.TryGetInt64(out lines))
-            {
-                return true;
-            }
-
-            // JSON Schema integers include exact decimal/exponent forms; do not round through double or decimal.
-            var number = element.GetRawText().AsSpan();
-            var negative = number[0] == '-';
-            if (negative)
-            {
-                number = number[1..];
-            }
-
-            var exponentOffset = number.IndexOfAny('e', 'E');
-            var significand = exponentOffset < 0 ? number : number[..exponentOffset];
-            var decimalOffset = significand.IndexOf('.');
-            var fractionalDigits = decimalOffset < 0 ? 0 : significand.Length - decimalOffset - 1;
-            var digits = 0;
-            var trailingZeros = 0;
-            foreach (var character in significand)
-            {
-                if (character != '.')
-                {
-                    digits++;
-                    trailingZeros = character == '0' ? trailingZeros + 1 : 0;
-                }
-            }
-
-            if (digits == trailingZeros)
-            {
-                lines = 0;
-                return true;
-            }
-
-            long exponent = 0;
-            if (exponentOffset >= 0)
-            {
-                var exponentText = number[(exponentOffset + 1)..];
-                var negativeExponent = exponentText[0] == '-';
-                if (exponentText[0] is '+' or '-')
-                {
-                    exponentText = exponentText[1..];
-                }
-
-                // Beyond this magnitude, the exponent already determines integral overflow or a nonzero fraction.
-                var exponentLimit = number.Length + 20L;
-                foreach (var character in exponentText)
-                {
-                    exponent = Math.Min(exponentLimit, exponent * 10 + character - '0');
-                }
-
-                if (negativeExponent)
-                {
-                    exponent = -exponent;
-                }
-            }
-
-            var shift = exponent - fractionalDigits;
-            if (shift < -trailingZeros)
-            {
-                return false;
-            }
-
-            var digitsToKeep = digits + Math.Min(shift, 0);
-            long magnitude = 0;
-            foreach (var character in significand)
-            {
-                if (character == '.')
-                {
-                    continue;
-                }
-
-                if (digitsToKeep-- == 0)
-                {
-                    break;
-                }
-
-                var digit = character - '0';
-                magnitude = magnitude > (long.MaxValue - digit) / 10 ? long.MaxValue : magnitude * 10 + digit;
-            }
-
-            while (shift-- > 0 && magnitude < long.MaxValue)
-            {
-                magnitude = magnitude > long.MaxValue / 10 ? long.MaxValue : magnitude * 10;
-            }
-
-            // Saturation preserves slicing against every representable retained-line count without bounding JSON integers.
-            lines = negative ? -magnitude : magnitude;
             return true;
         }
 
@@ -9261,7 +9222,7 @@ internal static partial class Program
             threadId = null;
             if (!TryGetAliased(arguments, "threadId", "thread_id", out var value)) return false;
             if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return true;
-            if (!TryReadOutputLineCount(value, out var parsed) || parsed is < int.MinValue or > int.MaxValue) return false;
+            if (!JsonIntegerInput.TryRead(value, out var parsed) || parsed is < int.MinValue or > int.MaxValue) return false;
             threadId = (int)parsed;
             return true;
         }
@@ -9287,7 +9248,7 @@ internal static partial class Program
             int? targetId = null;
             if (target.ValueKind != JsonValueKind.Undefined)
             {
-                if (!allowTarget || !TryReadOutputLineCount(target, out var number) || number is < int.MinValue or > int.MaxValue) return false;
+                if (!allowTarget || !JsonIntegerInput.TryRead(target, out var number) || number is < int.MinValue or > int.MaxValue) return false;
                 targetId = (int)number;
             }
             string? context = null;
@@ -9356,7 +9317,7 @@ internal static partial class Program
                 || string.IsNullOrWhiteSpace(session.GetString())
                 || !arguments.TryGetValue("inspectionContextId", out var context) || context.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(context.GetString()) || context.GetString()!.Length > 128
-                || !arguments.TryGetValue("frameId", out var frame) || !TryReadOutputLineCount(frame, out var id)
+                || !arguments.TryGetValue("frameId", out var frame) || !JsonIntegerInput.TryRead(frame, out var id)
                 || id is < int.MinValue or > int.MaxValue) return false;
             result = new InspectionArguments(session.GetString()!, context.GetString()!, (int)id, null, null);
             return true;
@@ -9390,7 +9351,7 @@ internal static partial class Program
             int? start = null;
             if (arguments.TryGetValue("start", out var startElement) && startElement.ValueKind != JsonValueKind.Null)
             {
-                if (!TryReadOutputLineCount(startElement, out var value) || value is < 0 or > int.MaxValue)
+                if (!JsonIntegerInput.TryRead(startElement, out var value) || value is < 0 or > int.MaxValue)
                 {
                     return false;
                 }
@@ -9400,7 +9361,7 @@ internal static partial class Program
             int? count = null;
             if (arguments.TryGetValue("count", out var countElement) && countElement.ValueKind != JsonValueKind.Null)
             {
-                if (!TryReadOutputLineCount(countElement, out var value) || value is < 0 or > int.MaxValue)
+                if (!JsonIntegerInput.TryRead(countElement, out var value) || value is < 0 or > int.MaxValue)
                 {
                     return false;
                 }
@@ -9433,7 +9394,7 @@ internal static partial class Program
                 value = defaultValue;
                 if (!ReadOption(camel, snake, out var element)) return false;
                 if (element.ValueKind == JsonValueKind.Undefined) return true;
-                if (!TryReadOutputLineCount(element, out var parsed) || parsed < minimum || parsed > maximum) return false;
+                if (!JsonIntegerInput.TryRead(element, out var parsed) || parsed < minimum || parsed > maximum) return false;
                 value = (int)parsed;
                 return true;
             }
@@ -9696,15 +9657,15 @@ internal static partial class Program
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode true is unsupported.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"const":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or literal output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("run_runtime_smoke", "Run an admitted native file.json or literal output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_probe", "Validate a Windows file.json or literal output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_probe", "Start a durable Windows file.json or literal output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_plan", "Start an admitted native file.json or literal output.since or output.field or debug.evaluate plan; plan_path and agent_mode are blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("run_runtime_smoke", "Run an admitted native file.json or output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_probe", "Validate a file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_probe", "Start a durable file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_plan", "Start an admitted native file.json or output.since or output.field or debug.evaluate plan; plan_path and agent_mode are blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_result", "Get a retained native runtime-smoke result owned by this mux client.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned native runtime-smoke result; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_stop", "Cancel or join an owned native runtime-smoke run; an undrained run stays nonfinal.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_start", "Start an admitted native file.json or literal output.since or output.field or debug.evaluate runtime-smoke plan.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_start", "Start an admitted native file.json or output.since or output.field or debug.evaluate runtime-smoke plan.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_evidence_bundle", "Read bounded lifecycle evidence for an owned native runtime-smoke run; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":128}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_mark_event_cursor", "Mark an owned native lifecycle cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
@@ -9765,9 +9726,9 @@ internal static partial class Program
                 Tool("get_output", "Read captured output. Clearing the whole buffer requires mux ownership; filtered reads do not clear it.", """{"type":"object","properties":{"clear":{"type":"boolean"},"category":{"type":["string","null"]}},"additionalProperties":false}"""),
                 Tool("get_output_tail", "Read the tail of captured output.", """{"type":"object","properties":{"lines":{"type":"integer","minimum":-9223372036854775808,"maximum":9223372036854775807},"category":{"type":["string","null"]}},"additionalProperties":false}"""),
                 Tool("get_build_diagnostics", "Read the latest legacy pre-build result. Output retention and interrupted attempts can make diagnostic counts unavailable.", """{"type":"object","properties":{"include_warnings":{"type":"boolean","default":true}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, DestructiveHint = false }),
-                Tool("search_output", "Search shared retained output with case-insensitive culture-invariant .NET regex; not Python regex parity. Counts all lines and returns at most 50 matches; bounded failures return errors.", """{"type":"object","properties":{"pattern":{"type":"string"},"context_lines":{"type":"integer","default":2},"category":{"type":["string","null"]}},"required":["pattern"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true }),
+                Tool("search_output", "Search shared retained output with case-insensitive Python re syntax. Counts all lines and returns at most 50 matches; bounded failures return errors.", """{"type":"object","properties":{"pattern":{"type":"string"},"context_lines":{"type":"integer","default":2},"category":{"type":["string","null"]}},"required":["pattern"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true }),
                 Tool("output_checkpoint", "Create an owner-guarded output checkpoint, including before start; successful stop clears it.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", new ToolAnnotations { IdempotentHint = true }),
-                Tool("output_assert_since", "Assert required and forbidden patterns since an owner-guarded checkpoint. Regex uses case-sensitive .NET semantics. Discarded output fails; bounded work returns errors.", """{"type":"object","properties":{"checkpoint":{"type":"string"},"required":{"type":["array","null"],"items":{"type":"string"}},"forbidden":{"type":["array","null"],"items":{"type":"string"}},"regex":{"type":"boolean","default":true},"max_matches":{"type":"integer","default":20}},"required":["checkpoint"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true }),
+                Tool("output_assert_since", "Assert required and forbidden patterns since an owner-guarded checkpoint. Regex matching uses case-sensitive Python re syntax by default. Discarded output fails; bounded work returns errors.", """{"type":"object","properties":{"checkpoint":{"type":"string"},"required":{"type":["array","null"],"items":{"type":"string"}},"forbidden":{"type":["array","null"],"items":{"type":"string"}},"regex":{"type":"boolean","default":true},"max_matches":{"type":"integer","default":20}},"required":["checkpoint"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true }),
                 Tool("continue_execution", "Continue one stopped thread and observe the next stop, terminal event, or timeout; uncertain writes are not retried.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"]}},"additionalProperties":false}"""),
                 NativeCodeSearchCatalog.Definition("find_code_symbol"),
                 NativeCodeSearchCatalog.Definition("find_code_references"),
@@ -9800,7 +9761,7 @@ internal static partial class Program
                 Tool("ui_get_window_tree", "Read a bounded preorder tree of only the bound debuggee's current main window without activation, focus, input, expansion or resume. Atomicity is unproven; partial/unreadable observations cannot prove absence or uniqueness. This is not Python all-window parity.", """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1,"pattern":"\\S"},"maxDepth":{"type":"integer","minimum":0,"maximum":32,"default":3},"maxChildren":{"type":"integer","minimum":1,"maximum":256,"default":50}},"required":["debugSessionId"],"additionalProperties":false}"""),
                 Tool("get_output", "Read retained debuggee output in DAP reader order. Category matching is case-sensitive. Clear consumes the snapshot only when category is omitted, null or empty; a nonempty category never clears the buffer.", "{\"type\":\"object\",\"properties\":{\"debugSessionId\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"\\\\S\"},\"clear\":{\"type\":\"boolean\",\"default\":false},\"category\":{\"type\":[\"string\",\"null\"],\"default\":null}},\"required\":[\"debugSessionId\"],\"additionalProperties\":false}"),
                 Tool("get_output_tail", "Read retained output without clearing it. Filter categories before joining event fragments and splitting Python-style logical lines. Positive lines selects the last N, zero selects all, and negative lines skips the first N.", "{\"type\":\"object\",\"properties\":{\"debugSessionId\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"\\\\S\"},\"lines\":{\"type\":\"integer\",\"default\":50},\"category\":{\"type\":[\"string\",\"null\"],\"default\":null}},\"required\":[\"debugSessionId\"],\"additionalProperties\":false}"),
-                Tool("search_output", "Search retained output without clearing it. The pattern uses case-insensitive, culture-invariant .NET regular expressions, not Python regex parity. Category filtering precedes Python-style line splitting. Up to 50 matches and their context are returned with the total count; timeouts and application content over 256 KiB fail without partial results.", """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1,"pattern":"\\S"},"pattern":{"type":"string"},"contextLines":{"type":"integer","default":2},"category":{"type":["string","null"],"default":null}},"required":["debugSessionId","pattern"],"additionalProperties":false}""",
+                Tool("search_output", "Search retained output without clearing it. The pattern uses case-insensitive Python re syntax. Category filtering precedes Python-style line splitting. Up to 50 matches and their context are returned with the total count; timeouts and application content over 256 KiB fail without partial results.", """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1,"pattern":"\\S"},"pattern":{"type":"string"},"contextLines":{"type":"integer","default":2},"category":{"type":["string","null"],"default":null}},"required":["debugSessionId","pattern"],"additionalProperties":false}""",
                     new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, DestructiveHint = false }),
                 Tool("step_into", "Step into a stopped thread; an optional targetId requires the current inspectionContextId and adapter capability. Numeric IDs are not verified as previously issued.", """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1},"threadId":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"targetId":{"type":"integer","minimum":-2147483648,"maximum":2147483647},"target_id":{"type":"integer","minimum":-2147483648,"maximum":2147483647},"inspectionContextId":{"type":"string","minLength":1,"maxLength":128,"pattern":"\\S"}},"required":["debugSessionId"],"additionalProperties":false,"allOf":[{"not":{"required":["threadId","thread_id"]}},{"not":{"required":["targetId","target_id"]}},{"if":{"anyOf":[{"required":["targetId"]},{"required":["target_id"]}]},"then":{"required":["inspectionContextId"]},"else":{"not":{"required":["inspectionContextId"]}}}]}"""),
                 Tool("step_out", "Step out of an explicit or current observed stopped thread. Completion requires acknowledgement and a later exact step stop; inspect the stack to establish the caller.", OptionalStoppedThreadSchema),
