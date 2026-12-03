@@ -53,6 +53,7 @@ EOF_TIMEOUT = 30
 # The daemon's own idle auto-exit follows the last owner's eviction, and an
 # isolated owner waits out the released 60s isolated idle before it is evicted.
 DRAIN_TIMEOUT = 180
+RESIDUE_WAIT = 5.0
 OWNER_IDLE = "5s"
 DAEMON_IDLE = "5s"
 LAUNCHER_GUARD = "MCPMUX_LAUNCHER_OWNS_DAEMON"
@@ -303,13 +304,39 @@ def launched(shims: dict) -> list[dict]:
     return [{"role": f"shim-{client}", "pid": process.pid} for client, process in shims.items()]
 
 
-def residue(pids, *, handle: Callable[[int], Any] = psutil.Process) -> dict:
-    """What is still there of these pids, keeping unreadable state apart from gone."""
+async def residue(
+    pids,
+    *,
+    handle: Callable[[int], Any] = psutil.Process,
+    wait: float = RESIDUE_WAIT,
+) -> dict:
+    """What is still there of these pids once the exit has settled.
+
+    A process that already exited and one that cannot be read are different
+    answers, so both are kept apart from "gone"; nothing here is assumed.
+    """
+    remaining = set(pids)
+    deadline = wait
+    while True:
+        gone = set()
+        for pid in remaining:
+            try:
+                probe = handle(pid)
+                if not probe.is_running() or probe.status() == psutil.STATUS_ZOMBIE:
+                    gone.add(pid)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                gone.add(pid)
+            except psutil.AccessDenied:
+                pass
+        remaining -= gone
+        deadline -= 0.1
+        if not remaining or deadline <= 0:
+            break
+        await asyncio.sleep(0.1)
     alive, unknown = [], []
-    for pid in pids:
+    for pid in sorted(remaining):
         try:
-            probe = handle(pid)
-            if probe.is_running() and probe.status() != psutil.STATUS_ZOMBIE:
+            if handle(pid).is_running():
                 alive.append(pid)
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             pass
@@ -325,6 +352,7 @@ async def drain(
     *,
     timeout: float = DRAIN_TIMEOUT,
     handle: Callable[[int], Any] = psutil.Process,
+    residue_wait: float = RESIDUE_WAIT,
 ) -> dict:
     """End the owned lifetime: EOF both clients, then let the daemon exit alone."""
     eof = []
@@ -358,7 +386,7 @@ async def drain(
             code = await _finish(daemon, EOF_TIMEOUT)
             await asyncio.sleep(0.5)
         outcome["daemon"] = {"exit_code": code, "natural": code == 0}
-    outcome.update(residue(pids, handle=handle))
+    outcome.update(await residue(pids, handle=handle, wait=residue_wait))
     outcome["confirmed"] = (
         not outcome["forced"]
         and not outcome["alive"]
@@ -436,6 +464,7 @@ async def drive(
     spawn=_spawn,
     handle: Callable[[int], Any] = psutil.Process,
     timeout: float = DRAIN_TIMEOUT,
+    residue_wait: float = RESIDUE_WAIT,
 ) -> dict:
     """Start the owned lifetime, hand two open wires to ``journey``, then drain it."""
     out_dir = Path(out_dir)
@@ -487,6 +516,7 @@ async def drive(
             sorted({row["pid"] for row in processes} | {row["pid"] for row in started}),
             timeout=timeout,
             handle=handle,
+            residue_wait=residue_wait,
         )
         if live:
             evidence(out_dir, live, admitted["endpoint"])

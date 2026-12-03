@@ -178,6 +178,18 @@ def running(pid: int, **kwargs) -> Probe:
     return Probe(pid, **kwargs)
 
 
+class Settling(Probe):
+    """A probe that is only readable as gone after one settled poll."""
+
+    def __init__(self, pid: int):
+        super().__init__(pid)
+        self.polls = 0
+
+    def is_running(self):
+        self.polls += 1
+        return self.polls > 1
+
+
 class Live(Probe):
     """A probe that keeps running until it is killed, for forced-cleanup checks."""
 
@@ -375,7 +387,9 @@ def test_the_journey_runs_after_both_clients_are_connected(tmp_path):
         return {"observedIsolation": True}
 
     report = asyncio.run(
-        transport.drive(found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs))
+        transport.drive(
+            found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs), residue_wait=0.3
+        )
     )
     assert spawned == ["daemon", "shim-a", "shim-b"]
     assert handed == [(["a", "b"], ["a", "b"])]
@@ -386,6 +400,8 @@ def test_the_journey_runs_after_both_clients_are_connected(tmp_path):
     stored = json.loads((tmp_path / "out" / "wires.json").read_text())
     assert stored["endpoint"] == found["endpoint"]
     assert stored["clients"]["a"][0]["direction"] == "sent"
+    # The parent archives this report as-is, so it has to serialize without help.
+    assert json.loads(json.dumps(report)) == report
 
 
 def test_identities_are_observed_before_the_clients_are_released(tmp_path):
@@ -401,7 +417,9 @@ def test_identities_are_observed_before_the_clients_are_released(tmp_path):
 
     procs = {100: daemon, 200: upstream, 101: Probe(101)}
     report = asyncio.run(
-        transport.drive(found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs))
+        transport.drive(
+            found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs), residue_wait=0.3
+        )
     )
     assert [row["role"] for row in report["processes"]] == ["daemon", "upstream", "shim-a"]
     assert [row["role"] for row in report["launched"]] == ["shim-a", "shim-b"]
@@ -428,7 +446,9 @@ def test_a_journey_failure_keeps_the_wire_and_the_cleanup_evidence(tmp_path):
 
     with pytest.raises(ValueError, match="the parent's own call was refused"):
         asyncio.run(
-            transport.drive(found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs))
+            transport.drive(
+                found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs), residue_wait=0.3
+            )
         )
     failure = json.loads((tmp_path / "out" / "failure.json").read_text())
     assert failure["error"].startswith("ValueError: the parent's own call was refused")
@@ -486,7 +506,9 @@ def test_a_surviving_child_is_reported_and_unconfirmed(tmp_path):
     procs = {400: daemon, 410: upstream, 401: shim}
 
     report = asyncio.run(
-        transport.drive(found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs))
+        transport.drive(
+            found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs), residue_wait=0.3
+        )
     )
     assert report["cleanup"]["alive"] == [410]
     assert report["cleanup"]["forced"] == []
@@ -513,6 +535,7 @@ def test_an_unreadable_process_is_unknown_and_unconfirmed(tmp_path):
             tmp_path / "out",
             spawn=spawn,
             handle=Table(procs, denied={420}),
+            residue_wait=0.3,
         )
     )
     assert report["cleanup"]["unknown"] == [420]
@@ -540,7 +563,9 @@ def test_a_shim_that_refused_its_spawn_stops_the_capture(tmp_path):
     procs = {500: Probe(500)}
     with pytest.raises(ValueError, match="did not spawn an owner"):
         asyncio.run(
-            transport.drive(found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs))
+            transport.drive(
+                found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs), residue_wait=0.3
+            )
         )
     failure = json.loads((tmp_path / "out" / "failure.json").read_text())
     assert failure["owners"]["a"]["status"] == "error"
