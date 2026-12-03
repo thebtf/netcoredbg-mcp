@@ -41,7 +41,7 @@ on:
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
-        options: [transitions, initial-default, geometry-close]
+        options: [transitions, initial-default, geometry-close, control-focus]
         default: transitions
       mode:
         type: choice

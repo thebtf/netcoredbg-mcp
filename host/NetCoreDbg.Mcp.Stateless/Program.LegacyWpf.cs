@@ -60,10 +60,12 @@ internal static partial class Program
             return g.Second <= 0 ? WindowStateReply(state, null, $"height must be positive, got {g.Second}") : null;
         }
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot";
+        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
+                p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
             if (IsWindowStateTool(name))
             {
                 var titled = args.TryGetValue("window_title", out var title);
@@ -235,6 +237,27 @@ internal static partial class Program
                     var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
                     (int First, int Second)? transform = name is "ui_resize_window" or "ui_move_window" && ReadWindowTransform(name, args, out var size) ? size : null;
                     var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, transform, Current, cancellation.Token).ConfigureAwait(false);
+                if (name == "ui_set_focus")
+                {
+                    var selector = new JsonObject();
+                    foreach (var pair in args) if (pair.Value.GetString() is { Length: > 0 } value) selector[pair.Key] = value;
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var focusReply = await binding.SetControlFocusAsync(selector, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                    if (!Current()) return WindowStateReply(state, null, "The session changed during the control focus request; do not automatically retry.");
+                    if ((string?)focusReply["status"] == "complete" && focusReply["data"] is JsonObject focused)
+                    {
+                        if (focusReply["focusExecution"] is JsonObject receipt)
+                        {
+                            receipt["requestId"] = requestId.ToString();
+                            Console.Error.WriteLine("NATIVE_CONTROL_FOCUS " + receipt.ToJsonString());
+                        }
+                        // The released wrapper supplies this route identifier, not the provider. Native execution is recorded separately.
+                        if ((bool?)focusReply["optionalBackend"] == true) focused["method"] = "pywinauto";
+                        return WindowStateReply(state, focused);
+                    }
+                    return WindowStateReply(state, null, (string?)focusReply["message"] ?? "Control focus could not be confirmed; do not automatically retry.");
+                }
                     return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }

@@ -168,8 +168,13 @@ internal sealed class FocusSceneState
     internal JsonObject Snapshot()
     {
         var keyboard = Keyboard.FocusedElement;
+        var keyboardWindow = keyboard is DependencyObject d ? Window.GetWindow(d) : null;
+        var foreground = GetForegroundWindow();
+        var foregroundText = foreground.ToInt64().ToString(CultureInfo.InvariantCulture);
         return new JsonObject
         {
+            ["foregroundRole"] = foregroundText == _mainHandle ? "A" : foregroundText == _secondHandle ? "B" : null,
+            ["keyboardWindowRole"] = keyboardWindow is null ? null : ReferenceEquals(keyboardWindow, _main) ? "A" : ReferenceEquals(keyboardWindow, _second) ? "B" : null,
             ["focused"] = KeyOf(keyboard),
             ["keyboard"] = AutomationIdOf(keyboard),
             ["windows"] = new JsonArray(
@@ -297,6 +302,9 @@ internal sealed class FocusSceneState
         public int Right;
         public int Bottom;
     }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr handle, out NativeRect rect);

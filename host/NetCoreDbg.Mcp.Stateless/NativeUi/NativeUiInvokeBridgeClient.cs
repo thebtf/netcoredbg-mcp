@@ -99,15 +99,35 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
             var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError) return Failed(beforeError);
-            if (ready.Count != 2 || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
+            var focus = (string?)request["tool"] == "ui_set_focus";
+            if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
+                ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !NativeUiDiscoveryContract.IsWindowIdentity(window) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
-            await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "commit_window_state", ["window"] = window.DeepClone() }, token).ConfigureAwait(false);
+            var decision = new JsonObject { ["operation"] = "commit_window_state", ["window"] = window.DeepClone() };
+            if (focus) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
+            await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
             if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
-                IsCommittedWindowReply(request, window, body)) return reply;
+                IsCommittedWindowReply(request, window, body))
+            {
+                if (focus)
+                {
+                    reply["optionalBackend"] = (bool?)request["primary"] == false;
+                    if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                        reply["focusExecution"] = new JsonObject
+                        {
+                            ["executor"] = "IUIAutomationElement.SetFocus",
+                            ["helperPid"] = helper.Id,
+                            ["window"] = window.DeepClone(),
+                            ["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone(),
+                            ["correlationId"] = id
+                        };
+                }
+                return reply;
+            }
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
@@ -118,6 +138,15 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal static bool IsCommittedWindowReply(JsonObject request, JsonObject prepared, JsonObject body)
     {
         var tool = (string?)request["tool"];
+        if (tool == "ui_set_focus")
+        {
+            if (request["focusSelector"] is not JsonObject selector || (bool?)body["focused"] != true) return false;
+            var hasElement = selector.Any(p => !string.IsNullOrEmpty((string?)p.Value));
+            if ((string?)body["method"] != (hasElement ? "UIA.Focus" : "Window.Focus")) return false;
+            if ((bool?)request["primary"] != true || !hasElement) return body.Count == 2;
+            return body.Count == 4 && body.ContainsKey("automationId") && body.ContainsKey("name") &&
+                (string?)body["automationId"] == (string?)selector["automation_id"] && (string?)body["name"] == (string?)selector["name"];
+        }
         if (tool is not ("ui_move_window" or "ui_resize_window")) return IsWindowStateReply(tool ?? "", body);
         var move = tool == "ui_move_window";
         if (body[move ? "moved" : "resized"] is not JsonValue flag || !flag.TryGetValue<bool>(out var applied) ||

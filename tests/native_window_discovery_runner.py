@@ -262,7 +262,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
-        if os.environ.get("PARITY_MODE") == "owned-reads":
+        if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") == "control-focus":
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [host, "--project", fixture.parent]
@@ -336,6 +336,12 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 not any(p.name.lower().startswith(("python", "pypy")) for p in images),
                 "candidate launched Python",
             )
+        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") == "control-focus":
+            from .native_control_focus_consumer import verify_executions
+            primary_window = next(w for w in target["focus"]["windows"] if w["role"] == "A")
+            receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
+                                         primary_window["handle"], target["pid"], cell)
+            save(output / f"{label}-focus-execution.json", receipts)
         proof[side] = shares["peer"]
         proof[side + "Decoy"] = shares["decoy"]
         return observations

@@ -37,6 +37,35 @@ public sealed class LegacyWindowStateContractTests
             .Invoke(null, [req, Window(7), JsonNode.Parse(body)])!);
     }
 
+    [Theory]
+    [InlineData(false, "{}", "At least one search criterion must be provided")]
+    [InlineData(false, "{\"xpath\":\"//Edit\"}", "At least one search criterion must be provided")]
+    [InlineData(false, "{\"root_id\":\"Root\",\"xpath\":\"//Edit\"}", "cannot confirm the requested XPath")]
+    [InlineData(true, "{\"automation_id\":\"one\",\"xpath\":\"//Button\"}", "cannot confirm the requested XPath")]
+    [InlineData(true, "{\"control_type\":\"Edit\"}", "requires an AutomationId or name")]
+    [InlineData(true, "{}", null)]
+    [InlineData(false, "{\"root_id\":\"Root\"}", null)]
+    public void UnsupportedSelectorCannotBecomeAWindowFocus(bool primary, string selector, string? expected)
+    {
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeControlFocus", true)!
+            .GetMethod("SelectorRefusal", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var result = (string?)method.Invoke(null, [JsonNode.Parse(selector), primary]);
+        if (expected is null) Assert.Null(result); else Assert.Contains(expected, result);
+    }
+
+    [Theory]
+    [InlineData(true, "{}", "{\"focused\":true,\"method\":\"Window.Focus\"}", true)]
+    [InlineData(true, "{\"automation_id\":\"one\"}", "{\"focused\":true,\"method\":\"Window.Focus\"}", false)]
+    [InlineData(true, "{\"automation_id\":\"one\"}", "{\"focused\":true,\"method\":\"UIA.Focus\",\"automationId\":\"two\",\"name\":null}", false)]
+    [InlineData(false, "{\"root_id\":\"one\"}", "{\"focused\":true,\"method\":\"UIA.Focus\"}", true)]
+    [InlineData(false, "{\"root_id\":\"one\"}", "{\"focused\":true,\"method\":\"pywinauto\"}", false)]
+    public void WindowFocusIsNotControlFocusAndPublicLabelsAreNotExecutionEvidence(bool primary, string selector, string data, bool admitted)
+    {
+        var request = new JsonObject { ["tool"] = "ui_set_focus", ["primary"] = primary, ["focusSelector"] = JsonNode.Parse(selector) };
+        Assert.Equal(admitted, (bool)Client.GetMethod("IsCommittedWindowReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [request, Window(7), JsonNode.Parse(data)])!);
+    }
+
     private sealed class WindowsPipeTheoryAttribute : TheoryAttribute
     {
         public WindowsPipeTheoryAttribute() { if (!OperatingSystem.IsWindows()) Skip = "Requires Windows named-pipe peer identity."; }

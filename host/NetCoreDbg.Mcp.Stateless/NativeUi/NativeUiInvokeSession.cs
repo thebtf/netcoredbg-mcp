@@ -71,8 +71,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> ReadInitialStateWindowAsync(string bridge, NativeSceneTargetIdentity target, long anchor,
-        bool packaged, Func<bool> current, CancellationToken token) => RunAsync(bridge, target, anchor,
-            TargetRequest("bind_window_state_primary", target, anchor), true, current, token, packagedObserver: packaged);
+        bool packaged, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback = null) => RunAsync(bridge, target, anchor,
+            TargetRequest("bind_window_state_primary", target, anchor), true, current, token, fallback: fallback, packagedObserver: packaged);
 
     internal Task<JsonObject> WindowStateAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, string tool,
         string? title, JsonObject? selected, (int First, int Second)? transform, Func<bool> authorize, CancellationToken token)
@@ -89,6 +89,19 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(new JsonObject { ["message"] = "The window request exceeds the private frame limit." });
         return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
+    }
+
+    internal Task<JsonObject> FocusAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, JsonObject selector,
+        bool primary, JsonObject? window, Func<bool> current, CancellationToken token)
+    {
+        var request = TargetRequest("prepare_window_state", target, hwnd);
+        request["tool"] = "ui_set_focus";
+        request["primary"] = primary;
+        request["windowTitle"] = null;
+        request["selectedWindow"] = window?.DeepClone();
+        request["focusSelector"] = selector;
+        if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject { ["message"] = "The control focus request exceeds the private frame limit." });
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch);
     }
 
     private async Task<JsonObject> RunAsync(

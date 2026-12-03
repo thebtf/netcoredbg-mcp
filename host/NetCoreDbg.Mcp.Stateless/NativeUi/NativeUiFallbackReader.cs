@@ -82,6 +82,23 @@ internal static class NativeUiFallbackReader
     /// helper response. A refusal is a payload, never an exception the pipe must
     /// interpret.
     /// </summary>
+    internal static JsonObject ObserveInitialWindow(JsonObject request, NativeUiFallbackLaunch launch)
+    {
+        if (request.Count != 4 || (string?)request["operation"] != "bind_window_state_primary" ||
+            (int?)request["processId"] != launch.ProcessId || (string?)request["processIdentity"] != launch.ProcessIdentity ||
+            (long?)request["hwnd"] != launch.RootHwnd) return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        using var process = Process.GetProcessById(launch.ProcessId);
+        _ = process.SafeHandle;
+        var hwnd = new IntPtr(launch.RootHwnd);
+        var automation = new CUIAutomation8Class();
+        if (process.HasExited || !BirthIdentityHolds(process, launch.ProcessIdentity) || process.MainWindowHandle != hwnd ||
+            automation.ElementFromHandle(hwnd) is not { } root || !HoldsBoundProcess(root, launch.ProcessId, hwnd) || ReadRuntimeId(root) is not { } rid)
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedTargetChanged);
+        var window = NativeUiFallbackDiscovery.WindowIdentity(launch.RootHwnd, rid);
+        return Revalidate(automation, process, launch, window) ? new JsonObject { ["kind"] = "window_state_primary", ["window"] = window } :
+            NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedTargetChanged);
+    }
+
     internal static JsonObject Observe(NativeUiFallbackEnvelope envelope, NativeUiFallbackLaunch launch)
     {
         Process? process = null;
@@ -605,7 +622,7 @@ internal static class NativeUiFallbackReader
     /// single confirmed element look unique, nor a search with no confirmed element look
     /// empty. Only two confirmed matches prove ambiguity.
     /// </summary>
-    private static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
+    internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
         string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false)
     {
         var context = new ReadContext(automation, processId, rootHwnd);
@@ -740,7 +757,7 @@ internal static class NativeUiFallbackReader
         _ => string.Empty,
     };
 
-    private enum SearchOutcome
+    internal enum SearchOutcome
     {
         Missing,
         Unique,
@@ -754,7 +771,7 @@ internal static class NativeUiFallbackReader
         Unobservable,
     }
 
-    private readonly record struct SearchResult(SearchOutcome Outcome, IUIAutomationElement? Element, int Matches);
+    internal readonly record struct SearchResult(SearchOutcome Outcome, IUIAutomationElement? Element, int Matches);
 
     private sealed class NodeBudget(int maximum)
     {

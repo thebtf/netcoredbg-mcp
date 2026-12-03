@@ -1,0 +1,170 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Interop.UIAutomationClient;
+
+namespace NetCoreDbg.Mcp.Stateless.NativeUi;
+
+// Unlike discovery, this private process accepts exactly one identity-bound commit. It never sends keyboard input.
+internal static class NativeControlFocus
+{
+    internal const string Mode = "--native-ui-control-focus-pipe";
+    internal static NativeUiHelperLaunch? ResolveLaunch()
+    {
+        if (NativeUiFallbackHelper.ResolveLaunch() is not { } launch || launch.Prefix[^1] != NativeUiFallbackDiscovery.PipeMode) return null;
+        launch.Prefix[^1] = Mode;
+        return launch;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+    private static bool OwnedHandle(IntPtr hwnd, int pid) => hwnd != IntPtr.Zero && GetAncestor(hwnd, 2) == hwnd &&
+        GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
+
+    internal static bool Fits(JsonObject args) => args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
+        (p.Value is null || p.Value is JsonValue v && v.TryGetValue<string>(out _)));
+
+    internal static string? SelectorRefusal(JsonObject args, bool primary)
+    {
+        if (!Fits(args)) return "Invalid control focus selector.";
+        bool Has(string key) => !string.IsNullOrEmpty((string?)args[key]);
+        if (Has("xpath")) return !primary && !Has("root_id") && !Has("name") && !Has("control_type") && !Has("automation_id")
+            ? NativeUiFallbackDiscovery.EmptyCriteriaReason : "This focus backend cannot confirm the requested XPath; no focus was changed.";
+        if (!Has("automation_id") && !Has("name"))
+        {
+            if (primary && (Has("control_type") || Has("root_id"))) return "This focus backend requires an AutomationId or name for a scoped element; no focus was changed.";
+            if (!primary && !Has("control_type") && !Has("root_id")) return NativeUiFallbackDiscovery.EmptyCriteriaReason;
+        }
+        return null;
+    }
+
+    internal static int Run(string[] arguments)
+    {
+        if (!OperatingSystem.IsWindows() || !NativeUiFallbackDiscovery.TryParseLaunch(arguments, Mode, out var launch)) return 2;
+        try
+        {
+            using var pipe = new NamedPipeServerStream(launch.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
+            pipe.WaitForConnection();
+            JsonObject? Read(string? expected, out string? id)
+            {
+                id = null;
+                if (NativeUiFallbackHelper.ReadFrame(pipe) is not { } bytes || JsonNode.Parse(bytes) is not JsonObject e || e.Count != 3 ||
+                    (string?)e["nonce"] != launch.Nonce || (string?)e["correlationId"] is not { Length: 32 } value || expected is not null && expected != value) return null;
+                id = value;
+                return e["request"] as JsonObject;
+            }
+            if (Read(null, out var id) is not { Count: 9 } req || (string?)req["operation"] != "prepare_window_state" ||
+                (string?)req["tool"] != "ui_set_focus" || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
+                (long?)req["hwnd"] != launch.RootHwnd || !req.ContainsKey("windowTitle") || req["windowTitle"] is not null ||
+                !req.ContainsKey("selectedWindow") || req["focusSelector"] is not JsonObject args || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
+            void Send(JsonObject response) => NativeUiFallbackHelper.WriteFrame(pipe, new JsonObject { ["nonce"] = launch.Nonce, ["correlationId"] = id, ["response"] = response });
+            int Fail(string reason) { Send(new JsonObject { ["status"] = "failed", ["message"] = reason }); return 0; }
+            if (SelectorRefusal(args, primary) is { } reason) return Fail(reason);
+            using var retained = Process.GetProcessById(launch.ProcessId);
+            _ = retained.SafeHandle;
+            var anchor = new IntPtr(launch.RootHwnd);
+            bool SessionHolds()
+            {
+                retained.Refresh();
+                return !retained.HasExited && retained.StartTime.ToUniversalTime().Ticks == NativeUiFallbackDiscovery.StartTicks(launch.ProcessIdentity, launch.ProcessId) &&
+                    retained.MainWindowHandle == anchor && OwnedHandle(anchor, launch.ProcessId);
+            }
+            var handle = launch.RootHwnd;
+            int[]? required = null;
+            if (req["selectedWindow"] is JsonObject pin)
+            {
+                if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(pin, out handle, out required) || !primary && handle != launch.RootHwnd) return 1;
+            }
+            else return Fail("No confirmed original window is available for control focus.");
+            var hwnd = new IntPtr(handle);
+            if (!SessionHolds() || !OwnedHandle(hwnd, launch.ProcessId)) return Fail("The owned window changed before focus.");
+            var automation = new CUIAutomation8Class();
+            bool HoldsRoot(IUIAutomationElement e) => e.CurrentProcessId == launch.ProcessId && new IntPtr(e.CurrentNativeWindowHandle) == hwnd && OwnedHandle(hwnd, launch.ProcessId);
+            var root = automation.ElementFromHandle(hwnd);
+            var rootId = root.GetRuntimeId();
+            if (!HoldsRoot(root) || rootId is not { Length: > 0 and <= 64 } || required is not null && !rootId.AsSpan().SequenceEqual(required)) return Fail("The selected window is no longer available.");
+            var window = new JsonObject { ["hwnd"] = handle.ToString(CultureInfo.InvariantCulture), ["runtimeId"] = JsonSerializer.SerializeToNode(rootId) };
+            string? Arg(string key) => (string?)args[key] is { Length: > 0 } value ? value : null;
+            var autoId = Arg("automation_id"); var name = Arg("name"); var type = Arg("control_type"); var rootKey = Arg("root_id");
+            var scopeIsWindow = autoId is null && name is null && type is null && rootKey is null;
+            string? refused = null;
+            var missing = false;
+            IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
+            {
+                var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd);
+                if (found.Outcome == NativeUiFallbackReader.SearchOutcome.Unique) return found.Element;
+                missing = found.Outcome == NativeUiFallbackReader.SearchOutcome.Missing;
+                refused = found.Outcome switch
+                {
+                    NativeUiFallbackReader.SearchOutcome.Ambiguous => "The control selector is ambiguous; no focus was changed.",
+                    NativeUiFallbackReader.SearchOutcome.Unobservable => "The control selector could not be verified; no focus was changed.",
+                    _ when primary => $"FlaUI bridge error: Internal error: Element not found: automationId={a}, name={n}",
+                    _ => NativeUiFallbackDiscovery.NotFoundReason(NativeUiFallbackDiscovery.CriteriaText(a, n, t)),
+                };
+                return null;
+            }
+            IUIAutomationElement? Resolve(IUIAutomationElement top)
+            {
+                var scope = rootKey is null ? top : Find(top, rootKey, null, null);
+                return scope is null || autoId is null && name is null && type is null ? scope : Find(scope, autoId, name, type);
+            }
+            bool InPinnedRoot(IUIAutomationElement element)
+            {
+                for (int depth = 0; depth < 64 && element is not null; depth++, element = automation.RawViewWalker.GetParentElement(element))
+                {
+                    if (element.CurrentProcessId != launch.ProcessId) return false;
+                    var native = new IntPtr(element.CurrentNativeWindowHandle);
+                    if (native != IntPtr.Zero && GetAncestor(native, 2) != hwnd) return false;
+                    if (native == hwnd && element.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found)) return true;
+                }
+                return false;
+            }
+            var start = Stopwatch.StartNew();
+            var lookupDeadline = TimeSpan.FromSeconds(primary ? 2.65 : 5);
+            var element = Resolve(root);
+            while (element is null && missing && start.Elapsed < lookupDeadline)
+            {
+                var remaining = lookupDeadline - start.Elapsed;
+                if (remaining > TimeSpan.Zero) Thread.Sleep(remaining > TimeSpan.FromMilliseconds(100) ? TimeSpan.FromMilliseconds(100) : remaining);
+                if (!SessionHolds() || !HoldsRoot(root) || !rootId.AsSpan().SequenceEqual(root.GetRuntimeId())) return Fail("The original window changed during lookup.");
+                element = Resolve(root);
+            }
+            if (element is null) return Fail(refused ?? "No matching control.");
+            var eid = element.GetRuntimeId();
+            if (eid is not { Length: > 0 and <= 64 } || !InPinnedRoot(element) || !SessionHolds()) return Fail("The requested control is not in the original window.");
+            var elementId = JsonSerializer.SerializeToNode(eid);
+            Send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = elementId });
+            if (Read(id, out _) is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
+                !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit["elementRuntimeId"], elementId)) return 1;
+            if (!SessionHolds()) return Fail("The owned window changed before dispatch.");
+            var liveRoot = automation.ElementFromHandle(hwnd);
+            if (!HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId())) return Fail("The original window changed before dispatch.");
+            var live = Resolve(liveRoot);
+            if (live is null || !eid.AsSpan().SequenceEqual(live.GetRuntimeId()) || !InPinnedRoot(live) || !SessionHolds()) return Fail("The requested control changed before dispatch.");
+            if (GetForegroundWindow() != hwnd)
+            {
+                _ = SetForegroundWindow(hwnd);
+                if (GetForegroundWindow() != hwnd) return Fail("Windows did not foreground the selected window; control focus was not dispatched.");
+                live = Resolve(liveRoot);
+            }
+            if (live is null || !SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()) ||
+                !InPinnedRoot(live) || !eid.AsSpan().SequenceEqual(live.GetRuntimeId())) return Fail("The control changed before focus dispatch.");
+            live.SetFocus();
+            var focused = automation.GetFocusedElement();
+            var confirmed = Resolve(liveRoot);
+            if (confirmed is null || !eid.AsSpan().SequenceEqual(confirmed.GetRuntimeId()) || GetForegroundWindow() != hwnd || focused is null || !InPinnedRoot(focused) || !scopeIsWindow && !eid.AsSpan().SequenceEqual(focused.GetRuntimeId()) || !SessionHolds())
+            { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
+            var data = new JsonObject { ["focused"] = true, ["method"] = scopeIsWindow ? "Window.Focus" : "UIA.Focus" };
+            if (primary && !scopeIsWindow) { data["automationId"] = autoId; data["name"] = name; }
+            Send(new JsonObject { ["status"] = "complete", ["data"] = data });
+            return 0;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { return 1; }
+    }
+}

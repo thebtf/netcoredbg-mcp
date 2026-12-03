@@ -133,8 +133,13 @@ internal static class NativeUiFallbackDiscovery
     /// </summary>
     internal static bool TryParseHelperArguments(string[] arguments, out NativeUiFallbackLaunch launch)
     {
+        return TryParseLaunch(arguments, PipeMode, out launch);
+    }
+
+    internal static bool TryParseLaunch(string[] arguments, string mode, out NativeUiFallbackLaunch launch)
+    {
         launch = default;
-        if (arguments.Length != 6 || !string.Equals(arguments[0], PipeMode, StringComparison.Ordinal))
+        if (arguments.Length != 6 || !string.Equals(arguments[0], mode, StringComparison.Ordinal))
             return false;
         if (string.IsNullOrWhiteSpace(arguments[1]) || arguments[1].Length > 128 ||
             string.IsNullOrWhiteSpace(arguments[2]) || arguments[2].Length != 64)
