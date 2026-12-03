@@ -257,6 +257,17 @@ public sealed class NativeLegacyLoggingTests
     }
 
     [Fact]
+    public void LegacyRefusal_PreservesTheStockLaunchErrorNumberAndSpelling()
+    {
+        var type = DiagnosticType();
+        var message = JsonSerializer.SerializeToElement(new { message = "Failed command 'launch' : 0x8007000b" });
+        var code = (uint?)type.GetMethod("StockRefusalCode", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, ["launch", message]);
+        Assert.Equal(0x8007000bu, code);
+        var exception = (Exception)type.GetMethod("LaunchRefusal", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [code])!;
+        Assert.Equal("Launch failed: Failed command 'launch' : 0x8007000b", LegacyRefusal(exception, cleanupConfirmed: true));
+    }
+
+    [Fact]
     public void LegacyRefusal_ReportsARefusedLaunchWithoutInventingAStockCode()
     {
         var refused = WithPhase(ProductException("DapLaunchRefusedException"), "launch-response");

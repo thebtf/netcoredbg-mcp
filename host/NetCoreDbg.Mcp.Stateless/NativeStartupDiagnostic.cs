@@ -54,9 +54,17 @@ internal static class NativeStartupDiagnostic
         return failure;
     }
 
+    internal static DapLaunchRefusedException LaunchRefusal(uint? code)
+    {
+        var failure = new DapLaunchRefusedException();
+        failure.Data[PhaseKey] = PhaseLaunchResponse;
+        if (code.HasValue) failure.Data[HResultKey] = code.Value;
+        return failure;
+    }
+
     internal static uint? StockRefusalCode(string command, JsonElement message)
     {
-        if (command is not ("initialize" or "configurationDone" or "setHotReload") ||
+        if (command is not ("initialize" or "configurationDone" or "setHotReload" or "launch") ||
             !message.TryGetProperty("message", out var text) || text.ValueKind != JsonValueKind.String) return null;
         var value = text.GetString().AsSpan();
         var prefix = $"Failed command '{command}' : 0x";
@@ -94,7 +102,7 @@ internal static class NativeStartupDiagnostic
             default: return null;
         }
         var detail = StartupRoot(failure).Data[HResultKey] is uint code
-            ? $"Failed command '{command}' : 0x{code:X8}"
+            ? $"Failed command '{command}' : 0x{code:x8}"
             : $"the debugger refused the {command} request during startup.";
         return cleanupConfirmed ? $"{prefix} {detail}" : $"{prefix} {detail} Cleanup of the failed session is unconfirmed.";
     }

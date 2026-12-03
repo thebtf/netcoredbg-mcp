@@ -2316,7 +2316,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             var response = await WaitForResponseAsync(launch, _requestTimeout, cancellationToken).ConfigureAwait(false);
             if (!response.Success)
             {
-                throw new DapLaunchRefusedException();
+                throw NativeStartupDiagnostic.LaunchRefusal(response.StockErrorCode);
             }
 
             _startupPhase = NativeStartupDiagnostic.PhaseStarted;
