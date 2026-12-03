@@ -22,7 +22,16 @@ public static class SnapshotCommands
         "window",
     };
 
-    internal static int QueryPageSize(JsonNode? supplied) => Math.Clamp(supplied?.GetValue<int>() ?? 20, 1, 20);
+    internal static int QueryPageSize(JsonNode? supplied)
+    {
+        if (supplied is null) return 20;
+        // JsonNode.GetValue<int>() changed its exception on overflow between runtimes.
+        // Parse the wire number as Int32 before clamping, as the released bridge did.
+        var value = supplied.AsValue();
+        var size = value.TryGetValue<System.Text.Json.JsonElement>(out var number)
+            ? number.GetInt32() : value.GetValue<int>();
+        return Math.Clamp(size, 1, 20);
+    }
 
     public static JsonNode UiQuery(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
     {

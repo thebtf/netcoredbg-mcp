@@ -17,6 +17,21 @@ public sealed class LegacyDiscoveryEnvelopeTests
     private static readonly Type CommandType = LoadCommandType();
     private static readonly Assembly BridgeAssembly = CommandType.Assembly;
 
+    [Theory]
+    [InlineData("2147483648")]
+    [InlineData("-2147483649")]
+    public void GenericQueryPreservesTheReleasedInt32ConversionError(string wireValue)
+    {
+        var page = BridgeAssembly.GetType("FlaUIBridge.Commands.SnapshotCommands", true)!
+            .GetMethod("QueryPageSize", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<JsonNode?, int>>();
+        var failure = Assert.Throws<FormatException>(() => page(JsonNode.Parse(wireValue)));
+        Assert.Equal(new FormatException().Message, failure.Message);
+        Assert.Equal(20, page(JsonNode.Parse("2147483647")));
+        Assert.Equal(1, page(JsonNode.Parse("-2147483648")));
+        Assert.Equal(20, page(null));
+    }
+
     [Fact]
     public void Envelope_AcceptsExactClosedShapeForEveryReleasedTool()
     {
@@ -341,7 +356,7 @@ public sealed class LegacyDiscoveryEnvelopeTests
         var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent?.Name
             ?? throw new InvalidOperationException("Test output configuration is absent.");
         var bridgeDirectory = Path.Combine(RepositoryLayout.Root, "bridge", "bin", configuration, "net8.0-windows");
-        var assemblyPath = new[]
+        var assemblyPath = Environment.GetEnvironmentVariable("NETCOREDBG_MCP_BRIDGE_ASSEMBLY") ?? new[]
             {
                 Path.Combine(bridgeDirectory, "win-x64", "FlaUIBridge.dll"),
                 Path.Combine(bridgeDirectory, "FlaUIBridge.dll"),
