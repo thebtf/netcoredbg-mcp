@@ -123,7 +123,7 @@ internal sealed class PythonRegexNode
                         high = Math.Max(high, branchHigh);
                     }
 
-                    return (low == PythonRegexProgram.MaxWidth ? 0 : low, high);
+                    return (Branches.Count == 0 ? 0 : low, high);
                 }
             case PythonRegexOp.SubPattern:
                 {
@@ -201,7 +201,7 @@ internal sealed class PythonRegexNode
             return 0;
         }
 
-        return Math.Min(value * factor, PythonRegexProgram.MaxWidth);
+        return value > PythonRegexProgram.MaxWidth / factor ? PythonRegexProgram.MaxWidth : value * factor;
     }
 }
 

@@ -5379,8 +5379,9 @@ public sealed class RegistryShutdownContractTests
         {
             var type = registry.GetType();
             var generation = Assert.IsType<long>(type.GetField("_legacySessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
-            var method = type.GetMethod("CreateLegacySmokeOutputObserver", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner]));
+            var method = type.GetMethod("CreateLegacySmokeObserver", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(method);
+            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner, null]));
         }
         public SemaphoreSlim LegacySessionAdmissionGate
         {

@@ -45,6 +45,21 @@ public sealed class PythonRegexRepeatBoundTests
         Assert.Equal("looks too much behind", error.Reason);
     }
 
+    [Theory]
+    [InlineData(0L, 0L)]
+    [InlineData(1L, PythonRegexProgram.MaxWidth - 1)]
+    [InlineData(3L, PythonRegexProgram.MaxWidth)]
+    public void WidthAccountingStaysNonnegativeAndPreservesFixedBranchWidths(long repetitions, long expected)
+    {
+        var width = PythonRegexProgram.MaxWidth - 1;
+        var item = new PythonRegexNode(PythonRegexOp.GroupRef) { MinimumWidth = width, MaximumWidth = width };
+        var repeat = new PythonRegexNode(PythonRegexOp.MaxRepeat) { Minimum = repetitions, Maximum = repetitions };
+        repeat.Items.Add(item);
+        var branch = new PythonRegexNode(PythonRegexOp.Branch);
+        branch.Branches.Add(repeat);
+        Assert.Equal((expected, expected), branch.Width());
+    }
+
     [Fact]
     public void MinGreaterThanMaxIsReportedAtTheRepeatStart()
     {
