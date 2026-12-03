@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
@@ -127,7 +128,9 @@ public sealed class NativeLegacyLoggingTests
     {
         // A well-formed response with success false is an ordinary refusal; the same type
         // without that production marker means the response shape could not be decoded.
-        var refused = WithPhase(Refusal("configurationDone"), "configuration-done");
+        var refused = Refusal("configurationDone", 0x80004005);
+        Assert.Equal("configuration-done", Phase(refused));
+        Assert.Contains("HRESULT: 0x80004005", Describe(refused), StringComparison.Ordinal);
         var malformed = WithPhase(new InvalidDataException("malformed"), "initialized-event");
 
         Assert.Equal("dap-refused", Category(refused));
@@ -227,10 +230,22 @@ public sealed class NativeLegacyLoggingTests
         return failure;
     }
 
-    private static Exception Refusal(string command) =>
+    private static Exception Refusal(string command, uint? code = null) =>
         Assert.IsAssignableFrom<Exception>(DiagnosticType()
             .GetMethod("Refusal", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!
-            .Invoke(null, [command]));
+            .Invoke(null, [command, code]));
+
+    [Theory]
+    [InlineData("Failed command 'configurationDone' : 0x80004005", 0x80004005L)]
+    [InlineData("Failed command 'initialize' : 0x80004005", -1L)]
+    [InlineData("Failed command 'configurationDone' : 0x80004005 private text", -1L)]
+    [InlineData("private-target.dll", -1L)]
+    public void RefusalCodeOnlyAcceptsTheStockMessageForThisCommand(string text, long expected)
+    {
+        var method = DiagnosticType().GetMethod("StockRefusalCode", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var code = (uint?)method.Invoke(null, ["configurationDone", JsonSerializer.SerializeToElement(new { message = text })]);
+        Assert.Equal(expected, code.HasValue ? (long)code.Value : -1L);
+    }
 
     private static object DiagnosticKey(string name)
     {

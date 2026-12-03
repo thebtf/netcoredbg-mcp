@@ -174,7 +174,16 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                     args.update(build_project=str(project), build_configuration='Debug')
                                 else:
                                     args['env'] = {PROFILE: marker}
-                                start = await call('start_debug', **args)
+                                pending = asyncio.create_task(call('start_debug', **args))
+                                try:
+                                    while not pending.done():
+                                        family.sample(target)
+                                        await asyncio.wait((pending,), timeout=.1)
+                                    start = await pending
+                                finally:
+                                    if not pending.done():
+                                        pending.cancel()
+                                        await asyncio.gather(pending, return_exceptions=True)
                                 require(start.get('success') is True, f'{label}: launch failed: {start}')
                                 try:
                                     until = time.monotonic() + 20
@@ -210,6 +219,20 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                 'launchMarkers': markers, 'processes': len(rows), 'remaining': cleanup['remaining'], 'trace': frames.name}
 
 
+def failed_peer_drained(trace: Path, entry: Path) -> bool:
+    if not trace.is_file():
+        return False
+    last = None
+    with trace.open(encoding='utf-8') as stream:
+        for line in stream:
+            if line.strip():
+                last = line
+    if last is None:
+        return False
+    cleanup = json.loads(last).get('cleanup', {})
+    return cleanup.get('remaining') == [] and any(same_file(row['image'], entry) for row in cleanup.get('observed', []))
+
+
 def marker_file(directory):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / (directory.name + '-marker.cs')).write_text(f'public class {MARKER} {{ }}\n', encoding='utf-8')
@@ -219,6 +242,7 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
     admit(platform)
     require(not any(root.iterdir()) and not any(output.iterdir()), 'fresh positive workspace required')
     facts = {}
+    candidate_launch_failure = None
     stock = None
     for side, entry in (('candidate', host), ('reference', reference)):
         native = side == 'candidate'
@@ -292,7 +316,7 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
                                                    {**env, **additions, 'LOG_FILE': str(log), 'LOG_LEVEL': level},
                                                    offered, expected, local_project, output, native=native,
                                                    launches=((False, 'from-tool'), (True, 'from-profile')) if name == 'emitted' else ())
-            except Exception:
+            except Exception as failure:
                 if native and name == 'emitted':
                     # A version query of the installed stock binary separates loader failure from DAP failure.
                     try:
@@ -300,6 +324,12 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
                     except (OSError, TimeoutError) as diagnostic:
                         version = {'error': type(diagnostic).__name__, 'message': str(diagnostic)}
                     save(output / 'failed-launch-adapter-version.json', version)
+                    # Observe the reference once too if the original SDK process family is gone.
+                    # It gets a separate root/registration; a passing reference never waives this failure.
+                    trace = output / 'candidate-emitted-sdk.jsonl'
+                    if failed_peer_drained(trace, host):
+                        candidate_launch_failure = failure
+                        break
                 raise
             content = log.read_bytes()
             require(content.startswith(prefix_bytes), f'{side}-{name}: the existing log was overwritten')
@@ -310,6 +340,8 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
                        'adapter': str(stock), 'adapterSha256': adapter_hash, 'cachedShimSha256': sha256(cached),
                        'routes': route_rows, 'clientStore': str(work / 'client.json'), 'clientCwd': str(cwd),
                        'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'}
+    if candidate_launch_failure is not None:
+        raise candidate_launch_failure
     return {'ownedCleanup': True, 'observed': f'{platform}: both installed entries produced usable SDK configurations, '
             'resolved five distinct project-root cases, and started and stopped a real prebuilt and pre-build/profile target.',
             'request': {'client': 'mcp', 'clientVersion': importlib.metadata.version('mcp'), 'project': str(project),

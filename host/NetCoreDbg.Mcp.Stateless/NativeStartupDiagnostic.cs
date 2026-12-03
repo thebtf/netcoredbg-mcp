@@ -11,6 +11,7 @@ internal static class NativeStartupDiagnostic
 {
     internal static readonly object PhaseKey = new();
     internal static readonly object CategoryKey = new();
+    private static readonly object HResultKey = new();
 
     internal const string PhaseProcessStartup = "process-startup";
     internal const string PhaseInitializeRequest = "initialize-request";
@@ -37,14 +38,39 @@ internal static class NativeStartupDiagnostic
 
     // The refusal site and the category reader must agree on one construction, so a
     // refusal can never regress into the generic invalid-shape category unnoticed.
-    internal static InvalidDataException Refusal(string command) =>
-        new($"DAP request '{command}' failed or returned an invalid success flag.")
+    internal static InvalidDataException Refusal(string command, uint? code)
+    {
+        var failure = new InvalidDataException($"DAP request '{command}' failed or returned an invalid success flag.");
+        failure.Data[CategoryKey] = CategoryRefused;
+        var phase = command switch
         {
-            Data = { [CategoryKey] = CategoryRefused },
+            "initialize" => PhaseInitializeRequest,
+            "configurationDone" => PhaseConfigurationDone,
+            "setHotReload" => PhaseSetHotReload,
+            _ => null,
         };
+        if (phase is not null) failure.Data[PhaseKey] = phase;
+        if (code.HasValue) failure.Data[HResultKey] = code.Value;
+        return failure;
+    }
 
-    internal static string Describe(Exception failure) =>
-        $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {StartupRoot(failure).GetType().Name}).";
+    internal static uint? StockRefusalCode(string command, JsonElement message)
+    {
+        if (command is not ("initialize" or "configurationDone" or "setHotReload") ||
+            !message.TryGetProperty("message", out var text) || text.ValueKind != JsonValueKind.String) return null;
+        var value = text.GetString().AsSpan();
+        var prefix = $"Failed command '{command}' : 0x";
+        return value.Length == prefix.Length + 8 && value.StartsWith(prefix, StringComparison.Ordinal) &&
+            uint.TryParse(value[prefix.Length..], System.Globalization.NumberStyles.AllowHexSpecifier,
+                System.Globalization.CultureInfo.InvariantCulture, out var code) ? code : null;
+    }
+
+    internal static string Describe(Exception failure)
+    {
+        var root = StartupRoot(failure);
+        var code = root.Data[HResultKey] is uint value ? $"; HRESULT: 0x{value:X8}" : "";
+        return $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {root.GetType().Name}{code}).";
+    }
 
     internal static string Phase(Exception failure) =>
         StartupRoot(failure).Data[PhaseKey] as string ?? PhaseUnrecorded;

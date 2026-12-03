@@ -705,6 +705,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
         catch (Exception startupFailure)
         {
+            if (!startupFailure.Data.Contains(NativeStartupDiagnostic.PhaseKey))
+                startupFailure.Data[NativeStartupDiagnostic.PhaseKey] = session?._startupPhase ?? NativeStartupDiagnostic.PhaseProcessStartup;
             try
             {
                 if (session is not null)
@@ -3099,7 +3101,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 // A well-formed response with success false is an ordinary refusal; a missing or
                 // non-boolean flag never reaches here because response dispatch fails it first.
-                throw NativeStartupDiagnostic.Refusal(command);
+                throw NativeStartupDiagnostic.Refusal(command, response.StockErrorCode);
             }
 
             if (string.Equals(command, "initialize", StringComparison.Ordinal)
@@ -3894,7 +3896,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 }
             }
             request.Completion.TrySetResult(new DapResponse(body, success.ValueKind == JsonValueKind.True,
-                targetCurrent, responseContext, serializedContent));
+                targetCurrent, responseContext, serializedContent,
+                success.ValueKind == JsonValueKind.False ? NativeStartupDiagnostic.StockRefusalCode(request.Command, message) : null));
         }
     }
 
@@ -6975,7 +6978,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         bool SupportsPaging,
         string? InspectionContextId = null);
 
-    private sealed record DapResponse(JsonElement Body, bool Success, bool TargetCurrent = true, string? InspectionContextId = null, string? SerializedContent = null);
+    private sealed record DapResponse(JsonElement Body, bool Success, bool TargetCurrent = true, string? InspectionContextId = null, string? SerializedContent = null, uint? StockErrorCode = null);
 
     private sealed record DapSetBreakpointsArguments(
         [property: JsonPropertyName("source")] DapBreakpointSource Source,
