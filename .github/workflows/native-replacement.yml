@@ -212,8 +212,14 @@ jobs:
             dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
           }
 
-      - name: Compare two installed provider reads on the owned WPF fixture
-        if: env.PARITY_MODE == 'owned-reads'
+      - name: Check provider action contracts without opening a window
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~NativeUiActionContractTests'
+
+      - name: Compare installed provider reads and actions in the same owned WPF session
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
         run: python -m tests.native_provider_reads_consumer
 
       - name: Retain the read diagnostic and original client frames
