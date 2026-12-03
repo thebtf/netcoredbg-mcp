@@ -71,9 +71,9 @@ public sealed class PythonRegexGoldenTests
                     failures.Add($"{id}: message '{invalidMessage}' != '{expected.Message}'");
                 }
 
-                if (expected.Position is { } position && invalidPosition != position)
+                if (invalidPosition != expected.Position)
                 {
-                    failures.Add($"{id}: position {invalidPosition} != {position}");
+                    failures.Add($"{id}: position {invalidPosition} != {expected.Position}");
                 }
 
                 continue;

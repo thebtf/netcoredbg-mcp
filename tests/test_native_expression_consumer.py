@@ -521,6 +521,16 @@ def test_remaining_processes_walks_nested_cleanup_reports() -> None:
     assert consumer.remaining_processes(report) == 3
 
 
+@pytest.mark.parametrize(("code", "detail", "outcome"), [
+    (-32602, "Runtime smoke input contains an unpaired Unicode surrogate.", "unicode_transport_refusal"),
+    (-32603, "Runtime smoke input contains an unpaired Unicode surrogate.", "protocol_error"),
+    (-32602, "An error occurred.", "protocol_error"),
+])
+def test_only_the_typed_unicode_parameter_refusal_is_recognized(code, detail, outcome):
+    reply = {"jsonrpc": "2.0", "id": 4, "error": {"code": code, "message": detail}}
+    assert consumer.jsonpath_reply_norm(reply) == {"outcome": outcome, "code": code, "detail": detail}
+
+
 def test_unanswered_key_needs_a_sent_request_an_actual_server_error_and_no_reply():
     case = next(row for row in _corpus()["jsonpath"] if row["id"] == "surrogate-key")
     params = {"name": "run_runtime_smoke", "arguments": {"plan": consumer.file_json_plan(case, Path("doc.json"))}}

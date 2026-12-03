@@ -1437,7 +1437,7 @@ internal sealed class PythonRegexParser
 
             if (minimum != maximum)
             {
-                throw Error("look-behind requires fixed-width pattern");
+                throw new PythonRegexException("look-behind requires fixed-width pattern");
             }
         }
 

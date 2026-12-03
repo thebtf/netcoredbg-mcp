@@ -403,7 +403,7 @@ def verify_semantics(measured: Measured) -> dict:
                 require(status in ("match", "no_match", "invalid"), f"unknown golden regex status for {case_id}")
                 if status == "invalid":
                     require(
-                        isinstance(golden_row.get("message"), str) and type(golden_row.get("position")) is int,
+                        isinstance(golden_row.get("message"), str) and "position" in golden_row and (golden_row["position"] is None or type(golden_row["position"]) is int),
                         f"golden error for {case_id} has no message and position",
                     )
                 if status == "match":
@@ -655,8 +655,7 @@ def grade(measured, expected, pinned):
                     norm = driver.interrupted_json_call(case, request["params"], wire["frames"], TimeoutError())["norm"]
                     require(norm["outcome"] == "unanswered_unicode_request" and item.get("inbound"), "missing actual server error notification")
                 else:
-                    response = checked_result(wire)
-                    norm = driver.regex_route_norm(response) if family == "regex" else driver.jsonpath_route_norm(response)
+                    norm = driver.regex_route_norm(checked_result(wire)) if family == "regex" else driver.jsonpath_reply_norm(wire["response"])
                 require(encoded(norm) == encoded(item["norm"]) == encoded(row[side]), f"{case_id}: captured result disagrees with raw reply")
                 norms.append(norm)
             status, reasons = (driver.regex_case_status(gold, driver.golden_regex_capability(gold, case["text"]), *norms) if family == "regex" else

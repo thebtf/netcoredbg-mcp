@@ -79,6 +79,13 @@ internal static class LegacySmokeJson
         return builder.ToString();
     }
 
+    // JsonNode may hold a lazy JsonElement: GetString refuses a broken UTF-16 escape before returning text.
+    internal static bool InputFitsWire(JsonNode value)
+    {
+        try { return FitsWire(value); }
+        catch (InvalidOperationException) { return false; }
+    }
+
     internal static bool FitsWire(string text)
     {
         for (int i = 0; i < text.Length; i++)

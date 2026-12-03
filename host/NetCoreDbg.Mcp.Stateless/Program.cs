@@ -135,6 +135,13 @@ internal static partial class Program
                         sessions.CancelUiInvoke(requestId);
                     }
 
+                    if (sessions.LegacyCompat && context.JsonRpcMessage is JsonRpcRequest { Method: "tools/call", Params: JsonObject invocation }
+                        && invocation["name"] is JsonValue smokeTool && smokeTool.TryGetValue<string>(out var smokeName)
+                        && smokeName is "run_runtime_smoke" or "runtime_smoke_validate_plan" or "runtime_smoke_run_plan" or "runtime_smoke_start" or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe"
+                        && invocation["arguments"] is JsonObject smokeArguments
+                        && (smokeArguments["plan"] ?? smokeArguments["probe"]) is { } input && !LegacySmokeJson.InputFitsWire(input))
+                        throw new McpProtocolException("Runtime smoke input contains an unpaired Unicode surrogate.", McpErrorCode.InvalidParams);
+
                     if (context.JsonRpcMessage is JsonRpcRequest { Method: "tools/call", Params: JsonObject call }
                         && call["name"] is JsonValue toolName && toolName.TryGetValue<string>(out var name)
                         && name is "pause_execution" or "quick_evaluate" or "get_modules" or "get_progress" or "get_loaded_sources" or "configure_exceptions" or "set_variable" or "search_output" or "get_stop_context" or "get_exception_context"
@@ -2132,14 +2139,7 @@ internal static partial class Program
                     }
                     else
                     {
-                        var planJson = planValue.GetRawText();
-                        JsonNode? plan;
-                        if (planJson.Contains("\\ud", StringComparison.OrdinalIgnoreCase))
-                        {
-                            plan = LegacySmokeJson.Read(Encoding.UTF8.GetBytes(planJson));
-                            if (!LegacySmokeJson.FitsWire(plan)) return LegacyError("Runtime smoke plan contains an unpaired Unicode surrogate that cannot be returned as MCP text.");
-                        }
-                        else plan = JsonNode.Parse(planJson);
+                        var plan = JsonNode.Parse(planValue.GetRawText());
                         var effect = name == RunRuntimeSmoke && LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
                         var observer = name == RunRuntimeSmoke
                             ? CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect) : null;

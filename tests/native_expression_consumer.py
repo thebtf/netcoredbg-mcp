@@ -644,6 +644,16 @@ def jsonpath_route_norm(result: dict | None) -> dict[str, Any]:
     return {"outcome": "failed", "detail": reason or json.dumps(probe)[:256]}
 
 
+def jsonpath_reply_norm(reply):
+    if "error" not in reply:
+        return jsonpath_route_norm(reply.get("result"))
+    error = reply["error"]
+    code, detail = error.get("code"), error.get("message")
+    if code == -32602 and detail == "Runtime smoke input contains an unpaired Unicode surrogate.":
+        return {"outcome": "unicode_transport_refusal", "code": code, "detail": detail}
+    return {"outcome": "protocol_error", "code": code, "detail": detail}
+
+
 def windows_or_linux() -> bool:
     return os.name == "nt" or sys.platform == "linux"
 
@@ -1052,12 +1062,10 @@ async def capture_jsonpath_cases(
                 await peer.load_tools()
                 continue
             reply = exchange["response"]
-            result = reply.get("result")
             rows[case["id"]] = {
                 "request": exchange["request"],
                 "response": reply,
-                "norm": ({"outcome": "protocol_error", "code": reply["error"].get("code"),
-                          "detail": reply["error"].get("message")} if "error" in reply else jsonpath_route_norm(result)),
+                "norm": jsonpath_reply_norm(reply),
             }
             index += 1
     finally:
