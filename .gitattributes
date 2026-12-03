@@ -1,1 +1,2 @@
 /.gitmodules text eol=lf
+/tests/fixtures/native_expression_cases.json text eol=lf

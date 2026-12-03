@@ -1,0 +1,1842 @@
+"""Drive the installed reference and candidate MCP servers over real stdio for expression parity.
+
+The corpus in ``tests/fixtures/native_expression_cases.json`` and the golden capture in
+``tests/fixtures/native_expression_expected.json`` come from the separately installed
+CPython 3.12.12 / jsonpath-ng 1.8.0 reference (``tests/native_expression_reference.py``),
+so neither side of the comparison produces its own expectation. The golden capture is
+also checked against itself before use: a substituted span, capture or selection fails
+``golden_regex_consistency`` / ``golden_jsonpath_consistency`` and is reported.
+
+Three public routes are exercised per family:
+
+* ``search_source`` over real project files (regex match / no match / refusal),
+* ``search_output`` plus ``output_checkpoint`` / ``output_assert_since`` over real
+  debuggee stdout produced by ``tests/fixtures/NativeExpressionApp``,
+* ``run_runtime_smoke`` ``file.json`` probes for JSONPath selection.
+
+Every observation keeps the exact stdio request/response frames, and each row records
+which golden fields a route *cannot* expose (spans, captures, match counts) as
+``unobservedGoldenFields`` instead of silently claiming agreement. A route that
+refuses an expression by design is reported as ``CONTROLLED_REFUSAL``; it is never
+counted as parity.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+import psutil
+
+from .installed_reference_consumer import PROTOCOL, require
+from .native_replacement_probe import RecordingWire
+
+SCHEMA = "netcoredbg.native_expression_consumer.v1"
+CLIENT = {"name": "native-expression-consumer", "version": "1"}
+CALL_TIMEOUT = 90.0
+BOOT_TIMEOUT = 45.0
+SCENARIO_TIMEOUT = 1800.0
+
+# Public limits the probes exercise. The candidate documents these; the reference
+# does not implement them, so an asymmetry is a finding, not parity.
+CANDIDATE_OUTPUT_SEARCH_LIMIT = 256 * 1024
+CANDIDATE_ASSERT_MATCH_LIMIT = 256
+
+FIXTURE_STDOUT = (
+    "alpha token beta",
+    "TOKEN upper",
+    "PARITY_FORBIDDEN marker",
+    "trailing",
+)
+
+# Variables a side must not inherit. An ambient Python module search would make the
+# "installed reference" import whatever the operator's shell points at, and a pinned
+# project root would override the roots the consumer advertises for its own scratch
+# tree. HOME/USERPROFILE stay: the stock adapter resolves dbgshim through them.
+FILTERED_ENVIRONMENT = (
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "PYTHONSAFEPATH",
+    "PYTHONEXECUTABLE",
+    "__PYVENV_LAUNCHER__",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
+    "CONDA_SHLVL",
+    "NETCOREDBG_PROJECT_ROOT",
+    "MCP_PROJECT_ROOT",
+)
+
+# A journey is only compared when every tool it calls is advertised by both sides.
+REQUIRED_OUTPUT_TOOLS = (
+    "get_output",
+    "search_output",
+    "output_checkpoint",
+    "output_assert_since",
+    "start_debug",
+    "stop_debug",
+)
+
+STATUSES = (
+    "AGREE",
+    "PARTIAL",
+    "DIVERGENT",
+    "CONTROLLED_REFUSAL",
+    "UNREPRESENTABLE",
+    "UNAVAILABLE",
+    "SKIPPED",
+)
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def same_path(left: str | Path, right: str | Path) -> bool:
+    return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(
+        str(Path(right).resolve())
+    )
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def lone_surrogate(text: str) -> bool:
+    return any("\ud800" <= character <= "\udfff" for character in text)
+
+
+def tool_envelope(result: dict | None) -> tuple[dict, dict]:
+    """Return ``(data, payload)`` for either result envelope shape."""
+    result = result or {}
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        data = structured.get("data")
+        return (data if isinstance(data, dict) else structured), structured
+    content = result.get("content") or []
+    if content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+        try:
+            payload = json.loads(content[0]["text"])
+        except json.JSONDecodeError:
+            return {}, {"text": content[0]["text"]}
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            return (data if isinstance(data, dict) else payload), payload
+    return {}, {}
+
+
+def refusal_text(result: dict | None, payload: dict) -> str:
+    result = result or {}
+    for key in ("error", "message", "reason"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    content = result.get("content") or []
+    if content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+        return content[0]["text"][:512]
+    return ""
+
+
+def is_refusal(result: dict | None, payload: dict) -> bool:
+    result = result or {}
+    if result.get("isError") is True:
+        return True
+    if isinstance(payload.get("error"), str) and payload["error"]:
+        return True
+    return payload.get("success") is False
+
+
+# --------------------------------------------------------------------- golden checks
+
+
+def golden_regex_consistency(case: dict, row: dict) -> list[str]:
+    """Reject a golden row whose span/capture/text do not describe the same match.
+
+    Python span indexes count code points, so the check slices the corpus text by
+    code point, never by UTF-16 code unit.
+    """
+    problems: list[str] = []
+    status = row.get("status")
+    text = case.get("text") or ""
+    if status == "no_match":
+        if set(row) - {"status"}:
+            problems.append("no_match row carries match fields")
+        return problems
+    if status == "invalid":
+        for key in ("message", "position"):
+            if key not in row:
+                problems.append(f"invalid row lacks {key}")
+        if not str(row.get("message") or "").strip():
+            problems.append("invalid row has an empty message")
+        return problems
+    if status != "match":
+        return [f"unknown golden status {status!r}"]
+    span = row.get("span")
+    if not (isinstance(span, list) and len(span) == 2 and all(type(item) is int for item in span)):
+        return ["match row has no integer span"]
+    start, end = span
+    points = list(text)
+    if not 0 <= start <= end <= len(points):
+        return [f"span {span} is outside the corpus text length {len(points)}"]
+    if "".join(points[start:end]) != row.get("text"):
+        problems.append("span does not slice to the recorded match text")
+    groups = row.get("groups")
+    group_spans = row.get("groupSpans")
+    named = row.get("named")
+    if not isinstance(groups, list) or not isinstance(group_spans, list) or not isinstance(named, dict):
+        return problems + ["match row lacks groups/groupSpans/named"]
+    if len(groups) != len(group_spans):
+        problems.append("groups and groupSpans lengths differ")
+    for index, (value, group_span) in enumerate(zip(groups, group_spans)):
+        if not (isinstance(group_span, list) and len(group_span) == 2):
+            problems.append(f"groupSpans[{index}] is not a pair")
+            continue
+        g_start, g_end = group_span
+        if g_start == -1 and g_end == -1:
+            if value is not None:
+                problems.append(f"groups[{index}] must be null for an unmatched group")
+            continue
+        if not 0 <= g_start <= g_end <= len(points):
+            problems.append(f"groupSpans[{index}] is outside the corpus text")
+            continue
+        if "".join(points[g_start:g_end]) != value:
+            problems.append(f"groupSpans[{index}] does not slice to groups[{index}]")
+    for name, value in named.items():
+        if value is not None and value not in groups:
+            problems.append(f"named[{name!r}] is not one of the recorded groups")
+    return problems
+
+
+def golden_jsonpath_consistency(row: dict) -> list[str]:
+    """Reject a golden selection whose flattened value contradicts its matches."""
+    status = row.get("status")
+    if status == "invalid":
+        problems = [] if str(row.get("message") or "").strip() else ["invalid row has no message"]
+        if not str(row.get("errorType") or "").strip():
+            problems.append("invalid row lacks errorType")
+        return problems
+    if status != "selected":
+        return [f"unknown golden status {status!r}"]
+    matches = row.get("matches")
+    if not isinstance(matches, list):
+        return ["selected row has no matches list"]
+    expected = None if not matches else matches[0] if len(matches) == 1 else list(matches)
+    if row.get("value") != expected:
+        return ["value does not match the recorded selections"]
+    return []
+
+
+# ------------------------------------------------------------------------ transport
+
+
+class Peer(RecordingWire):
+    """RecordingWire that also answers server-initiated requests (roots/list)."""
+
+    def __init__(self, process: asyncio.subprocess.Process, roots: Path):
+        super().__init__(process)
+        self.roots = roots
+        self.server_requests: list[dict] = []
+        self.tools: list[str] | None = None
+
+    async def load_tools(self) -> list[str]:
+        """Record the advertised tool names. A missing route is real evidence."""
+        _, order, _ = await self.catalog("tools/list", "tools", "name")
+        self.tools = list(order)
+        return self.tools
+
+    def advertises(self, name: str) -> bool | None:
+        """``None`` when the catalog itself was not observable."""
+        return None if self.tools is None else name in self.tools
+
+    async def answer(self, message: dict) -> None:
+        self.server_requests.append(message)
+        if message.get("method") == "roots/list":
+            await self.send(
+                id=message["id"],
+                result={
+                    "roots": [
+                        {"uri": Path(self.roots).resolve().as_uri(), "name": "expression fixture"}
+                    ]
+                },
+            )
+            return
+        await self.send(
+            id=message["id"], error={"code": -32601, "message": "unsupported by consumer"}
+        )
+
+    async def response(self, request_id: int) -> dict:
+        while True:
+            message = await self.receive()
+            if "method" in message:
+                if "id" in message:
+                    await self.answer(message)
+                continue
+            require(
+                type(message.get("id")) is int and message["id"] == request_id,
+                f"unexpected response to {request_id}: {sorted(message)}",
+            )
+            require(
+                ("result" in message) != ("error" in message),
+                "response must have exactly one outcome",
+            )
+            return message
+
+    async def initialize(self) -> dict:
+        result = await self.request(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL,
+                "clientInfo": CLIENT,
+                "capabilities": {"roots": {}},
+            },
+        )
+        await self.send(method="notifications/initialized", params={})
+        return result
+
+    async def call_raw(self, name: str, arguments: dict) -> dict:
+        return await self.call("tools/call", {"name": name, "arguments": arguments})
+
+
+class Owned:
+    """Pin exact process identities for one spawned server, then prove their death.
+
+    Fresh psutil reads are not an atomic ownership primitive: this rejects observed
+    reuse/reparenting and never signals a PID it did not admit.
+    """
+
+    MAX = 48
+
+    def __init__(self, executable: Path, debugger: Path, fixture: Path) -> None:
+        self.executable = executable
+        self.debugger = debugger
+        self.fixture_stem = fixture.stem
+        client = psutil.Process()
+        self.client = (client.pid, client.create_time())
+        self.rows: dict[tuple[int, float], dict[str, Any]] = {}
+
+    @staticmethod
+    def live(identity: tuple[int, float]) -> psutil.Process | None:
+        try:
+            process = psutil.Process(identity[0])
+            if process.create_time() != identity[1] or process.status() == psutil.STATUS_ZOMBIE:
+                return None
+            return process if process.is_running() else None
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return None
+
+    def admit(self, parent: tuple[int, float], process: psutil.Process) -> None:
+        identity = (process.pid, process.create_time())
+        if identity in self.rows or identity == parent:
+            return
+        if len(self.rows) >= self.MAX:
+            raise ValueError("owned process inventory exceeded its bound")
+        if identity[1] < parent[1] or process.ppid() != parent[0]:
+            raise ValueError(f"PID {process.pid} is not the immediate child of its parent")
+        if self.live(parent) is None or self.live(identity) is None:
+            raise ValueError(f"PID {process.pid} identity changed during admission")
+        self.rows[identity] = {
+            "pid": identity[0],
+            "create_time": identity[1],
+            "role": self.role(process),
+            "executable": process.exe(),
+            "parent": parent,
+        }
+
+    def role(self, process: psutil.Process) -> str:
+        executable = process.exe()
+        if same_path(executable, self.executable):
+            return "server"
+        if same_path(executable, self.debugger):
+            return "debugger"
+        try:
+            arguments = process.cmdline()
+        except (psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            arguments = []
+        # The adapter launches a managed target as ``dotnet exec <assembly>``, so the
+        # target name is an argument, not the image name.
+        if any(Path(argument).stem == self.fixture_stem for argument in arguments) or Path(
+            executable
+        ).stem == self.fixture_stem:
+            return "debuggee"
+        return "descendant"
+
+    def bind(self, pid: int) -> None:
+        # This PID comes from our successful subprocess creation, not a scan for
+        # similar images. A POSIX console script runs under its shebang interpreter.
+        process = psutil.Process(pid)
+        self.admit(self.client, process)
+        self.rows[(pid, process.create_time())]["role"] = "server"
+
+    def capture(self) -> None:
+        queue = list(self.rows)
+        seen: set[tuple[int, float]] = set()
+        index = 0
+        while index < len(queue):
+            identity = queue[index]
+            index += 1
+            if identity in seen:
+                continue
+            seen.add(identity)
+            process = self.live(identity)
+            if process is None:
+                continue
+            try:
+                children = process.children(recursive=False)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied, OSError):
+                continue
+            for child in children:
+                try:
+                    self.admit(identity, child)
+                    child_identity = (child.pid, child.create_time())
+                except (
+                    psutil.NoSuchProcess,
+                    psutil.ZombieProcess,
+                    psutil.AccessDenied,
+                    OSError,
+                    ValueError,
+                ):
+                    continue
+                if child_identity not in seen:
+                    queue.append(child_identity)
+
+    def observe(self) -> list[dict[str, Any]]:
+        self.capture()
+        return [
+            {key: value for key, value in row.items() if key != "parent"}
+            for row in self.rows.values()
+        ]
+
+    def cleanup(self) -> dict[str, Any]:
+        self.capture()
+        forced = 0
+        for role in ("debuggee", "debugger", "descendant", "server"):
+            for identity, row in self.rows.items():
+                if row["role"] != role:
+                    continue
+                process = self.live(identity)
+                if process is None:
+                    continue
+                try:
+                    process.kill()
+                    forced += 1
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if all(self.live(identity) is None for identity in self.rows):
+                break
+            time.sleep(0.05)
+        alive = [identity for identity in self.rows if self.live(identity) is not None]
+        return {
+            "observed_total": len(self.rows),
+            "roles": sorted({row["role"] for row in self.rows.values()}),
+            "forced_terminations": forced,
+            "remaining": len(alive),
+            "remaining_identities": [list(identity) for identity in alive],
+        }
+
+
+# -------------------------------------------------------------------- route norms
+
+
+# Search-source refusals come in two shapes that must not be merged: a pattern the
+# dialect rejects, and a route that is not there at all. Both sides word a pattern
+# error differently, so only the kind is compared, never the message.
+PATTERN_REFUSAL_MARKERS = (
+    "unterminated",
+    "unbalanced parenthesis",
+    "missing )",
+    "look-behind",
+    "lookbehind",
+    "bad escape",
+    "character name",
+    "nothing to repeat",
+    "multiple repeat",
+    "bad character range",
+    "invalid group name",
+    "unknown extension",
+    "unsupported extension",
+)
+
+
+def refusal_kind(detail: str) -> str:
+    lowered = detail.lower()
+    if "unknown tool" in lowered:
+        return "unavailable"
+    if any(marker in lowered for marker in PATTERN_REFUSAL_MARKERS):
+        return "invalid_pattern"
+    return "refused"
+
+
+def regex_route_norm(result: dict | None) -> dict[str, Any]:
+    """Collapse a ``search_source`` result to what that route can actually show."""
+    data, payload = tool_envelope(result)
+    if result is None:
+        return {"outcome": "transport_error", "detail": "no response"}
+    if is_refusal(result, payload):
+        detail = refusal_text(result, payload)
+        return {"outcome": refusal_kind(detail), "detail": detail}
+    results = data.get("results")
+    if not isinstance(results, list):
+        return {"outcome": "unreadable", "detail": json.dumps(payload)[:256]}
+    if not results:
+        return {"outcome": "no_match", "count": 0}
+    first = results[0] if isinstance(results[0], dict) else {}
+    return {
+        "outcome": "match",
+        "count": len(results),
+        "line": first.get("line"),
+        "context": first.get("context"),
+    }
+
+
+def golden_regex_capability(golden: dict, text: str) -> dict[str, Any]:
+    """State which golden facts the line-oriented source route cannot expose."""
+    unobserved: list[str] = []
+    if golden.get("status") == "match":
+        unobserved = ["span", "text", "groups", "groupSpans", "named"]
+        if golden.get("text") == "":
+            unobserved.append("zero-width match length")
+    blockers: list[str] = []
+    if lone_surrogate(text) or lone_surrogate(golden.get("text") or ""):
+        blockers.append("UNREPRESENTABLE_UTF8_SOURCE")
+    if any(character in text for character in "\n\r\u2028\u2029\x85"):
+        # The route splits the file into lines, so a pattern that spans a line break
+        # cannot be observed there at all; this is a route limit, not a result.
+        blockers.append("UNREPRESENTABLE_LINE_ORIENTED")
+    return {"unobserved": unobserved, "blockers": blockers}
+
+
+def regex_case_status(
+    golden: dict, capability: dict, reference: dict, candidate: dict
+) -> tuple[str, list[str]]:
+    if capability["blockers"]:
+        return "UNREPRESENTABLE", list(capability["blockers"])
+    sides = (("reference", reference), ("candidate", candidate))
+    unavailable = [label for label, facts in sides if facts["outcome"] == "unavailable"]
+    if unavailable:
+        return "UNAVAILABLE", [f"{', '.join(unavailable)} does not advertise search_source"]
+    unobserved = [
+        f"{label} {facts['outcome']}: {facts.get('detail')}"
+        for label, facts in sides
+        if facts["outcome"] in ("transport_error", "unreadable")
+    ]
+    if unobserved:
+        return "PARTIAL", ["the route was not observable: " + "; ".join(unobserved)]
+    expected = {"match": "match", "no_match": "no_match", "invalid": "refused"}[golden["status"]]
+    notes: list[str] = []
+    if expected == "refused":
+        for label, facts in sides:
+            if facts["outcome"] not in ("invalid_pattern", "refused"):
+                notes.append(f"{label} {facts['outcome']} != golden refused")
+        if notes:
+            return "DIVERGENT", notes
+        kinds = {facts["outcome"] for _, facts in sides}
+        if len(kinds) > 1:
+            return "PARTIAL", [
+                "both refuse, but only one as a pattern error: " + ", ".join(sorted(kinds))
+            ]
+        # The dialect wordings differ by design; the refusal kind is the route fact.
+        return "AGREE", [
+            f"{label} refused as {facts['outcome']}: {facts.get('detail')}"
+            for label, facts in sides
+        ]
+    for label, facts in sides:
+        if facts["outcome"] != expected:
+            notes.append(f"{label} {facts['outcome']} != golden {expected}")
+    if notes:
+        return "DIVERGENT", notes
+    # The route returns one row per matching line, so the line and the trimmed
+    # context are comparable; equality of counts is a route fact, not a golden one.
+    for label, facts in sides:
+        if facts.get("line") != reference.get("line"):
+            notes.append(f"{label} matching line differs")
+        if facts.get("context") != reference.get("context"):
+            notes.append(f"{label} matched line text differs")
+    if notes:
+        return "DIVERGENT", notes
+    return "AGREE", []
+
+
+def tool_facts(result: dict | None) -> dict[str, Any]:
+    """Merge the envelope and its ``data`` into one comparable fact dictionary.
+
+    Both sides answer ``{state, next_actions, message, data}`` with the tool payload
+    under ``data``, and both place a refusal under a top-level ``error``. Keeping the
+    envelope here as well means a refusal stays visible after the merge.
+    """
+    data, payload = tool_envelope(result)
+    return {**payload, **data}
+
+
+def jsonpath_route_norm(result: dict | None) -> dict[str, Any]:
+    """Classify a ``run_runtime_smoke`` file.json observation by public reason."""
+    data, payload = tool_envelope(result)
+    if result is None:
+        return {"outcome": "transport_error", "detail": "no response"}
+    if is_refusal(result, payload):
+        detail = refusal_text(result, payload)
+        return {
+            "outcome": "unavailable" if refusal_kind(detail) == "unavailable" else "transport_error",
+            "detail": detail,
+        }
+    try:
+        probe = data["cases"][0]["transitions"][0]["probes"]["after"][0]
+    except (KeyError, IndexError, TypeError):
+        status = data.get("status")
+        reason = str(data.get("reason") or payload.get("reason") or "")
+        if status in ("INVALID_SETUP", "BLOCKED"):
+            if "Windows-only" in reason:
+                return {"outcome": "unsupported_platform", "detail": reason}
+            if "only simple dotted identifier JSONPath" in reason:
+                return {"outcome": "unsupported_expression", "detail": reason}
+            return {"outcome": "unsupported_expression", "detail": reason}
+        return {"outcome": "transport_error", "detail": json.dumps(payload)[:256]}
+    status = probe.get("status")
+    reason = str(probe.get("reason") or "")
+    if status == "PASS":
+        return {"outcome": "accepted", "value": probe.get("value")}
+    if "jsonpath evaluation failed" in reason:
+        return {"outcome": "invalid_expression", "detail": reason}
+    if "only simple dotted identifier JSONPath" in reason:
+        return {"outcome": "unsupported_expression", "detail": reason}
+    if "Windows-only" in reason or "Windows drive" in reason:
+        return {"outcome": "unsupported_platform", "detail": reason}
+    if status == "BLOCKED":
+        return {"outcome": "unsupported_expression", "detail": reason}
+    return {"outcome": "failed", "detail": reason or json.dumps(probe)[:256]}
+
+
+def jsonpath_case_status(
+    golden: dict, reference: dict, candidate: dict, platform_supported: bool
+) -> tuple[str, list[str]]:
+    # A route that is absent, or that refuses because of the platform, is never parity:
+    # the golden row describes a selection neither side performed here.
+    if candidate["outcome"] == "unavailable":
+        return "UNAVAILABLE", ["candidate does not advertise run_runtime_smoke"]
+    if reference["outcome"] == "unavailable":
+        return "UNAVAILABLE", ["reference does not advertise run_runtime_smoke"]
+    if candidate["outcome"] == "unsupported_platform":
+        if platform_supported:
+            return "DIVERGENT", ["candidate refused the file.json route on a supported platform"]
+        return "CONTROLLED_REFUSAL", [
+            "candidate file.json route is Windows-only and refused on this platform"
+        ]
+    if reference["outcome"] == "unsupported_platform":
+        if candidate["outcome"] == "unsupported_platform":
+            return "CONTROLLED_REFUSAL", ["both sides refuse file.json on this platform"]
+        return "DIVERGENT", ["reference refused the file.json route by platform"]
+    if not platform_supported and candidate["outcome"] == "unsupported_expression":
+        return "CONTROLLED_REFUSAL", [
+            "candidate file.json route is unavailable on this platform"
+        ]
+    unobserved = [
+        f"{label} {facts['outcome']}: {facts.get('detail')}"
+        for label, facts in (("reference", reference), ("candidate", candidate))
+        if facts["outcome"] in ("transport_error", "failed")
+    ]
+    if unobserved:
+        return "PARTIAL", ["the route was not observable: " + "; ".join(unobserved)]
+    if golden["status"] == "invalid":
+        problems = []
+        if reference["outcome"] not in ("invalid_expression", "unsupported_expression"):
+            problems.append(f"reference {reference['outcome']} != invalid expression")
+        if candidate["outcome"] not in ("invalid_expression", "unsupported_expression"):
+            problems.append(f"candidate {candidate['outcome']} != invalid expression")
+        if problems:
+            return "DIVERGENT", problems
+        if candidate["outcome"] == "unsupported_expression":
+            # The candidate never parsed the expression, so it cannot confirm the
+            # dialect error the golden grammar recorded.
+            return "PARTIAL", ["candidate refused the grammar, not the expression"]
+        if reference["outcome"] != candidate["outcome"]:
+            return "PARTIAL", [
+                f"both refuse, as {reference['outcome']} vs {candidate['outcome']}"
+            ]
+        return "AGREE", []
+    notes: list[str] = []
+    if reference["outcome"] != "accepted":
+        notes.append(f"reference {reference['outcome']} != golden selected")
+    if candidate["outcome"] != "accepted":
+        notes.append(f"candidate {candidate['outcome']} != golden selected")
+    if notes:
+        return "DIVERGENT", notes
+    if reference.get("value") != golden.get("value"):
+        notes.append("reference value differs from golden")
+    if candidate.get("value") != golden.get("value"):
+        notes.append("candidate value differs from golden")
+    if notes:
+        return "DIVERGENT", notes
+    if golden.get("value") is None:
+        return "PARTIAL", ["the route cannot distinguish no selection from a selected null"]
+    return "AGREE", []
+
+
+# --------------------------------------------------------------------- case planning
+
+
+def failed_rows(plan: Iterable[dict], detail: str) -> dict[str, Any]:
+    """Rows for every case of a route whose side never became observable."""
+    return {
+        case["id"]: {
+            "request": None,
+            "response": None,
+            "norm": {"outcome": "unavailable", "detail": detail},
+        }
+        for case in plan
+    }
+
+
+def sent_pattern(row: dict) -> Any:
+    """Return the exact pattern string put on the wire for a source-search case."""
+    request = row.get("request")
+    if not isinstance(request, dict):
+        return None
+    params = request.get("params")
+    arguments = params.get("arguments") if isinstance(params, dict) else None
+    return arguments.get("pattern") if isinstance(arguments, dict) else None
+
+
+def planned_regex(cases: Iterable[dict]) -> list[dict]:
+    plan = []
+    for case in cases:
+        pattern = case.get("pattern") or ""
+        plan.append(
+            {
+                "id": case["id"],
+                "pattern": pattern,
+                # The public route has no case-insensitive switch, so the consumer adds
+                # the inline flag itself and records that it did.
+                "pattern_sent": "(?i)" + pattern if case.get("ignoreCase") else pattern,
+                "text": case.get("text") or "",
+                "ignore_case_expanded": bool(case.get("ignoreCase")),
+            }
+        )
+    return plan
+
+
+def write_source_case(project: Path, case: dict) -> Path | None:
+    path = project / f"{case['id']}.cs"
+    try:
+        path.write_text(case["text"] + "\n", encoding="utf-8", newline="\n")
+    except UnicodeEncodeError:
+        return None
+    return path
+
+
+def write_json_document(scratch: Path, case: dict) -> Path:
+    path = scratch / "documents" / f"{case['id']}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # ensure_ascii keeps a lone surrogate as an escape sequence: the file stays valid
+    # UTF-8 and the surrogate reaches the parser as data, not as a decode failure.
+    path.write_text(json.dumps(case["document"], ensure_ascii=True), encoding="utf-8")
+    return path
+
+
+def file_json_plan(case: dict, document: Path) -> dict:
+    return {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "cases": [
+            {
+                "id": case["id"],
+                "transitions": [
+                    {
+                        "id": "t1",
+                        "probes": [
+                            {
+                                "kind": "file.json",
+                                "phase": "after",
+                                "path": str(document),
+                                "jsonpath": case["expression"],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+# ------------------------------------------------------------------------- processes
+
+
+def side_environment(debugger: Path, dotnet_dir: Path) -> dict[str, str]:
+    """Retain the stock adapter's profile and runtime, not the runner's tools or tokens."""
+    keep = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+    environment = {key: os.environ[key] for key in keep if key in os.environ}
+    path = [str(dotnet_dir)]
+    if os.name == "nt":
+        path.append(str(Path(os.environ["SystemRoot"]) / "System32"))
+    environment.update(PATH=os.pathsep.join(path), DOTNET_ROOT=str(dotnet_dir), NETCOREDBG_PATH=str(debugger),
+                       DOTNET_CLI_TELEMETRY_OPTOUT="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+    return environment
+
+
+def spawn_options() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+async def spawn(
+    executable: Path, arguments: list[str], scratch: Path, debugger: Path, fixture: Path
+) -> tuple[asyncio.subprocess.Process, Owned]:
+    require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "installed expression peers require an isolated hosted worker")
+    runtime = shutil.which("dotnet")
+    require(runtime is not None, "hosted fixture runtime is unavailable")
+    owned = Owned(executable.resolve(), debugger.resolve(), fixture.resolve())
+    process = await asyncio.create_subprocess_exec(
+        str(executable),
+        *arguments,
+        cwd=str(scratch),
+        env=side_environment(debugger, Path(runtime).resolve().parent),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=16 * 1024 * 1024,
+        **spawn_options(),
+    )
+    try:
+        owned.bind(process.pid)
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        raise
+    return process, owned
+
+
+async def close(process: asyncio.subprocess.Process, owned: Owned) -> dict:
+    if process.stdin is not None and not process.stdin.is_closing():
+        process.stdin.close()
+    try:
+        code = await asyncio.wait_for(process.wait(), 20)
+    except asyncio.TimeoutError:
+        process.kill()
+        code = await asyncio.wait_for(process.wait(), 10)
+    diagnostics = b""
+    if process.stderr is not None:
+        try:
+            diagnostics = await asyncio.wait_for(process.stderr.read(), 10)
+        except asyncio.TimeoutError:
+            diagnostics = b""
+    cleanup = owned.cleanup()
+    cleanup["exit_code"] = code
+    cleanup["stderr_tail"] = diagnostics.decode("utf-8", errors="replace")[-2048:]
+    return cleanup
+
+
+async def open_session(
+    executable: Path, arguments: list[str], scratch: Path, debugger: Path, fixture: Path
+) -> tuple[asyncio.subprocess.Process, Owned, Peer, dict]:
+    process, owned = await spawn(executable, arguments, scratch, debugger, fixture)
+    peer = Peer(process, scratch / "project")
+    try:
+        initialized = await asyncio.wait_for(peer.initialize(), BOOT_TIMEOUT)
+    except BaseException:
+        await close(process, owned)
+        raise
+    return process, owned, peer, initialized
+
+
+# ----------------------------------------------------------------------- route probes
+
+
+async def probe_source(peer: Peer, project: Path, case: dict) -> dict:
+    path = write_source_case(project, case)
+    if path is None:
+        return {
+            "request": None,
+            "response": None,
+            "norm": {"outcome": "unrepresentable", "detail": "UTF-8 source cannot hold it"},
+        }
+    exchange = await asyncio.wait_for(
+        peer.call_raw(
+            "search_source",
+            {"pattern": case["pattern_sent"], "file_glob": path.name, "max_results": 8},
+        ),
+        CALL_TIMEOUT,
+    )
+    return {
+        "request": exchange["request"],
+        "response": exchange["response"].get("result"),
+        "norm": regex_route_norm(exchange["response"].get("result")),
+    }
+
+
+async def capture_regex_sources(
+    side: "Side", scratch: Path, debugger: Path, fixture: Path, plan: list[dict]
+) -> dict[str, Any]:
+    process, owned, peer, initialized = await open_session(
+        side.executable, side.arguments, scratch, debugger, fixture
+    )
+    rows: dict[str, Any] = {}
+    try:
+        side.initialized = initialized.get("serverInfo") or {}
+        await peer.load_tools()
+        if not peer.advertises("search_source"):
+            # A tool that is not in the catalog is not silently asked and guessed at;
+            # the row says the route is absent.
+            detail = "search_source is not advertised by this server"
+            for case in plan:
+                rows[case["id"]] = {
+                    "request": None,
+                    "response": None,
+                    "norm": {"outcome": "unavailable", "detail": detail},
+                }
+        else:
+            for case in plan:
+                try:
+                    rows[case["id"]] = await probe_source(peer, scratch / "project", case)
+                except (asyncio.TimeoutError, ValueError) as error:
+                    rows[case["id"]] = {
+                        "request": None,
+                        "response": None,
+                        "norm": {"outcome": "transport_error", "detail": repr(error)},
+                    }
+        rows["_tools"] = list(peer.tools or [])
+        rows["_frames"] = list(peer.frames or [])
+        rows["_server_requests"] = list(peer.server_requests)
+    finally:
+        rows["_cleanup"] = await close(process, owned)
+    return rows
+
+
+async def capture_jsonpath_cases(
+    side: "Side", scratch: Path, debugger: Path, fixture: Path, cases: list[dict]
+) -> dict[str, Any]:
+    """Run every ``file.json`` plan over one peer per side.
+
+    The probes are independent read-only plans, so they need one installed server, not
+    one launch per case. A transport break (a known reference-side serialization failure
+    on a lone surrogate stops its reader) is recorded for that case, the peer is closed
+    and one replacement peer continues the remaining cases; that restart is bounded and
+    counted in the evidence instead of hiding a per-case relaunch.
+    """
+    rows: dict[str, Any] = {}
+    restarts: list[dict[str, Any]] = []
+    frames: list[dict] = []
+    process, owned, peer, initialized = await open_session(
+        side.executable, side.arguments, scratch, debugger, fixture
+    )
+    tools: list[str] | None = None
+    try:
+        await peer.load_tools()
+        tools = list(peer.tools or [])
+        if not peer.advertises("run_runtime_smoke"):
+            detail = "run_runtime_smoke is not advertised by this server"
+            for case in cases:
+                rows[case["id"]] = {
+                    "request": None,
+                    "response": None,
+                    "norm": {"outcome": "unavailable", "detail": detail},
+                }
+            return rows
+        index = 0
+        while index < len(cases):
+            case = cases[index]
+            document = write_json_document(scratch, case)
+            try:
+                exchange = await asyncio.wait_for(
+                    peer.call_raw("run_runtime_smoke", {"plan": file_json_plan(case, document)}),
+                    CALL_TIMEOUT,
+                )
+            except (asyncio.TimeoutError, ValueError) as error:
+                frames.extend(peer.frames or [])
+                rows[case["id"]] = {
+                    "request": None,
+                    "response": None,
+                    "norm": {"outcome": "transport_error", "detail": repr(error)},
+                }
+                restarts.append(
+                    {
+                        "case": case["id"],
+                        "reason": repr(error),
+                        "cleanup": await close(process, owned),
+                    }
+                )
+                index += 1
+                if index >= len(cases) or len(restarts) >= 2:
+                    for remaining in cases[index:]:
+                        rows[remaining["id"]] = {
+                            "request": None,
+                            "response": None,
+                            "norm": {
+                                "outcome": "transport_error",
+                                "detail": "peer was not restarted again",
+                            },
+                        }
+                    break
+                process, owned, peer, initialized = await open_session(
+                    side.executable, side.arguments, scratch, debugger, fixture
+                )
+                await peer.load_tools()
+                continue
+            result = exchange["response"].get("result")
+            rows[case["id"]] = {
+                "request": exchange["request"],
+                "response": result,
+                "norm": jsonpath_route_norm(result),
+            }
+            index += 1
+    finally:
+        frames.extend(peer.frames or [])
+        rows["_cleanup"] = await close(process, owned)
+        rows["_restarts"] = restarts
+        rows["_tools"] = tools or []
+        rows["_server"] = initialized.get("serverInfo") or {}
+        rows["_frames"] = frames
+    return rows
+
+
+async def probe_output_journey(
+    executable: Path,
+    arguments: list[str],
+    scratch: Path,
+    debugger: Path,
+    fixture: Path,
+    stdout_lines: Path,
+) -> dict[str, Any]:
+    """Real stdout -> checkpoint -> search_output -> assertions on one session."""
+    process, owned, peer, initialized = await open_session(
+        executable, arguments, scratch, debugger, fixture
+    )
+    calls: list[dict] = []
+    facts: dict[str, Any] = {"server": initialized.get("serverInfo")}
+    try:
+        await peer.load_tools()
+        missing = [name for name in REQUIRED_OUTPUT_TOOLS if not peer.advertises(name)]
+        facts["tools"] = list(peer.tools or [])
+        if missing:
+            facts["available"] = False
+            facts["missingTools"] = missing
+            facts["calls"] = calls
+            facts["frames"] = list(peer.frames or [])
+            return facts
+        facts["available"] = True
+
+        # The checkpoint is created before launch so the fixture's whole real stdout
+        # lands inside the asserted range.
+        checkpoint = await asyncio.wait_for(
+            peer.call_raw("output_checkpoint", {"name": "parity"}), CALL_TIMEOUT
+        )
+        calls.append(checkpoint)
+        facts["output_checkpoint"] = tool_facts(checkpoint["response"].get("result"))
+
+        started = await asyncio.wait_for(
+            peer.call_raw(
+                "start_debug",
+                {
+                    "program": str(fixture),
+                    "cwd": str(fixture.parent),
+                    "pre_build": False,
+                    "args": ["--stdout-lines", str(stdout_lines), "--hold-seconds", "120"],
+                },
+            ),
+            CALL_TIMEOUT,
+        )
+        calls.append(started)
+        start_result = started["response"].get("result")
+        facts["start"] = tool_facts(start_result)
+        facts["launched"] = (
+            isinstance(start_result, dict)
+            and start_result.get("isError") is not True
+            and facts["start"].get("success") is True
+        )
+
+        ready = False
+        deadline = time.monotonic() + 60
+        while facts["launched"] and time.monotonic() < deadline:
+            poll = await asyncio.wait_for(peer.call_raw("get_output", {}), CALL_TIMEOUT)
+            calls.append(poll)
+            if "PARITY_READY" in json.dumps(
+                tool_facts(poll["response"].get("result")), ensure_ascii=True
+            ):
+                ready = True
+                break
+            await asyncio.sleep(0.2)
+        facts["output_ready"] = ready
+
+        if ready:
+            search = await asyncio.wait_for(
+                peer.call_raw("search_output", {"pattern": "token", "context_lines": 1}),
+                CALL_TIMEOUT,
+            )
+            calls.append(search)
+            facts["search_output"] = tool_facts(search["response"].get("result"))
+
+            broken = await asyncio.wait_for(
+                peer.call_raw("search_output", {"pattern": "(", "context_lines": 0}),
+                CALL_TIMEOUT,
+            )
+            calls.append(broken)
+            facts["search_output_invalid"] = tool_facts(broken["response"].get("result"))
+
+            for key, payload in (
+                (
+                    "output_assert_since_required",
+                    {
+                        "checkpoint": "parity",
+                        "required": ["PARITY_READY"],
+                        "forbidden": [],
+                        "regex": True,
+                        "max_matches": 5,
+                    },
+                ),
+                (
+                    "output_assert_since_forbidden",
+                    {
+                        "checkpoint": "parity",
+                        "required": [],
+                        "forbidden": ["PARITY_FORBIDDEN"],
+                        "regex": True,
+                        "max_matches": 5,
+                    },
+                ),
+                (
+                    "output_assert_since_missing",
+                    {
+                        "checkpoint": "parity",
+                        "required": ["PARITY_ABSENT_XYZ"],
+                        "forbidden": [],
+                        "regex": True,
+                        "max_matches": 5,
+                    },
+                ),
+                (
+                    "output_assert_since_invalid",
+                    {
+                        "checkpoint": "parity",
+                        "required": ["("],
+                        "forbidden": [],
+                        "regex": True,
+                        "max_matches": 5,
+                    },
+                ),
+                (
+                    "output_assert_since_oversized_matches",
+                    {
+                        "checkpoint": "parity",
+                        "required": ["PARITY_READY"],
+                        "forbidden": [],
+                        "regex": True,
+                        "max_matches": CANDIDATE_ASSERT_MATCH_LIMIT + 1,
+                    },
+                ),
+            ):
+                call = await asyncio.wait_for(
+                    peer.call_raw("output_assert_since", payload), CALL_TIMEOUT
+                )
+                calls.append(call)
+                facts[key] = tool_facts(call["response"].get("result"))
+
+            large = await asyncio.wait_for(
+                peer.call_raw(
+                    "search_output",
+                    {
+                        "pattern": "x" * (CANDIDATE_OUTPUT_SEARCH_LIMIT + 1),
+                        "context_lines": 0,
+                    },
+                ),
+                CALL_TIMEOUT,
+            )
+            calls.append(large)
+            facts["search_output_oversized"] = tool_facts(large["response"].get("result"))
+
+        if peer.advertises("search_source"):
+            zero = await asyncio.wait_for(
+                peer.call_raw("search_source", {"pattern": "x", "timeout_seconds": 0}),
+                CALL_TIMEOUT,
+            )
+            calls.append(zero)
+            facts["search_source_zero_timeout"] = tool_facts(zero["response"].get("result"))
+        else:
+            facts["search_source_zero_timeout"] = {
+                "error": "search_source is not advertised by this server"
+            }
+
+        stop = await asyncio.wait_for(peer.call_raw("stop_debug", {}), CALL_TIMEOUT)
+        calls.append(stop)
+        facts["stop"] = tool_facts(stop["response"].get("result"))
+    finally:
+        facts["cleanup"] = await close(process, owned)
+    facts["calls"] = calls
+    facts["frames"] = list(peer.frames or [])
+    return facts
+
+
+def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
+    """Reduce the output journey to comparable, route-visible facts."""
+
+    def payload(key: str) -> dict:
+        value = facts.get(key)
+        return value if isinstance(value, dict) else {}
+
+    search = payload("search_output")
+    matches = search.get("matches")
+    invalid_search = payload("search_output_invalid")
+    required = payload("output_assert_since_required")
+    forbidden = payload("output_assert_since_forbidden")
+    missing = payload("output_assert_since_missing")
+    invalid_assert = payload("output_assert_since_invalid")
+    oversized_assert = payload("output_assert_since_oversized_matches")
+    oversized_search = payload("search_output_oversized")
+    zero = payload("search_source_zero_timeout")
+    checkpoint = payload("output_checkpoint")
+    stop = payload("stop")
+    return {
+        "available": facts.get("available"),
+        "missingTools": facts.get("missingTools"),
+        "launched": bool(facts.get("launched")),
+        "output_ready": bool(facts.get("output_ready")),
+        "stop": {
+            "call_observed": bool(stop),
+            "error": stop.get("error"),
+        },
+        "checkpoint": {"status": checkpoint.get("status")},
+        "search_output": {
+            "match_count": search.get("match_count"),
+            "line_numbers": [
+                row.get("line_number") for row in matches or [] if isinstance(row, dict)
+            ],
+            "refused_invalid": bool(
+                invalid_search.get("error") or invalid_search.get("success") is False
+            ),
+        },
+        "assert_required": {
+            "status": required.get("status"),
+            "matched_line_count": (required.get("summary") or {}).get("matched_line_count"),
+            "missing_count": (required.get("summary") or {}).get("missing_count"),
+        },
+        "assert_forbidden": {
+            "status": forbidden.get("status"),
+            "forbidden_count": (forbidden.get("summary") or {}).get("forbidden_count"),
+        },
+        "assert_missing": {
+            "status": missing.get("status"),
+            "missing_count": (missing.get("summary") or {}).get("missing_count"),
+        },
+        "assert_invalid": {
+            "refused": bool(
+                invalid_assert.get("error") or invalid_assert.get("reason") == "invalid regex"
+            ),
+            "reason": invalid_assert.get("reason") or invalid_assert.get("error"),
+        },
+        "assert_oversized_matches": {
+            "refused": bool(oversized_assert.get("error")),
+            "error": oversized_assert.get("error"),
+        },
+        "search_output_oversized": {
+            "refused": bool(oversized_search.get("error") or oversized_search.get("success") is False),
+            "error": oversized_search.get("error"),
+        },
+        "search_source_zero_timeout": {
+            "refused": bool(zero.get("error")),
+            "detail": zero.get("error"),
+        },
+    }
+
+
+# ------------------------------------------------------------------------- comparison
+
+
+def differences(expected: Any, actual: Any, pointer: str = "") -> list[str]:
+    """Return JSON pointers where ``actual`` departs from ``expected``."""
+    found: list[str] = []
+    if type(expected) is not type(actual):
+        return [pointer]
+    if isinstance(expected, dict):
+        for key in sorted(expected.keys() | actual.keys()):
+            child = f"{pointer}/{key.replace('~', '~0').replace('/', '~1')}"
+            if key not in expected or key not in actual:
+                found.append(child)
+            else:
+                found.extend(differences(expected[key], actual[key], child))
+        return found
+    if isinstance(expected, list):
+        if len(expected) != len(actual):
+            return [pointer]
+        for index, (left, right) in enumerate(zip(expected, actual)):
+            found.extend(differences(left, right, f"{pointer}/{index}"))
+        return found
+    return [] if expected == actual else [pointer]
+
+
+def expected_token_lines(lines: Iterable[str]) -> list[int]:
+    """1-based numbers of the fixture stdout lines the route must match."""
+    return [
+        number
+        for number, line in enumerate(lines, 1)
+        if "token" in line.lower()
+    ]
+
+
+# Guard limits the candidate documents and the reference does not implement. They are
+# probed on purpose and reported on the row, but they do not grade the journey: a
+# journey that only differs because one side refuses a purposely pathological input is
+# still a working journey. Any *other* difference at those pointers downgrades the row.
+DOCUMENTED_GUARDS = {
+    "search_output_oversized.refused": "candidate refuses a search_output pattern above 256 KiB",
+    "assert_oversized_matches.refused": "candidate refuses output_assert_since max_matches above 256",
+}
+
+
+def output_journey_status(
+    reference: dict, candidate: dict, expected_lines: list[int]
+) -> tuple[str, list[str], list[dict[str, Any]]]:
+    required = {
+        "checkpoint.status": "PASS",
+        "search_output.match_count": len(expected_lines),
+        "search_output.line_numbers": expected_lines,
+        "assert_required.status": "PASS",
+        "assert_required.missing_count": 0,
+        "assert_forbidden.status": "FAIL",
+        "assert_forbidden.forbidden_count": 1,
+        "assert_missing.status": "FAIL",
+        "assert_missing.missing_count": 1,
+        "assert_invalid.refused": True,
+        "search_source_zero_timeout.refused": True,
+    }
+
+    def read(facts: dict, pointer: str) -> Any:
+        section, key = pointer.split(".", 1)
+        return (facts.get(section) or {}).get(key)
+
+    # A route that is absent, a debuggee that never launched, or an output buffer that
+    # never received fixture stdout is not a comparison: the remaining facts belong to
+    # a different situation and must not be graded as agreement.
+    unavailable = [
+        f"{label} does not advertise {', '.join(facts.get('missingTools') or [])}"
+        for label, facts in (("reference", reference), ("candidate", candidate))
+        if facts.get("available") is False
+    ]
+    if unavailable:
+        return "UNAVAILABLE", unavailable, []
+    not_launched = [
+        label
+        for label, facts in (("reference", reference), ("candidate", candidate))
+        if facts.get("launched") is not True
+    ]
+    if not_launched:
+        return "DIVERGENT", ["debuggee did not launch: " + ", ".join(not_launched)], []
+    no_output = [
+        label
+        for label, facts in (("reference", reference), ("candidate", candidate))
+        if facts.get("output_ready") is not True
+    ]
+    if no_output:
+        return "DIVERGENT", [
+            "fixture stdout never reached the buffer: " + ", ".join(no_output)
+        ], []
+    unstopped = [
+        label
+        for label, facts in (("reference", reference), ("candidate", candidate))
+        if (facts.get("stop") or {}).get("call_observed") is not True
+    ]
+    if unstopped:
+        return "PARTIAL", ["no stop call was observed for " + ", ".join(unstopped)], []
+
+    notes: list[str] = []
+    for pointer, expected in required.items():
+        for label, facts in (("reference", reference), ("candidate", candidate)):
+            if read(facts, pointer) != expected:
+                notes.append(f"{label} {pointer}={read(facts, pointer)!r} != {expected!r}")
+    if notes:
+        return "DIVERGENT", notes, []
+
+    guards: list[dict[str, Any]] = []
+    unexpected: list[str] = []
+    for pointer, description in DOCUMENTED_GUARDS.items():
+        left = read(reference, pointer)
+        right = read(candidate, pointer)
+        if left == right:
+            continue
+        allowed = left is False and right is True
+        guards.append(
+            {
+                "pointer": pointer,
+                "reference": left,
+                "candidate": right,
+                "documented": description,
+                "allowed": allowed,
+            }
+        )
+        if not allowed:
+            unexpected.append(f"{pointer}: reference={left!r} candidate={right!r}")
+    if unexpected:
+        return "PARTIAL", ["guard behaviour differs outside the documented limits: " + "; ".join(unexpected)], guards
+    return "AGREE", [], guards
+
+
+# ------------------------------------------------------------------------------ driver
+
+
+@dataclass
+class Side:
+    name: str
+    executable: Path
+    arguments: list[str]
+    initialized: dict = field(default_factory=dict)
+
+
+def write_json(path: Path, payload: Any) -> None:
+    # ensure_ascii keeps a lone surrogate as a JSON escape sequence: the evidence file
+    # stays valid UTF-8 while the exact captured code point remains recoverable.
+    path.write_text(
+        json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def write_jsonl(path: Path, rows: Iterable[dict]) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=True, sort_keys=True) + "\n")
+
+
+def remaining_processes(value: Any) -> int:
+    """Sum ``remaining`` over a nested cleanup report, whatever its nesting."""
+    if isinstance(value, dict):
+        total = int(value.get("remaining") or 0) if isinstance(value.get("remaining"), int) else 0
+        for item in value.values():
+            if isinstance(item, (dict, list)):
+                total += remaining_processes(item)
+        return total
+    if isinstance(value, list):
+        return sum(remaining_processes(item) for item in value)
+    return 0
+
+
+def exchange_rows(
+    side: str, route: str, rows: dict[str, dict], frames: list[dict] | None = None
+) -> list[dict]:
+    payload = [
+        {
+            "side": side,
+            "route": route,
+            "case": case,
+            "request": row.get("request"),
+            "response": row.get("response"),
+            "norm": row.get("norm"),
+        }
+        for case, row in rows.items()
+        if isinstance(row, dict)
+    ]
+    if frames:
+        payload.append({"side": side, "route": route, "case": None, "frames": frames})
+    return payload
+
+
+async def run(arguments: argparse.Namespace) -> int:
+    reference_executable = arguments.reference.resolve(strict=True)
+    candidate_executable = arguments.candidate.resolve(strict=True)
+    debugger = arguments.debugger.resolve(strict=True)
+    fixture = arguments.fixture.resolve(strict=True)
+    corpus_path = arguments.corpus.resolve(strict=True)
+    golden_path = arguments.golden.resolve(strict=True)
+    for path in (reference_executable, candidate_executable, debugger, fixture):
+        require(path.is_file(), f"not a file: {path}")
+    scratch = arguments.scratch.resolve()
+    output = arguments.output.resolve()
+    require(not scratch.exists(), f"scratch must not exist: {scratch}")
+    require(not output.exists(), f"output must not exist: {output}")
+    scratch.mkdir(parents=True)
+    output.mkdir(parents=True)
+
+    corpus = json.loads(corpus_path.read_bytes())
+    golden = json.loads(golden_path.read_bytes())
+    require(golden.get("sourceSha256"), "golden capture has no corpus digest")
+    require(
+        golden["sourceSha256"] == sha256(corpus_path),
+        "golden capture was produced from a different corpus",
+    )
+
+    sides = {
+        "reference": Side("reference", reference_executable, []),
+        # Only the legacy-compat profile of the native candidate exposes search_source,
+        # output_checkpoint, output_assert_since and run_runtime_smoke.
+        "candidate": Side("candidate", candidate_executable, ["--legacy-compat"]),
+    }
+    selected = list(sides) if arguments.side == "both" else [arguments.side]
+    sides = {name: sides[name] for name in selected}
+
+    provenance = {
+        "schema": SCHEMA,
+        "platform": arguments.platform_label or sys.platform,
+        "osName": os.name,
+        "corpusSha256": sha256(corpus_path),
+        "goldenSha256": sha256(golden_path),
+        "goldenVersions": golden.get("versions"),
+        "goldenSourceSha256": golden.get("sourceSha256"),
+        "files": {
+            label: {"path": str(path), "sha256": sha256(path)}
+            for label, path in (
+                ("reference", reference_executable),
+                ("candidate", candidate_executable),
+                ("debugger", debugger),
+                ("fixture", fixture),
+                ("corpus", corpus_path),
+                ("golden", golden_path),
+            )
+        },
+        "fixture": {
+            "program": str(fixture),
+            "cwd": str(fixture.parent),
+            "project": "tests/fixtures/NativeExpressionApp/NativeExpressionApp.csproj",
+        },
+        "candidateArguments": sides.get("candidate").arguments if "candidate" in sides else [],
+        "filteredEnvironment": sorted(FILTERED_ENVIRONMENT),
+        "environmentNote": (
+            "The operator environment is inherited for HOME/USERPROFILE and the Windows "
+            "system variables, because rewriting HOME makes the stock adapter resolve the "
+            "wrong dbgshim and configurationDone fails with 0x80070002. Every name in "
+            "filteredEnvironment is removed instead, so no ambient Python search path, "
+            "virtualenv, conda prefix or pinned project root can change which server the "
+            "reference side is. Isolation comes from the process cwd, the per-side project "
+            "tree, the explicit adapter path and the filtered names above."
+        ),
+    }
+
+    stdout_lines = scratch / "stdout.txt"
+    stdout_lines.write_text(
+        "\n".join(FIXTURE_STDOUT) + "\n", encoding="utf-8", newline="\n"
+    )
+    regex_plan = planned_regex(corpus["regex"])
+
+    golden_checks: list[dict] = []
+    for case in corpus["regex"]:
+        problems = golden_regex_consistency(case, golden["regex"][case["id"]])
+        golden_checks.append(
+            {"id": case["id"], "family": "regex", "problems": problems}
+        )
+    for case in corpus["jsonpath"]:
+        problems = golden_jsonpath_consistency(golden["jsonpath"][case["id"]])
+        golden_checks.append(
+            {"id": case["id"], "family": "jsonpath", "problems": problems}
+        )
+    golden_problems = {row["id"]: row["problems"] for row in golden_checks if row["problems"]}
+
+    source_rows: dict[str, dict] = {}
+    jsonpath_rows: dict[str, dict] = {}
+    output_rows: dict[str, dict] = {}
+    cleanup: dict[str, Any] = {}
+
+    for name, side in sides.items():
+        side_root = scratch / name
+        (side_root / "project").mkdir(parents=True)
+        try:
+            source_rows[name] = await capture_regex_sources(
+                side, side_root, debugger, fixture, regex_plan
+            )
+        except Exception as error:  # the side did not boot; that is itself evidence
+            source_rows[name] = failed_rows(
+                regex_plan, f"{name} source session failed: {error!r}"
+            )
+        cleanup[f"{name}/source"] = source_rows[name].pop("_cleanup", {})
+        cleanup[f"{name}/source"]["server"] = side.initialized
+        try:
+            jsonpath_rows[name] = await capture_jsonpath_cases(
+                side, side_root, debugger, fixture, corpus["jsonpath"]
+            )
+        except Exception as error:
+            jsonpath_rows[name] = failed_rows(
+                corpus["jsonpath"], f"{name} jsonpath session failed: {error!r}"
+            )
+        cleanup[f"{name}/jsonpath"] = {
+            "server": jsonpath_rows[name].pop("_server", {}),
+            "cleanup": jsonpath_rows[name].pop("_cleanup", {}),
+            "restarts": jsonpath_rows[name].pop("_restarts", []),
+            "tools": jsonpath_rows[name].pop("_tools", []),
+        }
+        try:
+            output_rows[name] = await probe_output_journey(
+                side.executable, side.arguments, side_root, debugger, fixture, stdout_lines
+            )
+        except Exception as error:
+            output_rows[name] = {
+                "available": None,
+                "launched": False,
+                "output_ready": False,
+                "error": repr(error),
+                "calls": [],
+            }
+        cleanup[f"{name}/output"] = output_rows[name].get("cleanup", {})
+
+    cases: list[dict] = []
+    for case in corpus["regex"]:
+        case_id = case["id"]
+        golden_row = golden["regex"][case_id]
+        capability = golden_regex_capability(golden_row, case.get("text") or "")
+        reference_row = source_rows.get("reference", {}).get(case_id)
+        candidate_row = source_rows.get("candidate", {}).get(case_id)
+        base = {
+            "id": case_id,
+            "family": "regex",
+            "route": "search_source",
+            "pattern": case.get("pattern"),
+            "patternsSent": {
+                "reference": (
+                    sent_pattern(reference_row) if reference_row else None
+                ),
+                "candidate": (
+                    sent_pattern(candidate_row) if candidate_row else None
+                ),
+            },
+            "golden": golden_row,
+            "goldenProblems": golden_problems.get(case_id, []),
+            "unobservedGoldenFields": capability["unobserved"],
+        }
+        if reference_row is None or candidate_row is None:
+            cases.append({**base, "status": "SKIPPED", "note": ["side not selected"]})
+            continue
+        if golden_problems.get(case_id):
+            cases.append(
+                {
+                    **base,
+                    "reference": reference_row["norm"],
+                    "candidate": candidate_row["norm"],
+                    "status": "DIVERGENT",
+                    "note": ["golden capture is internally inconsistent"],
+                }
+            )
+            continue
+        status, notes = regex_case_status(
+            golden_row, capability, reference_row["norm"], candidate_row["norm"]
+        )
+        cases.append(
+            {
+                **base,
+                "reference": reference_row["norm"],
+                "candidate": candidate_row["norm"],
+                "status": status,
+                "note": notes,
+            }
+        )
+
+    for case in corpus["jsonpath"]:
+        case_id = case["id"]
+        golden_row = golden["jsonpath"][case_id]
+        reference_row = jsonpath_rows.get("reference", {}).get(case_id)
+        candidate_row = jsonpath_rows.get("candidate", {}).get(case_id)
+        base = {
+            "id": case_id,
+            "family": "jsonpath",
+            "route": "run_runtime_smoke/file.json",
+            "expression": case.get("expression"),
+            "golden": golden_row,
+            "goldenProblems": golden_problems.get(case_id, []),
+        }
+        if reference_row is None or candidate_row is None:
+            cases.append({**base, "status": "SKIPPED", "note": ["side not selected"]})
+            continue
+        if golden_problems.get(case_id):
+            cases.append(
+                {
+                    **base,
+                    "reference": reference_row["norm"],
+                    "candidate": candidate_row["norm"],
+                    "status": "DIVERGENT",
+                    "note": ["golden capture is internally inconsistent"],
+                }
+            )
+            continue
+        status, notes = jsonpath_case_status(
+            golden_row,
+            reference_row["norm"],
+            candidate_row["norm"],
+            platform_supported=os.name == "nt",
+        )
+        cases.append(
+            {
+                **base,
+                "reference": reference_row["norm"],
+                "candidate": candidate_row["norm"],
+                "status": status,
+                "note": notes,
+            }
+        )
+
+    if {"reference", "candidate"} <= set(sides):
+        reference_facts = output_facts_norm(output_rows["reference"])
+        candidate_facts = output_facts_norm(output_rows["candidate"])
+        status, notes, guards = output_journey_status(
+            reference_facts, candidate_facts, expected_token_lines(FIXTURE_STDOUT)
+        )
+        cases.append(
+            {
+                "id": "output-journey",
+                "family": "output",
+                "route": "get_output/search_output/output_checkpoint/output_assert_since",
+                "golden": {
+                    "checkpoint": "PASS",
+                    "matched token lines": expected_token_lines(FIXTURE_STDOUT),
+                    "required assertion": "PASS",
+                    "forbidden assertion": "FAIL",
+                    "missing assertion": "FAIL",
+                    "invalid pattern": "refused",
+                    "zero timeout": "refused",
+                },
+                "reference": reference_facts,
+                "candidate": candidate_facts,
+                "documentedGuardDeltas": guards,
+                "status": status,
+                "note": notes,
+            }
+        )
+    else:
+        cases.append(
+            {
+                "id": "output-journey",
+                "family": "output",
+                "route": "get_output/search_output/output_checkpoint/output_assert_since",
+                "status": "SKIPPED",
+                "note": ["both sides are required for a comparison"],
+            }
+        )
+
+    summary = {
+        status: sum(1 for row in cases if row["status"] == status) for status in STATUSES
+    }
+    # Only AGREE is parity. A controlled refusal, a partial observation, an
+    # unrepresentable case and a skipped side are each reported as non-parity, so a
+    # missing route or a platform-limited route can never read as a green result.
+    parity = summary["AGREE"] == len(cases) and bool(cases)
+
+    write_json(output / "provenance.json", provenance)
+    write_json(
+        output / "cases.json",
+        {
+            "schema": SCHEMA,
+            "goldenChecks": golden_checks,
+            "cases": cases,
+            "summary": summary,
+        },
+    )
+    for name in sides:
+        rows = exchange_rows(
+            name,
+            "search_source",
+            {k: v for k, v in source_rows[name].items() if isinstance(v, dict)},
+            source_rows[name].get("_frames"),
+        )
+        rows += exchange_rows(
+            name,
+            "run_runtime_smoke/file.json",
+            {k: v for k, v in jsonpath_rows[name].items() if isinstance(v, dict)},
+            jsonpath_rows[name].get("_frames"),
+        )
+        rows += [
+            {
+                "side": name,
+                "route": "output-journey",
+                "case": None,
+                "request": call.get("request"),
+                "response": call.get("response"),
+            }
+            for call in output_rows[name].get("calls", [])
+        ]
+        if output_rows[name].get("frames"):
+            rows.append(
+                {
+                    "side": name,
+                    "route": "output-journey",
+                    "case": None,
+                    "frames": output_rows[name]["frames"],
+                }
+            )
+        write_jsonl(output / f"{name}.jsonl", rows)
+
+    scratch_removed = False
+    scratch_error = None
+    try:
+        shutil.rmtree(scratch)
+        scratch_removed = True
+    except OSError as error:  # pragma: no cover - reported, never hidden
+        scratch_error = repr(error)
+
+    remaining = remaining_processes(cleanup)
+    # The exit code reports whether the evidence is complete (cleanup proven, scratch
+    # removed), not whether the two sides agree. Parity is only in manifest["status"],
+    # so a caller must reject anything but PASS instead of trusting a zero exit.
+    exit_code = 0 if remaining == 0 and scratch_removed else 1
+
+    write_json(
+        output / "cleanup.json",
+        {
+            "schema": SCHEMA,
+            "scratch": str(scratch),
+            "scratchRemoved": scratch_removed,
+            "scratchError": scratch_error,
+            "remainingObservedProcesses": remaining,
+            "sides": cleanup,
+        },
+    )
+    write_json(
+        output / "manifest.json",
+        {
+            "schema": SCHEMA,
+            "platform": provenance["platform"],
+            "caseIds": [row["id"] for row in cases],
+            "summary": summary,
+            "parity": parity,
+            "status": (
+                "PASS"
+                if parity
+                and summary["DIVERGENT"] == 0
+                and summary["UNREPRESENTABLE"] == 0
+                and summary["SKIPPED"] == 0
+                and exit_code == 0
+                else "NOT_PARITY"
+            ),
+            "exitCode": exit_code,
+            "program": provenance["fixture"]["program"],
+            "cleanup": {
+                name: {
+                    "remaining": remaining_processes(value),
+                    "forced_terminations": value.get("forced_terminations"),
+                }
+                for name, value in cleanup.items()
+                if isinstance(value, dict)
+            },
+            "serverInfo": {
+                name: side.initialized for name, side in sides.items()
+            },
+        },
+    )
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--debugger", type=Path, required=True)
+    parser.add_argument("--fixture", type=Path, required=True)
+    parser.add_argument("--corpus", type=Path, required=True)
+    parser.add_argument("--golden", type=Path, required=True)
+    parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--side", choices=("reference", "candidate", "both"), default="both")
+    parser.add_argument("--platform-label", default=None)
+    arguments = parser.parse_args(argv)
+    return asyncio.run(asyncio.wait_for(run(arguments), SCENARIO_TIMEOUT))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

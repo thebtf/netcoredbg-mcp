@@ -1,0 +1,546 @@
+"""Deterministic checks for the installed expression consumer; no server is launched.
+
+These cover the parts that decide whether a comparison is honest: the golden capture
+checking its own span/capture/selection, the per-route classification of refusals and
+platform limits, the platform-specific process creation, and cleanup accounting. The
+stdio journeys themselves are exercised by ``python -m tests.native_expression_consumer``
+against the installed pair on CI.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from tests import native_expression_consumer as consumer
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _corpus() -> dict:
+    return json.loads((FIXTURES / "native_expression_cases.json").read_bytes())
+
+
+def _golden() -> dict:
+    return json.loads((FIXTURES / "native_expression_expected.json").read_bytes())
+
+
+def _case(case_id: str) -> dict:
+    return next(case for case in _corpus()["regex"] if case["id"] == case_id)
+
+
+def _golden_regex(case_id: str) -> dict:
+    return _golden()["regex"][case_id]
+
+
+def _golden_jsonpath(case_id: str) -> dict:
+    return _golden()["jsonpath"][case_id]
+
+
+# --------------------------------------------------------------------- golden capture
+
+
+@pytest.mark.parametrize(
+    "case",
+    _corpus()["regex"],
+    ids=[case["id"] for case in _corpus()["regex"]],
+)
+def test_captured_regex_rows_are_internally_consistent(case: dict) -> None:
+    assert consumer.golden_regex_consistency(case, _golden_regex(case["id"])) == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    _corpus()["jsonpath"],
+    ids=[case["id"] for case in _corpus()["jsonpath"]],
+)
+def test_captured_jsonpath_rows_are_internally_consistent(case: dict) -> None:
+    assert consumer.golden_jsonpath_consistency(_golden_jsonpath(case["id"])) == []
+
+
+def test_substituted_capture_text_is_rejected() -> None:
+    case = _case("astral-capture-offsets")
+    row = copy.deepcopy(_golden_regex("astral-capture-offsets"))
+    row["text"] = "🍏🛰🛰z"
+    assert "span does not slice to the recorded match text" in consumer.golden_regex_consistency(
+        case, row
+    )
+
+
+def test_substituted_span_is_rejected_even_when_it_still_slices() -> None:
+    case = _case("plain")
+    row = copy.deepcopy(_golden_regex("plain"))
+    row["span"] = [0, 5]
+    assert "span does not slice to the recorded match text" in consumer.golden_regex_consistency(
+        case, row
+    )
+
+
+def test_span_is_counted_in_code_points_not_utf16_units() -> None:
+    """A UTF-16 span is rejected: it either leaves the text or slices the wrong one."""
+    case = _case("astral-capture-offsets")
+    assert len(list(case["text"])) == 4  # four code points, six UTF-16 units
+    row = copy.deepcopy(_golden_regex("astral-capture-offsets"))
+    row["span"] = [2, 6]  # what a UTF-16 offset would produce
+    problems = consumer.golden_regex_consistency(case, row)
+    assert problems
+    assert all("span" in problem for problem in problems)
+
+
+def test_substituted_group_capture_is_rejected() -> None:
+    case = _case("python-named-group-backref")
+    row = copy.deepcopy(_golden_regex("python-named-group-backref"))
+    row["groups"] = ["beta"]
+    problems = consumer.golden_regex_consistency(case, row)
+    assert "groupSpans[0] does not slice to groups[0]" in problems
+
+
+def test_unmatched_group_must_be_null() -> None:
+    case = _case("unmatched-optional-group")
+    row = copy.deepcopy(_golden_regex("unmatched-optional-group"))
+    row["groups"] = [""]
+    assert (
+        "groups[0] must be null for an unmatched group"
+        in consumer.golden_regex_consistency(case, row)
+    )
+
+
+def test_named_capture_must_belong_to_the_recorded_groups() -> None:
+    case = _case("python-named-group-backref")
+    row = copy.deepcopy(_golden_regex("python-named-group-backref"))
+    row["named"] = {"word": "gamma"}
+    assert (
+        "named['word'] is not one of the recorded groups"
+        in consumer.golden_regex_consistency(case, row)
+    )
+
+
+def test_substituted_jsonpath_selection_is_rejected() -> None:
+    row = copy.deepcopy(_golden_jsonpath("field-union"))
+    row["matches"] = [1, 2]
+    assert consumer.golden_jsonpath_consistency(row) == [
+        "value does not match the recorded selections"
+    ]
+
+
+def test_missing_and_matched_null_share_a_value_but_not_matches() -> None:
+    assert _golden_jsonpath("missing")["value"] is None
+    assert _golden_jsonpath("matched-null")["value"] is None
+    assert _golden_jsonpath("missing")["matches"] == []
+    assert _golden_jsonpath("matched-null")["matches"] == [None]
+
+
+# ---------------------------------------------------------------------- route outcomes
+
+
+def _envelope(data: dict) -> dict:
+    return {
+        "content": [{"type": "text", "text": json.dumps({"state": "idle", "data": data})}],
+        "structuredContent": {"state": "idle", "data": data},
+        "isError": False,
+    }
+
+
+def _error(message: str) -> dict:
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def test_refusal_kind_separates_pattern_errors_from_missing_routes() -> None:
+    assert consumer.refusal_kind("missing ), unterminated subpattern") == "invalid_pattern"
+    assert consumer.refusal_kind("Unknown tool: search_source") == "unavailable"
+    assert consumer.refusal_kind("Debug session cleanup is unconfirmed.") == "refused"
+
+
+def test_regex_norm_reports_a_pattern_refusal_as_such() -> None:
+    norm = consumer.regex_route_norm(_error("missing ), unterminated subpattern"))
+    assert norm["outcome"] == "invalid_pattern"
+
+
+def test_regex_norm_reads_both_envelope_shapes() -> None:
+    match = consumer.regex_route_norm(
+        _envelope(
+            {
+                "results": [{"file": "plain.cs", "line": 1, "context": "two token values"}],
+                "count": 1,
+            }
+        )
+    )
+    assert match == {
+        "outcome": "match",
+        "count": 1,
+        "line": 1,
+        "context": "two token values",
+    }
+    assert consumer.regex_route_norm(_envelope({"results": [], "count": 0}))["outcome"] == (
+        "no_match"
+    )
+
+
+def test_regex_case_agrees_only_on_comparable_facts() -> None:
+    capability = {"blockers": [], "unobserved": ["span"]}
+    reference = {"outcome": "match", "count": 1, "line": 1, "context": "two token values"}
+    candidate = dict(reference)
+    assert consumer.regex_case_status(_golden_regex("plain"), capability, reference, candidate) == (
+        "AGREE",
+        [],
+    )
+
+
+def test_regex_case_is_divergent_when_the_matched_line_differs() -> None:
+    capability = {"blockers": [], "unobserved": []}
+    reference = {"outcome": "match", "count": 1, "line": 1, "context": "two token values"}
+    candidate = {"outcome": "match", "count": 1, "line": 2, "context": "two token values"}
+    status, notes = consumer.regex_case_status(
+        _golden_regex("plain"), capability, reference, candidate
+    )
+    assert status == "DIVERGENT"
+    assert "candidate matching line differs" in notes
+
+
+def test_regex_case_does_not_claim_agreement_for_a_missing_route() -> None:
+    capability = {"blockers": [], "unobserved": []}
+    missing = {"outcome": "unavailable", "detail": "search_source is not advertised"}
+    status, _ = consumer.regex_case_status(
+        _golden_regex("plain"), capability, dict(missing), dict(missing)
+    )
+    assert status == "UNAVAILABLE"
+
+
+def test_regex_case_reports_one_setting_apart_as_partial() -> None:
+    capability = {"blockers": [], "unobserved": []}
+    pattern = {"outcome": "invalid_pattern", "detail": "missing )"}
+    opaque = {"outcome": "refused", "detail": "Debug session cleanup is unconfirmed."}
+    status, notes = consumer.regex_case_status(
+        _golden_regex("unclosed-group"), capability, dict(pattern), dict(opaque)
+    )
+    assert status == "PARTIAL"
+    assert "only one as a pattern error" in notes[0]
+
+
+def test_regex_capability_blocks_unwritable_text() -> None:
+    assert consumer.golden_regex_capability(
+        _golden_regex("surrogate-literal"), _case("surrogate-literal")["text"]
+    )["blockers"] == ["UNREPRESENTABLE_UTF8_SOURCE"]
+    assert consumer.golden_regex_capability(
+        _golden_regex("unicode-name-alias"), _case("unicode-name-alias")["text"]
+    )["blockers"] == ["UNREPRESENTABLE_LINE_ORIENTED"]
+
+
+def test_zero_width_match_is_unobserved_not_blocked() -> None:
+    capability = consumer.golden_regex_capability(
+        _golden_regex("first-empty-match"), _case("first-empty-match")["text"]
+    )
+    assert capability["blockers"] == []
+    assert "zero-width match length" in capability["unobserved"]
+
+
+def test_inline_flag_is_expanded_and_recorded() -> None:
+    plan = {case["id"]: case for case in consumer.planned_regex(_corpus()["regex"])}
+    assert plan["ignore-case-ascii"]["pattern_sent"] == "(?i)token"
+    assert plan["ignore-case-ascii"]["ignore_case_expanded"] is True
+    assert plan["plain"]["pattern_sent"] == "token"
+    assert plan["plain"]["ignore_case_expanded"] is False
+
+
+# --------------------------------------------------------------------------- jsonpath
+
+
+def _jsonpath_result(status: str, reason: str, value=None) -> dict:
+    return _envelope(
+        {
+            "status": status,
+            "reason": reason,
+            "cases": [
+                {
+                    "transitions": [
+                        {
+                            "probes": {
+                                "after": [
+                                    {"kind": "file.json", "status": status, "reason": reason, "value": value}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ],
+        }
+    )
+
+
+def test_jsonpath_norm_reads_an_accepted_selection() -> None:
+    norm = consumer.jsonpath_route_norm(
+        _jsonpath_result("PASS", "transition passed", {"a": 1})
+    )
+    assert norm == {"outcome": "accepted", "value": {"a": 1}}
+
+
+def test_jsonpath_norm_reads_a_grammar_refusal() -> None:
+    norm = consumer.jsonpath_route_norm(
+        _jsonpath_result("FAIL", "jsonpath evaluation failed")
+    )
+    assert norm["outcome"] == "invalid_expression"
+
+
+def test_jsonpath_norm_reads_a_windows_only_refusal() -> None:
+    result = _envelope(
+        {"status": "BLOCKED", "reason": "native file observation is currently Windows-only"}
+    )
+    assert consumer.jsonpath_route_norm(result)["outcome"] == "unsupported_platform"
+
+
+def test_jsonpath_norm_treats_a_missing_tool_as_unavailable() -> None:
+    assert (
+        consumer.jsonpath_route_norm(_error("Unknown tool: run_runtime_smoke"))["outcome"]
+        == "unavailable"
+    )
+
+
+def test_windows_only_refusal_is_never_parity() -> None:
+    golden = _golden_jsonpath("dotted")
+    accepted = {"outcome": "accepted", "value": "ok"}
+    refused = {"outcome": "unsupported_platform", "detail": "Windows-only"}
+    status, notes = consumer.jsonpath_case_status(
+        golden, accepted, refused, platform_supported=False
+    )
+    assert status == "CONTROLLED_REFUSAL"
+    assert "Windows-only" in notes[0]
+    status, _ = consumer.jsonpath_case_status(
+        golden, accepted, refused, platform_supported=True
+    )
+    assert status == "DIVERGENT"
+
+
+def test_selected_value_must_match_the_golden_capture() -> None:
+    golden = _golden_jsonpath("dotted")
+    good = {"outcome": "accepted", "value": "ok"}
+    bad = {"outcome": "accepted", "value": "nope"}
+    assert consumer.jsonpath_case_status(golden, good, good, True)[0] == "AGREE"
+    status, notes = consumer.jsonpath_case_status(golden, good, bad, True)
+    assert status == "DIVERGENT"
+    assert "candidate value differs from golden" in notes
+
+
+def test_null_selection_is_partial_because_the_route_cannot_distinguish_it() -> None:
+    golden = _golden_jsonpath("missing")
+    matched = {"outcome": "accepted", "value": None}
+    status, notes = consumer.jsonpath_case_status(golden, matched, matched, True)
+    assert status == "PARTIAL"
+    assert "no selection from a selected null" in notes[0]
+
+
+def test_grammar_refusal_on_the_candidate_is_not_expression_agreement() -> None:
+    golden = _golden_jsonpath("invalid-bracket")
+    reference = {"outcome": "invalid_expression", "detail": "Parse error"}
+    candidate = {"outcome": "unsupported_expression", "detail": "dotted identifiers only"}
+    status, notes = consumer.jsonpath_case_status(golden, reference, candidate, True)
+    assert status == "PARTIAL"
+    assert notes == ["candidate refused the grammar, not the expression"]
+
+
+def test_missing_smoke_route_is_unavailable_on_both_sides() -> None:
+    golden = _golden_jsonpath("root")
+    missing = {"outcome": "unavailable", "detail": "run_runtime_smoke is not advertised"}
+    assert consumer.jsonpath_case_status(golden, missing, dict(missing), True)[0] == "UNAVAILABLE"
+
+
+def test_file_json_plan_is_one_inline_case_with_one_after_probe(tmp_path: Path) -> None:
+    case = _corpus()["jsonpath"][0]
+    plan = consumer.file_json_plan(case, tmp_path / "doc.json")
+    assert plan["schema"] == "netcoredbg.runtime_smoke.v2"
+    assert len(plan["cases"]) == 1
+    (probe,) = plan["cases"][0]["transitions"][0]["probes"]
+    assert probe["kind"] == "file.json"
+    assert probe["phase"] == "after"
+    assert probe["jsonpath"] == case["expression"]
+    assert probe["path"] == str(tmp_path / "doc.json")
+
+
+def test_json_document_keeps_a_lone_surrogate_as_an_escape(tmp_path: Path) -> None:
+    case = next(item for item in _corpus()["jsonpath"] if item["id"] == "surrogate-value")
+    path = consumer.write_json_document(tmp_path, case)
+    raw = path.read_text(encoding="utf-8")
+    assert "\\udfff" in raw
+    assert json.loads(raw) == case["document"]
+
+
+# --------------------------------------------------------------------- output journey
+
+
+def _output_facts(**overrides) -> dict:
+    facts = {
+        "available": True,
+        "missingTools": None,
+        "launched": True,
+        "output_ready": True,
+        "stop": {"call_observed": True, "error": None},
+        "checkpoint": {"status": "PASS"},
+        "search_output": {"match_count": 2, "line_numbers": [1, 2], "refused_invalid": True},
+        "assert_required": {"status": "PASS", "matched_line_count": 1, "missing_count": 0},
+        "assert_forbidden": {"status": "FAIL", "forbidden_count": 1},
+        "assert_missing": {"status": "FAIL", "missing_count": 1},
+        "assert_invalid": {"refused": True, "reason": "invalid regex"},
+        "assert_oversized_matches": {"refused": True, "error": None},
+        "search_output_oversized": {"refused": True, "error": None},
+        "search_source_zero_timeout": {"refused": True, "detail": None},
+    }
+    facts.update(overrides)
+    return facts
+
+
+def test_output_journey_agrees_on_the_full_journey() -> None:
+    facts = _output_facts()
+    assert consumer.output_journey_status(facts, copy.deepcopy(facts), [1, 2]) == (
+        "AGREE",
+        [],
+        [],
+    )
+
+
+def test_output_journey_never_agrees_when_a_tool_is_absent() -> None:
+    reference = _output_facts()
+    candidate = _output_facts(available=False, missingTools=["output_assert_since"])
+    status, notes, guards = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "UNAVAILABLE"
+    assert "output_assert_since" in notes[0]
+    assert guards == []
+
+
+def test_output_journey_never_agrees_without_a_launched_debuggee() -> None:
+    reference = _output_facts()
+    candidate = _output_facts(launched=False, output_ready=False)
+    status, notes, _ = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "DIVERGENT"
+    assert notes == ["debuggee did not launch: candidate"]
+
+
+def test_output_journey_never_agrees_without_fixture_stdout() -> None:
+    reference = _output_facts()
+    candidate = _output_facts(output_ready=False)
+    status, notes, _ = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "DIVERGENT"
+    assert "candidate" in notes[0]
+
+
+def test_output_journey_requires_stop_evidence() -> None:
+    reference = _output_facts()
+    candidate = _output_facts(stop={"call_observed": False, "error": None})
+    status, notes, _ = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "PARTIAL"
+    assert notes == ["no stop call was observed for candidate"]
+
+
+def test_output_journey_reports_a_real_fact_mismatch() -> None:
+    reference = _output_facts()
+    candidate = _output_facts(
+        search_output={"match_count": 1, "line_numbers": [1], "refused_invalid": True}
+    )
+    status, notes, _ = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "DIVERGENT"
+    assert "candidate search_output.match_count=1 != 2" in notes
+
+
+def test_output_journey_records_a_documented_guard_delta_without_failing_the_journey() -> None:
+    reference = _output_facts(search_output_oversized={"refused": False, "error": None})
+    candidate = _output_facts()
+    status, notes, guards = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert (status, notes) == ("AGREE", [])
+    assert guards == [
+        {
+            "pointer": "search_output_oversized.refused",
+            "reference": False,
+            "candidate": True,
+            "documented": "candidate refuses a search_output pattern above 256 KiB",
+            "allowed": True,
+        }
+    ]
+
+
+def test_output_journey_downranks_an_undocumented_guard_difference() -> None:
+    reference = _output_facts()
+    candidate = _output_facts(
+        assert_oversized_matches={"refused": False, "error": None}
+    )
+    status, notes, guards = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "PARTIAL"
+    assert "outside the documented limits" in notes[0]
+    assert [guard["allowed"] for guard in guards] == [False]
+
+
+# ---------------------------------------------------------------------- infrastructure
+
+
+def test_side_environment_removes_python_search_and_pinned_roots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "shadow"))
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "venv"))
+    monkeypatch.setenv("CONDA_PREFIX", str(tmp_path / "conda"))
+    monkeypatch.setenv("NETCOREDBG_PROJECT_ROOT", str(tmp_path / "pinned"))
+    monkeypatch.setenv("MCP_PROJECT_ROOT", str(tmp_path / "mcp"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SYSTEMROOT_TEST_MARKER", "kept")
+    environment = consumer.side_environment(tmp_path / "netcoredbg.exe", tmp_path / "runtime")
+    for name in (
+        "PYTHONPATH",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "NETCOREDBG_PROJECT_ROOT",
+        "MCP_PROJECT_ROOT",
+    ):
+        assert name not in environment
+    assert environment["HOME"] == str(tmp_path / "home")
+    assert "SYSTEMROOT_TEST_MARKER" not in environment
+    assert environment["PATH"].split(os.pathsep)[0] == str(tmp_path / "runtime")
+    assert environment["NETCOREDBG_PATH"] == str(tmp_path / "netcoredbg.exe")
+    assert environment["PYTHONNOUSERSITE"] == "1"
+
+
+def test_spawn_options_are_native_per_platform() -> None:
+    expected = {"creationflags": 0x08000000} if os.name == "nt" else {"start_new_session": True}
+    assert consumer.spawn_options() == expected
+
+
+def test_remaining_processes_walks_nested_cleanup_reports() -> None:
+    report = {
+        "reference/source": {"remaining": 0},
+        "reference/jsonpath": {
+            "cleanup": {"remaining": 2},
+            "restarts": [{"cleanup": {"remaining": 1}}],
+        },
+        "candidate/output": {"remaining": 0},
+    }
+    assert consumer.remaining_processes(report) == 3
+
+
+def test_written_evidence_keeps_surrogates_and_round_trips(tmp_path: Path) -> None:
+    path = tmp_path / "cases.json"
+    payload = {"value": "\udfff", "matches": ["\ud800"]}
+    consumer.write_json(path, payload)
+    raw = path.read_bytes().decode("utf-8")
+    assert "\\udfff" in raw
+    assert json.loads(raw) == payload
+
+
+def test_jsonl_rows_are_one_object_per_line(tmp_path: Path) -> None:
+    path = tmp_path / "side.jsonl"
+    consumer.write_jsonl(
+        path,
+        [
+            {"side": "reference", "case": "plain", "request": {"pattern": "token"}},
+            {"side": "reference", "case": "surrogate-literal", "response": "\ud800"},
+        ],
+    )
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[1])["response"] == "\ud800"
+
+
+def test_differences_points_at_the_departing_field() -> None:
+    expected = {"search_output": {"match_count": 2, "line_numbers": [1, 2]}}
+    actual = {"search_output": {"match_count": 1, "line_numbers": [1, 2]}}
+    assert consumer.differences(expected, actual) == ["/search_output/match_count"]
+    assert consumer.differences(expected, expected) == []
