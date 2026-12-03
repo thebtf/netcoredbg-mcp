@@ -645,7 +645,11 @@ def golden_regex_capability(golden: dict, text: str) -> dict[str, Any]:
 
 
 def regex_case_status(
-    golden: dict, capability: dict, reference: dict, candidate: dict
+    golden: dict,
+    capability: dict,
+    reference: dict,
+    candidate: dict,
+    expected_file: str | None = None,
 ) -> tuple[str, list[str]]:
     sides = (("reference", reference), ("candidate", candidate))
     unavailable = [label for label, facts in sides if facts["outcome"] == "unavailable"]
@@ -658,6 +662,22 @@ def regex_case_status(
     ]
     if unobserved:
         return "PARTIAL", ["the route was not observable: " + "; ".join(unobserved)]
+    # A row must come from the file the case actually asked for. Comparing the two
+    # sides' ``file`` values only proves they agree with each other: a pair of
+    # identical answers from another file would still name the wrong case. This is
+    # checked before any branch can call the two answers equal.
+    if expected_file is not None:
+        stray = sorted({
+            row.get("file")
+            for _, facts in sides
+            for row in facts.get("rows") or []
+            if isinstance(row, dict) and row.get("file") != expected_file
+        }, key=str)
+        if stray:
+            return "DIVERGENT", [
+                "matched rows come from "
+                f"{', '.join(map(str, stray))}, not the requested {expected_file}"
+            ]
     if capability["blockers"]:
         # Compare the actual file route, not the whole-memory regex result. The
         # latter remains a separate requirement for the installed engine probe.
@@ -707,9 +727,16 @@ def tool_facts(result: dict | None) -> dict[str, Any]:
     Both sides answer ``{state, next_actions, message, data}`` with the tool payload
     under ``data``, and both place a refusal under a top-level ``error``. Keeping the
     envelope here as well means a refusal stays visible after the merge.
+
+    ``isError`` is the outer transport-level refusal bit. A per-tool ``error`` inside a
+    successful result and ``isError: true`` around an otherwise complete payload are
+    different claims, and only the latter says the call itself failed. Both are kept.
     """
     data, payload = tool_envelope(result)
-    return {**payload, **data}
+    outer = (result or {}).get("isError")
+    if outer is None:
+        return {**payload, **data}
+    return {**payload, **data, "isError": outer is True}
 
 
 def jsonpath_route_norm(result: dict | None) -> dict[str, Any]:
@@ -936,8 +963,17 @@ def planned_regex(cases: Iterable[dict]) -> list[dict]:
     return plan
 
 
+def case_source_file(case: dict) -> str:
+    """The single source file a ``search_source`` case is asked to search.
+
+    The probe writes exactly this name and sends it as ``file_glob``; the same name is
+    the only one a matching row may come from.
+    """
+    return f"{case['id']}.cs"
+
+
 def write_source_case(project: Path, case: dict) -> Path:
-    path = project / f"{case['id']}.cs"
+    path = project / case_source_file(case)
     # Invalid source bytes exercise the real reader’s replacement policy. This
     # byte representation is distinct from the in-memory lone-surrogate case.
     path.write_bytes((case["text"] + "\n").encode("utf-8", errors="surrogatepass"))
@@ -1093,10 +1129,14 @@ async def open_session(
 
 
 async def probe_source(peer: Peer, project: Path, case: dict) -> dict:
-    path = write_source_case(project, case)
+    write_source_case(project, case)
     method, arguments = "tools/call", {
         "name": "search_source",
-        "arguments": {"pattern": case["pattern_sent"], "file_glob": path.name, "max_results": 8},
+        "arguments": {
+            "pattern": case["pattern_sent"],
+            "file_glob": case_source_file(case),
+            "max_results": 8,
+        },
     }
 
     # The request is built and sent here, not inside ``call_raw``, so a call whose
@@ -1675,6 +1715,19 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
     deadline = expired_budget(expired)
     checkpoint = payload("output_checkpoint")
     stop = payload("stop")
+    # Calls whose success the comparison depends on, by their raw fact key. A per-tool
+    # ``error`` or a FAIL assertion status is a result; the outer ``isError`` is the
+    # transport-level refusal, and a reply carrying it cannot certify a successful
+    # observation even when its payload still lists the expected line. The calls whose
+    # refusal is expected (invalid pattern, zero budget, expired deadline) are omitted
+    # and keep their own diagnostic checks.
+    must_succeed = (
+        "output_checkpoint", "start", "search_output", "expression_search",
+        "expression_assert", "output_assert_since_required",
+        "output_assert_since_forbidden", "output_assert_since_missing",
+        "output_assert_since_oversized_matches", "search_output_oversized",
+        "smoke_default", "smoke_literal", "stop",
+    )
     def smoke_probe(key):
         try:
             return payload(key)["cases"][0]["transitions"][0]["probes"]["after"][0]
@@ -1687,6 +1740,11 @@ def output_facts_norm(facts: dict[str, Any]) -> dict[str, Any]:
         "error": facts.get("error"),
         "launched": bool(facts.get("launched")),
         "output_ready": bool(facts.get("output_ready")),
+        # Which calls that must have succeeded were refused at the envelope level.
+        # Sorted and side-independent so two runs compare as data, not as a truthiness.
+        "refused_successes": sorted(
+            key for key in must_succeed if payload(key).get("isError") is True
+        ),
         "stop": {
             "call_observed": bool(stop),
             "success": stop.get("success"),
@@ -1878,6 +1936,15 @@ def output_journey_status(
     ]
     if unstopped:
         return "PARTIAL", ["no stop call was observed for " + ", ".join(unstopped)], []
+    # A reply that carries the outer refusal bit cannot certify a successful call,
+    # however complete its payload looks. Expected refusals are compared by their own
+    # diagnostics below and are not in this list.
+    for label, facts in (("reference", reference), ("candidate", candidate)):
+        refused = sorted(facts.get("refused_successes") or [])
+        if refused:
+            return "DIVERGENT", [
+                f"{label} refused a call that must succeed: {', '.join(refused)}"
+            ], []
 
     notes: list[str] = []
     for pointer, expected in required.items():
@@ -2178,7 +2245,8 @@ async def run(arguments: argparse.Namespace, observe_family) -> int:
             )
             continue
         status, notes = regex_case_status(
-            golden_row, capability, reference_row["norm"], candidate_row["norm"]
+            golden_row, capability, reference_row["norm"], candidate_row["norm"],
+            expected_file=case_source_file(case),
         )
         cases.append(
             {

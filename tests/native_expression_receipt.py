@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import re
@@ -547,6 +548,12 @@ def transactions(frames, single_session=False):
                 # Peer.response rejects a reply whose id is not exactly an int, so 7.0
                 # answering request 7 is not a reply the client would have accepted.
                 require(type(msg.get("id")) is int, "tool reply id is not an integer")
+                # The live client stops the request on a reply id above the waiting one
+                # ("unexpected response to {request_id}"); a smaller id is the late reply
+                # it drains and keeps. Replay has to make the same distinction, or it can
+                # skip a reply the live client would have rejected and accept the next.
+                require(msg["id"] <= active["request"]["id"],
+                        f"unexpected response to {active['request']['id']}: a future reply id")
                 if msg["id"] == active["request"]["id"]:
                     require(("result" in msg) != ("error" in msg), "invalid tool reply")
                     active["response"] = msg
@@ -820,14 +827,26 @@ def grade(measured, expected, pinned):
                 wire = timed[route][side][i]
                 if wire["response"] is None:
                     require(family == "jsonpath" and side == "reference" and case_id == "surrogate-key", "unanswered request")
-                    norm = driver.interrupted_json_call(case, request["params"], wire["frames"], TimeoutError())["norm"]
+                    # ``interrupted_json_call`` matches ``asyncio.TimeoutError``; on 3.10
+                    # the builtin ``TimeoutError`` is a different class and would read as
+                    # an ordinary transport error instead of the unanswered request.
+                    norm = driver.interrupted_json_call(
+                        case, request["params"], wire["frames"], asyncio.TimeoutError()
+                    )["norm"]
                     require(norm["outcome"] == "unanswered_unicode_request" and item.get("inbound"), "missing actual server error notification")
                 else:
                     norm = driver.regex_route_norm(checked_result(wire)) if family == "regex" else driver.jsonpath_reply_norm(wire["response"])
                 require(encoded(norm) == encoded(item["norm"]) == encoded(row[side]), f"{case_id}: captured result disagrees with raw reply")
                 norms.append(norm)
-            status, reasons = (driver.regex_case_status(gold, driver.golden_regex_capability(gold, case["text"]), *norms) if family == "regex" else
-                               driver.jsonpath_case_status(gold, *norms, platform_supported=True, case=case))
+            if family == "regex":
+                status, reasons = driver.regex_case_status(
+                    gold, driver.golden_regex_capability(gold, case["text"]), *norms,
+                    expected_file=driver.case_source_file(case),
+                )
+            else:
+                status, reasons = driver.jsonpath_case_status(
+                    gold, *norms, platform_supported=True, case=case
+                )
             require(status in ("AGREE", "ROUTE_ONLY") and status == row["status"], f"{case_id}: {status}: {reasons}")
             outcomes[case_id] = {"family": family, "status": status, "reason": "; ".join(reasons) or "matched public and installed engine results"}
     result = {}

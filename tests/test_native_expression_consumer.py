@@ -223,6 +223,66 @@ def test_regex_case_agrees_only_on_comparable_facts() -> None:
     )
 
 
+def test_a_matching_row_from_another_file_is_not_agreement() -> None:
+    """Both sides naming ``other.cs`` proves they agree with each other, not the case.
+
+    The case asked for ``plain.cs``; a row from a different file is the wrong case even
+    when the two peers return byte-identical answers.
+    """
+    capability = {"blockers": [], "unobserved": []}
+    reference = {
+        "outcome": "match",
+        "count": 1,
+        "rows": [{"file": "other.cs", "line": 1, "context": "two token values"}],
+        "line": 1,
+        "context": "two token values",
+    }
+    candidate = copy.deepcopy(reference)
+    status, notes = consumer.regex_case_status(
+        _golden_regex("plain"), capability, reference, candidate,
+        expected_file=consumer.case_source_file(_case("plain")),
+    )
+    assert status == "DIVERGENT"
+    assert "other.cs" in notes[0] and "plain.cs" in notes[0]
+
+
+def test_a_matching_row_from_the_requested_file_is_agreement() -> None:
+    capability = {"blockers": [], "unobserved": []}
+    reference = {
+        "outcome": "match",
+        "count": 1,
+        "rows": [{"file": "plain.cs", "line": 1, "context": "two token values"}],
+        "line": 1,
+        "context": "two token values",
+    }
+    assert consumer.regex_case_status(
+        _golden_regex("plain"), capability, dict(reference), copy.deepcopy(reference),
+        expected_file=consumer.case_source_file(_case("plain")),
+    ) == ("AGREE", [])
+
+
+def test_the_stray_file_is_rejected_even_under_a_route_blocker() -> None:
+    """The weaker ROUTE_ONLY branch compares the two answers too; it must not skip the path."""
+    capability = {"blockers": ["UNREPRESENTABLE_LINE_ORIENTED"], "unobserved": []}
+    reference = {
+        "outcome": "match",
+        "count": 1,
+        "rows": [{"file": "other.cs", "line": 1, "context": "x"}],
+        "line": 1,
+        "context": "x",
+    }
+    status, _ = consumer.regex_case_status(
+        _golden_regex("plain"), capability, reference, copy.deepcopy(reference),
+        expected_file="plain.cs",
+    )
+    assert status == "DIVERGENT"
+
+
+def test_the_probe_writes_and_searches_only_the_case_file() -> None:
+    case = _case("plain")
+    assert consumer.case_source_file(case) == "plain.cs"
+
+
 def test_regex_case_is_divergent_when_the_matched_line_differs() -> None:
     capability = {"blockers": [], "unobserved": []}
     reference = {"outcome": "match", "count": 1, "line": 1, "context": "two token values"}
@@ -453,6 +513,7 @@ def _output_facts(**overrides) -> dict:
         "missingTools": None,
         "launched": True,
         "output_ready": True,
+        "refused_successes": [],
         "stop": {"call_observed": True, "success": True, "error": None},
         "expression": {"search_lines": [consumer.EXPRESSION_OUTPUT_LINE], "assert_status": "PASS",
                        "assert_lines": [consumer.EXPRESSION_OUTPUT_LINE],
@@ -570,6 +631,71 @@ def test_output_journey_reports_a_real_fact_mismatch() -> None:
     status, notes, _ = consumer.output_journey_status(reference, candidate, [1, 2])
     assert status == "DIVERGENT"
     assert "candidate search_output.match_count=1 != 2" in notes
+
+
+def test_a_payload_that_ignores_its_outer_error_cannot_agree() -> None:
+    """A reply with ``isError: true`` around a complete payload is still a refusal.
+
+    The payload can list the expected line and the right status; the outer bit says the
+    call failed, so it cannot certify a successful observation.
+    """
+    reference = _output_facts()
+    candidate = _output_facts(refused_successes=["expression_assert"])
+    status, notes, _ = consumer.output_journey_status(reference, candidate, [1, 2])
+    assert status == "DIVERGENT"
+    assert "candidate refused a call that must succeed: expression_assert" in notes
+
+
+def test_an_ordinary_successful_output_call_keeps_its_success_bit() -> None:
+    """The expected-refusal calls are not in the must-succeed set and keep their own checks."""
+    reference = _output_facts()
+    assert consumer.output_journey_status(reference, copy.deepcopy(reference), [1, 2])[0] == "AGREE"
+
+
+def test_tool_facts_keeps_the_outer_error_bit() -> None:
+    """``tool_facts`` merges the payload; the envelope's refusal bit must survive."""
+    refused = {
+        "isError": True,
+        "content": [{"type": "text", "text": "{}"}],
+        "structuredContent": {
+            "status": "PASS",
+            "matches": [{"text": consumer.EXPRESSION_OUTPUT_LINE}],
+        },
+    }
+    facts = consumer.tool_facts(refused)
+    assert facts["isError"] is True
+    assert facts["status"] == "PASS"
+    ok = consumer.tool_facts({**refused, "isError": False})
+    assert ok["isError"] is False
+    # A payload with a per-tool ``error`` but no outer bit is not a transport refusal.
+    inner = consumer.tool_facts(
+        {"content": [{"type": "text", "text": json.dumps({"error": "bad input"})}]}
+    )
+    assert inner.get("isError") is None and inner["error"] == "bad input"
+
+
+def test_an_expected_refusal_with_the_outer_error_still_reads_its_diagnostic() -> None:
+    """Invalid pattern, zero budget and expired deadline are judged by their own reply.
+
+    Both peers mark every refusal with the outer bit, so excluding the expected ones from
+    the must-succeed set is what keeps their diagnostics readable.
+    """
+    raw = {
+        "available": True, "missingTools": None, "launched": True, "output_ready": True,
+        "search_output_invalid": {"isError": True, "error": "Invalid regex: missing )"},
+        "output_assert_since_invalid": {
+            "isError": True, "reason": "invalid regex", "regex_error": "missing )"},
+        "search_source_zero_timeout": {
+            "isError": True, "error": "timeout_seconds must be positive"},
+        "search_source_expired_budget": {
+            "isError": True, "error": "search_source exceeded 0.01s timeout",
+            "results": [], "count": 0},
+    }
+    facts = consumer.output_facts_norm(raw)
+    assert facts["refused_successes"] == []
+    assert facts["search_source_expired_budget"]["expired"] is True
+    assert facts["assert_invalid"]["regex_error"] == "missing )"
+    assert facts["assert_invalid"]["refused"] is True
 
 
 @pytest.mark.parametrize("section", ["search_output_oversized", "assert_oversized_matches"])
@@ -695,6 +821,42 @@ def test_only_the_typed_unicode_parameter_refusal_is_recognized(code, detail, ou
     assert consumer.jsonpath_reply_norm(reply) == {"outcome": outcome, "code": code, "detail": detail}
 
 
+def test_the_unanswered_attestation_needs_the_asyncio_timeout_class(monkeypatch) -> None:
+    """The attestation reads ``asyncio.TimeoutError``; on 3.10 the builtin is a different class.
+
+    Passing the builtin there would silently degrade a known unanswered request to an
+    ordinary transport error on Python 3.10, which is the interp the fixture must also
+    work on.
+    """
+    class Python310TimeoutError(Exception):
+        pass
+
+    monkeypatch.setattr(asyncio, "TimeoutError", Python310TimeoutError)
+    case = next(row for row in _corpus()["jsonpath"] if row["id"] == "surrogate-key")
+    params = {
+        "name": "run_runtime_smoke",
+        "arguments": {"plan": consumer.file_json_plan(case, Path("doc.json"))},
+    }
+    frames = [
+        {
+            "direction": "sent",
+            "text": json.dumps(
+                {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": params}
+            ),
+        },
+        {"direction": "received", "text": json.dumps({
+            "jsonrpc": "2.0", "method": "notifications/message",
+            "params": {"level": "error", "logger": "mcp.server.exception_handler",
+                       "data": "Internal Server Error"}})},
+    ]
+    assert consumer.interrupted_json_call(
+        case, params, frames, Python310TimeoutError()
+    )["norm"]["outcome"] == "unanswered_unicode_request"
+    assert consumer.interrupted_json_call(
+        case, params, frames, TimeoutError()
+    )["norm"]["outcome"] == "transport_error"
+
+
 def test_unanswered_key_needs_a_sent_request_an_actual_server_error_and_no_reply():
     case = next(row for row in _corpus()["jsonpath"] if row["id"] == "surrogate-key")
     params = {"name": "run_runtime_smoke", "arguments": {"plan": consumer.file_json_plan(case, Path("doc.json"))}}
@@ -703,11 +865,19 @@ def test_unanswered_key_needs_a_sent_request_an_actual_server_error_and_no_reply
     sent = frame("sent", id=12, method="tools/call", params=params)
     notification = frame("received", method="notifications/message", params={
         "level": "error", "logger": "mcp.server.exception_handler", "data": "Internal Server Error"})
-    observed = consumer.interrupted_json_call(case, params, [sent, notification], TimeoutError())
+    observed = consumer.interrupted_json_call(
+        case, params, [sent, notification], asyncio.TimeoutError()
+    )
     assert observed["request"]["id"] == 12 and observed["norm"]["outcome"] == "unanswered_unicode_request"
     assert observed["inbound"] == [json.loads(notification["text"])]
     for frames in ([sent], [notification], [sent, notification, frame("received", id=12, error={"code": -32603})]):
-        assert consumer.interrupted_json_call(case, params, frames, TimeoutError())["norm"]["outcome"] == "transport_error"
+        # The exception must be the class ``interrupted_json_call`` matches. On Python
+        # 3.10 the builtin ``TimeoutError`` is a different class, which would make these
+        # negative assertions pass for the wrong reason.
+        outcome = consumer.interrupted_json_call(
+            case, params, frames, asyncio.TimeoutError()
+        )["norm"]["outcome"]
+        assert outcome == "transport_error"
     golden = _golden_jsonpath(case["id"])
     explicit = {"outcome": "unicode_transport_refusal", "detail": "unpaired Unicode surrogate"}
     assert consumer.jsonpath_case_status(golden, observed["norm"], explicit, True, case)[0] == "ROUTE_ONLY"
@@ -959,11 +1129,11 @@ def test_a_reopen_timeout_keeps_the_rows_already_observed(monkeypatch, tmp_path)
     (tmp_path / "project").mkdir()
     opens = []
 
-    class Python310Timeout(Exception):
+    class Python310TimeoutError(Exception):
         """Stands in for the 3.10 ``asyncio.TimeoutError``: not an ``OSError``."""
         opening: dict
 
-    monkeypatch.setattr(consumer.asyncio, "TimeoutError", Python310Timeout)
+    monkeypatch.setattr(consumer.asyncio, "TimeoutError", Python310TimeoutError)
 
     class TimeoutPeer:
         tools = ["search_source"]
@@ -990,12 +1160,12 @@ def test_a_reopen_timeout_keeps_the_rows_already_observed(monkeypatch, tmp_path)
             if request_id == 1:
                 return {"jsonrpc": "2.0", "id": request_id,
                         "result": {"structuredContent": {"results": [], "count": 0}}}
-            raise Python310Timeout()
+            raise Python310TimeoutError()
 
     async def fake_open(*args, **kwargs):
         opens.append(kwargs)
         if len(opens) == 2:
-            error = Python310Timeout("initialize exceeded")
+            error = Python310TimeoutError("initialize exceeded")
             error.opening = {"frames": [{"direction": "sent", "text": "{}"}],
                              "cleanup": {"exit_code": 0, "remaining": 0}}
             raise error

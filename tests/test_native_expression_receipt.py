@@ -388,6 +388,20 @@ class WireTests(unittest.TestCase):
         found = transactions(frames)
         self.assertEqual([row["response"] for row in found], [None, REPLY])
 
+    def test_a_future_reply_id_stops_the_replay_like_the_live_client(self):
+        """``Peer.response`` refuses an id above the waiting one instead of skipping it."""
+        future = {**clone(REPLY), "id": 8}
+        with self.assertRaisesRegex(ValueError, "unexpected response to 7"):
+            transactions([frame("sent", CALL), frame("received", future), frame("received", REPLY)])
+
+    def test_a_lower_reply_id_is_a_drained_late_reply_and_still_allows_the_answer(self):
+        """A smaller id is the late reply the live client drains and keeps."""
+        late = {**clone(REPLY), "id": 5}
+        (exchange,) = transactions(
+            [frame("sent", CALL), frame("received", late), frame("received", REPLY)]
+        )
+        self.assertEqual(exchange["response"], REPLY)
+
     def test_a_console_journey_that_reopens_a_session_is_refused(self):
         """The live journey is one session; only the replaced routes may reinitialize."""
         opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
