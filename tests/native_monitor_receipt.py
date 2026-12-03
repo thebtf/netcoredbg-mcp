@@ -238,6 +238,10 @@ class Capture:
         )
         return boundaries[0]
 
+    def peer_calls(self, cell, side):
+        """One peer's own tool calls, in the order that peer issued them."""
+        return peer_calls(self, cell, side)
+
     def processes(self, cell, side):
         record = load(self.bounded(self.output / f"{_label(cell, side)}-processes.json"))
         require(drained(record), f"{cell}/{side}: owned processes did not exit cleanly")
@@ -313,7 +317,7 @@ class Capture:
             require(calls[side], f"{cell}/{key}/{side}: the peer recorded no call")
             check_equal(
                 recorded[side],
-                [call.envelope for call in calls[side]],
+                [answer(call) for call in calls[side]],
                 f"{cell}/{key}/{side}: the recorded replies are not the ones exchanged",
             )
         requests = [
@@ -609,46 +613,95 @@ def _missing(call, reason, key):
     return body
 
 
+def outcome(call):
+    """The reply exactly as the wire carried it: transport error, tool error, or a tool body."""
+    response = call.response
+    error = response.get("error")
+    if isinstance(error, dict):
+        return {"kind": "transport-error", "error": error, "body": None}
+    result = response.get("result")
+    require(isinstance(result, dict), f"{call.name} answered without a result: {response}")
+    if result.get("isError") is True:
+        return {"kind": "tool-error", "error": result, "body": None}
+    return {"kind": "body", "error": None, "body": call.body}
+
+
+def answer(call):
+    """The reply as the capture records it: the tool envelope, or the refusal that replaced it."""
+    reply = outcome(call)
+    if reply["kind"] == "body":
+        return call.envelope
+    return {"error": reply["error"]}
+
+
+def _cancelled(call, reply):
+    """A wait the client cancelled: acknowledged as an error, never as the released timeout."""
+    text = json.dumps(reply["error"]).lower()
+    require(
+        "cancel" in text,
+        f"{call.name} failed at the transport for another reason: {reply['error']}",
+    )
+    return {"kind": "cancelled", "error": reply["error"]}
+
+
 def shape(call, cell):
-    """Classify one reply by the cell that asked for it, refusing a claim the cell cannot make."""
-    if call.name == "ui_snapshot":
-        if cell == "fallback":
-            return {"kind": "backend-refusal", "body": _backend_refusal(call)}
-        if call.body.get("status") == "FAIL" and call.body.get("reason") == DUPLICATE_SNAPSHOT:
-            return {
-                "kind": "duplicate",
-                "body": _duplicate(call, DUPLICATE_SNAPSHOT, "available_snapshots"),
-            }
-        return {"kind": "capture", "rows": _snapshot(call)}
-    if call.name == "ui_diff":
-        if cell == "fallback":
-            body = _missing(call, MISSING_SNAPSHOT, "available_snapshots")
-            require(body.get("available_snapshots") == [], "a refused capture was still listed as saved")
+    """Classify one reply by what it actually was, then by the tool that produced it.
+
+    The outcome is decided before the success branch: a `ui_diff` in an idle session is a
+    missing capture, a stop of a name the session no longer holds is a missing buffer, and a
+    cancelled wait is neither a page nor the released timeout.
+    """
+    reply = outcome(call)
+    if reply["kind"] != "body":
+        require(
+            call.name == "ui_monitor_wait",
+            f"{cell}: {call.name} failed at the transport: {reply['error']}",
+        )
+        return _cancelled(call, reply)
+
+    body = reply["body"]
+    status = body.get("status")
+    if status == "BLOCKED" and body.get("unsupported") is True:
+        return {"kind": "backend-refusal", "body": _backend_refusal(call)}
+    if status == "BLOCKED":
+        require(
+            body.get("reason") == WAIT_TIMEOUT,
+            f"{cell}: {call.name} blocked for an unknown reason: {body}",
+        )
+        return {"kind": "timeout", "body": _timeout(call)}
+    if status == "FAIL":
+        reason = body.get("reason")
+        if reason == DUPLICATE_BUFFER:
+            return {"kind": "duplicate", "body": _duplicate(call, DUPLICATE_BUFFER, "available_buffers")}
+        if reason == DUPLICATE_SNAPSHOT:
+            return {"kind": "duplicate", "body": _duplicate(call, DUPLICATE_SNAPSHOT, "available_snapshots")}
+        if reason == MISSING_SNAPSHOT:
+            missing = _missing(call, MISSING_SNAPSHOT, "available_snapshots")
             require(
-                body.get("before") == call.arguments.get("before")
-                and body.get("after") == call.arguments.get("after"),
+                missing.get("before") == call.arguments.get("before")
+                and missing.get("after") == call.arguments.get("after"),
                 "the diff refusal names another pair of captures",
             )
-            return {"kind": "missing-capture", "body": body}
+            if cell == "fallback":
+                require(missing["available_snapshots"] == [], "a refused capture was still listed as saved")
+            return {"kind": "missing-capture", "body": missing}
+        if reason == MISSING_BUFFER:
+            missing = _missing(call, MISSING_BUFFER, "available_buffers")
+            if cell == "fallback":
+                require(missing["available_buffers"] == [], "a refused start still listed a stored name")
+            return {"kind": "missing-name", "body": missing}
+        raise ValueError(f"{cell}: {call.name} refused with an unknown reason: {body}")
+
+    require(status == "PASS", f"{cell}: {call.name} answered {status!r}: {body}")
+    if call.name == "ui_snapshot":
+        return {"kind": "capture", "rows": _snapshot(call), "body": body}
+    if call.name == "ui_diff":
         return {"kind": "diff", **_diff(call)}
     action = call.arguments.get("action")
     if call.name == "ui_monitor_start" or (call.name == "ui_events" and action == "start"):
-        if cell == "fallback":
-            return {"kind": "backend-refusal", "body": _backend_refusal(call)}
         return {"kind": "start", "body": _start(call)}
     if call.name == "ui_events" and action == "stop":
         return {"kind": "stop", **_stop(call)}
-    if call.name == "ui_monitor_wait" and call.body.get("status") == "BLOCKED":
-        return {"kind": "timeout", "body": _timeout(call)}
-    if call.body.get("status") == "FAIL" and call.body.get("reason") == DUPLICATE_BUFFER:
-        return {"kind": "duplicate", "body": _duplicate(call, DUPLICATE_BUFFER, "available_buffers")}
-    if call.body.get("status") == "FAIL" and call.body.get("reason") == DUPLICATE_SNAPSHOT:
-        return {"kind": "duplicate", "body": _duplicate(call, DUPLICATE_SNAPSHOT, "available_snapshots")}
-    if call.body.get("status") == "FAIL":
-        body = _missing(call, MISSING_BUFFER, "available_buffers")
-        if cell == "fallback":
-            require(body.get("available_buffers") == [], "a refused start still listed a stored name")
-        return {"kind": "missing-name", "body": body}
     return {"kind": "page", **_page(call)}
 
 
@@ -678,8 +731,8 @@ def _pair(cell, key, sides):
         f"{cell}/{key}: the installed peers answered different kinds",
     )
     check_equal(
-        [call.envelope for call in sides["reference"]],
-        [call.envelope for call in sides["candidate"]],
+        [answer(call) for call in sides["reference"]],
+        [answer(call) for call in sides["candidate"]],
         f"{cell}/{key}: the installed peers recorded different answers",
     )
     return facts
@@ -689,26 +742,13 @@ def _names(calls):
     return "/".join(sorted({call.name for call in calls}))
 
 
-# ── the two acceptance cases ────────────────────────────────────────────────────
-
-
-def _region(calls, boundary):
-    """Split one peer's own calls at a witness boundary.
-
-    ``nextRequest`` is the id of the first request the peer issued *after* the fixture took the
-    action, so the call carrying that id is already inside the new state: equality belongs to the
-    after region.
-    """
-    before = [call for call in calls if call.request["id"] < boundary]
-    after = [call for call in calls if call.request["id"] >= boundary]
-    return before, after
-
+# ── the fixture's own timeline ──────────────────────────────────────────────────
 
 SCENE_FIELD = "enabled"
 
 
 def _controls(rows):
-    """The owned scene's control states as a capture reported them, for the one field the case needs."""
+    """The owned scene's controls as a capture reported them, for the one field the case needs."""
     state = {}
     for identity, fields in rows.items():
         require(
@@ -719,217 +759,300 @@ def _controls(rows):
     return state
 
 
-def _matches(rows, controls):
-    return _controls(rows) == controls
+def timeline(capture, cell, side):
+    """The scene states this peer's own fixture published, with the request that can see each.
 
-
-def _case_effects(capture, cell, side, calls):
-    """AC-035-1, proved once per peer: this peer saw the fixture's own property change."""
-    require(calls, f"{cell}/{side}: the case recorded no reply")
+    ``nextRequest`` is the id of the first request issued after the fixture applied the action,
+    so a state becomes visible at that id. The diagnostic may change and restore the control
+    several times in one process; each cycle is its own transition, and a capture is read
+    against the latest state at its own boundary.
+    """
     base = capture.base(cell, side, "main")
-    changes = [mark for mark in capture.scene(cell, side) if mark["label"] == "snapshot-change"]
-    restores = [mark for mark in capture.scene(cell, side) if mark["label"] == "snapshot-restore"]
+    marks = capture.scene(cell, side)
+    transitions = [
+        mark
+        for mark in marks
+        if mark["label"] in ("snapshot-change", "snapshot-restore") and mark["request"] is not None
+    ]
+    require(transitions, f"{cell}/{side}: the fixture published no transition this peer could see")
+    states = []
+    current = dict(base["controls"])
+    last_seq, last_request = base["seq"], 0
+    for mark in transitions:
+        require(
+            mark["seq"] > last_seq and mark["request"] >= last_request,
+            f"{cell}/{side}: the fixture's transitions are not in the order it applied them",
+        )
+        following = dict(mark["controls"])
+        added = sorted(set(following) - set(current))
+        removed = sorted(set(current) - set(following))
+        changed = {
+            name: {SCENE_FIELD: {"before": current[name], "after": following[name]}}
+            for name in set(current) & set(following)
+            if current[name] != following[name]
+        }
+        require(
+            bool(added or removed or changed),
+            f"{cell}/{side}: the fixture published a {mark['label']} that changed nothing",
+        )
+        states.append(
+            {
+                "label": mark["label"],
+                "request": mark["request"],
+                "seq": mark["seq"],
+                "before": current,
+                "after": following,
+                "added": added,
+                "removed": removed,
+                "changed": changed,
+            }
+        )
+        current = following
+        last_seq, last_request = mark["seq"], mark["request"]
+    return base, states
 
+
+def _state_at(base, states, identity):
+    """The scene state in effect for a request, and whether any transition had happened yet."""
+    state = base["controls"]
+    for transition in states:
+        if transition["request"] <= identity:
+            state = transition["after"]
+    return state
+
+
+def _captured(cell, side, calls):
+    """Every named capture this peer stored, with the request that saw it."""
+    rows = {}
+    for call in calls:
+        item = shape(call, cell)
+        if item["kind"] != "capture":
+            continue
+        name = call.arguments.get("snapshot")
+        require(isinstance(name, str) and name, f"{cell}/{side}: a capture stored no name")
+        require(name not in rows, f"{cell}/{side}: the capture {name} was stored twice")
+        rows[name] = {"request": call.request["id"], "rows": item["rows"], "arguments": call.arguments}
+    return rows
+
+
+def _scene_wide(arguments):
+    """A capture of the whole scene names only its root; a selector capture reports one control."""
+    return not (set(arguments) - {"snapshot", "fields", "root_id"})
+
+
+def _case_effects(capture, cell, side):
+    """AC-035-1, proved once per peer from that peer's own wire and timeline."""
+    calls = capture.peer_calls(cell, side)
+    require(calls, f"{cell}/{side}: the case recorded no reply")
     if cell == "fallback":
-        # A bridge-less peer cannot observe the owned window, so it must refuse, never claim a change.
         require(
             all(shape(call, cell)["kind"] in REFUSALS for call in calls),
             f"{cell}/{side}: the bridge-less peer claimed an observation it cannot make",
         )
         return {"kind": "refused", "replies": len(calls), "primaryEffects": 0}
 
-    require(changes, f"{cell}/{side}: the fixture never applied the change this case is about")
-    require(len(changes) == 1, f"{cell}/{side}: the fixture applied the change {len(changes)} times")
-    changed = changes[0]
-    require(
-        changed["request"] is not None,
-        f"{cell}/{side}: the change witness names no request boundary",
-    )
+    base, states = timeline(capture, cell, side)
     require(
         base["controls"] == {ROOT: True, CHANGED: True, KEPT: True},
         f"{cell}/{side}: the fixture did not start from its documented controls: {base['controls']}",
     )
-    require(
-        changed["controls"].get(CHANGED) is False
-        and changed["controls"].get(ADDED) is True
-        and changed["controls"].get(KEPT) is True
-        and changed["controls"].get(ROOT) is True,
-        f"{cell}/{side}: the fixture did not change one property and insert one node: "
-        f"{changed['controls']}",
-    )
-    require(
-        base["seq"] < changed["seq"],
-        f"{cell}/{side}: the change witness is not after the starting witness",
-    )
+    forwards = [item for item in states if item["label"] == "snapshot-change"]
+    reverses = [item for item in states if item["label"] == "snapshot-restore"]
+    require(forwards, f"{cell}/{side}: the fixture never applied the change this case is about")
+    require(reverses, f"{cell}/{side}: the fixture never restored the control it changed")
+    for item in forwards:
+        require(
+            item["changed"].get(CHANGED)
+            == {SCENE_FIELD: {"before": True, "after": False}}
+            and item["added"] == [ADDED]
+            and not item["removed"],
+            f"{cell}/{side}: the fixture's forward transition is not the documented one: {item}",
+        )
+    for item in reverses:
+        require(
+            item["changed"].get(CHANGED)
+            == {SCENE_FIELD: {"before": False, "after": True}}
+            and item["removed"] == [ADDED]
+            and not item["added"],
+            f"{cell}/{side}: the fixture's reverse transition is not the documented one: {item}",
+        )
 
-    before, after = _region(calls, changed["request"])
-    require(before, f"{cell}/{side}: no request was issued before the fixture changed")
-    require(after, f"{cell}/{side}: no request was issued after the fixture changed")
-
-    captures = [
-        (call.request["id"], item["rows"])
-        for call in calls
-        if call.name == "ui_snapshot"
-        for item in [shape(call, cell)]
-        if item["kind"] == "capture"
-    ]
+    captures = _captured(cell, side, calls)
     require(captures, f"{cell}/{side}: this peer took no named capture")
-    early = [rows for identity, rows in captures if identity < changed["request"]]
-    require(early, f"{cell}/{side}: this peer captured nothing before the change")
-    require(
-        any(_matches(rows, base["controls"]) for rows in early),
-        f"{cell}/{side}: its baseline capture disagrees with the fixture's starting controls",
-    )
-    late = [rows for identity, rows in captures if identity >= changed["request"]]
-    require(late, f"{cell}/{side}: this peer captured nothing after the change")
-    require(
-        any(
-            _controls(rows).get(CHANGED) is changed["controls"][CHANGED] and ADDED in rows
-            for rows in late
-        ),
-        f"{cell}/{side}: its capture after the change does not report the changed property and the "
-        f"inserted node: {[sorted(rows) for rows in late]}",
-    )
+    for name, item in captures.items():
+        truth = _state_at(base, states, item["request"])
+        for element, fields in item["rows"].items():
+            require(
+                element in truth,
+                f"{cell}/{side}: the capture {name} reports {element}, which the fixture did not hold",
+            )
+            require(
+                fields[SCENE_FIELD] is truth[element],
+                f"{cell}/{side}: the capture {name} reports {element}.{SCENE_FIELD}="
+                f"{fields[SCENE_FIELD]}, but the fixture held {truth[element]}",
+            )
+        if _scene_wide(item["arguments"]):
+            require(
+                set(item["rows"]) == set(truth),
+                f"{cell}/{side}: the capture {name} did not report the whole scene: "
+                f"{sorted(item['rows'])} vs {sorted(truth)}",
+            )
 
-    diffs = [
-        (call.request["id"], item)
-        for call in calls
-        if call.name == "ui_diff"
-        for item in [shape(call, cell)]
-        if item["kind"] == "diff"
-    ]
-    forward = [
-        (identity, item)
-        for identity, item in diffs
-        if item["added"] == [ADDED] and item["changed"]
-    ]
-    require(forward, f"{cell}/{side}: its diff never reported the inserted node and the changed control")
-    expected: dict = {
-        "before": base["controls"][CHANGED],
-        "after": changed["controls"][CHANGED],
-    }
-    for identity, item in forward:
+    initial = next((name for name, item in captures.items() if item["request"] <= states[0]["request"]), None)
+    if initial is not None:
         require(
-            identity >= changed["request"],
-            f"{cell}/{side}: a diff that reports the change was taken before the fixture changed",
-        )
-        require(
-            item["changed"][CHANGED]["enabled"] == expected,
-            f"{cell}/{side}: its diff does not report the property the fixture changed: "
-            f"{item['changed'][CHANGED]}",
+            _controls(captures[initial]["rows"]) == base["controls"],
+            f"{cell}/{side}: the baseline capture disagrees with the fixture's starting controls",
         )
 
-    started = [call for call in calls if call.name in MONITORS]
+    diffs = []
+    for call in calls:
+        item = shape(call, cell)
+        if item["kind"] != "diff":
+            continue
+        before, after = call.arguments.get("before"), call.arguments.get("after")
+        require(
+            before in captures and after in captures,
+            f"{cell}/{side}: the diff compares a capture this peer never stored: {before}/{after}",
+        )
+        left = _state_at(base, states, captures[before]["request"])
+        right = _state_at(base, states, captures[after]["request"])
+        expected = _expected_diff(left, right)
+        require(
+            item["added"] == expected["added"]
+            and item["removed"] == expected["removed"]
+            and item["changed"] == expected["changed"],
+            f"{cell}/{side}: the diff {before}->{after} does not match the fixture's own states: "
+            f"{item} vs {expected}",
+        )
+        diffs.append({"before": before, "after": after, **expected})
+    require(diffs, f"{cell}/{side}: this peer recorded no diff")
     require(
-        started,
-        f"{cell}/{side}: this peer never read a monitor, so the event half of the change is unproved",
+        any(not item["added"] and not item["removed"] and not item["changed"] for item in diffs),
+        f"{cell}/{side}: this peer never compared two captures of one unchanged scene",
     )
-    monitors = [
-        shape(call, cell) for call in started if call.request["id"] >= changed["request"]
-    ]
     require(
-        monitors,
-        f"{cell}/{side}: this peer read no monitor after the change, so the change itself is unproved",
-    )
-    shapes = {item for page in monitors for item in page.get("shapes") or ()}
-    require(
-        {f"changed:{CHANGED}", f"added:{ADDED}"} <= shapes,
-        f"{cell}/{side}: its monitors never reported the change it was asked about: {sorted(shapes)}",
-    )
-    require(
-        any(
-            page.get("deltas", {}).get(CHANGED, {}).get("enabled")
-            == {"before": base["controls"][CHANGED], "after": changed["controls"][CHANGED]}
-            for page in monitors
-        ),
-        f"{cell}/{side}: no monitor of this peer reported the fixture's own control transition",
+        any(item["added"] == [ADDED] and item["changed"] for item in diffs),
+        f"{cell}/{side}: this peer never compared the scene before and after the change",
     )
 
-    if restores:
-        restored = restores[0]
-        require(
-            len(restores) == 1 and restored["request"] is not None,
-            f"{cell}/{side}: the restore witness is ambiguous",
-        )
-        require(
-            changed["seq"] < restored["seq"]
-            and changed["request"] <= restored["request"],
-            f"{cell}/{side}: the restore witness precedes the change",
-        )
-        require(
-            restored["controls"].get(CHANGED) is True
-            and ADDED not in restored["controls"]
-            and restored["controls"].get(KEPT) is True,
-            f"{cell}/{side}: the fixture did not restore its control: {restored['controls']}",
-        )
-        back = [
-            rows
-            for identity, rows in captures
-            if identity >= restored["request"] and _matches(rows, restored["controls"])
-        ]
-        require(back, f"{cell}/{side}: its capture after the restore does not report the restored scene")
-        require(
-            any(
-                page.get("deltas", {}).get(CHANGED, {}).get("enabled")
-                == {"before": changed["controls"][CHANGED], "after": restored["controls"][CHANGED]}
-                for page in monitors
-            ),
-            f"{cell}/{side}: no monitor of this peer reported the fixture's reverse transition",
-        )
-    else:
-        require(
-            not any(f"removed:{ADDED}" in (page.get("shapes") or ()) for page in monitors),
-            f"{cell}/{side}: a removal was reported that the fixture never performed",
-        )
+    pages = [shape(call, cell) for call in calls]
+    delivered = [page for page in pages if page["kind"] == "page"]
+    for page, call in zip(delivered, [call for call in calls if shape(call, cell)["kind"] == "page"]):
+        page["request"] = call.request["id"]
+    require(delivered, f"{cell}/{side}: this peer read no monitor, so its events are unproved")
+    seen_forward = _explained(cell, side, states, delivered, forwards, forward=True)
+    seen_reverse = _explained(cell, side, states, delivered, reverses, forward=False)
+    require(seen_forward and seen_reverse, f"{cell}/{side}: the peer's monitors missed a transition")
 
     return {
         "kind": "observed",
-        "boundary": changed["request"],
-        "requests": len(calls),
+        "transitions": len(states),
         "captures": len(captures),
         "diffs": len(diffs),
-        "monitors": len(monitors),
-        "restored": bool(restores),
+        "forward": len(seen_forward),
+        "reverse": len(seen_reverse),
     }
+
+
+def _expected_diff(left, right):
+    """The difference the released projection must report between two scene states."""
+    added = sorted(set(right) - set(left))
+    removed = sorted(set(left) - set(right))
+    changed = {
+        name: {SCENE_FIELD: {"before": left[name], "after": right[name]}}
+        for name in set(left) & set(right)
+        if left[name] != right[name]
+    }
+    return {"added": added, "removed": removed, "changed": changed}
+
+
+def _explained(cell, side, states, pages, transitions, *, forward):
+    """Every delivered event is explained by a witnessed transition, and each transition once."""
+    explained = []
+    for transition in transitions:
+        delta = transition["changed"].get(CHANGED)
+        membership = "added" if forward else "removed"
+        matched = None
+        for page in pages:
+            if page["request"] < transition["request"]:
+                continue
+            if page["deltas"].get(CHANGED) != delta:
+                continue
+            if not any(
+                label == f"{membership}:{ADDED}" for label in page.get("shapes") or ()
+            ):
+                continue
+            matched = page["request"]
+            break
+        require(
+            matched is not None,
+            f"{cell}/{side}: no monitor of this peer reported the fixture's "
+            f"{transition['label']} at request {transition['request']}",
+        )
+        explained.append(matched)
+    for page in pages:
+        for label in page.get("shapes") or ():
+            kind, _, identity = label.partition(":")
+            if kind == "changed":
+                delta = page["deltas"].get(identity)
+                require(
+                    any(item["changed"].get(identity) == delta for item in states),
+                    f"{cell}/{side}: request {page['request']} reported a change the fixture never made: "
+                    f"{label} {delta}",
+                )
+            else:
+                require(
+                    any(identity in item[kind] for item in states),
+                    f"{cell}/{side}: request {page['request']} reported a {kind} the fixture never made: "
+                    f"{label}",
+                )
+    return explained
 
 
 def _cancellations(capture, cell, side, calls):
-    """This peer's own cancel: a sent wait, a sent cancel for it, and the acknowledgement it got."""
-    index, frames = capture.wire(cell, side)
+    """This peer's own cancel: its wait, then the cancel for it, then the acknowledgement."""
+    _, frames = capture.wire(cell, side)
+    sent, received, cancels = {}, {}, []
+    for position, frame in enumerate(frames):
+        message = json.loads(frame["text"])
+        if frame["direction"] == "sent":
+            if message.get("method") == "notifications/cancelled":
+                cancels.append((position, (message.get("params") or {}).get("requestId")))
+            elif type(message.get("id")) is int:
+                sent[message["id"]] = position
+        elif type(message.get("id")) is int:
+            received[message["id"]] = position
     waits = {
-        call.request["id"]
+        call.request["id"]: shape(call, cell)
         for call in calls
-        if call.name == "ui_monitor_wait" and call.body.get("status") != "PASS"
+        if call.name == "ui_monitor_wait"
     }
     found = []
-    for frame in frames:
-        if frame["direction"] != "sent":
-            continue
-        message = json.loads(frame["text"])
-        if message.get("method") != "notifications/cancelled":
-            continue
-        target = (message.get("params") or {}).get("requestId")
+    for position, target in cancels:
         require(type(target) is int, f"{cell}/{side}: a cancel named no request")
         require(
-            target in waits,
-            f"{cell}/{side}: the capture cancelled request {target}, which is not this peer's own wait",
+            waits.get(target, {}).get("kind") == "cancelled",
+            f"{cell}/{side}: the capture cancelled request {target}, which is not this peer's own "
+            f"cancelled wait",
         )
-        reply = index.get(("received", target))
-        require(reply is not None, f"{cell}/{side}: the cancelled wait {target} was never acknowledged")
+        require(target in sent, f"{cell}/{side}: the cancelled wait {target} was never sent")
         require(
-            "error" in reply or (reply.get("result") or {}).get("isError") is True,
-            f"{cell}/{side}: the cancelled wait {target} was answered as an ordinary result: {reply}",
+            sent[target] < position < received.get(target, position),
+            f"{cell}/{side}: the cancel for {target} was not sent after the wait and before its "
+            f"acknowledgement",
         )
-        found.append({"request": target, "error": "error" in reply})
+        found.append(
+            {
+                "request": target,
+                "acknowledged": received.get(target),
+            }
+        )
     return found
 
 
 def _delivered(cell, side, calls):
-    """Every event one peer was handed, keyed by the cursor identity the release documents.
-
-    A monitor page reports the events above the cursor it was given; a plain buffer read reports
-    its whole bounded history, so the same event legitimately appears in two reads of one buffer.
-    """
+    """Every event one peer was handed, keyed by the cursor identity the release documents."""
     pages = []
     for call in calls:
         item = shape(call, cell)
@@ -954,56 +1077,48 @@ def _delivered(cell, side, calls):
 
 
 def _deduplicated(cell, side, pages):
-    """One peer is never handed the same event twice: by cursor, and by an unexplained repeat."""
-    seen: dict[tuple, int] = {}
+    """Nothing is delivered twice inside one delivery, and no page reaches below its cursor.
+
+    Re-reading a historical cursor legitimately returns the same events again, so a sequence is
+    only a duplicate when it repeats inside one answer or when a page hands back an event at or
+    below the cursor it was asked from.
+    """
     delivered = 0
     for page in pages:
         require(
             page["name"],
             f"{cell}/{side}: request {page['request']} read a page without naming its buffer",
         )
+        sequences = page["sequences"]
+        if page["monitor"]:
+            require(
+                len(sequences) == page["events"],
+                f"{cell}/{side}: request {page['request']} carried a partial event list",
+            )
+            require(
+                len(sequences) == len(set(sequences)),
+                f"{cell}/{side}: request {page['request']} delivered one event twice: {sequences}",
+            )
+            require(
+                sequences == sorted(sequences),
+                f"{cell}/{side}: request {page['request']} did not deliver its events in order",
+            )
         if page["monitor"]:
             require(
                 type(page["cursor"]) is int and type(page["next"]) is int,
                 f"{cell}/{side}: request {page['request']} reported no cursor window",
             )
             require(
-                all(sequence > page["cursor"] for sequence in page["sequences"]),
+                all(sequence > page["cursor"] for sequence in sequences),
                 f"{cell}/{side}: request {page['request']} delivered an event at or below its cursor",
             )
-            require(
-                len(page["sequences"]) == page["events"],
-                f"{cell}/{side}: request {page['request']} carried a partial sequence list",
-            )
-            for sequence in page["sequences"]:
-                slot = (page["name"], sequence)
-                require(
-                    slot not in seen,
-                    f"{cell}/{side}: sequence {sequence} of {page['name']} was delivered twice "
-                    f"(requests {seen.get(slot)} and {page['request']})",
-                )
-                seen[slot] = page["request"]
-            delivered += len(page["sequences"])
-        else:
-            # A buffer read returns the whole retained history; the same event may appear again
-            # only because it is still retained, never appended a second time.
-            require(
-                len(page["sequences"]) == page["events"],
-                f"{cell}/{side}: request {page['request']} carried a partial event list",
-            )
-            delivered += page["events"]
-    # A shape may legitimately recur: the fixture changes a control back, or a later page
-    # re-reports a still-matching element. Only a repeated sequence identity is a duplicate.
-    for page in pages:
-        require(
-            len(page["shapes"]) in (0, page["events"]),
-            f"{cell}/{side}: request {page['request']} reported a partial shape list",
-        )
+        delivered += page["events"]
     return delivered
 
 
-def _case_boundaries(capture, cell, side, calls):
+def _case_boundaries(capture, cell, side):
     """AC-035-2, proved once per peer: each refusal below is this peer's own."""
+    calls = capture.peer_calls(cell, side)
     require(calls, f"{cell}/{side}: the case recorded no reply")
     facts = [(call, shape(call, cell)) for call in calls]
     if cell == "fallback":
@@ -1018,17 +1133,11 @@ def _case_boundaries(capture, cell, side, calls):
         f"{cell}/{side}: this peer recorded no bounded wait timeout",
     )
     require(
-        any(
-            item["kind"] == "page" and item["body"].get("event_count") == 0
-            for _, item in facts
-        ),
+        any(item["kind"] == "page" and item["body"].get("event_count") == 0 for _, item in facts),
         f"{cell}/{side}: this peer recorded no empty poll",
     )
     require(
-        any(
-            item["kind"] == "page" and item["body"].get("event_count", 0) > 0
-            for _, item in facts
-        ),
+        any(item["kind"] == "page" and item["body"].get("event_count", 0) > 0 for _, item in facts),
         f"{cell}/{side}: this peer was never delivered an event at all",
     )
 
@@ -1039,21 +1148,18 @@ def _case_boundaries(capture, cell, side, calls):
     stopped = [
         call
         for call in calls
-        if call.name == "ui_events" and call.arguments.get("action") == "stop"
+        if call.name == "ui_events"
+        and call.arguments.get("action") == "stop"
         and shape(call, cell)["kind"] == "stop"
     ]
     require(stopped, f"{cell}/{side}: this peer never stopped a buffer")
-    stop_ids = {call.request["id"]: call.arguments.get("buffer_id") for call in stopped}
+    stopped_at = {call.request["id"]: call.arguments.get("buffer_id") for call in stopped}
 
     missing = [(call, item) for call, item in facts if item["kind"] == "missing-name"]
     require(missing, f"{cell}/{side}: this peer recorded no stale or foreign handle")
-    # A read taken before the stop may legitimately still list the buffer; anything asked after it
-    # must not. The stop's own request id is the boundary, per this peer's wire.
     for call, item in missing:
         listed = set(item["body"].get("available_buffers") or ())
-        retired = {
-            name for identity, name in stop_ids.items() if identity < call.request["id"]
-        }
+        retired = {name for identity, name in stopped_at.items() if identity < call.request["id"]}
         require(
             not listed & retired,
             f"{cell}/{side}: request {call.request['id']} still listed a buffer stopped earlier: "
@@ -1061,7 +1167,7 @@ def _case_boundaries(capture, cell, side, calls):
         )
     require(
         any(item["body"].get("available_buffers") == [] for _, item in missing),
-        f"{cell}/{side}: after its session retired this peer still listed a monitor",
+        f"{cell}/{side}: after its session retired this peer still listed a buffer",
     )
     require(
         any(item["body"].get("available_buffers") for _, item in missing),
@@ -1081,9 +1187,7 @@ def _case_boundaries(capture, cell, side, calls):
         "kind": "observed",
         "timeouts": sum(1 for _, item in facts if item["kind"] == "timeout"),
         "emptyPolls": sum(
-            1
-            for _, item in facts
-            if item["kind"] == "page" and item["body"].get("event_count") == 0
+            1 for _, item in facts if item["kind"] == "page" and item["body"].get("event_count") == 0
         ),
         "deliveredEvents": delivered,
         "missingNames": len(missing),
@@ -1093,18 +1197,52 @@ def _case_boundaries(capture, cell, side, calls):
     }
 
 
-def _case(capture, key, cell, side, calls):
+def _case(capture, key, cell, side):
     if key == "AC-035-1":
-        return _case_effects(capture, cell, side, calls)
-    return _case_boundaries(capture, cell, side, calls)
+        return _case_effects(capture, cell, side)
+    return _case_boundaries(capture, cell, side)
 
 
 # ── records, index and summary ──────────────────────────────────────────────────
 
 
+PEERS = {"reference": "reference", "actual": "candidate"}
+
+
+def peer_calls(capture: "Capture", cell, side):
+    """One peer's own tool calls, in the order that peer issued them.
+
+    The capture records each tool under the profiles it exercised, and a profile row holds the
+    calls of that row alone. The peer's wire is the complete record, so a case reads it instead
+    of stitching one slice per profile.
+    """
+    index, frames = capture.wire(cell, side)
+    calls = []
+    for frame in frames:
+        if frame["direction"] != "sent":
+            continue
+        message = json.loads(frame["text"])
+        if message.get("method") != "tools/call":
+            continue
+        identity = message.get("id")
+        reply = index.get(("received", identity))
+        require(reply is not None, f"{cell}/{side}: call {identity} was never answered")
+        params = message.get("params") or {}
+        if params.get("name") not in TOOLS:
+            # The peer also starts and stops its own debuggee; only this card's tools are evidence.
+            continue
+        calls.append(Call(params["name"], params.get("arguments") or {}, message, reply))
+    require(calls, f"{cell}/{side}: the wire carried no call of this card's tools")
+    require(
+        [call.request["id"] for call in calls] == sorted(call.request["id"] for call in calls),
+        f"{cell}/{side}: the wire's calls are not in the order it issued them",
+    )
+    return calls
+
+
 def _record(capture, key):
-    """One trace record: the requests, both peers' answers, and what the fixture witnessed."""
-    request, cells, fixtures = [], {}, {}
+    """One trace record: this profile's requests, both peers' answers, and the case it proves."""
+    requests, cells, fixtures = [], {}, {}
     tool = key.startswith("tool:")
     for cell in CELLS:
         calls, _ = capture.sides(cell, key)
@@ -1115,32 +1253,40 @@ def _record(capture, key):
                 f"{cell}/{key}/{side}: the peer never exercised this profile, so it cannot be claimed",
             )
         _pair(cell, key, exercised if tool else calls)
-        if not tool:
-            fixtures[cell] = {
-                side: _case(capture, key, cell, side, calls[side]) for side in SIDES
-            }
-        request.extend(call.request for side in SIDES for call in exercised[side])
-        cells[cell] = {
+        side_answers = {
             side: {
                 "calls": [call.request["id"] for call in exercised[side]],
-                "answers": [call.envelope for call in exercised[side]],
+                "answers": [answer(call) for call in exercised[side]],
             }
             for side in SIDES
         }
-    require(request, f"{key}: the profile recorded no request")
+        if tool:
+            cells[cell] = side_answers
+        else:
+            fixtures[cell] = {"sides": side_answers}
+            fixtures[cell]["claims"] = {
+                side: _case(capture, key, cell, side) for side in SIDES
+            }
+        requests.extend(call.request for side in SIDES for call in exercised[side])
+    require(requests, f"{key}: the profile recorded no request")
 
     observed = []
     for cell in CELLS:
         for sample in capture.samples(cell, key):
             observed.append(f"{cell}: {sample['observed']}")
-    return {
+    record = {
         "id": key,
         "observed": " | ".join(observed),
-        "request": {"calls": request},
-        "reference": {"cells": {cell: cells[cell]["reference"] for cell in CELLS}},
-        "actual": {"cells": {cell: cells[cell]["candidate"] for cell in CELLS}},
+        "request": {"calls": requests},
         "fixture": fixtures,
     }
+    for stored, side in PEERS.items():
+        answers = {
+            cell: (cells[cell][side] if tool else fixtures[cell]["sides"][side])
+            for cell in CELLS
+        }
+        record[stored] = {"cells": answers}
+    return record
 
 
 def _index_row(record):
@@ -1199,41 +1345,46 @@ def write_evidence(output: Path, stamp: dict):
     return verify_evidence(output, stamp)
 
 
+def recheck_record(capture: Capture, output: Path, key: str) -> dict:
+    """Rebuild one saved trace from the capture and refuse it unless it is byte-for-byte that.
+
+    This is the only reading of a trace: a second shape validator would let a trace and the
+    capture drift apart while both still looked well-formed.
+    """
+    expected = _record(capture, key)
+    trace = load(capture.bounded(output / _locator(key)))
+    check_equal(
+        {name: trace[name] for name in capture.header},
+        capture.header,
+        f"trace provenance {key}",
+    )
+    check_equal(trace["records"], [expected], f"trace {key} is not what this capture says")
+    return expected
+
+
 def verify_evidence(output: Path, stamp: dict):
+    """Recompute every trace from the capture and compare it to the bytes that were written.
+
+    Nothing here re-reads a saved structure into a second set of shape rules: the record is
+    rebuilt from the wire and the witness log, so a trace can only pass if it is what this
+    capture really says.
+    """
     capture = Capture(output, stamp)
     capture.identity()
-    _coverage(capture)
+    required = _coverage(capture)
     index = load(output / "profiles.json")
     check_equal({key: index[key] for key in capture.header}, capture.header, "profile index provenance")
     check_equal([row["id"] for row in index["rows"]], profiles(), "monitor profile index")
-    rows = {}
-    for key in [*CASES, *profiles()]:
-        trace = load(capture.bounded(output / _locator(key)))
-        check_equal({name: trace[name] for name in capture.header}, capture.header, f"trace provenance {key}")
-        (record,) = trace["records"]
-        require(record["id"] == key and record["observed"].strip(), f"wrong trace for {key}")
-        for name in ("request", "reference", "actual"):
-            require(_dict(record[name], f"{key}: the trace carries no {name}"), f"{key}: no {name}")
-        require(record["request"].get("calls"), f"{key}: the trace recorded no request")
-        for cell in CELLS:
-            for side in SIDES:
-                answers = (record[name]["cells"] for name in ("reference", "actual"))
-                for cells in answers:
-                    require(_dict(cells.get(cell), f"{key}: {cell}/{side} is missing"), f"{key}: no {cell} answer")
-                    require(
-                        cells[cell][side]["answers"],
-                        f"{key}: {cell}/{side} recorded no answer",
-                    )
-        if key.startswith("tool:"):
-            require(not record["fixture"], f"{key}: a tool profile carries a case witness")
-        else:
-            require(record["fixture"], f"{key}: the case carries no fixture witness")
-        rows[key] = _index_row(record)
-    check_equal(index, {**capture.header, "rows": [rows[key] for key in profiles()]}, "monitor profile index")
+    rebuilt = {key: _index_row(recheck_record(capture, output, key)) for key in required}
+    check_equal(
+        index,
+        {**capture.header, "rows": [rebuilt[key] for key in profiles()]},
+        "monitor profile index",
+    )
     for cell in CELLS:
         for side in SIDES:
             capture.processes(cell, side)
-    return _summary(stamp, rows)
+    return _summary(stamp, rebuilt)
 
 
 def receipt(output: Path, stamp: dict, archive_sha256: str):
