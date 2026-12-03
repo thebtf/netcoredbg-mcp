@@ -644,6 +644,7 @@ async def observe(wire, prepared: dict) -> dict:
         "silenced": {},
         "identity": None,
         "cleanup": None,
+        "cleanupStop": None,
         "error": None,
         "binding": None,
     }
