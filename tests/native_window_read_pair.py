@@ -1,4 +1,4 @@
-"""Run one read-only WPF tool slice on each installed backend; never issue a full-card receipt."""
+"""Compare installed WPF clients once per backend; qualify only complete monitor evidence."""
 
 import asyncio
 import os
@@ -48,8 +48,10 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
+    mode = env["PARITY_MODE"]
+    qualifying = card == "NCD-035" and mode == "qualification"
     require(
-        env["PARITY_CARD"] == card and env["PARITY_MODE"] == "owned-reads",
+        env["PARITY_CARD"] == card and (mode == "owned-reads" or qualifying),
         "wrong hosted read scope",
     )
     run_id, attempt, job_id = (
@@ -76,13 +78,14 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id)
     stamp.update(
         card=card,
-        scope="owned-reads",
+        scope=mode,
         productStatus="NOT_QUALIFIED",
         fixtureSha256=sha256(fixture),
         referenceBridgeSha256=sha256(reference_bridge),
         stockDebuggerSha256=sha256(adapter),
     )
-    root, output = scratch / "installed-read", scratch / "read-diagnostic"
+    root = scratch / "installed-read"
+    output = scratch / ("evidence" if qualifying else "read-diagnostic")
     root.mkdir()
     output.mkdir()
     wheel = fetch_wheel(root)
@@ -166,3 +169,37 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
         },
     )
     require(not errors, f"installed read discrepancies: {errors}")
+    if qualifying:
+        from .native_monitor_receipt import write_evidence
+
+        write_evidence(output, stamp)
+
+
+def emit_monitor_receipt():
+    from .native_monitor_receipt import receipt
+
+    env = os.environ
+    sha = env["GITHUB_SHA"]
+    require_runner(sha)
+    require(
+        env["PARITY_CARD"] == "NCD-035" and env["PARITY_MODE"] == "qualification",
+        "wrong receipt scope",
+    )
+    run_id, attempt, job_id = (
+        int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "PARITY_JOB_ID")
+    )
+    output = Path(env["PARITY_SCRATCH"]) / "evidence"
+    stamp = load(output / "identity.json")
+    expected = identity(
+        Path(env["PARITY_PACKAGE"]), sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id
+    )
+    expected.update(card="NCD-035", scope="qualification")
+    require(
+        all(stamp.get(k) == v for k, v in expected.items()),
+        "evidence does not belong to this installed package and job",
+    )
+    receipt(output, stamp, env["PARITY_ARCHIVE_DIGEST"].removeprefix("sha256:"))
+
+
+if __name__ == "__main__":
+    emit_monitor_receipt()
