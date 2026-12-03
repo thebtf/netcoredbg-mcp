@@ -444,6 +444,19 @@ def test_every_live_fact_is_named_as_a_requirement_not_left_implicit():
     assert all(held.values()), f"an unqualified requirement: {held}"
 
 
+def test_extra_readiness_polls_are_not_missing_resource_reads():
+    early = {"uri": active.OUTPUT, "error": None, "facts": active.project_output("")}
+    ready = {"uri": active.OUTPUT, "error": None, "facts": active.project_output(active.READY)}
+    left = {"reads": {"output-ready-1": early, "output-ready-2": ready},
+            "settled": {"output-ready": "output-ready-2"}}
+    right = {"reads": {"output-ready-1": ready}, "settled": {"output-ready": "output-ready-1"}}
+    assert active.compare(left, right)["readDifferences"] == []
+    left["reads"]["output-ready-1"] = {**early, "error": {"message": "read refused"}}
+    assert "output-ready-1" in active.compare(left, right)["readDifferences"]
+    left["settled"].clear()
+    assert "output-ready-2" in active.compare(left, right)["readsMissing"]
+
+
 def test_a_completed_active_pair_is_complete():
     report = active.compare(complete_side(), complete_side())
     assert report["complete"] is True

@@ -886,10 +886,11 @@ def comparable(record: dict) -> dict:
     for prefix, label in settled.items():
         if label in reads:
             chosen[prefix] = reads[label]
-    used = set(settled.values())
     for label, item in reads.items():
-        if label not in used:
-            chosen[label] = item
+        prefix, _, attempt = label.rpartition("-")
+        if settled.get(prefix) in reads and attempt.isdecimal() and item.get("error") is None:
+            continue  # The successful poll sequence is represented by its settled read.
+        chosen[label] = item
     return chosen
 
 
