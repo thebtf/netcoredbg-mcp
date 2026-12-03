@@ -9,6 +9,29 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 public class LegacyResultEncodingTests
 {
     [Theory]
+    [InlineData("get_source_context", "{\"file\":\"private-name.cs\"}", "line")]
+    [InlineData("get_source_context", "{\"line\":1}", "file")]
+    [InlineData("find_code_symbol", "{}", "name")]
+    [InlineData("find_code_references", "{}", "name")]
+    [InlineData("search_source", "{}", "pattern")]
+    public void MissingReleasedSearchInputIsAToolErrorThatDoesNotEchoValues(string name, string args, string missing)
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var validate = host.GetType("NetCoreDbg.Mcp.Stateless.Program+ToolCatalog", true)!.GetMethod(
+            "CheckSearchInput", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(args)!;
+        var error = Assert.IsType<CallToolResult>(validate.Invoke(null, [name, arguments]));
+        Assert.True(error.IsError);
+        Assert.Null(error.StructuredContent);
+        var text = Assert.IsType<TextContentBlock>(Assert.Single(error.Content)).Text;
+        Assert.Contains(missing, text, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-name", text, StringComparison.Ordinal);
+        arguments[missing] = missing == "line" ? JsonSerializer.SerializeToElement(1) : JsonSerializer.SerializeToElement("Marker");
+        Assert.Null(validate.Invoke(null, [name, arguments]));
+    }
+
+    [Theory]
     [InlineData("get_threads", "2025-11-25", false, false, false)]
     [InlineData("get_source_context", "2025-11-25", false, true, false)]
     [InlineData("read_memory", "2025-11-25", false, true, false)]

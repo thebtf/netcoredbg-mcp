@@ -119,11 +119,16 @@ internal static partial class Program
                 if (sessions.LegacyCompat)
                 {
                     var name = context.Params.Name;
-                    var legacyResult = NativeCodeSearch.IsNativeTool(name) || name == "search_source"
+                    var version = context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion;
+                    var search = NativeCodeSearch.IsNativeTool(name) || name == "search_source";
+                    // The four project-search descriptors are the published input schemas. Validate required inputs
+                    // before root discovery, keeping a missing field distinct from a valid search that fails.
+                    var invalid = search && ToolCatalog.IsReleasedEncoding(version)
+                        ? ToolCatalog.CheckSearchInput(name, context.Params.Arguments) : null;
+                    var legacyResult = invalid ?? (search
                         ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
-                        : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
-                    return ToolCatalog.EncodeLegacyResult(name, legacyResult,
-                        context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion);
+                        : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false));
+                    return ToolCatalog.EncodeLegacyResult(name, legacyResult, version);
                 }
                 if (!NativeCodeSearch.IsNativeTool(context.Params.Name))
                     return await sessions.CallAsync(context, cancellationToken).ConfigureAwait(false);
@@ -9703,18 +9708,35 @@ internal static partial class Program
         private static class ReleasedCatalog
         {
             internal static readonly ListToolsResult Definitions = CreateLegacyList();
-            internal static readonly HashSet<string> StructuredTools = Definitions.Tools
-                .Where(static tool => tool.OutputSchema.HasValue).Select(static tool => tool.Name).ToHashSet(StringComparer.Ordinal);
+            internal static readonly Dictionary<string, string[]> TypedInputs = Definitions.Tools
+                .Where(static t => t.OutputSchema.HasValue).ToDictionary(static t => t.Name,
+                    static t => t.InputSchema.TryGetProperty("required", out var required)
+                        ? required.EnumerateArray().Select(static item => item.GetString()!).ToArray() : [], StringComparer.Ordinal);
         }
 
         internal static ListToolsResult LegacyList() => new() { Tools = ReleasedCatalog.Definitions.Tools };
 
+        internal static bool IsReleasedEncoding(string? version) =>
+            version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
+
+        internal static CallToolResult? CheckSearchInput(string name, IDictionary<string, JsonElement>? arguments)
+        {
+            foreach (var key in ReleasedCatalog.TypedInputs[name])
+                if (arguments?.ContainsKey(key) != true)
+                    return new CallToolResult
+                    {
+                        IsError = true,
+                        Content = [new TextContentBlock { Text = $"Invalid arguments for {name}: missing required field '{key}'." }]
+                    };
+            return null;
+        }
+
         internal static CallToolResult EncodeLegacyResult(string name, CallToolResult result, string? protocolVersion)
         {
-            if (protocolVersion is not null && string.CompareOrdinal(protocolVersion, "2026-07-28") < 0)
+            if (IsReleasedEncoding(protocolVersion))
             {
                 result.ResultType = null;
-                if (result.IsError == true || !ReleasedCatalog.StructuredTools.Contains(name)) result.StructuredContent = null;
+                if (result.IsError == true || !ReleasedCatalog.TypedInputs.ContainsKey(name)) result.StructuredContent = null;
             }
             return result;
         }
