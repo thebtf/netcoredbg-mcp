@@ -174,7 +174,7 @@ internal sealed class NativeUiActionCommand : IDisposable
             {
                 UiActionKind.Toggle => Toggle(element),
                 UiActionKind.SetValue => SetValue(element),
-                UiActionKind.SelectItems => SelectItems(element),
+                UiActionKind.SelectItems => SelectItems(element, windows, main),
                 _ => ExpandCollapse(element),
             };
         }
@@ -296,7 +296,11 @@ internal sealed class NativeUiActionCommand : IDisposable
         if (SameValue(applied, previous) && !SameValue(applied, requested))
             return Unknown();
 
-        return Succeeded(NativeUiActionContract.SetValuePayload(automationId, applied, minimum, maximum));
+        // The released output publishes the value it was asked to write, not a read-back
+        // (PatternCommands.cs:254). The read above is only the evidence that the write
+        // landed: a control that snaps to a different reading still reports the request,
+        // so a client comparing equal values is comparing the request with itself.
+        return Succeeded(NativeUiActionContract.SetValuePayload(automationId, requested, minimum, maximum));
     }
 
     /// <summary>
@@ -317,13 +321,13 @@ internal sealed class NativeUiActionCommand : IDisposable
     /// read back through its own pattern: an index the provider does not report as selected
     /// leaves the whole outcome unconfirmed, never claimed.
     /// </summary>
-    private JsonObject SelectItems(AutomationElement container)
+    private JsonObject SelectItems(AutomationElement container, List<AutomationElement> windows, AutomationElement main)
     {
         var automationId = _request.AutomationId ?? string.Empty;
         var requested = _request.Indices ?? [];
         var mode = _request.Mode ?? NativeUiActionContract.ReplaceMode;
 
-        var targets = SelectionTargets(container, _process.Id, _hwnd);
+        var targets = NativeUiLegacyDiscoveryCommand.ActionSelectionTargets(container, _process.Id, windows, main);
         if (targets.Count == 0)
             return Unsupported(container);
 
@@ -338,26 +342,17 @@ internal sealed class NativeUiActionCommand : IDisposable
         }
 
         var applied = NativeUiActionContract.AppliedIndices(requested);
-        var isFirst = true;
-        foreach (var index in applied)
+        var patterns = applied.Select(i => targets[i].Patterns.SelectionItem.TryGetPattern(out var p) ? p : null).ToArray();
+        if (patterns.Any(p => p is null)) return Refused(NativeUiActionContract.RefusedPatternUnsupported);
+        try
         {
-            if (!targets[index].Patterns.SelectionItem.TryGetPattern(out var pattern))
-                return Refused(NativeUiActionContract.RefusedPatternUnsupported);
-            try
+            for (int i = 0; i < patterns.Length; ++i)
             {
-                if (isFirst && mode == NativeUiActionContract.ReplaceMode)
-                    pattern.Select();
-                else
-                    pattern.AddToSelection();
+                if (i == 0 && mode == NativeUiActionContract.ReplaceMode) patterns[i]!.Select();
+                else patterns[i]!.AddToSelection();
             }
-            catch (Exception)
-            {
-                // A provider call that threw may have selected earlier items already.
-                return Unknown();
-            }
-
-            isFirst = false;
         }
+        catch (Exception) { return Unknown(); }
 
         foreach (var index in applied)
         {
@@ -379,61 +374,6 @@ internal sealed class NativeUiActionCommand : IDisposable
 
         return Succeeded(NativeUiActionContract.SelectItemsPayload(
             automationId, applied, mode, NativeUiActionContract.SelectionMethod));
-    }
-
-    /// <summary>
-    /// The released <c>SelectionTargets</c> order: selectable rows first (DataItem, Custom,
-    /// ListItem), then any selectable child, then row-like descendants, then every child.
-    /// Each candidate must belong to the bound process and the bound root window, so a
-    /// selector can never reach another window's items.
-    /// </summary>
-    private static List<AutomationElement> SelectionTargets(AutomationElement container, int pid, IntPtr hwnd)
-    {
-        bool Bound(AutomationElement element) => HoldsBoundProcess(element, pid, hwnd);
-
-        var rows = Children(container).Where(child => IsRowLike(child) && Bound(child)).ToList();
-        if (rows.Count > 0)
-            return rows;
-
-        var selectable = Children(container)
-            .Where(child => Bound(child) && child.Patterns.SelectionItem.TryGetPattern(out _))
-            .ToList();
-        if (selectable.Count > 0)
-            return selectable;
-
-        var descendants = Descendants(container).Where(child => IsRowLike(child) && Bound(child)).ToList();
-        return descendants.Count > 0 ? descendants : Children(container).Where(Bound).ToList();
-    }
-
-    private static bool IsRowLike(AutomationElement element)
-    {
-        var controlType = element.ControlType;
-        return controlType == ControlType.DataItem || controlType == ControlType.Custom ||
-            controlType == ControlType.ListItem;
-    }
-
-    private static List<AutomationElement> Children(AutomationElement element)
-    {
-        try
-        {
-            return [.. element.FindAllChildren()];
-        }
-        catch (Exception)
-        {
-            return [];
-        }
-    }
-
-    private static List<AutomationElement> Descendants(AutomationElement element)
-    {
-        try
-        {
-            return [.. element.FindAllDescendants()];
-        }
-        catch (Exception)
-        {
-            return [];
-        }
     }
 
     /// <summary>

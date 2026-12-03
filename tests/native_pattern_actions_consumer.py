@@ -12,7 +12,10 @@ from .native_window_discovery_consumer import (
     witness_log,
 )
 
-TOOLS = ("ui_toggle", "ui_expand", "ui_collapse")
+PATTERNS = ("ui_toggle", "ui_expand", "ui_collapse")
+TOOLS = (*PATTERNS, "ui_set_value", "ui_select_items", "ui_get_selected_item")
+RANGE = "PatternRange"
+LIST = "PatternList"
 TOGGLE = "PatternToggle"
 BRANCH = "PatternBranch"
 FIELDS = {
@@ -21,7 +24,7 @@ FIELDS = {
     "checkedCount",
     "uncheckedCount",
     "expandedCount",
-    "collapsedCount",
+    "collapsedCount", "value", "valueChangedCount", "selected", "selectionChangedCount",
 }
 UNSUPPORTED = "FlaUI bridge required for ExpandCollapsePattern"
 NO_XPATH = (
@@ -54,10 +57,12 @@ class PatternOracle(Oracle):
                     require(
                         isinstance(values, dict)
                         and set(values) == FIELDS
-                        and all(
-                            type(v) is (int if k.endswith("Count") else bool)
-                            for k, v in values.items()
-                        ),
+                        and all(type(values[k]) is int and values[k] >= 0 for k in FIELDS if k.endswith("Count"))
+                        and all(type(values[k]) is bool for k in ("checked", "expanded"))
+                        and type(values["value"]) in (int, float) and 0 <= values["value"] <= 10
+                        and isinstance(values["selected"], list)
+                        and all(type(i) is int and 0 <= i < 3 for i in values["selected"])
+                        and values["selected"] == sorted(set(values["selected"])),
                         "fixture did not publish its real values and transition counts",
                     )
                     witness_log(self.directory, "pattern-sample", raw, next_request=next_request)
@@ -79,6 +84,85 @@ def require_effect(before, after, tool, *, refused=False):
         else:
             raise ValueError(f"unknown pattern {tool}")
     require(after == expected, f"{tool} receiver: expected {expected}, observed {after}")
+
+
+def require_receiver(before, after, key, counter, value):
+    require(after[key] == value, f"{key}: receiver reported {after[key]!r} instead of {value!r}")
+    changed = before[key] != value
+    if changed:
+        require(after[counter] > before[counter], f"{key}: no WPF change event")
+    else:
+        require(after[counter] == before[counter], f"{key}: an unchanged receiver emitted an event")
+    require(all(before[field] == after[field] for field in before if field not in (key, counter)),
+            f"{key}: a sibling control changed")
+
+
+async def observe_range_and_list(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
+    for value in (3.5, 11):
+        answer = await call(wire, "ui_set_value", {"automation_id": RANGE, "value": value})
+        current = await oracle.sample(bound, wire.next_id)
+        refusal = "FlaUI bridge required for RangeValuePattern" if fallback else None
+        check_envelope(answer, "running", error=refusal)
+        if fallback:
+            require(answer.error == refusal, f"unexpected fallback range response: {answer.envelope}")
+            reply = {"error": refusal}
+        else:
+            reply = {"set": value <= 10, "automation_id": RANGE, "minimum": 0, "maximum": 10}
+            if value <= 10:
+                reply["value"] = value
+            else:
+                reply["reason"] = "value 11 out of range [0..10]"
+            require(answer.error is None and answer.body == reply, f"range reply: {answer.envelope}")
+        observed = value if not fallback and value <= 10 else previous["value"]
+        require_receiver(previous, current, "value", "valueChangedCount", observed)
+        calls["ui_set_value"].append(answer)
+        facts["ui_set_value"].append({"reply": reply, "observedValue": current["value"]})
+        previous = current
+
+    async def read_selection(sample):
+        response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
+        check_envelope(response, "running")
+        after = await oracle.sample(bound, wire.next_id)
+        require(after == sample and response.error is None, "selection read refused or changed its receiver")
+        body = response.body
+        indices = sample["selected"]
+        if indices:
+            index = body.get("index")
+            require(type(index) is int and index in indices and body.get("automationId") == f"PatternItem{index}"
+                    and body.get("name") == f"Pattern item {index}" and body.get("controlType") == "ListItem",
+                    f"selected item disagrees with WPF: {body}, indices={indices}")
+        else:
+            require(body.get("index") == -1 and all(body.get(k) == "" for k in ("name", "controlType", "automationId")),
+                    f"expected empty selection, got {body}")
+        if fallback:
+            require(set(body) == {"index", "automationId", "controlType", "name"}, f"fallback item: {body}")
+        else:
+            require(body.get("selected") is bool(indices) and body.get("selected_count") == len(indices)
+                    and body.get("method") in (("SelectionPattern", "SelectionItemPatternScan") if indices
+                                               else ("SelectionItemPatternScan",)), f"primary item: {body}")
+        calls["ui_get_selected_item"].append(response)
+        facts["ui_get_selected_item"].append({"reply": {k: v for k, v in body.items() if k != "rect"},
+                                               "receiver": indices})
+
+    await read_selection(previous)
+    for index, mode, expected in ((0, None, [0]), (2, "add", [0, 2]), (1, "replace", [1])):
+        args = {"automation_id": LIST, "indices": [index]}
+        if mode is not None:
+            args["mode"] = mode
+        answer = await call(wire, "ui_select_items", args)
+        current = await oracle.sample(bound, wire.next_id)
+        check_envelope(answer, "running")
+        require_receiver(previous, current, "selected", "selectionChangedCount", expected)
+        reply = {"selected": 1, "indices": [index], "mode": mode or "replace",
+                 "method": "pattern" if fallback else "SelectionItemPattern"}
+        if not fallback:
+            reply.update(selected_count=1, automationId=LIST)
+        require(answer.error is None and answer.body == reply and type(answer.body["selected"]) is int,
+                f"selection reply: {answer.envelope}")
+        calls["ui_select_items"].append(answer)
+        facts["ui_select_items"].append({"reply": reply, "receiver": current["selected"]})
+        await read_selection(current)
+        previous = current
 
 
 async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope):
@@ -161,6 +245,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         calls[tool].append(answer)
         facts[tool].append({"reply": data, "before": previous, "after": current})
         previous = current
+    await observe_range_and_list(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
     for tool in TOOLS:

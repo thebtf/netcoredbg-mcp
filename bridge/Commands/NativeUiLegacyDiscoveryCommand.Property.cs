@@ -95,13 +95,18 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return ToolOutcome.Refused(RefusedUnreadable);
         }
 
-        var (selected, method) = SelectedItems(automation, container, pid, boundary, walk);
+        var targets = SelectionTargets(container, pid, boundary, walk);
+        var (selected, method) = SelectedItems(container, targets);
         if (selected.Count == 0)
             return ToolOutcome.Success(NativeUiSelectionContract.EmptyPayload(method), null, null) with
             {
                 Window = scope
             };
 
+        var roots = windows.Select(ElementCommands.SafeHandle).ToHashSet();
+        if (selected.Any(element => !element.Properties.ProcessId.TryGetValue(out var owner) || owner != pid ||
+            !ElementCommands.TryResolveOwningTopLevelHwnd(element, roots, out var hwnd) || hwnd.ToInt64() != scope.Hwnd))
+            return ToolOutcome.Refused(RefusedUnreadable);
         var item = selected[0];
         JsonObject row;
         try
@@ -113,7 +118,9 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return ToolOutcome.Refused(RefusedUnreadable);
         }
 
-        var index = IndexOfTarget(automation, container, item, pid, boundary, walk);
+        var wanted = RuntimeIdentity(item);
+        var index = wanted is null ? -1 : targets.FindIndex(candidate =>
+            RuntimeIdentity(candidate) is { } id && id.AsSpan().SequenceEqual(wanted));
         return ToolOutcome.Success(NativeUiSelectionContract.SelectedPayload(row, index, selected.Count, method),
             null, null) with
         { Window = scope };
@@ -143,8 +150,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// scan reports <c>SelectionItemPatternScan</c>, exactly as the release names it.
     /// </summary>
     private static (List<AutomationElement> Selected, string Method) SelectedItems(
-        UIA3Automation automation, AutomationElement container, int pid, NativeRootBoundary boundary,
-        DiscoveryWalk walk)
+        AutomationElement container, List<AutomationElement> targets)
     {
         try
         {
@@ -153,8 +159,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 var chosen = selection.Selection.ValueOrDefault ?? [];
                 if (chosen.Length > 0)
                 {
-                    return ([.. chosen.Where(item => item.Properties.ProcessId.TryGetValue(out var itemPid) &&
-                        itemPid == pid)], NativeUiSelectionContract.MethodSelectionPattern);
+                    return ([.. chosen], NativeUiSelectionContract.MethodSelectionPattern);
                 }
             }
         }
@@ -163,42 +168,36 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             // The pattern reported nothing usable; the released code falls through to the scan.
         }
 
-        var scanned = SelectionTargets(automation, container, pid, boundary, walk)
-            .Where(IsSelected)
-            .ToList();
+        var scanned = targets.FindAll(IsSelected);
         return (scanned, NativeUiSelectionContract.MethodSelectionItemScan);
     }
 
-    /// <summary>
-    /// The released <c>SelectionTargets</c> order — row-like children, then selectable
-    /// children, then row-like descendants, then every child — with every candidate checked
-    /// against the bound process and the selected root first.
-    /// </summary>
-    private static List<AutomationElement> SelectionTargets(
-        UIA3Automation automation, AutomationElement container, int pid, NativeRootBoundary boundary,
-        DiscoveryWalk walk)
+    internal static List<AutomationElement> ActionSelectionTargets(AutomationElement container, int pid,
+        List<AutomationElement> windows, AutomationElement root) => SelectionTargets(container, pid,
+            new NativeRootBoundary(windows, root), DiscoveryWalk.For(windows.Count));
+
+    private static List<AutomationElement> SelectionTargets(AutomationElement container, int pid,
+        NativeRootBoundary boundary, DiscoveryWalk walk)
     {
         var children = BoundChildren(container, int.MaxValue, pid, boundary, walk);
-        var rows = children.Where(IsRowLike).ToList();
-        if (rows.Count > 0)
+        return NativeSelectionTargets.Choose(children, IsRow, item => item.Patterns.SelectionItem.TryGetPattern(out _),
+            DescendantRows);
+
+        List<AutomationElement> DescendantRows()
+        {
+            var rows = new List<AutomationElement>();
+            var pending = new Stack<AutomationElement>();
+            for (int i = children.Count - 1; i >= 0; --i) pending.Push(children[i]);
+            while (pending.TryPop(out var item))
+            {
+                if (IsRow(item)) rows.Add(item);
+                PushBoundChildren(item, pending, pid, boundary, walk);
+            }
             return rows;
+        }
 
-        var selectable = children.Where(child => child.Patterns.SelectionItem.TryGetPattern(out _)).ToList();
-        if (selectable.Count > 0)
-            return selectable;
-
-        var descendants = container.FindAllDescendants()
-            .Where(child => !boundary.IsContentOfRoot(child) ? false :
-                child.Properties.ProcessId.TryGetValue(out var childPid) && childPid == pid && IsRowLike(child))
-            .ToList();
-        return descendants.Count > 0 ? descendants : children;
-    }
-
-    private static bool IsRowLike(AutomationElement element)
-    {
-        var controlType = element.ControlType;
-        return controlType == ControlType.DataItem || controlType == ControlType.Custom ||
-            controlType == ControlType.ListItem;
+        static bool IsRow(AutomationElement element) =>
+            element.ControlType is ControlType.DataItem or ControlType.Custom or ControlType.ListItem;
     }
 
     private static bool IsSelected(AutomationElement element)
@@ -211,27 +210,6 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         {
             return false;
         }
-    }
-
-    /// <summary>
-    /// The released index of one selected target: its position in the same target list the
-    /// reader used, by runtime identity. A target the list no longer holds reports <c>-1</c>
-    /// rather than a guessed position.
-    /// </summary>
-    private static int IndexOfTarget(
-        UIA3Automation automation, AutomationElement container, AutomationElement target, int pid,
-        NativeRootBoundary boundary, DiscoveryWalk walk)
-    {
-        var targets = SelectionTargets(automation, container, pid, boundary, walk);
-        var wanted = RuntimeIdentity(target);
-        for (var index = 0; index < targets.Count; index++)
-        {
-            var candidate = RuntimeIdentity(targets[index]);
-            if (wanted is not null && candidate is not null && wanted.SequenceEqual(candidate))
-                return index;
-        }
-
-        return -1;
     }
 
     private static int[]? RuntimeIdentity(AutomationElement element)

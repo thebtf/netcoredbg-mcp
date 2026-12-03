@@ -1,6 +1,6 @@
 import pytest
 
-from .native_pattern_actions_consumer import require_effect
+from .native_pattern_actions_consumer import require_effect, require_receiver
 from .native_window_discovery_consumer import ObservationError
 
 BASE = {
@@ -9,8 +9,25 @@ BASE = {
     "checkedCount": 0,
     "uncheckedCount": 0,
     "expandedCount": 0,
-    "collapsedCount": 0,
+    "collapsedCount": 0, "value": 0, "valueChangedCount": 0, "selected": [], "selectionChangedCount": 0,
 }
+
+
+def test_range_requires_real_effect_and_unchanged_siblings():
+    result = {**BASE, "value": 3.5, "valueChangedCount": 1}
+    require_receiver(BASE, result, "value", "valueChangedCount", 3.5)
+    with pytest.raises(ObservationError):
+        require_receiver(BASE, {**result, "selected": [1]}, "value", "valueChangedCount", 3.5)
+    with pytest.raises(ObservationError):
+        require_receiver(BASE, {**BASE, "value": 3.5}, "value", "valueChangedCount", 3.5)
+
+
+def test_select_add_requires_full_membership_not_just_the_requested_index():
+    before = {**BASE, "selected": [0], "selectionChangedCount": 1}
+    after = {**before, "selected": [0, 2], "selectionChangedCount": 2}
+    require_receiver(before, after, "selected", "selectionChangedCount", [0, 2])
+    with pytest.raises(ObservationError):
+        require_receiver(before, {**after, "selected": [2]}, "selected", "selectionChangedCount", [0, 2])
 
 
 def test_toggle_must_change_both_the_value_and_the_matching_counter():
