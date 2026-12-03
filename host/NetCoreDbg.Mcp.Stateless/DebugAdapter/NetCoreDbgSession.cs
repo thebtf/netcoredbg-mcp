@@ -3652,7 +3652,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
             catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException or JsonException or ArgumentException)
             {
-                lock (_stateGate) _legacyThreads = null;
+                // The released server leaves the retained list alone when a threads read fails, and the
+                // host retires an unreadable reply instead of reporting a known-empty set.
             }
         }
         if (_resourceEventObserver is not null && success.ValueKind == JsonValueKind.True && request.InitialBreakpoints is { } initial)
@@ -4140,7 +4141,21 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
                 }
             }
-            if (eventName == "thread") { lock (_stateGate) _legacyThreads = null; }
+            if (eventName == "thread")
+            {
+                // The released server drops only the thread that reported "exited"; a "started"
+                // event is picked up lazily by the next threads read, so the retained list stays.
+                var exited = string.Equals(TryGetString(body, "reason"), "exited", StringComparison.Ordinal)
+                    ? TryGetInt32(body, "threadId") : null;
+                if (exited is { } id)
+                {
+                    lock (_stateGate)
+                    {
+                        if (_legacyThreads is { } retained && Array.Exists(retained, thread => thread.Id == id))
+                            _legacyThreads = Array.FindAll(retained, thread => thread.Id != id);
+                    }
+                }
+            }
             try { _resourceEventObserver?.Invoke("state"); } catch (Exception) { }
         }
     }

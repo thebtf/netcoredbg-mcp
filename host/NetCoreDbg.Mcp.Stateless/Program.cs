@@ -802,21 +802,27 @@ internal static partial class Program
             } : lifecycle.State;
             var frame = !idle && _legacyInspectionSessionId == _legacySessionId && _legacyInspectionContextId is { } context
                 && session!.CaptureInspectionState(context) is not null ? _legacyCurrentFrameId : null;
+            // The released server always reports a thread array (a read that never happened is empty,
+            // and a failed read leaves the retained list alone), and derives liveness from the PID it
+            // actually observed plus the lifecycle — never from an OS probe.
+            var threads = idle ? Array.Empty<DapThread>() : state.Threads ?? Array.Empty<DapThread>();
+            var debuggeeAlive = lifecycle.State == "unknown" ? (bool?)null
+                : state.ProcessId is not null && lifecycle.State is not ("idle" or "terminated");
             var payload = new
             {
                 state = lifecycle.State,
                 execState = execution,
                 currentThreadId = lifecycle.ThreadId,
                 stopReason = lifecycle.Reason,
-                threads = idle ? Array.Empty<DapThread>() : state.Threads,
-                threadCount = idle ? 0 : (int?)state.Threads?.Length,
+                threads,
+                threadCount = threads.Length,
                 currentFrameId = frame,
                 exitCode = lifecycle.ExitCode,
                 exceptionInfo = idle ? null : state.ExceptionInfo,
                 processId = idle ? null : state.ProcessId,
                 processName = idle ? null : state.ProcessName,
                 debuggeePid = idle ? null : state.ProcessId,
-                debuggeeAlive = idle ? (bool?)false : null,
+                debuggeeAlive,
                 lastResumeAt = idle ? null : state.LastResumeAt,
                 lastStopAt = idle ? null : state.LastStopAt,
                 modules,
