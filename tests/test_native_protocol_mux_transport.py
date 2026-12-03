@@ -11,6 +11,7 @@ an owned lifetime without claiming a shutdown it did not see.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -399,7 +400,11 @@ def test_the_journey_runs_after_both_clients_are_connected(tmp_path):
     assert report["cleanup"]["confirmed"] is True
     stored = json.loads((tmp_path / "out" / "wires.json").read_text())
     assert stored["endpoint"] == found["endpoint"]
-    assert stored["clients"]["a"][0]["direction"] == "sent"
+    first = stored["clients"]["a"][0]
+    assert first["direction"] == "sent"
+    body = first["text"].encode("utf-8")
+    assert first["bytes"] == len(body)
+    assert first["sha256"] == hashlib.sha256(body).hexdigest()
     # The parent archives this report as-is, so it has to serialize without help.
     assert json.loads(json.dumps(report)) == report
 
@@ -542,31 +547,64 @@ def test_an_unreadable_process_is_unknown_and_unconfirmed(tmp_path):
     assert report["cleanup"]["confirmed"] is False
 
 
-def test_a_shim_that_refused_its_spawn_stops_the_capture(tmp_path):
+def test_a_shim_that_exited_before_connecting_stops_the_capture(tmp_path):
     found, plan = admitted(tmp_path)
-    write(plan["namespace"]["debugLog"], transport.DAEMON_STARTED + " " + found["control"] + "\n")
-    refusal = (
-        "2026-12-03T10:00:01Z [mcp-mux:1234abcd] shim startup step=daemon_spawn "
-        'status=error duration=1ms err="daemon control endpoint occupied"\n'
-    )
-    for row in found["clients"]:
-        write(row["env"]["MCP_MUX_SHIM_LOG"], refusal)
-        Path(row["marker"]).parent.mkdir(parents=True, exist_ok=True)
-        Path(row["marker"]).write_text("public class M {}\n", encoding="ascii")
+    ready(tmp_path, found, plan)
+    live, dead = Probe(500), Probe(501)
+    dead.returncode = 1
 
     async def spawn(spec):
-        return Probe(500)
+        return dead if spec["role"] == "shim-b" else live
 
     async def journey(wires, markers):
-        raise AssertionError("the journey must not start without two spawned owners")
+        raise AssertionError("the journey must not start with a client that already exited")
 
-    procs = {500: Probe(500)}
-    with pytest.raises(ValueError, match="did not spawn an owner"):
+    procs = {500: live, 501: dead}
+    with pytest.raises(ValueError, match="b exited with 1 before it could connect"):
         asyncio.run(
             transport.drive(
-                found, journey, tmp_path / "out", spawn=spawn, handle=Table(procs), residue_wait=0.3
+                found,
+                journey,
+                tmp_path / "out",
+                spawn=spawn,
+                handle=Table(procs),
+                residue_wait=0.2,
             )
         )
     failure = json.loads((tmp_path / "out" / "failure.json").read_text())
-    assert failure["owners"]["a"]["status"] == "error"
-    assert failure["cleanup"]["forced"] == []
+    assert failure["cleanup"]["confirmed"] is True
+    assert [row["role"] for row in failure["launched"]] == ["shim-a", "shim-b"]
+
+
+def test_the_owner_is_only_named_after_the_journey_initializes(tmp_path):
+    """The handshake starts with the client's frame, so no shim log exists yet."""
+    found, plan = admitted(tmp_path)
+    write(plan["namespace"]["debugLog"], transport.DAEMON_STARTED + " " + found["control"] + "\n")
+    for row in found["clients"]:
+        Path(row["marker"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(row["marker"]).write_text("public class M {}\n", encoding="ascii")
+    daemon, shim = Probe(600), Probe(601)
+    procs = {600: daemon, 601: shim}
+
+    async def spawn(spec):
+        return daemon if spec["role"] == "daemon" else shim
+
+    async def journey(wires, markers):
+        for row in found["clients"]:
+            # The owner endpoint the shim reports exists only from here on.
+            write(row["env"]["MCP_MUX_SHIM_LOG"], SPAWNED.format(ipc=quoted("/p/x.sock")))
+        return {"observedIsolation": True}
+
+    report = asyncio.run(
+        transport.drive(
+            found,
+            journey,
+            tmp_path / "out",
+            spawn=spawn,
+            handle=Table(procs),
+            residue_wait=0.2,
+        )
+    )
+    assert report["owners"]["a"]["status"] == "ok"
+    assert report["owners"]["b"]["status"] == "ok"
+    assert report["cleanup"]["confirmed"] is True

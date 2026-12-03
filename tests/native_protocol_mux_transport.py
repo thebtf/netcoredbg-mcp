@@ -30,6 +30,7 @@ identities are its own launched pids plus the retained daemon's descendants.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -299,11 +300,6 @@ def observe(daemon, shims: dict, *, handle: Callable[[int], Any] = psutil.Proces
     return rows
 
 
-def launched(shims: dict) -> list[dict]:
-    """Every client this capture started, including one whose identity is unreadable."""
-    return [{"role": f"shim-{client}", "pid": process.pid} for client, process in shims.items()]
-
-
 async def residue(
     pids,
     *,
@@ -413,20 +409,26 @@ def wires(processes: dict) -> dict:
 
 
 def evidence(out_dir, carried: dict, endpoint) -> None:
-    """Store both original wires frame by frame, as each side wrote and read them."""
-    pair.save(
-        Path(out_dir) / "wires.json",
-        {
-            "endpoint": endpoint,
-            "clients": {
-                client: [
-                    {"direction": frame["direction"], "text": frame["text"]}
-                    for frame in wire.frames
-                ]
-                for client, wire in carried.items()
-            },
-        },
-    )
+    """Store both original wires frame by frame, with the bytes each frame was.
+
+    The digest is of the UTF-8 encoding of the recorded line, so a reader can
+    tell whether the text it reads here re-encodes to the bytes the wire carried.
+    """
+    stored = {}
+    for client, wire in carried.items():
+        frames = []
+        for frame in wire.frames:
+            body = frame["text"].encode("utf-8")
+            frames.append(
+                {
+                    "direction": frame["direction"],
+                    "text": frame["text"],
+                    "bytes": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                }
+            )
+        stored[client] = frames
+    pair.save(Path(out_dir) / "wires.json", {"endpoint": endpoint, "clients": stored})
 
 
 def streams(out_dir, admitted: dict) -> dict:
@@ -442,18 +444,6 @@ def streams(out_dir, admitted: dict) -> dict:
     for name, path in candidates:
         found[name] = pair.tail_text(path) if Path(path).is_file() else {"absent": True}
     return found
-
-
-def _spawned(log_path: str) -> dict | None:
-    """A shim is ready once it logged its spawn outcome; a refusal is not readiness."""
-    outcome = spawn_line(text(log_path)) if log_path else None
-    if outcome is None:
-        return None
-    require(
-        outcome["status"] == "ok" and bool(outcome.get("ipc")),
-        f"the shim did not spawn an owner: {outcome}",
-    )
-    return outcome
 
 
 async def drive(
@@ -488,10 +478,14 @@ async def drive(
         for row in admitted["clients"]:
             client = row["client"]
             process = await spawn(shim_spec(row, out_dir))
-            shims[client] = process
-            await _started(
-                process, lambda row=row: _spawned(row["env"].get("MCP_MUX_SHIM_LOG", ""))
+            started.append({"role": f"shim-{client}", "pid": process.pid})
+            require(
+                process.returncode is None,
+                f"{client} exited with {process.returncode} before it could connect",
             )
+            shims[client] = process
+        # The owner handshake begins with the client's first frame, so the wires
+        # are handed over before any shim log is expected to name an owner.
         live = wires(shims)
         outcome = await journey(live, found)
     except BaseException as error:
@@ -501,7 +495,6 @@ async def drive(
         # Identities and owner bindings are read while everything is still
         # running: the daemon's upstream children do not survive its drain.
         processes = observe(daemon, shims, handle=handle)
-        started = launched(shims)
         owners = {
             row["client"]: owner_binding(
                 admitted["platform"],
