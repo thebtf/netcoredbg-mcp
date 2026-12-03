@@ -42,10 +42,16 @@ public sealed class LegacyUiSnapshotEvidenceTests
         }
     }
 
-    private static object NewStore() => Activator.CreateInstance(Store, nonPublic: true)!;
+    private static object NewStore(int? maximumRetainedBytes = null) =>
+        Activator.CreateInstance(Store, BindingFlags.Instance | BindingFlags.NonPublic, binder: null,
+            args: [maximumRetainedBytes ?? DefaultCeiling], culture: null)!;
 
-    private static bool TrySave(object store, JsonObject snapshot, int maximum) =>
-        (bool)Method(Store, "TrySave").Invoke(store, [snapshot, maximum])!;
+    private static readonly int DefaultCeiling = (int)Store
+        .GetField("MaximumRetainedBytes", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)!
+        .GetRawConstantValue()!;
+
+    private static string Save(object store, JsonObject snapshot) =>
+        Method(Store, "Save").Invoke(store, [snapshot["snapshot"]!.GetValue<string>(), snapshot])!.ToString()!;
 
     private static JsonObject? Get(object store, string name) =>
         (JsonObject?)Method(Store, "Get").Invoke(store, [name]);
@@ -144,8 +150,8 @@ public sealed class LegacyUiSnapshotEvidenceTests
     public void Refusals_ReportReleasedReasonsAndSortedAvailableNames()
     {
         var store = NewStore();
-        Assert.True(TrySave(store, Capture("beta"), 20));
-        Assert.True(TrySave(store, Capture("alpha"), 20));
+        Assert.Equal("Saved", Save(store, Capture("beta")));
+        Assert.Equal("Saved", Save(store, Capture("alpha")));
 
         var duplicate = Call(Projection, "Duplicate", "beta", store);
         Assert.Equal("FAIL", duplicate["status"]!.GetValue<string>());
@@ -167,7 +173,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
     {
         var store = NewStore();
         var original = Capture("kept");
-        Assert.True(TrySave(store, original, 20));
+        Assert.Equal("Saved", Save(store, original));
 
         original["status"] = "CHANGED";
         Assert.Equal("PASS", Get(store, "kept")!["status"]!.GetValue<string>());
@@ -176,20 +182,58 @@ public sealed class LegacyUiSnapshotEvidenceTests
         read["status"] = "MUTATED";
         Assert.Equal("PASS", Get(store, "kept")!["status"]!.GetValue<string>());
 
-        Assert.False(TrySave(store, Capture("kept"), 20));
+        Assert.Equal("Duplicate", Save(store, Capture("kept")));
         Assert.Single(Names(store));
     }
 
     [Fact]
-    public void Store_EvictsOldestNamesAtTheBoundedLimit()
+    public void Store_KeepsEveryDistinctNameForTheLifeOfTheScope()
     {
         var store = NewStore();
-        Assert.True(TrySave(store, Capture("one"), 2));
-        Assert.True(TrySave(store, Capture("two"), 2));
-        Assert.True(TrySave(store, Capture("three"), 2));
-        Assert.Equal(new[] { "three", "two" }, Names(store));
-        Assert.Null(Get(store, "one"));
+        var captured = new[] { "first", "second", "third", "fourth", "fifth" };
+        foreach (var name in captured)
+            Assert.Equal("Saved", Save(store, Capture(name)));
+
+        Assert.Equal(captured.OrderBy(static name => name, StringComparer.Ordinal), Names(store));
+        foreach (var name in captured)
+            Assert.Equal(name, Get(store, name)!["snapshot"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void Store_RefusesACapturePastTheCeilingWithoutErasingEarlierNames()
+    {
+        var kept = Capture("kept");
+        var store = NewStore(PayloadBytes(kept));
+
+        Assert.Equal("Saved", Save(store, kept));
+
+        // The first name exactly filled the ceiling, so a further name cannot be stored.
+        var pending = Capture("second");
+        Assert.Equal("Capacity", Save(store, pending));
+
+        Assert.Equal(new[] { "kept" }, Names(store));
+        Assert.Equal("kept", Get(store, "kept")!["snapshot"]!.GetValue<string>());
+        Assert.Null(Get(store, "second"));
+    }
+
+    /// <summary>What one capture is charged against the scope ceiling.</summary>
+    private static int PayloadBytes(JsonObject capture) =>
+        System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(capture));
+
+    [Fact]
+    public void Store_RetainsNamesOnlyWhileTheOwnerScopeLives()
+    {
+        var first = Scope(Capture("before"));
+        Assert.Equal("before", Get(StoreOf(first), "before")!["snapshot"]!.GetValue<string>());
+
+        // A new session scope is a new store, so the retired session's names are not visible.
+        var second = Scope();
+        Assert.Empty(Names(StoreOf(second)));
+        Assert.Null(Get(StoreOf(second), "before"));
+    }
+
+    private static object StoreOf(object scope) =>
+        scope.GetType().GetProperty("Snapshots", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scope)!;
 
     [Fact]
     public void SnapshotAndDiffArguments_MatchTheReleasedRequiredAndOptionalKeys()
@@ -213,7 +257,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
     public void SnapshotRefusesUnknownFieldsBeforeTheNameDuplicate()
     {
         var store = NewStore();
-        Assert.True(TrySave(store, Capture("taken"), 20));
+        Assert.Equal("Saved", Save(store, Capture("taken")));
         var arguments = new JsonObject { ["fields"] = new JsonArray("text", "bogus") };
 
         var refusal = Assert.IsType<JsonObject>(Method(Registry, "LegacySnapshotRefusalData")
@@ -283,7 +327,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
             binder: null, args: ["session", "owner"], culture: null)!;
         var store = type.GetProperty("Snapshots", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scope)!;
         foreach (var capture in captures)
-            Assert.True(TrySave(store, capture, 20));
+            Assert.Equal("Saved", Save(store, capture));
         return scope;
     }
 

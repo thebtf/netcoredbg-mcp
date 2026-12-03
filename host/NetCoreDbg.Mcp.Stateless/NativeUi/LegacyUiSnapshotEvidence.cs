@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -176,13 +177,31 @@ internal static class LegacyUiSnapshotProjection
 }
 
 /// <summary>
-/// Session-scoped, bounded snapshot storage. Every value enters and leaves as a copy,
-/// so a caller cannot reach retained evidence and change a later diff.
+/// Session-scoped snapshot storage. Every value enters and leaves as a copy, so a caller
+/// cannot reach retained evidence and change a later diff. A name is kept for the life of
+/// the owner scope, as the released store keeps it for the life of the session; a capture
+/// past the retained ceiling is refused and never replaces an earlier name.
 /// </summary>
 internal sealed class LegacyUiSnapshotStore
 {
+    /// <summary>
+    /// The default retained ceiling for one session scope: 64 captures of the largest
+    /// per-capture size the host already accepts. It bounds the scope and never removes a
+    /// stored name.
+    /// </summary>
+    internal const int MaximumRetainedBytes = 64 * 256 * 1024;
+
     private readonly Dictionary<string, JsonObject> _snapshots = new(StringComparer.Ordinal);
-    private readonly Queue<string> _order = new();
+    private readonly int _maximumRetainedBytes;
+
+    internal LegacyUiSnapshotStore(int maximumRetainedBytes = MaximumRetainedBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRetainedBytes);
+        _maximumRetainedBytes = maximumRetainedBytes;
+    }
+
+    /// <summary>Bytes already retained by this scope, charged at capture time.</summary>
+    private int _retainedBytes;
 
     internal bool Contains(string name)
     {
@@ -203,20 +222,29 @@ internal sealed class LegacyUiSnapshotStore
             return _snapshots.TryGetValue(name, out var snapshot) ? snapshot.DeepClone().AsObject() : null;
     }
 
-    /// <summary>Stores one named capture; an existing name is never replaced.</summary>
-    internal bool TrySave(JsonObject snapshot, int maximum)
+    /// <summary>
+    /// Stores one named capture. An existing name is never replaced, and a capture that
+    /// passes <see cref="MaximumRetainedBytes"/> is refused with the retained state intact.
+    /// </summary>
+    internal LegacyUiSnapshotSave Save(string name, JsonObject snapshot)
     {
-        if (snapshot["snapshot"] is not JsonValue value || !value.TryGetValue<string>(out var name))
-            return false;
+        var retained = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(snapshot));
         lock (_snapshots)
         {
             if (_snapshots.ContainsKey(name))
-                return false;
-            while (_snapshots.Count >= maximum && _order.Count != 0)
-                _snapshots.Remove(_order.Dequeue());
+                return LegacyUiSnapshotSave.Duplicate;
+            if (retained > _maximumRetainedBytes - _retainedBytes)
+                return LegacyUiSnapshotSave.Capacity;
             _snapshots[name] = snapshot.DeepClone().AsObject();
-            _order.Enqueue(name);
-            return true;
+            _retainedBytes += retained;
+            return LegacyUiSnapshotSave.Saved;
         }
     }
+}
+
+internal enum LegacyUiSnapshotSave
+{
+    Saved,
+    Duplicate,
+    Capacity,
 }

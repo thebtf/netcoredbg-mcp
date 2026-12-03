@@ -143,14 +143,17 @@ internal static partial class Program
             if (data["status"]?.GetValue<string>() != "PASS") return LegacyResponse(data, state);
             if (scope.Window is null) scope.Window = result["window"]!.DeepClone().AsObject();
             if (!current()) return LegacyError("The selected window changed before the snapshot was published.", state);
-            if (!TryUtilityLimits(out var maximum, out _)) return LegacyError("Invalid snapshot limits.", state);
             var snapshot = NativeUi.LegacyUiSnapshotProjection.Snapshot(data, name,
                 NativeUi.LegacyUiSnapshotProjection.Selector(arguments));
             if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(snapshot)) > MaximumSerializedInspectionBytes)
                 return LegacyError("Inspection result exceeds 256 KiB.", state);
-            return scope.Snapshots.TrySave(snapshot, maximum)
-                ? LegacyResponse(snapshot, state)
-                : LegacyResponse(NativeUi.LegacyUiSnapshotProjection.Duplicate(name, scope.Snapshots), state);
+            return scope.Snapshots.Save(name, snapshot) switch
+            {
+                NativeUi.LegacyUiSnapshotSave.Saved => LegacyResponse(snapshot, state),
+                NativeUi.LegacyUiSnapshotSave.Duplicate =>
+                    LegacyResponse(NativeUi.LegacyUiSnapshotProjection.Duplicate(name, scope.Snapshots), state),
+                _ => LegacyError("UI snapshot storage for this session is full; retire the session to capture more.", state),
+            };
         }
 
         private static CallToolResult LegacyUiDiff(JsonObject arguments, string state, LegacyWpfScope scope)
