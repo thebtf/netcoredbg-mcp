@@ -98,7 +98,12 @@ def main():
     python, reference = install_reference(root / "oracle", wheel, release_dependencies(root))
     corpus = TESTS / "fixtures/native_expression_cases.json"
     golden = TESTS / "fixtures/native_expression_expected.json"
-    run(python, "-I", TESTS / "native_expression_reference.py", corpus, "--check", golden, cwd=root)
+    shutil.copyfile(corpus, evidence / "corpus.json")
+    with (evidence / "golden.json").open("xb") as output:
+        subprocess.run([python, "-I", TESTS / "native_expression_reference.py", corpus], cwd=root,
+                       check=True, stdout=output, timeout=60)
+    captured = json.loads((evidence / "golden.json").read_bytes())
+    check(captured == json.loads(golden.read_bytes()), "replayed CPython differs from versioned observations")
     aliases = root / "NameAliases.txt"
     fetch("https://www.unicode.org/Public/15.0.0/ucd/NameAliases.txt", aliases)
     generated = root / "unicode.generated"
@@ -107,12 +112,29 @@ def main():
     left, right = generated.read_bytes(), embedded.read_bytes()
     check(left[:12] == right[:12] and zlib.decompress(left[12:]) == zlib.decompress(right[12:]), "managed Unicode tables differ from pinned CPython and UCD")
     inputs = {"card": "NCD-008", "sourceSha": sha, "platform": label, "runId": int(env["GITHUB_RUN_ID"]), "attempt": int(env["GITHUB_RUN_ATTEMPT"]), "runnerImage": env["ImageVersion"], "referenceCommit": RELEASE, "wheelSha256": DIGEST, "hostSha256": digest(native), "packageSha256": digest(package), "debuggerSha256": digest(adapter), "fixtureSha256": digest(fixture), "unicodePayloadSha256": hashlib.sha256(zlib.decompress(right[12:])).hexdigest()}
+    inputs["assemblies"] = {
+        key: {"name": filename, "sha256": digest(native.parent / filename)}
+        for key, filename in (("core", "NetCoreDbg.Mcp.CodeSearch.Core.dll"), ("stateless", "NetCoreDbg.Mcp.Stateless.dll"))
+    }
     (evidence / "inputs.json").write_text(json.dumps(inputs, indent=2), encoding="utf-8")
+    probe_dir = root / "expression-probe"
+    run("dotnet", "build", TESTS / "fixtures/NativeExpressionProbe/NativeExpressionProbe.csproj", "-c", "Release", "-o", probe_dir)
+    engine = subprocess.run(["dotnet", probe_dir / "NativeExpressionProbe.dll", native.parent, corpus, evidence / "engine.json"],
+                            cwd=root, timeout=90, check=False)
     result_dir = evidence / "consumer"
-    run(sys.executable, "-m", "tests.native_expression_consumer", "--reference", reference, "--candidate", native, "--debugger", adapter, "--fixture", fixture, "--corpus", corpus, "--golden", golden, "--scratch", root / "journeys", "--output", result_dir, "--platform-label", label, timeout=1200)
+    run(sys.executable, "-m", "tests.native_expression_consumer", "--reference", reference, "--candidate", native, "--debugger", adapter, "--fixture", fixture, "--corpus", corpus, "--golden", evidence / "golden.json", "--scratch", root / "journeys", "--output", result_dir, "--platform-label", label, timeout=1200)
     manifest = json.loads((result_dir / "manifest.json").read_bytes())
     print(label, json.dumps(manifest["summary"], sort_keys=True), flush=True)
-    check(manifest["status"] == "PASS" and manifest["parity"] is True, "installed expression comparison is not qualified; see retained cases and raw responses")
+    check(engine.returncode == 0, "installed engine probe failed; both peers' observed evidence is retained")
+    check(manifest["routesComplete"] is True and manifest["cleanupComplete"] is True,
+          "installed routes or cleanup are incomplete; inspect the retained evidence")
+    observed = json.loads((evidence / "engine.json").read_bytes())
+    check(observed["assemblies"] == inputs["assemblies"] and observed["sourceSha256"] == captured["sourceSha256"],
+          "installed probe assembly or corpus provenance differs")
+    from .native_expression_consumer import differences
+    for family in ("regex", "jsonpath"):
+        delta = differences(captured[family], observed[family])
+        check(not delta, f"installed {family} differs from CPython at {delta}")
 
 
 if __name__ == "__main__":

@@ -2132,7 +2132,14 @@ internal static partial class Program
                     }
                     else
                     {
-                        var plan = JsonNode.Parse(planValue.GetRawText());
+                        var planJson = planValue.GetRawText();
+                        JsonNode? plan;
+                        if (planJson.Contains("\\ud", StringComparison.OrdinalIgnoreCase))
+                        {
+                            plan = LegacySmokeJson.Read(Encoding.UTF8.GetBytes(planJson));
+                            if (!LegacySmokeJson.FitsWire(plan)) return LegacyError("Runtime smoke plan contains an unpaired Unicode surrogate that cannot be returned as MCP text.");
+                        }
+                        else plan = JsonNode.Parse(planJson);
                         var effect = name == RunRuntimeSmoke && LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
                         var observer = name == RunRuntimeSmoke
                             ? CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect) : null;
@@ -4123,8 +4130,8 @@ internal static partial class Program
                     if (categoryValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String)) return LegacyError("Unsupported or invalid argument.");
                     category = categoryValue.GetString();
                 }
-                var result = DapOutputSearch.Search(buffer?.Snapshot(false, category) ?? string.Empty, pattern.GetString()!, contextLines, cancellationToken);
-                if (result.Status == DapOutputSearchStatus.InvalidPattern) return Result(new { success = false, error = "Invalid regex" }, false);
+                var result = DapOutputSearch.Search(buffer?.Snapshot(false, category) ?? string.Empty, pattern.GetString()!, contextLines, cancellationToken, echoPattern: false);
+                if (result.Status == DapOutputSearchStatus.InvalidPattern) return Result(new { success = false, error = $"Invalid regex: {result.PatternError}" }, false);
                 if (result.Status != DapOutputSearchStatus.Success) return LegacyError(result.Status == DapOutputSearchStatus.Timeout ? "OUTPUT_SEARCH_TIMEOUT" : "OUTPUT_SEARCH_TOO_LARGE");
                 using var document = JsonDocument.Parse(result.SerializedContent!);
                 var root = document.RootElement;
@@ -4134,7 +4141,8 @@ internal static partial class Program
                     match = item.GetProperty("match").GetString(),
                     context = item.GetProperty("context").EnumerateArray().Select(static line => line.GetString()).ToArray()
                 }).ToArray();
-                return LegacyBoundedUtilityResponse(new { pattern = pattern.GetString(), match_count = root.GetProperty("matchCount").GetInt32(), matches }, LegacySnapshot().State);
+                var search = new { pattern = pattern.GetString(), match_count = root.GetProperty("matchCount").GetInt32(), matches };
+                return LegacySearchResponse(search);
             }
             var key = name == "output_checkpoint" ? "name" : "checkpoint";
             if (!arguments.TryGetValue(key, out var checkpoint) || checkpoint.ValueKind != JsonValueKind.String)
@@ -4151,10 +4159,13 @@ internal static partial class Program
             long maxMatches = 20;
             if (arguments.TryGetValue("max_matches", out var maxValue) && !TryReadOutputLineCount(maxValue, out maxMatches))
                 return LegacyError("Unsupported or invalid argument.");
-            if (maxMatches > 256 || maxMatches < int.MinValue) return LegacyError("OUTPUT_ASSERT_TOO_LARGE");
+            if (maxMatches < int.MinValue) return LegacyError("OUTPUT_ASSERT_TOO_LARGE");
             try
             {
-                var data = _legacyOutputEvidence.Assert(checkpoint.GetString()!, required, forbidden, regex, (int)maxMatches, buffer, cancellationToken);
+                // A declared count above the stored one is accepted; the stored count, the 256 KiB
+                // evidence budget and assertion truth still bound what is materialized.
+                var data = _legacyOutputEvidence.Assert(checkpoint.GetString()!, required, forbidden, regex,
+                    (int)Math.Min(maxMatches, int.MaxValue), buffer, cancellationToken);
                 return LegacyEvidenceResponse(data, checkpoint: false);
             }
             catch (InvalidOperationException ex) { return LegacyError(ex.Message); }
@@ -4244,11 +4255,16 @@ internal static partial class Program
                 }
                 var required = probe["required"] is JsonArray requiredItems ? requiredItems.Select(item => item!.GetValue<string>()).ToArray() : [];
                 var forbidden = probe["forbidden"] is JsonArray forbiddenItems ? forbiddenItems.Select(item => item!.GetValue<string>()).ToArray() : [];
-                var maxMatches = probe["max_matches"]?.GetValue<int>() ?? 20;
+                var maxMatches = 20L;
+                if (probe["max_matches"] is JsonValue maxValue)
+                {
+                    maxMatches = maxValue.TryGetValue<long>(out var declared) ? declared : 20;
+                }
                 JsonObject result;
                 try
                 {
-                    result = JsonSerializer.SerializeToNode(_legacyOutputEvidence.Assert(checkpoint, required, forbidden, false, maxMatches, buffer, cancellationToken))!.AsObject();
+                    if (maxMatches < int.MinValue) throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
+                    result = JsonSerializer.SerializeToNode(_legacyOutputEvidence.Assert(checkpoint, required, forbidden, probe["regex"]?.GetValue<bool>() ?? true, (int)Math.Min(maxMatches, int.MaxValue), buffer, cancellationToken))!.AsObject();
                 }
                 catch (InvalidOperationException exception)
                 {
@@ -4280,7 +4296,9 @@ internal static partial class Program
             var observed = new JsonObject
             {
                 ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate", ["status"] = "BLOCKED", ["value"] = null,
+                ["kind"] = "debug.evaluate",
+                ["status"] = "BLOCKED",
+                ["value"] = null,
             };
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;
@@ -4543,6 +4561,16 @@ internal static partial class Program
             var result = LegacyResponse(data, state);
             return result.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                 ? result : LegacyError("Inspection result exceeds 256 KiB.", state);
+        }
+
+        // search_output echoes the caller's bounded pattern, so its declared total bound exceeds the
+        // 256 KiB generated-evidence bound that LegacyBoundedUtilityResponse enforces.
+        private CallToolResult LegacySearchResponse(object data)
+        {
+            var state = LegacySnapshot().State;
+            var result = LegacyResponse(data, state);
+            return result.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= DapOutputSearch.LegacyMaximumResponseBytes
+                ? result : LegacyError("OUTPUT_SEARCH_TOO_LARGE", state);
         }
 
         private async Task<(object? Data, string? Error, string? Context, NetCoreDbgSession? Session)> LegacyWriteMemoryAsync(
@@ -9664,15 +9692,15 @@ internal static partial class Program
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode true is unsupported.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"const":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or literal output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("run_runtime_smoke", "Run an admitted native file.json or literal output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_probe", "Validate a Windows file.json or literal output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_probe", "Start a durable Windows file.json or literal output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_plan", "Start an admitted native file.json or literal output.since or output.field or debug.evaluate plan; plan_path and agent_mode are blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("run_runtime_smoke", "Run an admitted native file.json or output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_probe", "Validate a file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_probe", "Start a durable file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_plan", "Start an admitted native file.json or output.since or output.field or debug.evaluate plan; plan_path and agent_mode are blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_result", "Get a retained native runtime-smoke result owned by this mux client.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned native runtime-smoke result; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_stop", "Cancel or join an owned native runtime-smoke run; an undrained run stays nonfinal.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_start", "Start an admitted native file.json or literal output.since or output.field or debug.evaluate runtime-smoke plan.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_start", "Start an admitted native file.json or output.since or output.field or debug.evaluate runtime-smoke plan.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_evidence_bundle", "Read bounded lifecycle evidence for an owned native runtime-smoke run; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":128}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_mark_event_cursor", "Mark an owned native lifecycle cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),

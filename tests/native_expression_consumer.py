@@ -918,7 +918,7 @@ async def probe_source(peer: Peer, project: Path, case: dict) -> dict:
     )
     return {
         "request": exchange["request"],
-        "response": exchange["response"].get("result"),
+        "response": exchange["response"],
         "norm": regex_route_norm(exchange["response"].get("result")),
     }
 
@@ -1227,6 +1227,8 @@ async def probe_output_journey(
                 probe = {"kind": "output.since", "phase": "after", "checkpoint": "parity", "required": [EXPRESSION_OUTPUT_PATTERN]}
                 if mode == "literal":
                     probe["regex"] = False
+                else:
+                    probe["max_matches"] = CANDIDATE_ASSERT_MATCH_LIMIT + 1
                 plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "expression-output", "transitions": [{"probes": [probe]}]}]}
                 exchange = await asyncio.wait_for(peer.call_raw("run_runtime_smoke", {"plan": plan}), CALL_TIMEOUT)
                 calls.append(exchange)

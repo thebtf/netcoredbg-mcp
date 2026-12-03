@@ -9,7 +9,6 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 internal static class LegacyRuntimeSmokeFileRunner
 {
     private const int MaxFileBytes = 16 * 1024 * 1024;
-    private static readonly Regex JsonPath = new(@"\A\$(?:\.[A-Za-z_][A-Za-z0-9_]*)+\z", RegexOptions.CultureInvariant);
 
     internal static JsonObject Validate(JsonNode? plan)
     {
@@ -17,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         result["accepted_action_kinds"] = new JsonArray("ui.noop");
         result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate");
         result["accepted_probe_phases"] = new JsonArray("after");
-        result["native_execution_subset"] = "One inline v2 case with up to 16 after-only file.json (Windows fixed drive), literal output.since, output.field, or debug.evaluate probes in order; evaluation requires a selected stopped frame and can execute code. Optional ui.noop, default budgets, and no cleanup. Validation vocabulary does not imply broader execution support.";
+        result["native_execution_subset"] = "One inline v2 case with up to 16 after-only file.json (local regular files on Windows and Linux), output.since, output.field, or debug.evaluate probes in order; evaluation requires a selected stopped frame and can execute code. Optional ui.noop, default budgets, and no cleanup. Validation vocabulary does not imply broader execution support.";
         if (Text(result["status"]) == "INVALID_SETUP") return result;
         string? reason = Unsupported(plan);
         if (reason is not null)
@@ -72,9 +71,9 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             if (!Only(probe, "kind", "phase", "name", "checkpoint", "required", "forbidden", "regex", "max_matches")) return "unsupported output.since field";
             if (probe["checkpoint"] is not null && Text(probe["checkpoint"]) is null) return "checkpoint must be a string or null";
-            if (probe["regex"] is not JsonValue regex || !regex.TryGetValue<bool>(out var useRegex) || useRegex) return "output.since requires regex=false until Python regex compatibility is established";
+            if (probe.ContainsKey("regex") && (probe["regex"] is not JsonValue regex || !regex.TryGetValue<bool>(out _))) return "regex must be a boolean";
             if (!Patterns(probe["required"]) || !Patterns(probe["forbidden"])) return "output.since patterns must be bounded lists of strings";
-            if (probe.ContainsKey("max_matches") && (probe["max_matches"] is not JsonValue max || !max.TryGetValue<int>(out var count) || count is < 0 or > 256)) return "max_matches must be an integer between 0 and 256";
+            if (probe.ContainsKey("max_matches") && !Integer(probe["max_matches"], out _)) return "max_matches must be an integer or a JSON integer form";
             return null;
         }
         if (Text(probe["kind"]) == "output.field")
@@ -91,20 +90,21 @@ internal static class LegacyRuntimeSmokeFileRunner
             return null;
         }
         if (Text(probe["kind"]) != "file.json") return "only file.json, output.since, output.field, and debug.evaluate probes are supported";
-        if (!OperatingSystem.IsWindows()) return "native file observation is currently Windows-only";
-        if (!Only(probe, "kind", "phase", "name", "path", "jsonpath", "expected")) return "unsupported probe field";
+        if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native file observation requires Windows or 64-bit Linux";
+        if (!Only(probe, "kind", "phase", "name", "path", "jsonpath", "expected", "expect")) return "unsupported probe field";
         string? path = Text(probe["path"]);
-        if (path is null || !LocalFilePath(path)) return "file path must be on a Windows drive reported as fixed, without device names or alternate streams";
+        if (path is null || !LocalFilePath(path)) return OperatingSystem.IsWindows()
+            ? "file path must be on a Windows drive reported as fixed, without device names or alternate streams"
+            : "file path must be an absolute local Linux path";
         if (string.Equals(Path.GetFileName(path), "diagnostic-latest.json", StringComparison.Ordinal)) return "diagnostic-latest.json alias is not supported";
-        string? expression = Text(probe["jsonpath"]);
-        if (expression is null || !JsonPath.IsMatch(expression)) return "only simple dotted identifier JSONPath expressions are supported";
-        if (probe.ContainsKey("expected") && probe["expected"] is not null && Text(probe["expected"]) is null) return "only string or null expectations are supported";
-        if (Text(probe["expected"]) is string expected && expected.StartsWith("contains:", StringComparison.Ordinal)) return "contains expectations are not supported";
+        if (Text(probe["jsonpath"]) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength }) return "jsonpath must be a nonempty bounded expression";
         return null;
     }
 
     private static bool LocalFilePath(string path)
     {
+        if (!OperatingSystem.IsWindows()) return LinuxRegularJsonFile.Supported && path.StartsWith('/') &&
+            !path.StartsWith("//", StringComparison.Ordinal) && !path.Contains('\0');
         if (path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
         foreach (string part in path[3..].Split(['\\', '/']))
         {
@@ -330,30 +330,37 @@ internal static class LegacyRuntimeSmokeFileRunner
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string current = Path.GetPathRoot(path)!;
-            string[] parts = path[current.Length..].Split(['\\', '/']);
-            for (int i = 0; i < parts.Length; i++)
+            if (OperatingSystem.IsWindows())
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                current = Path.Combine(current, parts[i]);
-                var attributes = File.GetAttributes(current);
-                if ((attributes & (FileAttributes.Device | FileAttributes.ReparsePoint)) != 0 ||
-                    (i == parts.Length - 1 && (attributes & FileAttributes.Directory) != 0) ||
-                    (i != parts.Length - 1 && (attributes & FileAttributes.Directory) == 0))
+                string current = Path.GetPathRoot(path)!;
+                string[] parts = path[current.Length..].Split(['\\', '/']);
+                for (int i = 0; i < parts.Length; i++)
                 {
-                    result["reason"] = "path is not a regular file or contains a reparse point";
-                    result["missing_side"] = "file";
-                    return result;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    current = Path.Combine(current, parts[i]);
+                    var attributes = File.GetAttributes(current);
+                    if ((attributes & (FileAttributes.Device | FileAttributes.ReparsePoint)) != 0 ||
+                        (i == parts.Length - 1 && (attributes & FileAttributes.Directory) != 0) ||
+                        (i != parts.Length - 1 && (attributes & FileAttributes.Directory) == 0))
+                    {
+                        result["reason"] = "path is not a regular file or contains a reparse point";
+                        result["missing_side"] = "file";
+                        return result;
+                    }
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var resolvedPath = path;
+            await using var stream = OperatingSystem.IsWindows()
+                ? new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 8192, FileOptions.Asynchronous | FileOptions.SequentialScan)
+                : LinuxRegularJsonFile.Open(path, MaxFileBytes, out resolvedPath);
+            result["resolved_path"] = resolvedPath;
             if (!stream.CanSeek || stream.Length > MaxFileBytes)
             {
                 result["reason"] = $"file is not a regular file or exceeds {MaxFileBytes} bytes";
                 return result;
             }
-            using var buffer = new MemoryStream();
+            using var buffer = new MemoryStream((int)Math.Min(stream.Length, MaxFileBytes));
             var bytes = new byte[8192];
             int count;
             while ((count = await stream.ReadAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false)) != 0)
@@ -366,20 +373,41 @@ internal static class LegacyRuntimeSmokeFileRunner
                 buffer.Write(bytes, 0, count);
             }
             cancellationToken.ThrowIfCancellationRequested();
-            string json = new UTF8Encoding(false, true).GetString(buffer.GetBuffer(), 0, checked((int)buffer.Length));
-            JsonNode? value = JsonNode.Parse(json);
-            foreach (string part in expression[2..].Split('.')) value = value is JsonObject obj && obj.TryGetPropertyValue(part, out var child) ? child : null;
-            result["value"] = value?.DeepClone();
+            var document = LegacySmokeJson.Read(buffer.GetBuffer().AsSpan(0, checked((int)buffer.Length)));
+            var matches = LegacyJsonPath.Select(expression, document, cancellationToken);
+            JsonNode? value = matches.Count switch { 0 => null, 1 => matches[0], _ => new JsonArray(matches.ToArray()) };
             result["jsonpath"] = expression;
-            result["evidence_ref"] = $"file:{Path.GetFileName(path)}:{expression}";
-            result["status"] = "PASS";
-            if (probe.ContainsKey("expected"))
+            if (!LegacySmokeJson.FitsWire(value))
             {
-                result["expected"] = probe["expected"]?.DeepClone();
-                if (!Equal(value, probe["expected"])) { result["status"] = "FAIL"; result["reason"] = "expected value did not match"; }
+                result["reason"] = "Selected JSON value contains an unpaired Unicode surrogate and cannot be returned as MCP text.";
+                return result;
+            }
+            result["value"] = value;
+            result["evidence_ref"] = $"file:{Path.GetFileName(resolvedPath)}:{expression}";
+            result["status"] = "PASS";
+            if (probe.TryGetPropertyValue("expected", out var expected) || probe.TryGetPropertyValue("expect", out expected))
+            {
+                result["expected"] = expected?.DeepClone();
+                bool matchesExpected = Text(expected) is string text && text.StartsWith("contains:", StringComparison.Ordinal)
+                    ? LegacyRuntimeSmokeV2.PyString(value).Contains(text[9..], StringComparison.Ordinal)
+                    : Equal(value, expected);
+                if (!matchesExpected) { result["status"] = "FAIL"; result["reason"] = "expected value did not match"; }
             }
         }
         catch (OperationCanceledException) { throw; }
+        catch (LegacyJsonPathBoundException ex)
+        {
+            result["status"] = "BLOCKED";
+            result["reason"] = ex.Message;
+            result["jsonpath"] = expression;
+        }
+        catch (LegacyJsonPathException ex)
+        {
+            result["reason"] = "jsonpath evaluation failed";
+            result["jsonpath"] = expression;
+            result["error"] = ex.Message;
+        }
+        catch (NotRegularJsonFileException) { result["reason"] = "path is not a file"; result["missing_side"] = "file"; }
         catch (FileNotFoundException) { result["reason"] = "json file missing"; result["missing_side"] = "file"; }
         catch (DirectoryNotFoundException) { result["reason"] = "json file missing"; result["missing_side"] = "file"; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or DecoderFallbackException or ArgumentException or NotSupportedException)
@@ -393,7 +421,15 @@ internal static class LegacyRuntimeSmokeFileRunner
     private static bool Equal(JsonNode? left, JsonNode? right)
     {
         if (left is null || right is null) return left is null && right is null;
-        return Text(left) is string actual && Text(right) is string expected && actual == expected;
+        if (left is JsonArray sequence && right is JsonArray other)
+            return sequence.Count == other.Count && sequence.Select((item, i) => Equal(item, other[i])).All(equal => equal);
+        if (left is JsonObject mapping && right is JsonObject comparison)
+            return mapping.Count == comparison.Count && mapping.All(pair => comparison.TryGetPropertyValue(pair.Key, out var item) && Equal(pair.Value, item));
+        if (left.GetValueKind() is JsonValueKind.True or JsonValueKind.False && right.GetValueKind() == JsonValueKind.Number)
+            return JsonNode.DeepEquals(JsonValue.Create(left.GetValue<bool>() ? 1 : 0), right);
+        if (right.GetValueKind() is JsonValueKind.True or JsonValueKind.False && left.GetValueKind() == JsonValueKind.Number)
+            return Equal(right, left);
+        return JsonNode.DeepEquals(left, right);
     }
 
     private static JsonNode? Compact(JsonNode? value)
@@ -464,5 +500,10 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static bool Only(JsonObject obj, params string[] accepted) => obj.All(pair => accepted.Contains(pair.Key, StringComparer.Ordinal));
     private static bool IntegerEquals(JsonNode? node, int expected) => node is JsonValue value && value.TryGetValue<int>(out int actual) && actual == expected;
+    private static bool Integer(JsonNode? node, out long value)
+    {
+        value = 0;
+        return node is JsonValue candidate && candidate.TryGetValue<long>(out value);
+    }
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 }

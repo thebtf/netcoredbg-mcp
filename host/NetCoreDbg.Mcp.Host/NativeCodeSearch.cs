@@ -127,6 +127,9 @@ internal sealed class NativeCodeSearch
         var timeout = OptionalDouble(arguments, "timeout_seconds", 5.0);
         var maxResults = OptionalInt32(arguments, "max_results", 1000);
         var engine = await CreateEngineAsync(context, cancellationToken).ConfigureAwait(false);
+        if (pattern.Length == 0) throw new ArgumentException("Search pattern must not be empty");
+        if (timeout <= 0) throw new ArgumentException("timeout_seconds must be positive");
+        if (maxResults < 1) throw new ArgumentException("max_results must be at least 1");
         var results = ToJson(engine.SearchSource(pattern, fileGlob, timeout, maxResults, cancellationToken));
         return Success(new JsonObject
         {

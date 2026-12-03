@@ -1,0 +1,813 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
+
+internal enum LegacyJsonPathErrorKind
+{
+    /// <summary>The reference raises <c>JsonPathLexerError</c>; the probe reports a failed evaluation.</summary>
+    Lexer,
+
+    /// <summary>The reference raises <c>JsonPathParserError</c>; the probe reports a failed evaluation.</summary>
+    Parser,
+
+    /// <summary>The reference raises something else, so the probe has no defined result to match.</summary>
+    Evaluation
+}
+
+internal sealed class LegacyJsonPathException(LegacyJsonPathErrorKind kind, string errorType, string message) : Exception(message)
+{
+    internal LegacyJsonPathErrorKind Kind { get; } = kind;
+
+    internal string ErrorType { get; } = errorType;
+}
+
+/// <summary>
+/// Raised when the native engine stops at a bound the reference does not have. It is never
+/// reported as a match, a miss or a reference error: the probe refuses explicitly instead.
+/// </summary>
+internal sealed class LegacyJsonPathBoundException(string resource, int limit)
+    : Exception($"JSONPath {resource} exceeded the native bound of {limit}")
+{
+    internal string Resource { get; } = resource;
+
+    internal int Limit { get; } = limit;
+}
+
+/// <summary>
+/// The base parser of jsonpath-ng 1.8.0 (not the <c>ext</c> dialect) with the evaluation rules
+/// of that release. Indices count Unicode code points as CPython does; lone surrogates stay
+/// single code units. Recursion, traversal work and result size are bounded, and every step
+/// observes the caller's cancellation token.
+/// </summary>
+internal static class LegacyJsonPath
+{
+    internal const int MaxExpressionLength = 4096;
+    internal const int MaxMatches = 4096;
+    private const int MaxVisits = 500_000;
+    private const int MaxDepth = 256;
+
+    internal static IReadOnlyList<JsonNode?> Select(string expression, JsonNode? document, CancellationToken cancellationToken)
+    {
+        if (expression.Length > MaxExpressionLength) throw new LegacyJsonPathBoundException("expression length", MaxExpressionLength);
+        Node root = new Parser(expression).Parse();
+        var budget = new Budget(cancellationToken);
+        List<Datum?> matches = Find(root, new Datum(document, null), budget, 0);
+        var values = new List<JsonNode?>(matches.Count);
+        foreach (Datum? match in matches)
+        {
+            budget.Step();
+            if (match is null) throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "AttributeError",
+                "'NoneType' object has no attribute 'value'");
+            budget.ReserveOutput(match.Value);
+            values.Add(match.Value?.DeepClone());
+        }
+        return values;
+    }
+
+    private static List<Datum?> Find(Node node, Datum? datum, Budget budget, int depth)
+    {
+        budget.Enter(depth);
+        switch (node)
+        {
+            case RootNode:
+                {
+                    Datum? top = datum;
+                    while (top?.Parent is not null) top = top.Parent;
+                    return [new Datum(top?.Value, null)];
+                }
+            case ThisNode:
+                return [datum ?? new Datum(null, null)];
+            case ParentNode:
+                // The reference returns its context unchanged, so a root-level `parent` yields
+                // None and only fails when something reads `.value` from it.
+                return [datum?.Parent];
+            case FieldsNode fields:
+                return FindFields(fields.Fields, datum ?? new Datum(null, null), budget);
+            case IndexNode index:
+                return FindIndex(index.Indices, datum ?? new Datum(null, null), budget);
+            case SliceNode slice:
+                return FindSlice(slice, datum ?? new Datum(null, null), budget);
+            case ChildNode child:
+                {
+                    var matches = new List<Datum?>();
+                    foreach (Datum? left in Find(child.Left, datum, budget, depth + 1))
+                        Append(matches, Find(child.Right, left, budget, depth + 1));
+                    return matches;
+                }
+            case UnionNode union:
+                {
+                    List<Datum?> matches = Find(union.Left, datum, budget, depth + 1);
+                    Append(matches, Find(union.Right, datum, budget, depth + 1));
+                    return matches;
+                }
+            case IntersectNode:
+                throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "NotImplementedError", "");
+            case WhereNode where:
+                {
+                    var matches = new List<Datum?>();
+                    foreach (Datum? candidate in Find(where.Left, datum, budget, depth + 1))
+                    {
+                        bool hit = Find(where.Right, candidate, budget, depth + 1).Count > 0;
+                        if (hit != where.Negate) matches.Add(candidate);
+                    }
+                    return matches;
+                }
+            case DescendantsNode descendants:
+                {
+                    var matches = new List<Datum?>();
+                    foreach (Datum? start in Find(descendants.Left, datum, budget, depth + 1))
+                        Descend(descendants.Right, start ?? new Datum(null, null), matches, budget, depth + 1);
+                    return matches;
+                }
+            default:
+                throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "NotImplementedError", "");
+        }
+    }
+
+    private static void Descend(Node right, Datum datum, List<Datum?> matches, Budget budget, int depth)
+    {
+        budget.Enter(depth);
+        Append(matches, Find(right, datum, budget, depth + 1));
+        switch (datum.Value)
+        {
+            case JsonArray array:
+                for (int i = 0; i < array.Count; i++)
+                    Descend(right, new Datum(array[i], datum), matches, budget, depth + 1);
+                break;
+            case JsonObject obj:
+                foreach (var property in obj)
+                    Descend(right, new Datum(property.Value, datum), matches, budget, depth + 1);
+                break;
+        }
+    }
+
+    private static void Append(List<Datum?> matches, List<Datum?> addition)
+    {
+        if (addition.Count > MaxMatches - matches.Count) throw new LegacyJsonPathBoundException("match count", MaxMatches);
+        matches.AddRange(addition);
+    }
+
+    private static List<Datum?> FindFields(string[] fields, Datum datum, Budget budget)
+    {
+        if (datum.Value is not JsonObject obj) return [];
+        if (Array.IndexOf(fields, "*") >= 0)
+        {
+            if (obj.Count > MaxMatches) throw new LegacyJsonPathBoundException("match count", MaxMatches);
+            var all = new List<Datum?>(obj.Count);
+            foreach (var property in obj) { budget.Step(); all.Add(new Datum(property.Value, datum)); }
+            return all;
+        }
+        var matches = new List<Datum?>(fields.Length);
+        foreach (string field in fields)
+        {
+            budget.Step();
+            if (obj.TryGetPropertyValue(field, out var value)) matches.Add(new Datum(value, datum));
+        }
+        return matches;
+    }
+
+    private static List<Datum?> FindIndex(Number[] indices, Datum datum, Budget budget)
+    {
+        if (!IsTruthy(datum.Value)) return [];
+        int length = Length(datum.Value);
+        var matches = new List<Datum?>(indices.Length);
+        foreach (Number index in indices)
+        {
+            budget.Step();
+            if (index.Overflow)
+            {
+                if (!index.Negative) continue;
+                throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation,
+                    datum.Value is JsonObject ? "KeyError" : "IndexError", OutOfRangeMessage(datum.Value, index));
+            }
+            if (length <= index.Value) continue;
+            matches.Add(new Datum(ElementAt(datum.Value, index.Value, length), datum));
+        }
+        return matches;
+    }
+
+    private static string OutOfRangeMessage(JsonNode? value, Number index) => value switch
+    {
+        JsonObject => $"'{index.Canonical}'",
+        JsonArray => "list index out of range",
+        _ => "string index out of range"
+    };
+
+    private static List<Datum?> FindSlice(SliceNode slice, Datum datum, Budget budget)
+    {
+        if (datum.Value is null) return [];
+        // The reference wraps a dictionary or scalar into a one-element list before slicing.
+        bool sequence = datum.Value is JsonArray;
+        int length = sequence ? ((JsonArray)datum.Value!).Count : 1;
+        var matches = new List<Datum?>();
+        long stride = slice.Step is not Number step ? 1 : step.Overflow
+            ? (step.Negative ? long.MinValue : long.MaxValue) : step.Value;
+        if (stride == 0) throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "ValueError", "slice step cannot be zero");
+        // No legal index is more than length steps away. Clamping the stride keeps
+        // i + stride representable even for a Python arbitrary-precision slice.
+        stride = Math.Clamp(stride, -(long)length - 1, (long)length + 1);
+        foreach (int i in SliceIndices(length, slice.Start, slice.End, stride))
+        {
+            budget.Step();
+            if (matches.Count == MaxMatches) throw new LegacyJsonPathBoundException("match count", MaxMatches);
+            matches.Add(new Datum(SequenceItem(datum.Value, sequence, i), datum));
+        }
+        return matches;
+    }
+
+    private static JsonNode? SequenceItem(JsonNode? value, bool sequence, int index) =>
+        sequence ? ((JsonArray)value!)[index] : value;
+
+    private static IEnumerable<int> SliceIndices(int length, Number? start, Number? end, long step)
+    {
+        long lower = step < 0 ? -1 : 0;
+        long upper = step < 0 ? length - 1 : length;
+        long from = start is Number rawStart
+            ? Normalize(rawStart, length, lower, upper)
+            : step < 0 ? length - 1 : 0;
+        long to = end is Number rawEnd
+            ? Normalize(rawEnd, length, lower, upper)
+            : step < 0 ? -1 : length;
+        if (step > 0)
+            for (long i = from; i < to; i += step) yield return (int)i;
+        else
+            for (long i = from; i > to; i += step) yield return (int)i;
+    }
+
+    private static long Normalize(Number number, int length, long lower, long upper)
+    {
+        if (number.Overflow) return number.Negative ? lower : upper;
+        long raw = number.Value;
+        if (raw < 0) return raw < -(long)length - 1 ? lower : Math.Max(raw + length, lower);
+        return Math.Min(raw, upper);
+    }
+
+    private static JsonNode? ElementAt(JsonNode? value, long index, int length)
+    {
+        if (value is JsonObject)
+            throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "KeyError",
+                $"'{index.ToString(CultureInfo.InvariantCulture)}'");
+        if (index < -(long)length) throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "IndexError",
+            value is JsonArray ? "list index out of range" : "string index out of range");
+        int position = index < 0 ? length + (int)index : (int)index;
+        if (value is JsonArray array)
+        {
+            if (position < 0 || position >= array.Count)
+                throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "IndexError", "list index out of range");
+            return array[position];
+        }
+        var text = (string)value!;
+        if (position < 0 || position >= length)
+            throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "IndexError", "string index out of range");
+        return JsonValue.Create(CodePointAt(text, position));
+    }
+
+    private static int Length(JsonNode? value)
+    {
+        switch (value)
+        {
+            case JsonArray array:
+                return array.Count;
+            case JsonObject obj:
+                return obj.Count;
+            default:
+                {
+                    var scalar = (JsonValue)value!;
+                    if (scalar.TryGetValue<bool>(out _))
+                        throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "TypeError",
+                            "object of type 'bool' has no len()");
+                    if (scalar.TryGetValue<string>(out string? text)) return CodePointCount(text);
+                    if (scalar.TryGetValue<int>(out _) || scalar.TryGetValue<long>(out _))
+                        throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "TypeError",
+                            "object of type 'int' has no len()");
+                    throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "TypeError",
+                        "object of type 'float' has no len()");
+                }
+        }
+    }
+
+    private static bool IsTruthy(JsonNode? value)
+    {
+        switch (value)
+        {
+            case null:
+                return false;
+            case JsonArray array:
+                return array.Count > 0;
+            case JsonObject obj:
+                return obj.Count > 0;
+            default:
+                {
+                    var scalar = (JsonValue)value!;
+                    if (scalar.TryGetValue<bool>(out bool flag)) return flag;
+                    if (scalar.TryGetValue<string>(out string? text)) return CodePointCount(text) > 0;
+                    if (scalar.TryGetValue<int>(out int integer)) return integer != 0;
+                    if (scalar.TryGetValue<long>(out long wide)) return wide != 0;
+                    return scalar.TryGetValue<double>(out double number) && number != 0;
+                }
+        }
+    }
+
+    private static int CodePointCount(string text)
+    {
+        int count = 0;
+        for (int i = 0; i < text.Length; i++, count++)
+            if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) i++;
+        return count;
+    }
+
+    private static string CodePointAt(string text, int position)
+    {
+        int index = 0;
+        for (int i = 0; i < text.Length; i++, index++)
+        {
+            bool pair = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]);
+            if (index == position) return pair ? text.Substring(i, 2) : text.Substring(i, 1);
+            if (pair) i++;
+        }
+        throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Evaluation, "IndexError", "string index out of range");
+    }
+
+    private sealed class Budget(CancellationToken cancellationToken)
+    {
+        private int _visits;
+        private const int OutputUnits = 1024 * 1024;
+        private long _remainingOutput = OutputUnits;
+
+        internal void ReserveOutput(JsonNode? value)
+        {
+            Step();
+            if (--_remainingOutput < 0) throw new LegacyJsonPathBoundException("output size", OutputUnits);
+            if (value is JsonArray array) foreach (var child in array) ReserveOutput(child);
+            else if (value is JsonObject obj) foreach (var pair in obj)
+            {
+                _remainingOutput -= pair.Key.Length;
+                ReserveOutput(pair.Value);
+            }
+            else if (value is JsonValue scalar && scalar.TryGetValue<string>(out var text) &&
+                (_remainingOutput -= text.Length) < 0) throw new LegacyJsonPathBoundException("output size", OutputUnits);
+        }
+
+        internal void Step()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (++_visits > MaxVisits) throw new LegacyJsonPathBoundException("evaluation steps", MaxVisits);
+        }
+
+        internal void Enter(int depth)
+        {
+            if (depth > MaxDepth) throw new LegacyJsonPathBoundException("evaluation depth", MaxDepth);
+            Step();
+        }
+    }
+
+    private sealed class Datum(JsonNode? value, Datum? parent)
+    {
+        internal JsonNode? Value { get; } = value;
+
+        internal Datum? Parent { get; } = parent;
+    }
+
+    private readonly record struct Number(string Canonical, long Value, bool Negative, bool Overflow);
+
+    private abstract class Node;
+
+    private sealed class RootNode : Node;
+
+    private sealed class ThisNode : Node;
+
+    private sealed class ParentNode : Node;
+
+    private sealed class FieldsNode(string[] fields) : Node
+    {
+        internal string[] Fields { get; } = fields;
+    }
+
+    private sealed class IndexNode(Number[] indices) : Node
+    {
+        internal Number[] Indices { get; } = indices;
+    }
+
+    private sealed class SliceNode(Number? start, Number? end, Number? step) : Node
+    {
+        internal Number? Start { get; } = start;
+
+        internal Number? End { get; } = end;
+
+        internal Number? Step { get; } = step;
+    }
+
+    private sealed class ChildNode(Node left, Node right) : Node
+    {
+        internal Node Left { get; } = left;
+
+        internal Node Right { get; } = right;
+    }
+
+    private sealed class DescendantsNode(Node left, Node right) : Node
+    {
+        internal Node Left { get; } = left;
+
+        internal Node Right { get; } = right;
+    }
+
+    private sealed class UnionNode(Node left, Node right) : Node
+    {
+        internal Node Left { get; } = left;
+
+        internal Node Right { get; } = right;
+    }
+
+    private sealed class IntersectNode : Node;
+
+    private sealed class WhereNode(Node left, Node right, bool negate) : Node
+    {
+        internal Node Left { get; } = left;
+
+        internal Node Right { get; } = right;
+
+        internal bool Negate { get; } = negate;
+    }
+
+    private enum TokenKind
+    {
+        End,
+        Root,
+        Dot,
+        DoubleDot,
+        Star,
+        LeftBracket,
+        RightBracket,
+        LeftParen,
+        RightParen,
+        Comma,
+        Colon,
+        Pipe,
+        Amp,
+        Tilde,
+        Number,
+        Identifier,
+        Where,
+        WhereNot,
+        Named
+    }
+
+    private readonly record struct Token(TokenKind Kind, string Text, Number Number, int Line, int Position)
+    {
+        internal int Column(int latestNewline) => Position - latestNewline;
+
+        internal string TypeName => Kind switch
+        {
+            TokenKind.Root => "$",
+            TokenKind.Dot => ".",
+            TokenKind.DoubleDot => "DOUBLEDOT",
+            TokenKind.Star => "*",
+            TokenKind.LeftBracket => "[",
+            TokenKind.RightBracket => "]",
+            TokenKind.LeftParen => "(",
+            TokenKind.RightParen => ")",
+            TokenKind.Comma => ",",
+            TokenKind.Colon => ":",
+            TokenKind.Pipe => "|",
+            TokenKind.Amp => "&",
+            TokenKind.Tilde => "~",
+            TokenKind.Number => "NUMBER",
+            TokenKind.Identifier => "ID",
+            TokenKind.Where => "WHERE",
+            TokenKind.WhereNot => "WHERENOT",
+            _ => "NAMED_OPERATOR"
+        };
+
+        internal string Display => Kind is TokenKind.Number ? Number.Canonical : Text;
+    }
+
+    /// <summary>
+    /// Recursive descent with the precedence table of the reference: <c>..</c> binds loosest,
+    /// then <c>.</c>, <c>|</c>, <c>&amp;</c>, <c>where</c>, <c>wherenot</c>. A bracket carries no
+    /// precedence, so a pending operator always reduces before it and the bracket applies to the
+    /// whole expression built so far. That reproduces the LALR trees of the release.
+    /// </summary>
+    private sealed class Parser
+    {
+        private const int MaxNesting = 256;
+        private readonly List<Token> _tokens;
+        private readonly int _latestNewline;
+        private int _index;
+        private int _depth;
+
+        internal Parser(string expression)
+        {
+            _tokens = Lex(expression, out _latestNewline);
+        }
+
+        internal Node Parse()
+        {
+            Node root = ParseExpression(0);
+            if (_tokens[_index].Kind is not TokenKind.End) throw ParseError(_tokens[_index]);
+            return root;
+        }
+
+        private Node ParseExpression(int minimumPrecedence)
+        {
+            if (++_depth > MaxNesting) throw new LegacyJsonPathBoundException("expression nesting", MaxNesting);
+            Node left = ParseOperand();
+            while (true)
+            {
+                Token token = _tokens[_index];
+                int precedence = Precedence(token.Kind);
+                if (token.Kind is TokenKind.End || precedence < minimumPrecedence)
+                {
+                    _depth--;
+                    return left;
+                }
+                if (token.Kind is TokenKind.LeftBracket)
+                {
+                    left = new ChildNode(left, ParseBracket());
+                    continue;
+                }
+                _index++;
+                Node right = ParseExpression(precedence + 1);
+                left = token.Kind switch
+                {
+                    TokenKind.Dot => new ChildNode(left, right),
+                    TokenKind.DoubleDot => new DescendantsNode(left, right),
+                    TokenKind.Pipe => new UnionNode(left, right),
+                    TokenKind.Amp => new IntersectNode(),
+                    TokenKind.Where => new WhereNode(left, right, negate: false),
+                    _ => new WhereNode(left, right, negate: true)
+                };
+            }
+        }
+
+        private static int Precedence(TokenKind kind) => kind switch
+        {
+            TokenKind.LeftBracket => 0,
+            TokenKind.DoubleDot => 2,
+            TokenKind.Dot => 3,
+            TokenKind.Pipe => 4,
+            TokenKind.Amp => 5,
+            TokenKind.Where => 6,
+            TokenKind.WhereNot => 7,
+            _ => -1
+        };
+
+        private Node ParseOperand()
+        {
+            Token token = _tokens[_index];
+            switch (token.Kind)
+            {
+                case TokenKind.Root:
+                    _index++;
+                    return new RootNode();
+                case TokenKind.Identifier:
+                    _index++;
+                    return new FieldsNode([token.Text]);
+                case TokenKind.Number:
+                    _index++;
+                    return new FieldsNode([token.Number.Canonical]);
+                case TokenKind.Star:
+                    _index++;
+                    return new FieldsNode(["*"]);
+                case TokenKind.Named:
+                    _index++;
+                    return token.Text switch
+                    {
+                        "this" => new ThisNode(),
+                        "parent" => new ParentNode(),
+                        _ => throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Parser, "JsonPathParserError",
+                            $"Unknown named operator `{token.Text}` at {token.Line}:{token.Position}")
+                    };
+                case TokenKind.LeftParen:
+                    {
+                        _index++;
+                        Node inner = ParseExpression(0);
+                        Expect(TokenKind.RightParen);
+                        return inner;
+                    }
+                case TokenKind.LeftBracket:
+                    return ParseBracket();
+                default:
+                    throw ParseError(token);
+            }
+        }
+
+        private Node ParseBracket()
+        {
+            _index++;
+            Token token = _tokens[_index];
+            if (token.Kind is TokenKind.Star)
+            {
+                _index++;
+                Expect(TokenKind.RightBracket);
+                return new SliceNode(null, null, null);
+            }
+            Number? start = token.Kind is TokenKind.Number ? ConsumeNumber() : null;
+            if (_tokens[_index].Kind is TokenKind.Colon)
+            {
+                _index++;
+                Number? end = _tokens[_index].Kind is TokenKind.Number ? ConsumeNumber() : null;
+                Number? step = null;
+                if (_tokens[_index].Kind is TokenKind.Colon)
+                {
+                    _index++;
+                    if (_tokens[_index].Kind is TokenKind.Number) step = ConsumeNumber();
+                }
+                Expect(TokenKind.RightBracket);
+                return new SliceNode(start, end, step);
+            }
+            if (start is Number index)
+            {
+                var indices = new List<Number> { index };
+                while (_tokens[_index].Kind is TokenKind.Comma)
+                {
+                    _index++;
+                    if (_tokens[_index].Kind is not TokenKind.Number) throw ParseError(_tokens[_index]);
+                    indices.Add(ConsumeNumber());
+                }
+                Expect(TokenKind.RightBracket);
+                return new IndexNode([.. indices]);
+            }
+            if (_tokens[_index].Kind is not TokenKind.Identifier) throw ParseError(_tokens[_index]);
+            var fields = new List<string> { _tokens[_index++].Text };
+            while (_tokens[_index].Kind is TokenKind.Comma)
+            {
+                _index++;
+                if (_tokens[_index].Kind is not TokenKind.Identifier) throw ParseError(_tokens[_index]);
+                fields.Add(_tokens[_index++].Text);
+            }
+            Expect(TokenKind.RightBracket);
+            return new FieldsNode([.. fields]);
+        }
+
+        private Number ConsumeNumber() => _tokens[_index++].Number;
+
+        private void Expect(TokenKind kind)
+        {
+            if (_tokens[_index].Kind != kind) throw ParseError(_tokens[_index]);
+            _index++;
+        }
+
+        private LegacyJsonPathException ParseError(Token token) => token.Kind is TokenKind.End
+            ? new LegacyJsonPathException(LegacyJsonPathErrorKind.Parser, "JsonPathParserError",
+                "Parse error near the end of string!")
+            : new LegacyJsonPathException(LegacyJsonPathErrorKind.Parser, "JsonPathParserError",
+                $"Parse error at {token.Line}:{token.Column(_latestNewline)} near token {token.Display} ({token.TypeName})");
+
+        private static List<Token> Lex(string expression, out int latestNewline)
+        {
+            var tokens = new List<Token>();
+            int line = 1;
+            latestNewline = 0;
+            int position = 0;
+            while (position < expression.Length)
+            {
+                char current = expression[position];
+                if (current is ' ' or '\t')
+                {
+                    position++;
+                    continue;
+                }
+                if (current is '\n')
+                {
+                    line++;
+                    latestNewline = position;
+                    position++;
+                    continue;
+                }
+                int column = position - latestNewline;
+                if (current == '.' && position + 1 < expression.Length && expression[position + 1] == '.')
+                {
+                    tokens.Add(new Token(TokenKind.DoubleDot, "..", default, line, position));
+                    position += 2;
+                    continue;
+                }
+                if (current is '\'' or '"' or '`')
+                {
+                    (string value, int next, int closing) = ReadQuoted(expression, position, current, line, column);
+                    tokens.Add(new Token(current is '`' ? TokenKind.Named : TokenKind.Identifier, value, default, line, closing));
+                    position = next;
+                    continue;
+                }
+                if (IsIdentifierStart(expression, position))
+                {
+                    int start = position;
+                    position += char.IsSurrogatePair(expression, position) ? 2 : 1;
+                    while (position < expression.Length && IsIdentifierPart(expression, position))
+                        position += char.IsSurrogatePair(expression, position) ? 2 : 1;
+                    string identifier = expression[start..position];
+                    tokens.Add(new Token(identifier switch
+                    {
+                        "where" => TokenKind.Where,
+                        "wherenot" => TokenKind.WhereNot,
+                        _ => TokenKind.Identifier
+                    }, identifier, default, line, start));
+                    continue;
+                }
+                if (current is '-' || char.IsAsciiDigit(current))
+                {
+                    int start = position;
+                    if (current is '-') position++;
+                    if (position >= expression.Length || !char.IsAsciiDigit(expression[position]))
+                        throw LexerError(line, column, current);
+                    while (position < expression.Length && char.IsAsciiDigit(expression[position])) position++;
+                    tokens.Add(new Token(TokenKind.Number, "", ParseNumber(expression.AsSpan(start, position - start)), line, start));
+                    continue;
+                }
+                tokens.Add(new Token(current switch
+                {
+                    '$' => TokenKind.Root,
+                    '.' => TokenKind.Dot,
+                    '*' => TokenKind.Star,
+                    '[' => TokenKind.LeftBracket,
+                    ']' => TokenKind.RightBracket,
+                    '(' => TokenKind.LeftParen,
+                    ')' => TokenKind.RightParen,
+                    ',' => TokenKind.Comma,
+                    ':' => TokenKind.Colon,
+                    '|' => TokenKind.Pipe,
+                    '&' => TokenKind.Amp,
+                    '~' => TokenKind.Tilde,
+                    _ => throw LexerError(line, column, current)
+                }, current.ToString(), default, line, position));
+                position++;
+            }
+            tokens.Add(new Token(TokenKind.End, "", default, line, expression.Length));
+            return tokens;
+        }
+
+        private static (string Value, int Next, int Closing) ReadQuoted(string expression, int position, char quote, int line, int column)
+        {
+            string state = quote switch { '\'' => "singlequoted", '"' => "doublequoted", _ => "backquoted" };
+            var value = new StringBuilder();
+            int index = position + 1;
+            while (index < expression.Length)
+            {
+                char current = expression[index];
+                if (current == '\\')
+                {
+                    if (index + 1 >= expression.Length)
+                        throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Lexer, "JsonPathLexerError",
+                            $"Error on line {line}, col {index - (position - column)} while lexing {state} field: Unexpected character: \\ ");
+                    value.Append(expression[index + 1]);
+                    index += 2;
+                    continue;
+                }
+                if (current == quote) return (value.ToString(), index + 1, index);
+                value.Append(current);
+                index++;
+            }
+            throw new LegacyJsonPathException(LegacyJsonPathErrorKind.Lexer, "JsonPathLexerError",
+                "Unexpected EOF in string literal or identifier");
+        }
+
+        private static LegacyJsonPathException LexerError(int line, int column, char unexpected) =>
+            new(LegacyJsonPathErrorKind.Lexer, "JsonPathLexerError",
+                $"Error on line {line}, col {column}: Unexpected character: {unexpected} ");
+
+        private static Number ParseNumber(ReadOnlySpan<char> text)
+        {
+            bool negative = text.Length > 0 && text[0] == '-';
+            if (negative) text = text[1..];
+            int offset = 0;
+            while (offset < text.Length - 1 && text[offset] == '0') offset++;
+            ReadOnlySpan<char> digits = text[offset..];
+            bool zero = digits.Length == 1 && digits[0] == '0';
+            string canonical = negative && !zero ? "-" + digits.ToString() : digits.ToString();
+            long value = 0;
+            bool overflow = false;
+            foreach (char digit in digits)
+            {
+                int next = digit - '0';
+                if (value > (long.MaxValue - next) / 10)
+                {
+                    overflow = true;
+                    break;
+                }
+                value = (value * 10) + next;
+            }
+            return new Number(canonical, overflow ? 0 : negative ? -value : value, negative, overflow);
+        }
+
+        private static bool IsIdentifierStart(string expression, int position)
+        {
+            char value = expression[position];
+            if (char.IsAsciiLetter(value) || value is '_' or '@' || IsCjk(value)) return true;
+            return char.IsHighSurrogate(value) && position + 1 < expression.Length
+                && char.IsLowSurrogate(expression[position + 1]) && IsEmojiScalar(char.ConvertToUtf32(value, expression[position + 1]));
+        }
+
+        private static bool IsIdentifierPart(string expression, int position)
+        {
+            char value = expression[position];
+            if (char.IsAsciiLetterOrDigit(value) || value is '_' or '@' or '-' || IsCjk(value)) return true;
+            return char.IsHighSurrogate(value) && position + 1 < expression.Length
+                && char.IsLowSurrogate(expression[position + 1]) && IsEmojiScalar(char.ConvertToUtf32(value, expression[position + 1]));
+        }
+
+        private static bool IsCjk(char value) => value is >= '\u4E00' and <= '\u9FA5';
+
+        private static bool IsEmojiScalar(int scalar) => scalar is >= 0x1F600 and <= 0x1F64F;
+    }
+}
