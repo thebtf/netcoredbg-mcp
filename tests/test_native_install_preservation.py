@@ -19,6 +19,8 @@ from tests.native_install_preservation import (
     excluded_secrets,
     interrupt_temp,
     proxy_variables,
+    profile_state,
+    seed_profiles,
     read_probe,
     require,
     sha256,
@@ -70,6 +72,18 @@ def test_snapshot_records_removal_of_a_working_install(tmp_path: Path) -> None:
     executable.unlink()
 
     assert compare(before, snapshot(store))["removed"] == ["netcoredbg/netcoredbg.exe"]
+
+
+@pytest.mark.parametrize(("windows", "edited"), [(False, ".zprofile"), (True, "Documents/PowerShell/profile.ps1")])
+def test_profile_evidence_detects_a_changed_login_path_outside_the_managed_store(tmp_path, windows, edited):
+    home = tmp_path / "home"
+    seed_profiles(home, windows)
+    before = profile_state(home, windows)
+    assert all(before.values())
+    (home / edited).write_text("changed PATH\n", encoding="utf-8")
+    assert compare(before, profile_state(home, windows)) == {"added": [], "removed": [], "changed": [edited]}
+    (home / edited).unlink()
+    assert profile_state(home, windows)[edited] is None
 
 
 def test_child_environment_owns_the_home_and_drops_credentials(tmp_path: Path) -> None:

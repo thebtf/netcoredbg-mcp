@@ -122,7 +122,7 @@ def same_file(left, right):
     return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
 
 
-async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *, native, debug=False):
+async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *, native, launches=()):
     from mcp import ClientSession, StdioServerParameters, types
     from mcp.client.stdio import stdio_client
 
@@ -166,8 +166,8 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                         require(same_file(found['project_root'], expected_root) and found['count'] == 1 and
                                 Path(found['results'][0]['file']).name == expected_root.name + '-marker.cs',
                                 f'{label}: wrong project for the marker: {found}')
-                        if debug:
-                            for prebuild, marker in ((False, 'from-tool'), (True, 'from-profile')):
+                        if launches:
+                            for prebuild, marker in launches:
                                 args = {'program': str(target), 'cwd': str(project.parent), 'stop_at_entry': False,
                                         'pre_build': prebuild, 'launch_profile': 'install'}
                                 if prebuild:
@@ -201,7 +201,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
         if native:
             require(any(same_file(row['image'], entry) for row in rows), 'SDK did not start the installed native apphost')
             require(not any(Path(row['image']).name.lower().startswith(('python', 'pypy')) for row in rows), 'native session invoked Python')
-        if debug:
+        if launches:
             require(any(r['target'] for r in rows) and any(Path(r['image']).stem.lower() == 'netcoredbg' for r in rows),
                     f'{label}: missing real target or debugger identity')
         if label.endswith('-emitted'):
@@ -290,7 +290,8 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             try:
                 route_rows[name] = await exchange(f'{side}-{name}', entry, settings, cwd,
                                                    {**env, **additions, 'LOG_FILE': str(log), 'LOG_LEVEL': level},
-                                                   offered, expected, local_project, output, native=native, debug=name == 'emitted')
+                                                   offered, expected, local_project, output, native=native,
+                                                   launches=((False, 'from-tool'), (True, 'from-profile')) if name == 'emitted' else ())
             except Exception:
                 if native and name == 'emitted':
                     # A version query of the installed stock binary separates loader failure from DAP failure.
@@ -307,7 +308,8 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             route_rows[name]['diagnostics'] = {'file': log.name, 'level': level, 'appendedBytes': len(content) - len(prefix_bytes)}
         facts[side] = {'setup': first['argv'], 'emitted': config, 'reusedConfig': json.loads(again['stdout']),
                        'adapter': str(stock), 'adapterSha256': adapter_hash, 'cachedShimSha256': sha256(cached),
-                       'routes': route_rows, 'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'}
+                       'routes': route_rows, 'clientStore': str(work / 'client.json'), 'clientCwd': str(cwd),
+                       'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'}
     return {'ownedCleanup': True, 'observed': f'{platform}: both installed entries produced usable SDK configurations, '
             'resolved five distinct project-root cases, and started and stopped a real prebuilt and pre-build/profile target.',
             'request': {'client': 'mcp', 'clientVersion': importlib.metadata.version('mcp'), 'project': str(project),

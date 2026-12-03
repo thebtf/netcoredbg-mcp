@@ -143,6 +143,7 @@ async def capture(label):
     (evidence / 'traces').mkdir()
     (evidence / 'raw').mkdir()
     paths = tuple(Path(inputs[key]) for key in ('host', 'reference', 'wheel', 'project', 'buildSdk'))
+    positive = None
     for case, observe in zip(CASES, (client_journey, preservation), strict=True):
         work = root / case
         output = evidence / 'raw' / case
@@ -150,11 +151,15 @@ async def capture(label):
         output.mkdir()
         try:
             if case == 'AC-046-2':
+                require(positive is not None, 'the known-working candidate is required for the rejection replay')
                 observer = TESTS / 'fixtures/NativeInstallProbe/NativeInstallProbe.csproj'
                 server = paths[0].with_name('NetCoreDbg.Mcp.Stateless.dll')
                 run(paths[-1], 'run', '--project', observer, '-c', 'Release', '--', server, label,
                     root / 'installer-api-work', output / 'installer-api.json', timeout=120)
-            result = await observe(work, output, label, *paths)
+            result = (await observe(work, output, label, *paths, working=positive)
+                      if case == 'AC-046-2' else await observe(work, output, label, *paths))
+            if case == 'AC-046-1':
+                positive = result['actual']
             record = case_record(case, result)
             require(any(p.is_file() and p.stat().st_size for p in output.rglob('*')), f'{case}: missing raw evidence')
             save(evidence / 'traces' / f'{case}.json', {**trace_identity(inputs), 'records': [record]})

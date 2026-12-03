@@ -21,6 +21,7 @@ module validates that artifact and reports it under ``reference`` and ``actual['
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -262,6 +263,43 @@ def install_debugger(store: Path, platform: str, payload: bytes) -> Path:
     return executable
 
 
+def shell_profiles(windows: bool) -> tuple[str, ...]:
+    if windows:
+        return tuple(f"Documents/{shell}/{name}.ps1" for shell in ("PowerShell", "WindowsPowerShell")
+                     for name in ("profile", "Microsoft.PowerShell_profile"))
+    return (".profile", ".bash_profile", ".bashrc", ".zprofile", ".zshrc")
+
+
+def seed_profiles(home: Path, windows: bool) -> None:
+    content = ('$env:Path = "$HOME/bin;$env:Path"' if windows else 'export PATH="$HOME/bin:$PATH"')
+    for name in shell_profiles(windows):
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(content + "\n")
+
+
+def profile_state(home: Path, windows: bool) -> dict:
+    return {name: sha256(home / name) if (home / name).is_file() else None for name in shell_profiles(windows)}
+
+
+def persistent_state(home: Path, platform: str) -> dict:
+    windows = platform == "windows-x64"
+    state = {"profiles": profile_state(home, windows)}
+    if windows:
+        # Read only the disposable Windows account; HOME overrides do not virtualize HKCU.
+        admit(platform)
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", access=winreg.KEY_READ) as key:
+                value, kind = winreg.QueryValueEx(key, "Path")
+            state["userPath"] = {"present": True, "type": kind,
+                                 "sha256": hashlib.sha256(value.encode("utf-16le")).hexdigest()}
+        except FileNotFoundError:
+            state["userPath"] = {"present": False}
+    return state
+
+
 def client_files(store: Path) -> dict:
     managed = store / "home" / MANAGED
     managed.mkdir(parents=True, exist_ok=True)
@@ -309,6 +347,7 @@ async def case_contract(root: Path, output: Path, platform: str, host: Path, ref
     # behind --legacy-compat, which the released entry does not know, so parity drops it.
     probes = (
         ("help", ["--legacy-compat", "--help"], 0, "--legacy-compat"),
+        ("short-help", ["--legacy-compat", "-h"], 0, "--legacy-compat"),
         ("version", ["--legacy-compat", "--version"], 0, "netcoredbg-mcp-stateless"),
         ("unknown", ["--legacy-compat", "--nope"], 2, "unrecognized argument: --nope"),
         ("project", ["--legacy-compat", "--project"], 2, "--project requires a path"),
@@ -332,8 +371,9 @@ async def case_contract(root: Path, output: Path, platform: str, host: Path, ref
                 f"contract: released CLI accepted {arguments}: {summary(result)}")
         released[name] = result["code"]
         rec.stream(f"contract-reference-{name}", result)
-    for form, expected in (("help", "--project-from-cwd"), ("version", "0.23.17")):
-        result = await run(reference, ["--" + form], cwd=store, env=env, timeout=120)
+    for form, flag, expected in (("help", "--help", "--project-from-cwd"), ("short-help", "-h", "--project-from-cwd"),
+                                 ("version", "--version", "0.23.17")):
+        result = await run(reference, [flag], cwd=store, env=env, timeout=120)
         expect(result, 0, expected, "released " + form)
         rec.stream(f"contract-reference-{form}", result)
         released[form] = result["code"]
@@ -822,6 +862,44 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
     }
 
 
+async def verify_working_install(working, output, platform, host, project, sdk):
+    from .native_install_journey import exchange, private_env
+
+    before_run = working["routes"]["emitted"]
+    require(before_run["launchMarkers"] == ["from-tool", "from-profile"] and before_run["remaining"] == [],
+            "no prior working installed client")
+    store = Path(working["clientStore"])
+    work = store.parent
+    home = work / "home"
+    seed_profiles(home, platform == "windows-x64")
+    env = private_env(work, platform, sdk, host, native=True)
+    adapter = Path(working["adapter"])
+
+    def state():
+        return {"home": snapshot(home), "persistent": persistent_state(home, platform),
+                "registration": sha256(store), "apphost": sha256(host), "adapter": sha256(adapter)}
+
+    before = state()
+    require(before["adapter"] == working["adapterSha256"], "the previously working adapter is not present")
+    failure = await run(host, ["--legacy-compat", "setup"], cwd=work,
+                        env={**env, "NETCOREDBG_PATH": str(work / "no-such-debugger")}, timeout=120)
+    recorder = Recorder(output)
+    attempt = recorder.stream("working-rejected", failure)
+    expect(failure, 1, "no fallback was selected", "working-rejected")
+    after = state()
+    (output / "working-state.json").write_text(json.dumps({"before": before, "after": after}, indent=2), encoding="utf-8")
+    require(before == after, "rejected setup changed the working install, registration, home or persistent PATH")
+    config = json.loads(store.read_bytes())["mcpServers"]["netcoredbg"]
+    app = Path(before_run["root"])
+    replay = await exchange("working-after-emitted", host, config, Path(working["clientCwd"]), env, app, app,
+                            app / project.name, output, native=True, launches=((False, "from-tool"),))
+    require(replay["launchMarkers"] == ["from-tool"] and replay["remaining"] == [], "working entry did not recover")
+    return recorder.record("working-after-rejection", observed="The same installed client debugged again after rejected setup.",
+                           request={"store": str(store), "originalTrace": "../AC-046-1/" + before_run["trace"]},
+                           reference={"priorNativeLaunch": before_run},
+                           actual={"attempt": attempt, "replay": replay, "state": "working-state.json"})
+
+
 def exit_codes(record: dict) -> list:
     """Every exit code a case recorded, whatever its shape."""
     actual = record["actual"]
@@ -837,7 +915,7 @@ def exit_codes(record: dict) -> list:
 
 
 async def capture(root: Path, output: Path, platform: str, host: Path, reference: Path,
-                  wheel: Path, project: Path, sdk: Path) -> dict:
+                  wheel: Path, project: Path, sdk: Path, *, working: dict) -> dict:
     """Observe AC-046-2 on one platform; raise after retaining partial evidence."""
     admit(platform)
     require(platform in PLATFORMS, f"unknown platform label: {platform}")
@@ -890,7 +968,16 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
     for name in CASES:
         store = store_for(root, name)
         try:
-            record = await dispatch[name](store, environment(store, platform))
+            child_env = environment(store, platform)
+            home = Path(child_env["HOME"])
+            seed_profiles(home, platform == "windows-x64")
+            before = persistent_state(home, platform)
+            record = await dispatch[name](store, child_env)
+            after = persistent_state(home, platform)
+            recorder_path = output / f"{name}-profiles.json"
+            recorder_path.write_text(json.dumps({"before": before, "after": after}, indent=2), encoding="utf-8")
+            record["actual"]["persistentStateTrace"] = recorder_path.name
+            require(before == after, f"{name}: persistent PATH or shell profiles changed")
         except BaseException as error:
             (output / f"{name}-failure.json").write_text(
                 json.dumps({"case": name, "error": f"{type(error).__name__}: {error}",
@@ -901,6 +988,7 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             raise
         records.append(record)
 
+    records.append(await verify_working_install(working, output, platform, host, project, sdk))
     sdk_run = await run(sdk, ["--version"], cwd=root,
                         env=environment(root / "sdk", platform), timeout=120)
     require(sdk_run["code"] == 0, f"the build SDK is unusable: {summary(sdk_run)}")
@@ -919,7 +1007,8 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             f"refused public download and a setup stopped at its first connection published "
             f"nothing. EnC: {enc_outcome}. The installer stage observed "
             f"{len(stage['observations'])} faults ({', '.join(stage['outcomes'])}) on the "
-            f"received server assembly with no staged bytes remaining."
+            f"received server assembly with no staged bytes remaining. Existing shell profiles and "
+            f"persistent PATH were preserved; the previously working emitted entry debugged again after rejected setup."
         ),
         "request": {
             "host": str(host),
