@@ -324,11 +324,13 @@ def primary_journey(side="reference"):
               {**monitor("monitor", cursor=2, next_cursor=2, retained=2),
                "status": "BLOCKED", "reason": "ui monitor wait timed out",
                "next_step": "Poll again with ui_monitor_poll or increase timeout_ms."})
-    # The fixture restores its control; this is the first request after that.
+    # The fixture restores its control while discovery retries an absent element.
+    discovery, _ = wire.begin("ui_wait_for", {"automation_id": "NoMonitorFixtureControl", "timeout": 8.0})
     wire.call("ui_monitor_wait",
-              {"monitor_id": "monitor", "after_cursor": 2, "timeout_ms": 5000},
+              {"monitor_id": "monitor", "after_cursor": 2, "timeout_ms": 5000, "poll_interval_ms": 5},
               monitor("monitor", cursor=2, sequences=(3, 4), next_cursor=4, retained=4,
                       shape=(("changed-back", CHANGED), ("removed", ADDED))))
+    wire.reply(discovery, {"error": "Element not found within 8.0s. Last error: "})
     wire.call("ui_snapshot", {"snapshot": "restored", "fields": FIELDS, "root_id": ROOT},
               snapshot("restored", BASE))
     wire.call("ui_diff", {"before": "later", "after": "restored", "fields": FIELDS},
@@ -1160,6 +1162,24 @@ def test_the_written_trace_carries_the_shape_the_judge_reads(tmp_path):
             assert record[name]["cells"][cell]["answers"]
     assert not record["fixture"], "a tool profile must not carry a case witness"
     assert len(encoded(trace)) <= 4 * 1024**2
+
+
+def test_discovery_cannot_finish_before_the_overlapping_monitor_sample(tmp_path):
+    from .native_monitor_receipt import _overlapping_discovery
+
+    write, stamp = journey_capture(tmp_path, keys=list(CASES))
+    capture = Capture(write, stamp)
+    _overlapping_discovery(capture, "primary", "candidate")
+    index, frames = capture.wire("primary", "candidate")
+    discovery = next(key for (direction, key), msg in index.items() if direction == "sent"
+                     and msg.get("params", {}).get("name") == "ui_wait_for")
+    reply = next(i for i, f in enumerate(frames) if f["direction"] == "received"
+                 and json.loads(f["text"]).get("id") == discovery)
+    earlier = frames.copy()
+    earlier.insert(reply - 1, earlier.pop(reply))
+    capture._wires[("primary", "candidate")] = (index, earlier)
+    with pytest.raises(ValueError, match="never sampled while discovery was pending"):
+        _overlapping_discovery(capture, "primary", "candidate")
 
 
 def test_a_case_record_names_both_sides_and_both_cells(tmp_path):

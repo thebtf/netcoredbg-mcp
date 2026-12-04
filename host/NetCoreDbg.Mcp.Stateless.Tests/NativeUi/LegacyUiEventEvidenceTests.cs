@@ -229,6 +229,28 @@ public sealed class LegacyUiEventEvidenceTests
     }
 
     [Fact]
+    public void Store_DoesNotPublishACompletedSampleIntoAReplacementWithTheSameName()
+    {
+        var store = NewStore();
+        var fields = new[] { "text" };
+        Call(store, "Start", "monitor", new JsonObject { ["automation_id"] = "original" }, fields, 20,
+            Observation("old", ("text", "before")));
+        var generation = Assert.IsType<long>(Method("MonitorGeneration").Invoke(store, ["monitor"]));
+        var query = Call(store, "QueryRegisteredMonitor", "monitor", generation)!;
+        Assert.Equal("original", (string?)query["automation_id"]);
+
+        Call(store, "Stop", "monitor");
+        Call(store, "Start", "monitor", new JsonObject { ["automation_id"] = "replacement" }, fields, 20,
+            Observation("new", ("text", "kept")));
+        Assert.Null(Call(store, "PollRegisteredMonitor", "monitor", generation,
+            Observation("old", ("text", "after")), JsonValue.Create(0)));
+        Assert.Null(Call(store, "ReadRegisteredMonitor", "monitor", generation, JsonValue.Create(0)));
+        var replacement = Call(store, "MonitorPoll", "monitor", Observation("new", ("text", "kept")), JsonValue.Create(0))!;
+        Assert.Empty(replacement["events"]!.AsArray());
+        Assert.Equal(0, (int?)replacement["next_cursor"]);
+    }
+
+    [Fact]
     public void Store_RefusesNewHistoryAtCapacityWithoutEvictionAndReleasesCapacityOnStop()
     {
         var store = NewStore();

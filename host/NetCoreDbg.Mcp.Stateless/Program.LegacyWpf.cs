@@ -407,7 +407,8 @@ internal static partial class Program
             if (name == "ui_monitor_wait")
             {
                 // Released: answer immediately when history already holds something above the cursor.
-                if (scope.Events.MonitorEvents(id, afterCursor) is not { } history)
+                var generation = scope.Events.MonitorGeneration(id);
+                if (generation is null || scope.Events.ReadRegisteredMonitor(id, generation, afterCursor) is not { } history)
                     return LegacyResponse(scope.Events.Missing(id), state);
                 if (history["status"]!.GetValue<string>() != "PASS" || history["events"]!.AsArray().Count != 0)
                     return LegacyResponse(history, state);
@@ -428,7 +429,8 @@ internal static partial class Program
                         try
                         {
                             if (!current()) return LegacyError("The selected window is no longer observable.", state);
-                            if (scope.Events.QueryArguments(id) is not { } queryArgs)
+                            generation = scope.Events.MonitorGeneration(id);
+                            if (generation is null || scope.Events.QueryRegisteredMonitor(id, generation) is not { } queryArgs)
                                 return LegacyResponse(scope.Events.Missing(id), state);
                             var observed = await binding.ObserveLegacyDiscoveryAsync("ui_query", queryArgs, scope.Window, scope.InitialStateWindow, current, deadline.Token)
                                 .ConfigureAwait(false);
@@ -440,7 +442,7 @@ internal static partial class Program
                                 return LegacyError(observed["error"]?.GetValue<string>() ?? "No observation was returned.", state);
                             if (waitedData["status"]?.GetValue<string>() != "PASS") return LegacyResponse(waitedData, state);
                             scope.Window ??= observed["window"]!.DeepClone().AsObject();
-                            if (scope.Events.MonitorPoll(id, waitedData, afterCursor) is not { } polled)
+                            if (scope.Events.PollRegisteredMonitor(id, generation, waitedData, afterCursor) is not { } polled)
                                 return LegacyResponse(scope.Events.Missing(id), state);
                             if (polled["events"]!.AsArray().Count != 0) return LegacyResponse(polled, state);
                         }
@@ -457,7 +459,7 @@ internal static partial class Program
                 catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
                 {
                     if (!current()) return LegacyError("The selected window is no longer observable.", state);
-                    var latest = scope.Events.MonitorEvents(id, afterCursor);
+                    var latest = generation is null ? null : scope.Events.ReadRegisteredMonitor(id, generation, afterCursor);
                     return LegacyResponse(latest is null ? scope.Events.Missing(id)
                         : latest["events"]!.AsArray().Count != 0 ? latest
                         : NativeUi.LegacyUiEventBufferStore.WaitTimedOut(latest), state);
@@ -468,9 +470,10 @@ internal static partial class Program
             // repeats the selector the buffer was started with.
             var starting = name == "ui_monitor_start" ||
                 (name == "ui_events" && arguments["action"]!.GetValue<string>() == "start");
+            var sampledGeneration = starting ? null : scope.Events.MonitorGeneration(id);
             var query = starting
                 ? LegacyEventQuery(arguments, LegacyEventLimit(arguments))
-                : scope.Events.QueryArguments(id);
+                : sampledGeneration is null ? null : scope.Events.QueryRegisteredMonitor(id, sampledGeneration);
             if (query is null) return LegacyResponse(scope.Events.Missing(id, includeMonitorId: name != "ui_events"), state);
             var observation = await binding.ObserveLegacyDiscoveryAsync("ui_query", query, scope.Window, scope.InitialStateWindow, current, token)
                 .ConfigureAwait(false);
@@ -491,7 +494,7 @@ internal static partial class Program
                     : scope.Events.Start(id, selector, fields, limit, data), state);
             }
             return name == "ui_monitor_poll"
-                ? LegacyResponse(scope.Events.MonitorPoll(id, data, afterCursor) ?? scope.Events.Missing(id), state)
+                ? LegacyResponse(scope.Events.PollRegisteredMonitor(id, sampledGeneration, data, afterCursor) ?? scope.Events.Missing(id), state)
                 : LegacyResponse(scope.Events.Read(id, data) ?? scope.Events.Missing(id, includeMonitorId: false), state);
         }
 
@@ -564,40 +567,47 @@ internal static partial class Program
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
             if (name == "ui_focus" && FocusInputResult(args, state) is { } focusInvalid) return focusInvalid;
-            await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
             var waiting = name == "ui_wait_for";
+            if (!waiting) await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
             var seconds = waiting && args.TryGetValue("timeout", out var timeout) ? Math.Clamp(timeout.GetDouble(), 0.5, 30) : 5;
             arguments.Remove("timeout");
             var start = Stopwatch.GetTimestamp();
             string? lastError;
             do
             {
-                // An implicit focus observation must neither inherit a discovery selection nor create one.
-                var implicitFocus = name is "ui_focus" or "ui_get_focused_element" && !scope.WindowExplicitlySelected;
-                var elapsed = Stopwatch.GetElapsedTime(start);
-                var result = await binding.ObserveLegacyDiscoveryAsync(waiting ? "ui_find_element" : name, arguments,
-                    implicitFocus ? null : scope.Window, scope.InitialStateWindow, current, token).ConfigureAwait(false);
-                if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
+                if (waiting) await scope.WindowSample.WaitAsync(token).ConfigureAwait(false);
+                try
                 {
-                    scope.Selection = null;
-                    return LegacyError(result["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
+                    if (!current()) return LegacyError("The selected window is no longer observable.", state);
+                    if (waiting) await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
+                    // An implicit focus observation must neither inherit a discovery selection nor create one.
+                    var implicitFocus = name is "ui_focus" or "ui_get_focused_element" && !scope.WindowExplicitlySelected;
+                    var elapsed = Stopwatch.GetElapsedTime(start);
+                    var result = await binding.ObserveLegacyDiscoveryAsync(waiting ? "ui_find_element" : name, arguments,
+                        implicitFocus ? null : scope.Window, scope.InitialStateWindow, current, token).ConfigureAwait(false);
+                    if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
+                    {
+                        scope.Selection = null;
+                        return LegacyError(result["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
+                    }
+                    if (result["data"] is JsonObject data)
+                    {
+                        if (name == "ui_switch_window" || scope.Window is null && !implicitFocus)
+                            scope.Window = result["window"]!.DeepClone().AsObject();
+                        if (name == "ui_switch_window") scope.WindowExplicitlySelected = true;
+                        if (waiting) return LegacyResponse(new { found = true, elapsed = Math.Round(elapsed.TotalSeconds, 2), element = data }, state);
+                        if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
+                            data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
+                            scope.Selection = new(id, target, data);
+                        if (name == "ui_focus")
+                            return LegacyResponse(FocusResponse(data, args), state);
+                        return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
+                    }
+                    lastError = result["error"]?.GetValue<string>() ?? "No observation was returned.";
+                    if (!waiting) return LegacyError(lastError, state);
+                    if (result["errorType"]?.GetValue<string>() == "element_not_found") lastError = string.Empty;
                 }
-                if (result["data"] is JsonObject data)
-                {
-                    if (name == "ui_switch_window" || scope.Window is null && !implicitFocus)
-                        scope.Window = result["window"]!.DeepClone().AsObject();
-                    if (name == "ui_switch_window") scope.WindowExplicitlySelected = true;
-                    if (waiting) return LegacyResponse(new { found = true, elapsed = Math.Round(elapsed.TotalSeconds, 2), element = data }, state);
-                    if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
-                        data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
-                        scope.Selection = new(id, target, data);
-                    if (name == "ui_focus")
-                        return LegacyResponse(FocusResponse(data, args), state);
-                    return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
-                }
-                lastError = result["error"]?.GetValue<string>() ?? "No observation was returned.";
-                if (!waiting) return LegacyError(lastError, state);
-                if (result["errorType"]?.GetValue<string>() == "element_not_found") lastError = string.Empty;
+                finally { if (waiting) scope.WindowSample.Release(); }
                 var remaining = TimeSpan.FromSeconds(seconds) - Stopwatch.GetElapsedTime(start);
                 if (remaining <= TimeSpan.Zero) break;
                 await Task.Delay(remaining.TotalMilliseconds <= 500 ? remaining : TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
@@ -623,7 +633,7 @@ internal static partial class Program
             var ownsWindowSample = false;
             try
             {
-                if (name != "ui_monitor_wait")
+                if (name is not ("ui_monitor_wait" or "ui_wait_for"))
                 {
                     await scope.WindowSample.WaitAsync(cancellation.Token).ConfigureAwait(false);
                     ownsWindowSample = true;

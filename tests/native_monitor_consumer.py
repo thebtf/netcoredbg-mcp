@@ -409,9 +409,15 @@ class EventFlow:
             return await self._refused_reads(), []
         calls: list[Call] = []
 
+        discovery = {"automation_id": "NoMonitorFixtureControl", "timeout": 8.0}
+        discover_id = await self.wire.begin("tools/call", {"name": "ui_wait_for", "arguments": discovery})
         reverse = await call(self.wire, "ui_monitor_wait",
                              {"monitor_id": "monitor", "after_cursor": 2, "timeout_ms": 5000, "poll_interval_ms": 5})
         calls.append(reverse)
+        discovery_response = await self.wire.response(discover_id)
+        missing = Call("ui_wait_for", discovery, {"id": discover_id}, discovery_response)
+        require((missing.error or "").startswith("Element not found within 8.0s."),
+                f"independent discovery did not complete as a search miss: {discovery_response}")
         body = checked(reverse, "PASS")
         monitor_body(body, monitor="monitor", cursor=2, event_count=2, oldest=1, next_cursor=4,
                      stale=False, dropped=0, retained=4)

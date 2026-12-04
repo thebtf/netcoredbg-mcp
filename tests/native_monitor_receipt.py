@@ -1334,6 +1334,31 @@ def peer_calls(capture: "Capture", cell, side):
     return calls
 
 
+def _overlapping_discovery(capture, cell, side):
+    index, frames = capture.wire(cell, side)
+    positions = {(f["direction"], m["id"]): i for i, f in enumerate(frames)
+                 if type((m := json.loads(f["text"])).get("id")) is int}
+    search = [(key, req) for (direction, key), req in index.items() if direction == "sent"
+              and req.get("params") == {"name": "ui_wait_for", "arguments": {
+                  "automation_id": "NoMonitorFixtureControl", "timeout": 8.0}}]
+    require(len(search) == 1, f"{cell}/{side}: missing independent discovery")
+    search_id, req = search[0]
+    res = index.get(("received", search_id), {})
+    require((Call("ui_wait_for", req["params"]["arguments"], req, res).error or "").startswith("Element not found within 8.0s."),
+            f"{cell}/{side}: search response did not come from the requested miss")
+    got = [(key, r) for (direction, key), r in index.items() if direction == "sent" and r.get("params") == {
+        "name": "ui_monitor_wait", "arguments": {"monitor_id": "monitor", "after_cursor": 2,
+                                                   "timeout_ms": 5000, "poll_interval_ms": 5}}]
+    require(len(got) == 1, f"{cell}/{side}: missing overlapping monitor request")
+    wait_id, wait = got[0]
+    require(positions["sent", search_id] < positions["sent", wait_id]
+            < positions.get(("received", wait_id), -1) < positions["received", search_id],
+            f"{cell}/{side}: monitor never sampled while discovery was pending")
+    page = _page(Call("ui_monitor_wait", wait["params"]["arguments"], wait, index["received", wait_id]))
+    require(page["body"]["next_cursor"] == 4 and page["body"]["event_count"] == 2,
+            f"{cell}/{side}: overlapping wait did not deliver the fixture transition")
+
+
 def _record(capture, key):
     """One trace record: this profile's requests, both peers' answers, and the case it proves."""
     requests, cells, fixtures = [], {}, {}
@@ -1347,6 +1372,9 @@ def _record(capture, key):
                 f"{cell}/{key}/{side}: the peer never exercised this profile, so it cannot be claimed",
             )
         _pair(cell, key, exercised if tool else calls)
+        if key == "AC-035-1" and cell == "primary":
+            for side in SIDES:
+                _overlapping_discovery(capture, cell, side)
         side_answers = {
             side: {
                 "calls": [call.request["id"] for call in exercised[side]],

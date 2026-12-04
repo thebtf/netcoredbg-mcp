@@ -16,6 +16,7 @@ internal sealed class LegacyUiEventBufferStore
 
     private const int MaximumReservedObservations = 512;
     private int _reservedObservations;
+    private long _nextGeneration;
     private readonly Dictionary<string, LegacyUiEventBuffer> _buffers = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
@@ -82,7 +83,7 @@ internal sealed class LegacyUiEventBufferStore
                     ["buffer_id"] = bufferId,
                 };
             _buffers.Add(bufferId, new LegacyUiEventBuffer(selector.DeepClone().AsObject(), [.. fields],
-                limit, baseline.DeepClone().AsObject()));
+                limit, baseline.DeepClone().AsObject(), ++_nextGeneration));
             _reservedObservations += reservation;
         }
 
@@ -168,11 +169,14 @@ internal sealed class LegacyUiEventBufferStore
     }
 
     /// <summary>Released <c>monitor_poll</c>: fold one observation, then answer by cursor.</summary>
-    internal JsonObject? MonitorPoll(string monitorId, JsonObject current, JsonNode? cursor)
+    internal JsonObject? MonitorPoll(string monitorId, JsonObject current, JsonNode? cursor) =>
+        PollRegisteredMonitor(monitorId, null, current, cursor);
+
+    internal JsonObject? PollRegisteredMonitor(string monitorId, long? generation, JsonObject current, JsonNode? cursor)
     {
         lock (_gate)
         {
-            if (!_buffers.TryGetValue(monitorId, out var buffer))
+            if (Find(monitorId, generation) is not { } buffer)
                 return null;
             Append(buffer, current);
             return Events(buffer, monitorId, cursor);
@@ -183,11 +187,13 @@ internal sealed class LegacyUiEventBufferStore
     /// The request this buffer repeats: its stored selector and named fields at its own page
     /// limit, so each observation asks the same question the buffer was started with.
     /// </summary>
-    internal JsonObject? QueryArguments(string bufferId)
+    internal JsonObject? QueryArguments(string bufferId) => QueryRegisteredMonitor(bufferId, null);
+
+    internal JsonObject? QueryRegisteredMonitor(string bufferId, long? generation)
     {
         lock (_gate)
         {
-            if (!_buffers.TryGetValue(bufferId, out var buffer))
+            if (Find(bufferId, generation) is not { } buffer)
                 return null;
             var arguments = buffer.Selector.DeepClone().AsObject();
             arguments["fields"] = JsonSerializer.SerializeToNode(buffer.Fields);
@@ -197,11 +203,22 @@ internal sealed class LegacyUiEventBufferStore
     }
 
     /// <summary>Released <c>monitor_events</c>: retained history above the cursor, no observation.</summary>
-    internal JsonObject? MonitorEvents(string monitorId, JsonNode? cursor)
+    internal JsonObject? MonitorEvents(string monitorId, JsonNode? cursor) => ReadRegisteredMonitor(monitorId, null, cursor);
+
+    internal JsonObject? ReadRegisteredMonitor(string monitorId, long? generation, JsonNode? cursor)
     {
         lock (_gate)
-            return _buffers.TryGetValue(monitorId, out var buffer) ? Events(buffer, monitorId, cursor) : null;
+            return Find(monitorId, generation) is { } buffer ? Events(buffer, monitorId, cursor) : null;
     }
+
+    internal long? MonitorGeneration(string monitorId)
+    {
+        lock (_gate)
+            return Find(monitorId, null)?.Generation;
+    }
+
+    private LegacyUiEventBuffer? Find(string id, long? generation) =>
+        _buffers.TryGetValue(id, out var buffer) && (generation is null || generation == buffer.Generation) ? buffer : null;
 
     /// <summary>Released <c>_monitor_wait_timed_out</c>: a passing payload becomes a bounded block.</summary>
     internal static JsonObject WaitTimedOut(JsonObject result)
@@ -304,8 +321,9 @@ internal sealed class LegacyUiEventBufferStore
 }
 
 /// <summary>One started buffer: the stored selector, the named fields, and its baseline.</summary>
-internal sealed class LegacyUiEventBuffer(JsonObject selector, string[] fields, int maximumEvents, JsonObject baseline)
+internal sealed class LegacyUiEventBuffer(JsonObject selector, string[] fields, int maximumEvents, JsonObject baseline, long generation)
 {
+    internal long Generation { get; } = generation;
     internal JsonObject Selector { get; } = selector;
     internal string[] Fields { get; } = fields;
     internal int MaximumEvents { get; } = maximumEvents;
