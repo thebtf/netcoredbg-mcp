@@ -16,7 +16,7 @@ internal sealed record NativeSceneTargetIdentity(
     string ExecutablePath,
     string ExecutableSha256,
     string? AssemblyVersion,
-    string? ProbeVersion);
+    string? ProbeVersion) : INativeUiProcessIdentity;
 
 internal sealed class NativeSceneObserverCleanupException(Exception inner)
     : InvalidOperationException("Native scene observer cleanup is unconfirmed.", inner)

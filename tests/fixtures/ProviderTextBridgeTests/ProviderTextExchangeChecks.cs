@@ -8,6 +8,34 @@ internal static class ProviderTextExchangeChecks
 {
     internal static void Run(Action<string, Action> check, Action<bool> require)
     {
+        check("text selection: a collapsed caret is evidence, a missing prefix is not", () =>
+        {
+            JsonObject State(int? start, int? end) => new()
+            {
+                ["status"] = "PASS",
+                ["source"] = "TextPattern",
+                ["selector"] = new JsonObject { ["automation_id"] = "field" },
+                ["selection"] = NativeTextObservation.Range(start, end, "", 1)
+            };
+            var caret = NativeTextObservation.AssertSelection(State(0, 0), 0, 0);
+            require((bool?)caret["matched"] == true && (int?)caret["actual_selection"]?["length"] == 0);
+            var missing = NativeTextObservation.AssertSelection(State(null, 0), 0, 0);
+            require((string?)missing["status"] == "BLOCKED" && (bool?)missing["matched"] == false &&
+                missing["actual_selection"] is JsonObject actual && !actual.ContainsKey("start"));
+            require((string?)NativeTextObservation.AssertSelection(State(0, 2), 0, 1)["reason"] == "selection mismatch");
+            var unsupported = new JsonObject { ["status"] = "BLOCKED", ["unsupported"] = true };
+            require(ReferenceEquals(unsupported, NativeTextObservation.AssertSelection(unsupported, 0, 0)));
+        });
+        check("text extraction: oversized strings and additional private fields never prove a read", () =>
+        {
+            var exact = new string('x', DiscoveryResponseJson.MaximumFrameBytes);
+            require(ReferenceEquals(NativeTextObservation.Complete(exact), exact));
+            try { NativeTextObservation.Complete(exact + "y"); throw new InvalidOperationException(); } catch (NativeTextLimitException) { }
+            var value = new JsonObject { ["source"] = "ValuePattern", ["text"] = "測試😀" };
+            require(NativeTextObservation.IsFieldReply(NativeTextObservation.Extract, value));
+            value["foreign_field"] = "extra";
+            require(!NativeTextObservation.IsFieldReply(NativeTextObservation.Extract, value));
+        });
         foreach (var scenario in new[] { "confirmed", "cancel before", "cancel after", "reply lost", "retire before", "retire after" })
             check($"field write: {scenario}", () =>
             {

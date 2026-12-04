@@ -1,0 +1,104 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
+using Interop.UIAutomationClient;
+
+namespace NetCoreDbg.Mcp.Stateless.NativeUi;
+
+internal static partial class NativeUiFallbackReader
+{
+    private static JsonObject ObserveTextField(CUIAutomation8Class automation, IUIAutomationElement top, IntPtr hwnd,
+        NativeUiFallbackEnvelope envelope, JsonObject window)
+    {
+        var args = envelope.Arguments;
+        JsonObject Error(string reason) => NativeUiFallbackDiscovery.Respond(window, null, reason);
+        JsonObject Refuse() => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        if (args.Count == 0 || args.Any(p => p.Key is not ("automation_id" or "name" or "control_type" or "root_id" or "xpath")) ||
+            !NativeUiFallbackDiscovery.TryReadElementArguments(args, out var selector, out var rootId, out var xpath, out _, out _)) return Refuse();
+        if (envelope.Tool == NativeTextObservation.State)
+            return NativeUiFallbackDiscovery.Respond(window, new JsonObject
+            {
+                ["status"] = "BLOCKED",
+                ["unsupported"] = true,
+                ["backend"] = "pywinauto",
+                ["reason"] = NativeUiFallbackDiscovery.QueryUnavailableReason
+            }, null);
+        if (xpath is not null) return Error("XPath search requires FlaUI backend. Use automationId/name/controlType for text extraction on pywinauto.");
+        var context = new ReadContext(automation, envelope.ProcessId, hwnd, strictWindow: true);
+        var field = top;
+        var root = top;
+        JsonObject? Resolve(string? id, string? name, string? type)
+        {
+            var search = SearchWithin(context, field, id, name, type);
+            if (search.Outcome == SearchOutcome.Unique) { field = search.Element!; return null; }
+            var criteria = NativeUiFallbackDiscovery.CriteriaText(id, name, type);
+            return search.Outcome switch
+            {
+                SearchOutcome.Missing => Error(NativeUiFallbackDiscovery.NotFoundReason(criteria)),
+                SearchOutcome.Ambiguous => Error(NativeUiFallbackDiscovery.AmbiguousReason(criteria, search.Matches)),
+                _ => Refuse()
+            };
+        }
+        if (rootId is not null)
+        {
+            if (Resolve(rootId, null, null) is { } refused) return refused;
+            root = field;
+        }
+        if (selector.Count != 0 && Resolve((string?)selector["automationId"], (string?)selector["name"], (string?)selector["controlType"]) is { } miss) return miss;
+        var runtime = ReadRuntimeId(field);
+        bool Within(IUIAutomationElement element, IUIAutomationElement ancestor)
+        {
+            var walker = automation.ControlViewWalker;
+            for (var step = 0; element is not null && step < NativeUiFocusObservation.MaximumAncestorDepth; ++step)
+            {
+                if (context.Classify(element) != ElementScope.Content) return false;
+                if (automation.CompareElements(element, ancestor) != 0) return true;
+                element = walker.GetParentElement(element);
+            }
+            return false;
+        }
+        bool Current() => runtime is not null && ReadRuntimeId(field) is { } current && runtime.AsSpan().SequenceEqual(current) &&
+            Within(field, root) && Within(root, top);
+        if (!Current() || !TryReadInt(field, UIA_PropertyIds.UIA_IsPasswordPropertyId, out var protectedValue) || protectedValue != 0) return Refuse();
+        string? Read(Func<string?> source)
+        {
+            try { return NativeTextObservation.Complete(source()); }
+            catch (COMException) { return null; }
+        }
+        string? Descendants()
+        {
+            var queue = new Queue<IUIAutomationElement>();
+            context.EnqueueChildren(field, queue);
+            var text = new StringBuilder();
+            while (queue.TryDequeue(out var child))
+            {
+                if (!context.Budget.TryTake()) throw new NativeTextLimitException();
+                if (context.Classify(child) != ElementScope.Content) continue;
+                if (!Within(child, field) || !TryReadInt(child, UIA_PropertyIds.UIA_IsPasswordPropertyId, out var password)) throw new InvalidOperationException();
+                if (password != 0) continue;
+                if (child.CurrentControlType == UIA_ControlTypeIds.UIA_TextControlTypeId && child.CurrentName is { Length: > 0 } name)
+                {
+                    if (name.Length > DiscoveryResponseJson.MaximumFrameBytes - text.Length - (text.Length == 0 ? 0 : 1)) throw new NativeTextLimitException();
+                    if (text.Length != 0) text.Append(' ');
+                    text.Append(name);
+                }
+                context.EnqueueChildren(child, queue);
+            }
+            return text.ToString();
+        }
+        try
+        {
+            string source = "ValuePattern";
+            var value = Read(() => (field.GetCurrentPattern(UIA_PatternIds.UIA_ValuePatternId) as IUIAutomationValuePattern)?.CurrentValue);
+            if (string.IsNullOrEmpty(value)) { source = "Name"; value = Read(() => field.CurrentName); }
+            if (string.IsNullOrEmpty(value)) { source = "WindowText"; value = Read(() => (field.GetCurrentPattern(UIA_PatternIds.UIA_TextPatternId) as IUIAutomationTextPattern)?.DocumentRange.GetText(DiscoveryResponseJson.MaximumFrameBytes + 1)); }
+            if (string.IsNullOrEmpty(value)) { source = "LegacyIAccessible.Name"; value = Read(() => field.GetCurrentPropertyValue(UIA_PropertyIds.UIA_LegacyIAccessibleNamePropertyId) as string); }
+            if (string.IsNullOrEmpty(value)) { source = "LegacyIAccessible.Value"; value = Read(() => field.GetCurrentPropertyValue(UIA_PropertyIds.UIA_LegacyIAccessibleValuePropertyId) as string); }
+            if (string.IsNullOrEmpty(value)) { source = "TextDescendants"; value = Descendants(); }
+            if (string.IsNullOrEmpty(value)) { source = "None"; value = string.Empty; }
+            return Current() ? NativeUiFallbackDiscovery.Respond(window, new JsonObject { ["text"] = value, ["source"] = source }, null) : Refuse();
+        }
+        catch (NativeTextLimitException) { return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedLimitExceeded); }
+    }
+}

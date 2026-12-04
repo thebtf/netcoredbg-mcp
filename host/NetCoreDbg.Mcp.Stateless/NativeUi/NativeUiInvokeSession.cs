@@ -57,8 +57,20 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
         NativeUiHelperLaunch? fallback = null)
     {
+        return ObserveReadOnlyAsync(bridgePath, target, hwnd, tool, arguments, selectedWindow, authorizeDispatch, cancellationToken, fallback);
+    }
+
+    internal Task<JsonObject> ReadAttachedTextAsync(string bridgePath, NetCoreDbgSession.ProviderTextTargetLease target, long hwnd,
+        string tool, JsonObject selector, JsonObject? window, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback) =>
+        tool is FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State
+            ? ObserveReadOnlyAsync(bridgePath, target, hwnd, tool, selector, window, current, token, fallback)
+            : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
+
+    private Task<JsonObject> ObserveReadOnlyAsync(string bridgePath, INativeUiProcessIdentity target, long hwnd, string tool,
+        JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken, NativeUiHelperLaunch? fallback)
+    {
         if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query"
-                or "ui_focus" or "ui_get_focused_element") ||
+                or "ui_focus" or "ui_get_focused_element" or FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State) ||
             (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
         var request = TargetRequest("legacy_discovery", target, hwnd);
@@ -113,7 +125,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
     }
 
     private async Task<JsonObject> RunAsync(
-        string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
+        string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null, bool packagedObserver = false)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
@@ -332,7 +344,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
     /// alternate root.
     /// </summary>
     private static long? AttestedOwnedWindow(JsonObject request, JsonObject result,
-        NativeSceneTargetIdentity target, long boundHwnd)
+        INativeUiProcessIdentity target, long boundHwnd)
     {
         if (!NativeUiDiscoveryContract.TryReadAlternateRoot(request, result, boundHwnd, out var hwnd))
             return null;
@@ -363,7 +375,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         catch (Exception) { }
     }
 
-    private static JsonObject TargetRequest(string operation, NativeSceneTargetIdentity target, long hwnd) => new()
+    private static JsonObject TargetRequest(string operation, INativeUiProcessIdentity target, long hwnd) => new()
     {
         ["operation"] = operation,
         ["processId"] = target.ProcessId,

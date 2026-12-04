@@ -168,7 +168,25 @@ public static class SnapshotCommands
         return record;
     }
 
-    private static JsonObject SelectionState(AutomationElement element)
+    internal static JsonObject SelectedTextState(AutomationElement element)
+    {
+        var selection = SelectionState(element, bounded: true);
+        var state = new JsonObject
+        {
+            ["status"] = "PASS",
+            ["value"] = NativeTextObservation.Complete(ValueState(element)),
+            ["text"] = NativeTextObservation.Complete(TextState(element, DiscoveryResponseJson.MaximumFrameBytes + 1)),
+            ["source"] = (string?)selection["source"] ?? "ui_query",
+            ["selection"] = selection,
+            ["enabled"] = SafeBool(() => element.Properties.IsEnabled.ValueOrDefault),
+            ["visible"] = !SafeBool(() => element.Properties.IsOffscreen.ValueOrDefault)
+        };
+        if (element.Properties.HasKeyboardFocus.TryGetValue(out var focus)) state["focus_within"] = focus;
+        if (selection["end"] is JsonValue end) state["caret_index"] = end.GetValue<int>();
+        return state;
+    }
+
+    private static JsonObject SelectionState(AutomationElement element, bool bounded = false)
     {
         try
         {
@@ -178,29 +196,32 @@ public static class SnapshotCommands
                 if (ranges is not null && ranges.Length > 0)
                 {
                     var range = ranges[0];
+                    var limit = bounded ? DiscoveryResponseJson.MaximumFrameBytes + 1 : -1;
                     var start = TextOffset(
                         textPattern.DocumentRange,
                         range,
-                        TextPatternRangeEndpoint.Start);
+                        TextPatternRangeEndpoint.Start, limit);
                     var end = TextOffset(
                         textPattern.DocumentRange,
                         range,
-                        TextPatternRangeEndpoint.End);
-                    var selectedText = range.GetText(-1) ?? "";
+                        TextPatternRangeEndpoint.End, limit);
+                    var selectedText = range.GetText(limit);
+                    if (bounded) return NativeTextObservation.Range(start, end, selectedText, ranges.Length);
                     return new JsonObject
                     {
                         ["supported"] = true,
                         ["source"] = "TextPattern",
-                        ["start"] = start,
-                        ["end"] = end,
-                        ["length"] = Math.Max(0, end - start),
-                        ["selected_text"] = selectedText,
-                        ["caret_index"] = end,
+                        ["start"] = start ?? 0,
+                        ["end"] = end ?? 0,
+                        ["length"] = Math.Max(0, (end ?? 0) - (start ?? 0)),
+                        ["selected_text"] = selectedText ?? "",
+                        ["caret_index"] = end ?? 0,
                         ["range_count"] = ranges.Length,
                     };
                 }
             }
         }
+        catch (NativeTextLimitException) { throw; }
         catch { /* unsupported */ }
 
         try
@@ -212,17 +233,18 @@ public static class SnapshotCommands
         return new JsonObject { ["supported"] = false };
     }
 
-    private static int TextOffset(
+    private static int? TextOffset(
         ITextRange documentRange,
         ITextRange targetRange,
-        TextPatternRangeEndpoint targetEndpoint)
+        TextPatternRangeEndpoint targetEndpoint, int limit)
     {
         var prefix = documentRange.Clone();
         prefix.MoveEndpointByRange(
             TextPatternRangeEndpoint.End,
             targetRange,
             targetEndpoint);
-        return (prefix.GetText(-1) ?? "").Length;
+        var text = prefix.GetText(limit);
+        return (limit < 0 ? text : NativeTextObservation.Complete(text))?.Length;
     }
 
     private static string? ValueState(AutomationElement element)
@@ -236,12 +258,12 @@ public static class SnapshotCommands
         return null;
     }
 
-    private static string TextState(AutomationElement element)
+    private static string TextState(AutomationElement element, int limit = -1)
     {
         try
         {
             if (element.Patterns.Text.TryGetPattern(out var pattern))
-                return pattern.DocumentRange.GetText(-1) ?? "";
+                return pattern.DocumentRange.GetText(limit) ?? "";
         }
         catch { /* fallback to name */ }
         return SafeString(() => element.Name);

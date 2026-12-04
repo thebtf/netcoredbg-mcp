@@ -59,7 +59,7 @@ internal static class NativeUiFallbackContainment
 /// invoke. Identity is revalidated after every read: same birth identity, same
 /// retained root handle, same runtime identity.
 /// </summary>
-internal static class NativeUiFallbackReader
+internal static partial class NativeUiFallbackReader
 {
     internal enum SearchMode { Visible, VisibleRichTitle, RealizedFocus }
     private const int UiaProcessId = 30002;
@@ -139,6 +139,8 @@ internal static class NativeUiFallbackReader
                     NativeUiFallbackDiscovery.ToolTree => ObserveTree(automation, top, launch, envelope, window),
                     NativeUiFallbackDiscovery.ToolFind => FindWithinDeadline(automation, process, launch, top, envelope, window),
                     NativeUiFallbackDiscovery.ToolQuery => ObserveQuery(envelope, window),
+                    FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State =>
+                        ObserveTextField(automation, top, rootHwnd, envelope, window),
                     NativeUiFallbackDiscovery.ToolSwitch => RefuseSwitch(envelope, window),
                     NativeUiFallbackDiscovery.ToolFocus => RefuseFocus(envelope, window),
                     NativeUiFallbackDiscovery.ToolFocusedElement => ObserveFocusedElement(automation, launch, envelope, window),
@@ -626,7 +628,12 @@ internal static class NativeUiFallbackReader
     internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
         string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
     {
-        var context = new ReadContext(automation, processId, rootHwnd);
+        return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode);
+    }
+
+    private static SearchResult SearchWithin(ReadContext context, IUIAutomationElement scope, string? automationId, string? name,
+        string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
+    {
         var pending = new Queue<IUIAutomationElement>();
         if (includeSelf)
             pending.Enqueue(scope);
@@ -817,7 +824,7 @@ internal static class NativeUiFallbackReader
         Foreign,
     }
 
-    private sealed class ReadContext(CUIAutomation8Class automation, int processId, IntPtr rootHwnd)
+    private sealed class ReadContext(CUIAutomation8Class automation, int processId, IntPtr rootHwnd, bool strictWindow = false)
     {
         private IUIAutomationCondition? _true;
 
@@ -848,6 +855,7 @@ internal static class NativeUiFallbackReader
 
             var native = new IntPtr(handle);
             var top = GetAncestor(native, GetAncestorRoot);
+            if (strictWindow) return native == rootHwnd || top == rootHwnd ? ElementScope.Content : ElementScope.Foreign;
             var chain = OwnerChain(top == IntPtr.Zero ? native : top);
             return NativeUiFallbackContainment.IsContent(handle, top.ToInt64(), rootHwnd.ToInt64(), chain)
                 ? ElementScope.Content

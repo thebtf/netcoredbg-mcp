@@ -162,7 +162,7 @@ public static class Program
                     ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation)
                     : NativeUiWindowTreeCommand.Observe(request, processId, JsonRpcHandler.Automation);
                 var observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
-                if (observationPayload.Length > 262_144)
+                if (observationPayload.Length > DiscoveryResponseJson.MaximumFrameBytes)
                     observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new
                     {
                         nonce,

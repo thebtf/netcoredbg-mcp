@@ -13,7 +13,7 @@ namespace FlaUIBridge.Commands;
 /// a caller-supplied handle is echoed only after it matches a live owned top-level
 /// window, so this route cannot retarget, activate or focus another process's UI.
 /// </summary>
-internal static class NativeUiLegacyDiscoveryCommand
+internal static partial class NativeUiLegacyDiscoveryCommand
 {
     private const string ToolTree = "ui_get_window_tree";
     private const string ToolSwitch = "ui_switch_window";
@@ -38,7 +38,7 @@ internal static class NativeUiLegacyDiscoveryCommand
     private const int MaximumRuntimeIdLength = 64;
 
     private static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement];
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement, NativeTextObservation.Extract, NativeTextObservation.State];
 
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
@@ -110,6 +110,7 @@ internal static class NativeUiLegacyDiscoveryCommand
                 ToolTree => ObserveTree(windows, scope, boundProcessId, envelope.Arguments),
                 ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments, scope.Hwnd == envelope.Hwnd),
                 ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeTextObservation.Extract or NativeTextObservation.State => ObserveTextField(envelope.Tool, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
                 _ => ToolOutcome.Refused(RefusedUnreadable),

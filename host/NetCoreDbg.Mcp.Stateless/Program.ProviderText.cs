@@ -28,6 +28,89 @@ internal static partial class Program
             _ => false
         });
 
+        private static JsonObject TextSelector(Dictionary<string, JsonElement> args)
+        {
+            var selector = new JsonObject();
+            foreach (var key in new[] { "automation_id", "name", "control_type", "root_id", "xpath" })
+                if (args.TryGetValue(key, out var item) && item.GetString() is { Length: > 0 } value) selector[key] = value;
+            return selector;
+        }
+
+        private static CallToolResult? InvalidTextRead(Dictionary<string, JsonElement> args, string state)
+        {
+            var action = args["action"].GetString();
+            if (args.TryGetValue("replacement_mode", out var mode) && mode.ValueKind != JsonValueKind.Null)
+                return WindowStateReply(state, ProviderTextWire.Blocked("replacement_mode_requires_set_text"));
+            if (action is not ("read" or "get_state" or "state" or "assert_selection"))
+                return WindowStateReply(state, new JsonObject
+                {
+                    ["status"] = "FAIL",
+                    ["reason"] = "unknown text action",
+                    ["action"] = action,
+                    ["accepted_actions"] = new JsonArray("read", "get_state", "state", "assert_selection", "set_text"),
+                    ["next_step"] = "Use ui_text(action=\"read\"|\"get_state\"|\"assert_selection\"|\"set_text\") for bounded TextBox evidence."
+                });
+            if (TextSelector(args).Count == 0) return WindowStateReply(state, new JsonObject { ["status"] = "FAIL", ["reason"] = "invalid selector" });
+            if (action == "assert_selection" && (!args.TryGetValue("selection_start", out var a) || a.ValueKind == JsonValueKind.Null ||
+                !args.TryGetValue("selection_end", out var b) || b.ValueKind == JsonValueKind.Null))
+                return WindowStateReply(state, new JsonObject { ["status"] = "FAIL", ["reason"] = "selection_start and selection_end are required", ["action"] = action });
+            return null;
+        }
+
+        private async Task<CallToolResult> ReadTextAsync(Dictionary<string, JsonElement> args, string state, LegacyWpfScope scope,
+            NativeScene.NativeSceneSessionBinding binding, NetCoreDbgSession session, Func<bool> current, CancellationToken token)
+        {
+            var selector = TextSelector(args);
+            var action = args["action"].GetString();
+            var tool = action == "read" ? NativeTextObservation.Extract : NativeTextObservation.State;
+            if (!_slots.TryGetValue(scope.SessionId, out var slot) || slot.TryAcquire() is not { } lifetime)
+                return LegacyError("The debug session is no longer active.", state);
+            using (lifetime)
+            using (var operation = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.AbortToken))
+            {
+                bool Live() => current() && !slot.IsClosing && !operation.IsCancellationRequested;
+                JsonObject reply;
+                if (slot.IsAttached)
+                {
+                    using var target = session.AcquireProviderTextTarget();
+                    if (target is null) return LegacyError("The attached process identity is unavailable.", state);
+                    reply = await binding.ObserveAttachedTextAsync(target, tool, selector, scope.TextWindow, Live, operation.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await BindInitialWindowOnceAsync(scope, binding, Live, operation.Token).ConfigureAwait(false);
+                    reply = await binding.ObserveLegacyDiscoveryAsync(tool, selector, scope.WindowExplicitlySelected ? scope.Window : scope.TextWindow,
+                        scope.InitialStateWindow, Live, operation.Token).ConfigureAwait(false);
+                }
+                if (!Live() || (string?)reply["kind"] != "legacy_discovery")
+                    return LegacyError((string?)reply["message"] ?? "The selected window is no longer observable.", state);
+                if ((string?)reply["error"] is { } error)
+                {
+                    if (tool == NativeTextObservation.State) return WindowStateReply(state, NativeTextObservation.QueryFailure(selector, error));
+                    if (new[] { "not found", "not_found", "no element", "no such element", "no matching element", "unable to find" }.Any(s => error.Contains(s, StringComparison.OrdinalIgnoreCase)))
+                        return WindowStateReply(state, new JsonObject
+                        {
+                            ["status"] = "BLOCKED",
+                            ["reason"] = "selector not found",
+                            ["requested"] = new JsonObject { ["selector"] = selector },
+                            ["accepted"] = new JsonObject { ["selector_keys"] = new JsonArray("automation_id", "name", "control_type", "root_id", "xpath") },
+                            ["next_step"] = "Inspect the fixture UI tree and update the selector.",
+                            ["result"] = new JsonObject { ["status"] = "BLOCKED", ["reason"] = error }
+                        });
+                    return LegacyError(error, state);
+                }
+                if (reply["data"] is not JsonObject data || !NativeTextObservation.IsFieldReply(tool, data))
+                    return LegacyError("The selected field observation is unavailable.", state);
+                if (!scope.WindowExplicitlySelected) scope.TextWindow ??= reply["window"]!.DeepClone().AsObject();
+                data["selector"] = selector;
+                if (tool == NativeTextObservation.Extract) data["status"] = "PASS";
+                if (action != "assert_selection") return WindowStateReply(state, data);
+                JsonIntegerInput.TryRead(args["selection_start"], out var start);
+                JsonIntegerInput.TryRead(args["selection_end"], out var end);
+                return WindowStateReply(state, NativeTextObservation.AssertSelection(data, start, end));
+            }
+        }
+
         // Enters with _legacyGate held. Return a task, not an awaited result: the caller releases
         // admission before the receiver starts; only the final one-byte grant needs it again.
         private Task<CallToolResult> BeginProviderWrite(Dictionary<string, JsonElement> args, string? owner, RequestId requestId,

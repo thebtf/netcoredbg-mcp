@@ -1619,6 +1619,11 @@ public static class ElementCommands
         var searchRoot = ResolveSearchRoot(mainWindow, @params, automation);
         var element = FindElementCascade(searchRoot, @params, automation);
 
+        return ExtractResolvedText(element, -1, () => GetVisibleDescendantText(element, automation));
+    }
+
+    internal static JsonObject ExtractResolvedText(AutomationElement element, int textLimit, Func<string> descendants)
+    {
         // Strategy 1: ValuePattern
         try
         {
@@ -1636,7 +1641,7 @@ public static class ElementCommands
         {
             if (element.Patterns.Text.IsSupported)
             {
-                var text = element.Patterns.Text.Pattern.DocumentRange.GetText(-1);
+                var text = element.Patterns.Text.Pattern.DocumentRange.GetText(textLimit);
                 if (!string.IsNullOrEmpty(text))
                     return new JsonObject { ["text"] = text, ["source"] = "TextPattern" };
             }
@@ -1644,22 +1649,15 @@ public static class ElementCommands
         catch { /* fall through */ }
 
         // Strategy 3: Name property
-        try
-        {
-            var elName = element.Name;
-            if (!string.IsNullOrEmpty(elName))
-            {
-                // Check for CLR type name pattern
-                if (IsLikelyCLRTypeName(elName))
-                {
-                    var descendantText = GetVisibleDescendantText(element, automation);
-                    if (!string.IsNullOrEmpty(descendantText))
-                        return new JsonObject { ["text"] = descendantText, ["source"] = "TextDescendants" };
-                }
-                return new JsonObject { ["text"] = elName, ["source"] = "Name" };
-            }
-        }
+        string? elName = null;
+        try { elName = element.Name; }
         catch { /* fall through */ }
+        if (!string.IsNullOrEmpty(elName))
+        {
+            if (IsLikelyCLRTypeName(elName) && descendants() is { Length: > 0 } descendantText)
+                return new JsonObject { ["text"] = descendantText, ["source"] = "TextDescendants" };
+            return new JsonObject { ["text"] = elName, ["source"] = "Name" };
+        }
 
         // Strategy 4: LegacyIAccessible
         try
@@ -1678,7 +1676,7 @@ public static class ElementCommands
         catch { /* fall through */ }
 
         // Strategy 5: Visible text descendants
-        var descText = GetVisibleDescendantText(element, automation);
+        var descText = descendants();
         if (!string.IsNullOrEmpty(descText))
             return new JsonObject { ["text"] = descText, ["source"] = "TextDescendants" };
 

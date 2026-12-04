@@ -6,10 +6,16 @@ using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
+internal interface INativeUiProcessIdentity
+{
+    int ProcessId { get; }
+    string ProcessIdentity { get; }
+}
+
 internal static class NativeUiDiscoveryContract
 {
     internal const int MaximumRequestBytes = 8_192;
-    internal const int MaximumHelperBytes = 262_144;
+    internal const int MaximumHelperBytes = FlaUIBridge.Commands.DiscoveryResponseJson.MaximumFrameBytes;
     internal const int MaximumResultBytes = 1_048_576;
     internal const int MaximumNodes = 4_096;
     private static readonly string[] NodeFields = ["automationId", "name", "controlType", "runtimeId", "supportsInvoke"];
@@ -27,7 +33,7 @@ internal static class NativeUiDiscoveryContract
         return true;
     }
 
-    internal static bool IsObservation(JsonObject result, NativeSceneTargetIdentity target, long hwnd, int maxDepth, int maxChildren)
+    internal static bool IsObservation(JsonObject result, INativeUiProcessIdentity target, long hwnd, int maxDepth, int maxChildren)
     {
         if (result.Count != 8 || Text(result, "kind") != "ui_window_tree" || Text(result, "scope") != "main_window" ||
             Text(result, "atomicity") != "unproven" ||

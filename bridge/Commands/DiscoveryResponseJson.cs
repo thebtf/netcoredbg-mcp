@@ -15,6 +15,7 @@ internal static class DiscoveryResponseJson
     // 32 levels x (object + children array) = 64, plus the nested rectangle object of a
     // node, plus the private envelope, its response object and the data wrapper.
     internal const int MaximumDepth = 96;
+    internal const int MaximumFrameBytes = 262_144;
 
     internal static readonly JsonSerializerOptions SerializerOptions = new() { MaxDepth = MaximumDepth };
 

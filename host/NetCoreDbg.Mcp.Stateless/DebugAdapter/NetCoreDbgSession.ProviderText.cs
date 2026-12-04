@@ -12,13 +12,16 @@ internal sealed partial class NetCoreDbgSession
     private volatile bool _providerAttachTargetChanged;
 
     // This lease observes the exact kernel object. It grants no UI, debugger or cleanup authority.
-    internal sealed class ProviderTextTargetLease : NativeUi.IProviderTextTarget
+    internal sealed class ProviderTextTargetLease : NativeUi.IProviderTextTarget, NativeUi.INativeUiProcessIdentity
     {
         private NetCoreDbgSession? _session;
         private SafeProcessHandle? _source;
         private readonly SafeProcessHandle _held;
         public int ProcessId { get; }
         public long CreationFileTime { get; }
+        private string? _processIdentity;
+        string NativeUi.INativeUiProcessIdentity.ProcessIdentity => _processIdentity ??=
+            FormattableString.Invariant($"process_{ProcessId}_start_{DateTime.FromFileTimeUtc(CreationFileTime).Ticks}");
 
         private ProviderTextTargetLease(NetCoreDbgSession session, SafeProcessHandle source, SafeProcessHandle held,
             int pid, long birth) => (_session, _source, _held, ProcessId, CreationFileTime) = (session, source, held, pid, birth);

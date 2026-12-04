@@ -66,7 +66,7 @@ internal static class NativeUiFallbackDiscovery
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
 
     internal static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement];
+        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement, FlaUIBridge.Commands.NativeTextObservation.Extract, FlaUIBridge.Commands.NativeTextObservation.State];
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
     private static readonly string[] ElementArgumentProperties =
