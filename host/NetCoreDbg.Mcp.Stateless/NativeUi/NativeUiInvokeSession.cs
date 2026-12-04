@@ -44,9 +44,10 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> InvokeLegacyNamedAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
-        JsonObject selector, JsonObject expected, Func<bool> authorize, CancellationToken token)
+        string automationId, JsonObject selector, JsonObject expected, Func<bool> authorize, CancellationToken token)
     {
         var request = TargetRequest("prepare_legacy_named", target, hwnd);
+        request["automationId"] = automationId;
         request["namedSelector"] = selector.DeepClone();
         request["expectedTarget"] = expected.DeepClone();
         return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)

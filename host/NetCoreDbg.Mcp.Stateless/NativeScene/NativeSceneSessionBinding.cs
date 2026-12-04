@@ -131,8 +131,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
             TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
         if (legacyNamedSelector is not null)
-            return observed && automationId == "" && expectedTarget is not null
-                ? _uiInvoke.InvokeLegacyNamedAsync(bridgePath, target, hwnd, legacyNamedSelector, expectedTarget, Current, cancellationToken)
+            return observed && expectedTarget is not null
+                ? _uiInvoke.InvokeLegacyNamedAsync(bridgePath, target, hwnd, automationId, legacyNamedSelector, expectedTarget, Current, cancellationToken)
                 : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", observed));
         return _uiInvoke.InvokeAsync(bridgePath, target, hwnd, automationId, Current, cancellationToken, expectedTarget, observed);
     }

@@ -46,8 +46,8 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         var named = operation == "prepare_legacy_named";
         var namedSelector = request["namedSelector"] as JsonObject;
         var observed = named || operation == "prepare_observed";
-        var automationId = named ? "" : ReadString(request, "automationId");
-        if (request.Count != (hasExpected ? 6 : 5) ||
+        var automationId = ReadString(request, "automationId");
+        if (request.Count != (named ? 7 : hasExpected ? 6 : 5) ||
             request.Any(property => property.Key is not ("operation" or "processId" or "processIdentity" or "hwnd" or "automationId" or "expectedTarget" or "namedSelector")) ||
             (hasExpected && !IsExpectation(expectedNode)) ||
             operation is not ("prepare" or "prepare_observed" or "prepare_legacy_named") || (observed && !hasExpected) ||
@@ -55,7 +55,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
             automationId is null || (named
-                ? request.ContainsKey("automationId") || namedSelector is null || !IsNamedSelector(namedSelector)
+                ? namedSelector is null || !IsNamedSelector(namedSelector, automationId)
                 : request.ContainsKey("namedSelector") || !ElementCommands.IsValidGuardedSelectorText(automationId)))
         {
             return Refused("INVALID_TOOL_ARGUMENTS");
@@ -311,9 +311,10 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     }
 
 
-    private static bool IsNamedSelector(JsonObject args) =>
+    private static bool IsNamedSelector(JsonObject args, string observedId) =>
         args.All(pair => pair.Key is "name" or "control_type" or "root_id" or "automation_id" or "xpath") &&
-        args["automation_id"] is null && args["xpath"] is null &&
+        (observedId == "" ? args["automation_id"] is null && args["xpath"] is null :
+            ElementCommands.IsValidGuardedSelectorText(observedId) && (args["automation_id"] is null || ReadString(args, "automation_id") == observedId)) &&
         ReadString(args, "name") is { } name && ElementCommands.IsValidGuardedSelectorText(name);
 
     private static bool NamedMatch(UIA3Automation automation, AutomationElement root, int pid, IntPtr hwnd, JsonObject selector, int[] expected) =>

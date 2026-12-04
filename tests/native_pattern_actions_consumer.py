@@ -127,7 +127,8 @@ async def observe_idless(wire, recorder, directory, bound, decoy):
         require(named_receiver(sample) == expected and sample["patternControls"] == first["patternControls"],
                 "a receiver, pointer, key or sibling changed unexpectedly")
 
-    for args in ({**selector, "automation_id": "missing-id"}, {**selector, "name": "Ambiguous named receiver"}):
+    for args in ({**selector, "automation_id": "missing-id"}, {**selector, "name": "Ambiguous named receiver"},
+                 {**selector, "root_id": "Discovery Main"}):
         refusal = await call(wire, "ui_invoke", args)
         calls.append(refusal)
         require(refusal.error is not None, "an invalid or ambiguous selector was accepted")
@@ -151,6 +152,17 @@ async def observe_idless(wire, recorder, directory, bound, decoy):
     success(invoked_fresh)
     final = {**replaced, "replacementActivations": 1}
     await account(final)
+    scoped = {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}
+    found_scoped = await call(wire, "ui_find_element", scoped)
+    require(not found_scoped.error and found_scoped.body.get("automationId") == "PatternInvoke", "scoped ID-bearing find failed")
+    await account(final)
+    invoke_scoped = await call(wire, "ui_invoke", scoped)
+    require(not invoke_scoped.error and invoke_scoped.body.get("method") == "InvokePattern" and
+            invoke_scoped.body.get("automationId") == "PatternInvoke", "scoped name no longer selects the ID-bearing receiver")
+    check = await oracle.snapshot(bound, wire.next_id)
+    require(named_receiver(check) == final, "the scoped request changed a different button")
+    require_effect(first["patternControls"], check["patternControls"], "ui_invoke")
+    calls.extend((found_scoped, invoke_scoped))
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-named", foreign, next_request=wire.next_id)
     recorder.record("tool:ui_invoke", "name-only identity with an empty provider ID, checked against activation and input counters",

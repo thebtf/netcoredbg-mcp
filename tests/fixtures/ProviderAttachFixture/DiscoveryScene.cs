@@ -113,6 +113,9 @@ internal sealed class DiscoveryScene
         {
             _namedButton = NamedButton("Named receiver without ID", () => ++_namedInvocations);
             content.Children.Add(_namedButton);
+            var competingRoot = new GroupBox { Header = "Scoped without the receiver", Content = new TextBlock { Text = "Other subtree" } };
+            AutomationProperties.SetAutomationId(competingRoot, DiscoveryContract.MainTitle);
+            content.Children.Add(competingRoot);
             for (int n = 0; n < 2; n++) content.Children.Add(NamedButton("Ambiguous named receiver", () => ++_duplicateInvocations));
         }
         var root = new GroupBox
@@ -557,6 +560,11 @@ internal sealed class DiscoveryScene
                 ["pointerDown"] = _namedPointerDown,
                 ["keyDown"] = _namedKeyDown,
             };
+        else if (_namedButton is not null && !_exitRequested)
+        {
+            // Acknowledge the fixture command only after WPF exposes the current receiver's peer.
+            return;
+        }
         _writer.Write(observation, force);
     }
 }

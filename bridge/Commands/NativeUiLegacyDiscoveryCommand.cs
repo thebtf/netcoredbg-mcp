@@ -642,7 +642,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static AutomationElement? FirstBoundMatch(
         AutomationElement root, string? automationId, string? name, ControlType? controlType, int pid,
-        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false)
+        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false, bool requireReadable = false)
     {
         // Released search is FindFirstDescendant, so the root itself is traversed
         // but never returned as its own match.
@@ -657,7 +657,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         while (pending.Count != 0)
         {
             var current = pending.Pop();
-            if (MatchesBoundSelector(current, automationId, name, controlType))
+            if (requireReadable ? MatchesActionSelector(current, automationId, name, controlType) : MatchesBoundSelector(current, automationId, name, controlType))
             {
                 if (!requireUnique) return current;
                 if (found is not null) throw new InvalidOperationException("The invocation selector is ambiguous.");
@@ -712,6 +712,23 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         if (name is not null && !string.Equals(element.Name, name, StringComparison.Ordinal))
             return false;
         return controlType is null || element.ControlType == controlType.Value;
+    }
+
+    private static bool MatchesActionSelector(AutomationElement element, string? id, string? name, ControlType? type)
+    {
+        if (type.HasValue)
+        {
+            if (!element.Properties.ControlType.TryGetValue(out var observed)) throw new InvalidOperationException("Unreadable ControlType.");
+            if (observed != type.Value) return false;
+        }
+        if (name is not null)
+        {
+            if (!element.Properties.Name.TryGetValue(out var observed) || observed is null) throw new InvalidOperationException("Unreadable Name.");
+            if (name != observed) return false;
+        }
+        if (id is null) return true;
+        if (!element.Properties.AutomationId.TryGetValue(out var actual) || actual is null) throw new InvalidOperationException("Unreadable AutomationId.");
+        return id == actual;
     }
 
     private static string? AutomationIdOf(JsonObject selector) =>
@@ -1144,12 +1161,22 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
         var handles = windows.Select(ElementCommands.SafeHandle).ToArray();
         if (handles.Contains(IntPtr.Zero) || !handles.Contains(hwnd)) return null;
-        var scope = new WindowScope(root, hwnd.ToInt64(), hwnd.ToInt64().ToString(CultureInfo.InvariantCulture), NativeUiInvokeCommand.ReadRuntimeId(root));
-        if (ResolveSearchRoot(scope, rootId, pid, windows, out var searchRoot, out var error) is not null || error is not null) return null;
-        var element = FirstBoundMatch(searchRoot, null, name, ControlTypeOf(selector), pid, new NativeRootBoundary(windows, root),
-            DiscoveryWalk.For(windows.Count), requireUnique: true);
-        return element is not null && ElementCommands.TryResolveOwningTopLevelHwnd(element, handles, out var owner) && owner == hwnd &&
-            element.Properties.AutomationId.TryGetValue(out var id) && id == "" ? element : null;
+        var boundary = new NativeRootBoundary(windows, root);
+        var searchRoot = root;
+        if (rootId is not null)
+        {
+            var descendant = FirstBoundMatch(root, rootId, null, null, pid, boundary, DiscoveryWalk.For(windows.Count), requireUnique: true, requireReadable: true);
+            if (!root.Properties.AutomationId.TryGetValue(out var rootAutomationId) || !root.Properties.Name.TryGetValue(out var rootName)) return null;
+            if (rootId == rootAutomationId || rootId == rootName)
+            {
+                if (descendant is not null) return null;
+            }
+            else if (descendant is not null) searchRoot = descendant;
+            else return null;
+        }
+        var element = FirstBoundMatch(searchRoot, AutomationIdOf(selector), name, ControlTypeOf(selector), pid, boundary,
+            DiscoveryWalk.For(windows.Count), requireUnique: true, requireReadable: true);
+        return element is not null && ElementCommands.TryResolveOwningTopLevelHwnd(element, handles, out var owner) && owner == hwnd ? element : null;
     }
 
     private static bool TryBuildTarget(
