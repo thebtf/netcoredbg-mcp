@@ -17,7 +17,9 @@ def test_a_missing_decoy_or_an_unobserved_exit_cannot_admit_another_window():
     other = {**row, "pid": 21}
     assert drained({"peer": row, "decoy": other})
     assert not drained({"peer": row})
-    for key, value in (("forced", True), ("remaining_observed_processes", 1), ("exit_code", None)):
+    for key, value in (("forced", True), ("remaining_observed_processes", 1), ("exit_code", None),
+                       ("exit_code", False), ("remaining_observed_processes", False)):
+        assert not drained({"peer": row, "decoy": {**other, key: value}})
         assert not drained({"peer": row, "decoy": {**other, key: value}})
 
 

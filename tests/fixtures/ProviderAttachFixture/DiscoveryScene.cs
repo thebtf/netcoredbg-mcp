@@ -36,6 +36,7 @@ internal sealed class DiscoveryScene
     private const string EmptyGridAutomationId = "DiscoveryEmptyGrid";
 
     private DiscoveryPostResult? _post;
+    private SnapshotScene? _snapshotScene;
     private readonly FocusSceneState? _focus;
 
     private long _sequence;
@@ -115,6 +116,15 @@ internal sealed class DiscoveryScene
             // whose row is selected when the scene is built and one that never is.
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
+            {
+                _snapshotScene = new SnapshotScene(
+                    Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOT_LARGE"));
+                content.Children.Add(_snapshotScene.Root);
+                // Keep the large field outside the monitor group so its default rows stay unchanged.
+                if (_snapshotScene.Large is { } large)
+                    content.Children.Add(large);
+            }
         }
 
         var root = new GroupBox
@@ -347,6 +357,12 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.SnapshotSample:
+                return _snapshotScene is not null || Refuse("snapshot scene not enabled");
+            case DiscoveryContract.SnapshotChange:
+                return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
+            case DiscoveryContract.SnapshotRestore:
+                return _snapshotScene?.Restore() == true || Refuse("the snapshot scene is already at its start");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.FocusControlA:
@@ -565,6 +581,8 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
             _focus?.Snapshot());
+        if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
+        if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
         _writer.Write(observation, force);
     }
 }
