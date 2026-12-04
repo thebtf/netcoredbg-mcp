@@ -283,7 +283,19 @@ def supervise(api, root):
         require(api.identity(desktop_handle, 2) == desktop and api.identity(desktop_handle, 3) == 'Desktop'
                 and not api.flags(desktop_handle).inheritable, 'wrong created desktop')
         api.require_private_dacl(desktop_handle, sid)
-        args = [sys.executable, '-I', str(SCRIPT), 'worker', station, desktop]
+        bootstrap = r"""
+import runpy, sys, traceback
+with open('worker-started.txt', 'x', encoding='utf-8') as receipt:
+    receipt.write('Python entered in the explicitly selected new desktop. No Win32 API used yet.\n')
+sys.argv = sys.argv[1:]
+try:
+    runpy.run_path(sys.argv[0], run_name='__main__')
+except Exception:
+    with open('worker-bootstrap-failed.txt', 'x', encoding='utf-8') as receipt:
+        traceback.print_exc(file=receipt)
+    raise
+"""
+        args = [sys.executable, '-I', '-c', bootstrap, str(SCRIPT), 'worker', station, desktop]
         startup, process = StartupInfo(), ProcessInfo()
         startup.size = c.sizeof(startup)
         startup.desktop = f'{station}\\{desktop}'
