@@ -512,7 +512,7 @@ internal sealed class NativeShimStage
         var access = directory ? (create ? 0x00010000u : 0u) | 0x00100000 | 0x80 | 0x20 | 0x01
             : 0x40000000u | 0x00100000 | 0x80 | (deleteAccess ? 0x00010000u : 0u);
         const uint share = 1 | 2;
-        return OpenRelativeName(parent, component, access, share, create ? 2u : 1u, directory, caseInsensitive: true);
+        return OpenRelativeName(parent, component, access, share, create ? 2u : 1u, directory);
     }
 
     internal static SafeFileHandle OpenScopedSourceDirectory(string path)
@@ -523,15 +523,21 @@ internal sealed class NativeShimStage
         using var root = OpenPath(volume, 0x80 | 0x20, 1 | 2 | 4, directory: true);
         RequireDirectoryHandle(root);
         var directory = OpenRelativeName(root, path[volume.Length..], 0x00100000 | 0x80 | 0x20,
-            1 | 2 | 4, 1, directory: true, caseInsensitive: false);
+            1 | 2 | 4, 1, directory: true);
         try { RequireDirectoryHandle(directory); return directory; }
         catch { directory.Dispose(); throw; }
+    }
+
+    internal static void VerifyScopedSourceDirectoryAlias(SafeFileHandle directory, string alternative)
+    {
+        using var claimed = OpenScopedSourceDirectory(alternative);
+        RequireSameHandle(directory, claimed, directory: true);
     }
 
     internal static FileStream OpenScopedSourceFile(SafeFileHandle directory, string relative)
     {
         var handle = OpenRelativeName(directory, relative, 0x80000000u | 0x00100000 | 0x80,
-            1 | 2 | 4, 1, directory: false, caseInsensitive: false);
+            1 | 2 | 4, 1, directory: false);
         try
         {
             if (GetFileTypeWindows(handle) != 1 || !GetFileInformationByHandle(handle, out var info)
@@ -543,7 +549,7 @@ internal sealed class NativeShimStage
     }
 
     private static SafeFileHandle OpenRelativeName(SafeFileHandle parent, string relative, uint access, uint share,
-        uint disposition, bool directory, bool caseInsensitive)
+        uint disposition, bool directory)
     {
         if (relative.Length is 0 or > 32766) throw new IOException("Invalid relative file name.");
         var text = Marshal.StringToHGlobalUni(relative);
@@ -557,7 +563,7 @@ internal sealed class NativeShimStage
                 Length = Marshal.SizeOf<ObjectAttributes>(),
                 RootDirectory = parent.DangerousGetHandle(),
                 ObjectName = namePointer,
-                Attributes = 0x1000u | (caseInsensitive ? 0x40u : 0u),
+                Attributes = 0x40 | 0x1000,
             };
             var options = 0x00200000u | 0x20u | (directory ? 0x01u : 0x40u);
             var status = NtCreateFile(out var handle, access, ref attributes, out _, IntPtr.Zero, 0, share, disposition, options, IntPtr.Zero, 0);

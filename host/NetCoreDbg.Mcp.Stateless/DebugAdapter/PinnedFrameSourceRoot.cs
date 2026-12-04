@@ -43,7 +43,12 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             if (!Path.IsPathFullyQualified(path) || Path.GetPathRoot(path) is not { } volume
                 || !OrdinaryComponents(path.AsSpan(volume.Length))) return null;
             var full = Path.GetFullPath(path);
-            if (!full.StartsWith(prefix, StringComparison.Ordinal) || !IsSourceExtension(Path.GetExtension(full.AsSpan()))) return null;
+            if (!IsSourceExtension(Path.GetExtension(full.AsSpan()))) return null;
+            if (!full.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                if (!OperatingSystem.IsWindows() || !full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+                NativeShimStage.VerifyScopedSourceDirectoryAlias(directory, full[..(prefix.Length - 1)]);
+            }
             var relative = full[prefix.Length..];
             using var source = OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedSourceFile(directory, relative)
                 : OperatingSystem.IsLinux() ? LinuxRegularJsonFile.OpenScopedSource(directory, relative, MaximumSourceBytes)
