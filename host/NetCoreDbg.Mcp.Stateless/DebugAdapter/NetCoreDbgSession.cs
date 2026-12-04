@@ -423,6 +423,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 && HasStepOverAuthority(threadId) && StringComparer.Ordinal.Equals(_inspectionContextId, context);
     }
 
+    internal bool IsExecutionStopCurrent(DapExecutionStop stop)
+    {
+        lock (_stateGate)
+        {
+            return !_inspectionClosed && _executionAdmission != ExecutionAdmission.Closing
+                && _activityStopped == stop.Revision && _state.Event == "stopped"
+                && _state.CurrentThreadId == stop.ThreadId && HasStepOverAuthority(stop.ThreadId);
+        }
+    }
+
+    internal async Task<DapStackFrame?> GetExecutionFrameAsync(DapExecutionStop stop, CancellationToken cancellationToken)
+    {
+        var stack = await GetCallStackForOptionalThreadAsync(stop.ThreadId, 0, 1, false, cancellationToken, stop).ConfigureAwait(false);
+        return !stack.IsRefused && stack.Frames.Count != 0 && IsExecutionStopCurrent(stop) ? stack.Frames[0] : null;
+    }
+
     internal DapSessionState? CaptureInspectionState(string context)
     {
         lock (_stateGate)
@@ -1106,14 +1122,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         uint startFrame,
         uint levels,
         bool includeInspectionContext,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DapExecutionStop? executionStop = null)
     {
         var (response, isPaged) = await SendStackTraceRequestAsync(
             threadId,
             startFrame,
             levels,
             includeInspectionContext,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            executionStop).ConfigureAwait(false);
         if (response is null || !response.Success || !response.TargetCurrent)
         {
             return DapCallStackResult.Refused;
@@ -3156,13 +3174,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         uint startFrame,
         uint levels,
         bool includeInspectionContext,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DapExecutionStop? executionStop)
     {
         PendingRequest? request = null;
         bool isPaged;
         await _callStackAdmissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (executionStop is { } stop && !IsExecutionStopCurrent(stop)) return (null, false);
             var target = CaptureOptionalCallStackTarget(threadId, includeInspectionContext);
             if (target is null)
             {
@@ -4725,7 +4745,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
 
                     continued.ObserveStopped(reason, threadId,
-                        body.TryGetProperty("allThreadsStopped", out _) ? allThreadsStopped : null);
+                        body.TryGetProperty("allThreadsStopped", out _) ? allThreadsStopped : null, _activityStopped);
                 }
 
                 _state = _state with
@@ -4761,7 +4781,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         && _quickPauseRecord.ThreadId == quickThread && HasStepOverAuthority(quickThread);
                     quick.TrySetResult(owned ? (threadId!.Value, GetOrCreateInspectionContext()) : null);
                 }
-                _activeStepOver?.ObserveStopped(message, reason, threadId);
+                _activeStepOver?.ObserveStopped(message, reason, threadId, _activityStopped);
             }
         }
         finally
@@ -6832,7 +6852,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
         }
 
-        public void ObserveStopped(JsonElement message, string? reason, int? threadId)
+        public void ObserveStopped(JsonElement message, string? reason, int? threadId, long revision)
         {
             if (_deadline?.IsCancellationRequested != true
                 && _acknowledged
@@ -6844,7 +6864,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     throw new InvalidDataException("DAP step stop event sequence must be positive.");
                 }
 
-                Completion.TrySetResult(DapStepOverResult.Succeeded(ThreadId));
+                Completion.TrySetResult(DapStepOverResult.Succeeded(new DapExecutionStop(ThreadId, revision)));
             }
         }
 
@@ -6939,7 +6959,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
         }
 
-        public void ObserveStopped(string reason, int? stoppedThreadId, bool? allThreadsStopped)
+        public void ObserveStopped(string reason, int? stoppedThreadId, bool? allThreadsStopped, long revision)
         {
             if (Finalized || Outcome?.Outcome == DapContinueOutcome.Terminal)
             {
@@ -6952,7 +6972,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 return;
             }
 
-            _stoppedCandidate = new DapContinueResult(DapContinueOutcome.Stopped, stoppedThreadId, reason, allThreadsStopped);
+            _stoppedCandidate = new DapContinueResult(DapContinueOutcome.Stopped, stoppedThreadId, reason, allThreadsStopped,
+                Stop: stoppedThreadId is { } thread ? new DapExecutionStop(thread, revision) : null);
             if (Acknowledged)
             {
                 Outcome = _stoppedCandidate;
@@ -7164,15 +7185,18 @@ internal enum DapStepOverOutcome
     TimedOut,
 }
 
+internal readonly record struct DapExecutionStop(int ThreadId, long Revision);
+
 internal sealed record DapStepOverResult(
     DapStepOverOutcome Outcome,
     int ThreadId,
     string? Terminal = null,
-    int? ExitCode = null)
+    int? ExitCode = null,
+    DapExecutionStop? Stop = null)
 {
     internal static DapStepOverResult Refused { get; } = new(DapStepOverOutcome.Refused, 0);
     internal static DapStepOverResult Unsupported { get; } = new(DapStepOverOutcome.Unsupported, 0);
-    internal static DapStepOverResult Succeeded(int threadId) => new(DapStepOverOutcome.Succeeded, threadId);
+    internal static DapStepOverResult Succeeded(DapExecutionStop stop) => new(DapStepOverOutcome.Succeeded, stop.ThreadId, Stop: stop);
     internal static DapStepOverResult ForTerminal(string terminal, int? exitCode) => new(DapStepOverOutcome.Terminal, 0, terminal, exitCode);
     internal static DapStepOverResult TimedOut(int threadId) => new(DapStepOverOutcome.TimedOut, threadId);
 }
@@ -7193,7 +7217,8 @@ internal sealed record DapContinueResult(
     string? Terminal = null,
     int? ExitCode = null,
     bool Acknowledged = false,
-    bool RequiresDrain = false)
+    bool RequiresDrain = false,
+    DapExecutionStop? Stop = null)
 {
     internal static DapContinueResult Refused { get; } = new(DapContinueOutcome.Refused);
 }

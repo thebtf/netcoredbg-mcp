@@ -3041,13 +3041,14 @@ internal static partial class Program
                         ? LegacyResponseWithMessage(memory.Data!, state, "Memory write completed. Debuggee state may have changed.")
                         : LegacyBoundedUtilityResponse(memory.Data!, state);
                 }
+                var legacyStop = name is StepOver or StepInto or StepOut or ContinueExecution ? new LegacyExecutionObservation() : null;
                 var result = name switch
                 {
                     GetThreads => await GetThreadsAsync(request, cancellationToken).ConfigureAwait(false),
                     GetCallStack => await GetCallStackAsync(request, cancellationToken).ConfigureAwait(false),
-                    StepOver => await StepOverAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
-                    StepInto => await StepIntoAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
-                    StepOut => await StepOutAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
+                    StepOver => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Over, cancellationToken, legacyStop).ConfigureAwait(false),
+                    StepInto => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Into, cancellationToken, legacyStop).ConfigureAwait(false),
+                    StepOut => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Out, cancellationToken, legacyStop).ConfigureAwait(false),
                     PauseExecution => await PauseAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
                     GetOutput => await GetOutputAsync(request, cancellationToken).ConfigureAwait(false),
                     GetOutputTail => await GetOutputAsync(request, cancellationToken, tail: true).ConfigureAwait(false),
@@ -3065,7 +3066,7 @@ internal static partial class Program
                     GetStepInTargets => await GetStepInTargetsAsync(request, cancellationToken).ConfigureAwait(false),
                     AddBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: false, breakpointLines).ConfigureAwait(false),
                     RemoveBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: true, breakpointLines).ConfigureAwait(false),
-                    ContinueExecution => await ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
+                    ContinueExecution => await ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken, legacyStop).ConfigureAwait(false),
                     _ => throw new InvalidOperationException(),
                 };
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -3284,10 +3285,10 @@ internal static partial class Program
                     return LegacyResponse(new { total_lines = content.GetProperty("totalLines"), returned_lines = content.GetProperty("returnedLines"), output = content.GetProperty("output") }, observedState);
                 if (name == PauseExecution && kind == "pause_acknowledged")
                     return LegacyResponse(new { success = true, threadId = content.GetProperty("threadId") }, observedState);
-                if ((name == StepInto && kind == "step_into_success") || (name == StepOut && kind == "step_out_success"))
-                    return LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null);
-                if (name == StepOver && kind == "step_over_success")
-                    return LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null);
+                if ((name == StepInto && kind == "step_into_success") || (name == StepOut && kind == "step_out_success")
+                    || (name == StepOver && kind == "step_over_success"))
+                    return LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null,
+                        CurrentLegacyLocation(sessionId, legacyStop!));
                 if ((name == StepInto && kind == "step_into_terminal") || (name == StepOut && kind == "step_out_terminal"))
                     return LegacyExecution("terminated", null, null, false,
                         content.TryGetProperty("exitCode", out var stepExit) ? stepExit.GetInt32() : null);
@@ -3295,7 +3296,8 @@ internal static partial class Program
                     return LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null);
                 if (name == ContinueExecution && kind == "continue_stopped")
                     return LegacyExecution("stopped", content.GetProperty("reason").GetString(),
-                        content.TryGetProperty("threadId", out var thread) ? thread.GetInt32() : null, false, null);
+                        content.TryGetProperty("threadId", out var thread) ? thread.GetInt32() : null, false, null,
+                        CurrentLegacyLocation(sessionId, legacyStop!));
                 if (name == ContinueExecution && kind == "continue_terminal")
                     return LegacyExecution("terminated", null, null, false,
                         content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null);
@@ -5402,17 +5404,47 @@ internal static partial class Program
             return LegacyError(error ?? "Native operation did not complete successfully.", state);
         }
 
-        private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode) =>
-            Result(new
+        private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode,
+            LegacyExecutionLocation? location = null) =>
+            Result(new LegacyExecutionContent(state, reason, threadId, timedOut, exitCode,
+                timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
+                LegacyActions(state), location), false);
+
+        private LegacyExecutionLocation? CurrentLegacyLocation(string sessionId, LegacyExecutionObservation observation) =>
+            observation.Location is { } location && _sessions.TryGetValue(sessionId, out var current)
+                && ReferenceEquals(current, observation.Session) && current.IsExecutionStopCurrent(observation.Stop) ? location : null;
+
+        private sealed record LegacyExecutionContent(string state, string? reason, int? thread_id, bool timed_out,
+            int? exit_code, string message, string[] next_actions,
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LegacyExecutionLocation? location);
+
+        private sealed record LegacyExecutionLocation(string file, long line, string function);
+
+        private sealed class LegacyExecutionObservation
+        {
+            public NetCoreDbgSession? Session { get; private set; }
+            public DapExecutionStop Stop { get; private set; }
+            public LegacyExecutionLocation? Location { get; private set; }
+
+            public async Task ReadAsync(NetCoreDbgSession session, DapExecutionStop stop,
+                CancellationToken operationToken, CancellationToken callerToken)
             {
-                state,
-                reason,
-                thread_id = threadId,
-                timed_out = timedOut,
-                exit_code = exitCode,
-                message = timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
-                next_actions = LegacyActions(state)
-            }, false);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
+                deadline.CancelAfter(TimeSpan.FromSeconds(2));
+                try
+                {
+                    var frame = await session.GetExecutionFrameAsync(stop, deadline.Token).ConfigureAwait(false);
+                    if (frame is { Source.Length: > 0, Line: > 0 })
+                    {
+                        Session = session;
+                        Stop = stop;
+                        Location = new LegacyExecutionLocation(frame.Source, frame.Line, frame.Name);
+                    }
+                }
+                catch (OperationCanceledException) when (!callerToken.IsCancellationRequested) { }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or TimeoutException) { }
+            }
+        }
         private ProjectRootResolver? _projectRootResolver;
         internal ProjectRootResolver ProjectRootResolver
         {
@@ -7254,7 +7286,8 @@ internal static partial class Program
             CallToolRequestParams request,
             RequestId requestId,
             DapStepKind kind,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            LegacyExecutionObservation? legacyStop = null)
         {
             var tool = kind switch
             {
@@ -7310,6 +7343,8 @@ internal static partial class Program
 
                 if (stepOver.Outcome == DapStepOverOutcome.Succeeded)
                 {
+                    if (legacyStop is not null && stepOver.Stop is { } stopped)
+                        await legacyStop.ReadAsync(session, stopped, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                     return Result(new StepOverSuccessContent(kind switch
                     {
                         DapStepKind.Into => "step_into_success",
@@ -7376,7 +7411,8 @@ internal static partial class Program
         private async ValueTask<CallToolResult> ContinueAsync(
             CallToolRequestParams request,
             RequestId requestId,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            LegacyExecutionObservation? legacyStop = null)
         {
             if (!TryReadContinueArguments(request.Arguments, out var arguments))
             {
@@ -7410,6 +7446,8 @@ internal static partial class Program
 
                 var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token).ConfigureAwait(false);
                 closeAfterLease = continued.RequiresDrain;
+                if (legacyStop is not null && continued.Stop is { } stopped)
+                    await legacyStop.ReadAsync(session, stopped, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                 return continued.Outcome switch
                 {
                     DapContinueOutcome.Refused => Error("dap_continue_refused", "DAP_CONTINUE_REFUSED"),

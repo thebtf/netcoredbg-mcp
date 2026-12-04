@@ -2,6 +2,7 @@ name: Native replacement
 
 run-name: >-
   ${{ inputs.card == 'NCD-038' && inputs.scope == 'inspection-cancellation' && 'Native inspection controlled cancellation / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-movement' && 'Native inspection movement and capabilities / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
@@ -38,6 +39,7 @@ on:
             monitor-lifetime,
             owned-window-states,
             inspection-cancellation,
+            inspection-movement,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -91,13 +93,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'qualification' && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
+        platform: ${{ fromJSON((inputs.scope == 'qualification' || inputs.scope == 'inspection-movement') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
     steps:
       - name: Reject an unrelated inspection scope
-        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation'
+        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement'
         shell: bash
         run: |
-          echo 'Use qualification, preflight or inspection-cancellation for NCD-038.' >&2
+          echo 'Use qualification, preflight, inspection-cancellation or inspection-movement for NCD-038.' >&2
           exit 1
       - uses: actions/checkout@v6
         with:
@@ -115,6 +117,9 @@ jobs:
       - name: Observe an admitted held step and cancellation over MCP with a controlled console adapter
         if: inputs.scope == 'inspection-cancellation'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep'
+      - name: Observe movement coordinates, stale stops and supported adapter capabilities without a desktop
+        if: inputs.scope == 'inspection-movement'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LegacyCompat_StepIntoOut_UsesCurrentThread|FullyQualifiedName~LegacyCompat_StepTargets_RequireOwner|FullyQualifiedName~LegacyCompat_InventoryAndTargets_UnsupportedOrRefused|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitions|FullyQualifiedName~LegacyCompat_MemoryInspection_MapsRequestsAndPythonFields|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~StepPair_AllStopWithoutStackCapabilitySendsExactlyOneTypedRequest|FullyQualifiedName~LiveHost_StructuredContentMatchesEveryFrozenStepOverSchemaVariant'
       - uses: actions/setup-python@v6
         if: inputs.scope == 'qualification'
         with:

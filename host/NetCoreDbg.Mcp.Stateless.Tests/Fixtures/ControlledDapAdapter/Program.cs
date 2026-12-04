@@ -1932,10 +1932,11 @@ internal sealed class ControlledDapAdapter
         }
     }
 
-    private async Task CompleteHeldStackTraceResponseAsync(int sequence, CancellationToken cancellationToken)
+    private async Task CompleteHeldStackTraceResponseAsync(int sequence, CancellationToken cancellationToken, bool includeLocation = false)
     {
         await WaitForStackTraceResponseReleaseAsync(cancellationToken);
-        await WriteResponseAsync(sequence, "stackTrace", new { stackFrames = StackFrames(1, "frame") }, cancellationToken);
+        var stackFrames = includeLocation ? StackFrames(1, "Inspection.StepMarker", "C:/markers/Inspected.cs", line: 42) : StackFrames(1, "frame");
+        await WriteResponseAsync(sequence, "stackTrace", new { stackFrames }, cancellationToken);
     }
 
     private async Task CompleteHeldThreadsResponseAsync(int sequence, CancellationToken cancellationToken)
@@ -3132,6 +3133,16 @@ internal sealed class ControlledDapAdapter
                 await WriteContinuedEventAsync(threadId: 1, allThreadsContinued: null, cancellationToken);
                 _heldStackTraceResponse = CompleteHeldStackTraceResponseAsync(sequence, _lifecycleEventsCancellation.Token);
                 return false;
+            case "hold-location":
+            case "hold-location-then-restop":
+                await RecordAsync(new { kind = "stack-trace-response-gated", sequence }, cancellationToken);
+                if (_options.StackTraceResponseMode == "hold-location-then-restop")
+                {
+                    await WriteContinuedEventAsync(threadId: 1, allThreadsContinued: true, cancellationToken);
+                    await WriteStoppedEventAsync(threadId: 1, allThreadsStopped: true, cancellationToken, "restopped-event", reason: "step");
+                }
+                _heldStackTraceResponse = CompleteHeldStackTraceResponseAsync(sequence, _lifecycleEventsCancellation.Token, includeLocation: true);
+                return false;
             case "hold-then-continued-restop":
                 await RecordAsync(new { kind = "stack-trace-response-gated", sequence }, cancellationToken);
                 await WriteContinuedEventAsync(threadId: 1, allThreadsContinued: true, cancellationToken);
@@ -3146,7 +3157,7 @@ internal sealed class ControlledDapAdapter
         }
     }
 
-    private static List<Dictionary<string, object?>> StackFrames(int count, string name, string? path = null)
+    private static List<Dictionary<string, object?>> StackFrames(int count, string name, string? path = null, ulong line = 0)
     {
         var frames = new List<Dictionary<string, object?>>(count);
         for (var id = 1; id <= count; id++)
@@ -3155,7 +3166,7 @@ internal sealed class ControlledDapAdapter
             {
                 ["id"] = id,
                 ["name"] = name,
-                ["line"] = 0UL,
+                ["line"] = line,
                 ["column"] = 0UL,
             };
             if (path is not null)
