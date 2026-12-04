@@ -194,7 +194,11 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             }
             else if (processId != pid)
                 return Unreadable(match);
-            else if (TryReadAutomationId(current, out var id) && NativeUiWindowTreeCommand.FitsText(id!, 256))
+            else if (!current.Properties.AutomationId.TryGetValue(out var id))
+            {
+                matches = false;
+            }
+            else if (id is not null && NativeUiWindowTreeCommand.FitsText(id, 256))
             {
                 matches = StringComparer.Ordinal.Equals(id, automationId);
             }

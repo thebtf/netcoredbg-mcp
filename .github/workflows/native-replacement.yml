@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
+  ${{ inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
+      inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
@@ -17,7 +18,7 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-029]
+        options: [NCD-027, NCD-028, NCD-008, NCD-029, NCD-031]
         default: NCD-027
         required: true
       scope:
@@ -38,6 +39,11 @@ on:
         description: Backends to compare in a window-read diagnostic only
         default: both
         options: [both, primary, fallback]
+      pointer_case:
+        type: choice
+        description: One owned provider action for NCD-031 (click requires the primary profile)
+        default: scroll
+        options: [scroll, click]
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
@@ -63,6 +69,31 @@ permissions:
   contents: read
 
 jobs:
+  pointer-witness:
+    name: Pointer fixture contract / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-031' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Read two known messages at the owned window, without moving the desktop pointer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $fixture = Join-Path $env:RUNNER_TEMP pointer-fixture
+          dotnet build tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixture
+          python -m tests.native_pointer_witness_check (Join-Path $fixture ProviderAttachFixture.exe)
+
   # An ordinary push only builds and checks. The exact receipt title, the exact job
   # names and the evidence archive exist only in a deliberate qualification, so a
   # green build run can never be mistaken for an installed proof of NCD-008.
@@ -333,7 +364,7 @@ jobs:
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads') || inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
@@ -349,7 +380,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) -or
-              ($env:PARITY_CARD -ne 'NCD-029' -and $env:PARITY_MODE -in @('owned-reads','owned-window-states'))) {
+              ($env:PARITY_CARD -notin @('NCD-029','NCD-031') -and $env:PARITY_MODE -in @('owned-reads','owned-window-states'))) {
             throw 'Invalid scope for window qualification.'
           }
           if ($env:PARITY_MODE -eq 'winforms-modal' -and $env:PARITY_CARD -ne 'NCD-028') {
@@ -517,16 +548,29 @@ jobs:
           }
 
       - name: Check legacy focus response and root identity contracts
-        if: env.PARITY_MODE == 'owned-reads'
+        if: env.PARITY_CARD == 'NCD-029' && env.PARITY_MODE == 'owned-reads'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyDiscoveryFocusTests|FullyQualifiedName~LegacyDiscoveryContractTests'
 
       - name: Compare installed focus reads against the WPF fixture's own keyboard focus
-        if: env.PARITY_MODE == 'owned-reads'
+        if: env.PARITY_CARD == 'NCD-029' && env.PARITY_MODE == 'owned-reads'
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_window_focus_consumer
+
+      - name: Check provider commit, selection, and window identity
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
+
+      - name: Compare the selected installed provider action against the WPF receiver
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case || 'scroll' }}
+        run: python -m tests.native_pointer_scroll_consumer
 
       - name: Compare the three window states on the same installed session
         if: env.PARITY_MODE == 'owned-window-states'
