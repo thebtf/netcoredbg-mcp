@@ -85,6 +85,7 @@ def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(
     assert set(report["cells"]) == {f"{framework}/{profile}" for framework in ("wpf", "winforms", "avalonia")
                                     for profile in ("primary", "fallback")}
     assert all(side["status"] == "PARTIAL" for cell in report["cells"].values() for side in cell["sides"].values())
+    assert all(len(cell["missingMatchedAnchors"]) == 41 for cell in report["cells"].values())
     with pytest.raises(ValueError, match="not the requested assembled source"):
         review_capture(tmp_path, "c" * 40)
 

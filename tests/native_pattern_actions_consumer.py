@@ -88,6 +88,11 @@ class PatternOracle(Oracle):
                 await asyncio.sleep(0.08)
 
 
+def missing_expansion_pattern_error(fallback):
+    return (UNSUPPORTED if fallback else
+            "FlaUI bridge error: Internal error: Element 'PatternInvoke' does not support ExpandCollapsePattern")
+
+
 def require_tri_transition(before, after, reply):
     old, actual = before["edges"], after["edges"]
     state = reply.get("newState")
@@ -205,6 +210,12 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         require(reply.error == "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object.",
                 "a known read-only refusal was mislabeled as an uncertain write")
     note("ui_set_value", reply, {"error": reply.error, "value": after["edges"]["readOnlyValue"]})
+    if assembled:
+        for tool in ("ui_expand", "ui_collapse"):
+            reply, observed = await checked(tool, {"automation_id": "PatternInvoke"})
+            require(reply.error == missing_expansion_pattern_error(fallback) and observed == after,
+                    f"{tool} did not specifically refuse the absent pattern without effects")
+            note(tool, reply, {"error": reply.error, "missingPattern": "ExpandCollapsePattern"})
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-pattern-edges", foreign, next_request=wire.next_id)
     for tool, calls in rows.items():
@@ -738,8 +749,7 @@ async def observe_wpf_pattern_gaps(wire, recorder, directory, bound, decoy, *, f
     witness_log(decoy.directory, "before-wpf-pattern-gaps", witness[1], next_request=wire.next_id)
     calls = {tool: [] for tool in ("ui_invoke", *PATTERNS)}
     facts = {tool: [] for tool in calls}
-    no_pattern = (UNSUPPORTED if fallback else
-                  "FlaUI bridge error: Internal error: Element 'PatternInvoke' does not support ExpandCollapsePattern")
+    no_pattern = missing_expansion_pattern_error(fallback)
     for tool, selector, error in (
         ("ui_invoke", {"automation_id": "PatternInvoke"}, None),
         ("ui_invoke", {"xpath": "//*[@AutomationId='PatternInvoke']"}, NO_INVOKE_XPATH if fallback else None),

@@ -109,14 +109,17 @@ def bind_stage_rows(rows, originals, decoy_journal, bound):
 
 def review_capture(output, source):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
-    from .native_provider_coverage import replay_selected_xpath, request_coverage
+    from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
     from .native_provider_reads_consumer import FRAMEWORKS, SIDES
     from .native_window_read_pair import drained
 
     stamp = load(output / "identity.json")
     require(re.fullmatch(r"[0-9a-f]{40}", source) and stamp.get("sourceSha") == source
             and stamp.get("journey") == "assembled-provider-matrix", "not the requested assembled source")
-    input_coverage = request_coverage(output, stamp)["cells"]
+    tools = definitions()
+    expected = {"tool:" + name + ("/" + field if field else "")
+                for name, fields in tools.items() for field in ("", *fields)}
+    input_coverage = request_coverage(output, stamp, tools)["cells"]
     result = {}
     for framework in FRAMEWORKS:
         for profile in ("primary", "fallback"):
@@ -161,6 +164,7 @@ def review_capture(output, source):
                 observations[side] = stages
 
             differences = {}
+            matched = set()
             if set(observations) == set(SIDES):
                 left, right = (observations[side] for side in SIDES)
                 for key in sorted(left.keys() | right.keys()):
@@ -171,8 +175,17 @@ def review_capture(output, source):
                         compare_facts(key, left[key]["facts"], right[key]["facts"])
                     except ValueError as exc:
                         differences[key] = str(exc)
+                        continue
+                    for params in requests[0]:
+                        tool = params["name"]
+                        if tool in tools:
+                            anchor = "tool:" + tool
+                            matched.add(anchor)
+                            matched.update(anchor + "/" + field for field in tools[tool]
+                                           if params["arguments"].get(field) is not None)
             result[name] = {"sides": sides, "differences": differences,
-                            "missingInputAnchors": input_coverage[name]["missingAnchors"]}
+                            "missingInputAnchors": input_coverage[name]["missingAnchors"],
+                            "missingMatchedAnchors": sorted(expected - matched)}
     return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "cells": result}
 
 
