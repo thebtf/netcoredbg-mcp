@@ -1,7 +1,15 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
+  ${{ inputs.card == 'NCD-038' && inputs.scope == 'inspection-cancellation' && 'Native inspection controlled cancellation / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-movement' && 'Native inspection movement and capabilities / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-source' && 'Native inspection bounded source / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-windows-path' && 'Native inspection Windows source casing / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-adapter' && 'Native inspection installed controlled adapter / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
+      inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
+      inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
@@ -20,7 +28,7 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-035, NCD-029, NCD-046]
+        options: [NCD-027, NCD-028, NCD-008, NCD-035, NCD-029, NCD-038, NCD-046]
         default: NCD-027
         required: true
       scope:
@@ -34,6 +42,11 @@ on:
             owned-reads,
             monitor-lifetime,
             owned-window-states,
+            inspection-cancellation,
+            inspection-movement,
+            inspection-source,
+            inspection-windows-path,
+            inspection-adapter,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -79,6 +92,98 @@ permissions:
   contents: read
 
 jobs:
+  console-inspection:
+    name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038'
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'inspection-source' && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (inputs.scope == 'qualification' || inputs.scope == 'inspection-movement' || inputs.scope == 'inspection-adapter') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
+    steps:
+      - name: Reject an unrelated inspection scope
+        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement' && inputs.scope != 'inspection-source' && inputs.scope != 'inspection-windows-path' && inputs.scope != 'inspection-adapter'
+        shell: bash
+        run: |
+          echo 'Use a registered inspection scope for NCD-038.' >&2
+          exit 1
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Check the published inspection catalog and Windows casing guard
+        if: inputs.scope == 'preflight' || inputs.scope == 'qualification'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory'
+      - name: Observe an admitted held step and cancellation over MCP with a controlled console adapter
+        if: inputs.scope == 'inspection-cancellation'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep'
+      - name: Observe movement coordinates, stale stops and supported adapter capabilities without a desktop
+        if: inputs.scope == 'inspection-movement'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LegacyCompat_StepIntoOut_UsesCurrentThread|FullyQualifiedName~LegacyCompat_StepTargets_RequireOwner|FullyQualifiedName~LegacyCompat_InventoryAndTargets_UnsupportedOrRefused|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitions|FullyQualifiedName~LegacyCompat_MemoryInspection_MapsRequestsAndPythonFields|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~StepPair_AllStopWithoutStackCapabilitySendsExactlyOneTypedRequest'
+      - name: Observe workspace source excerpts over MCP with a controlled console adapter
+        if: inputs.scope == 'inspection-source'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_FrameSource_UsesTheLaunchedWorkspace|FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LinuxRegularJsonFileTests.ReadsOwnedRegularFileThroughHeldDescriptor|FullyQualifiedName~NativeShimStageTests.PrepareAndCleanup_SupportsLongOwnedStagePaths'
+      - name: Observe an ordinary Windows workspace with mixed path casing
+        if: inputs.scope == 'inspection-windows-path'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory'
+      - uses: actions/setup-python@v6
+        if: inputs.scope == 'qualification' || inputs.scope == 'inspection-adapter'
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        if: inputs.scope == 'qualification' || inputs.scope == 'inspection-adapter'
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe advertised capabilities and held-step cancellation on the installed peers
+        if: inputs.scope == 'inspection-adapter'
+        run: python -m tests.native_inspection_runner ${{ matrix.platform }} --controlled-only
+      - name: Observe two installed console peers and their owned debuggee lifetimes
+        if: inputs.scope == 'qualification'
+        run: python -m tests.native_inspection_runner ${{ matrix.platform }}
+      - name: Assemble qualification from original frames and process witnesses
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSPECTION_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-038 / $env:INSPECTION_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong inspection run/job identity.' }
+          "INSPECTION_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+          python -m tests.native_inspection_qualification capture $env:INSPECTION_PLATFORM $match[0].id
+      - name: Retain original installed qualification evidence
+        id: inspection-archive
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-038-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Bind qualification to this exact uploaded archive
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          INSPECTION_PLATFORM: ${{ matrix.platform }}
+          INSPECTION_ARCHIVE_DIGEST: ${{ steps.inspection-archive.outputs.artifact-digest }}
+        run: python -m tests.native_inspection_qualification receipt $env:INSPECTION_PLATFORM $env:INSPECTION_JOB_ID
+      - name: Retain diagnostics without a qualification receipt
+        if: always() && (inputs.scope == 'inspection-adapter' || (inputs.scope == 'qualification' && steps.inspection-archive.outcome != 'success'))
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-038-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
   verify-stock-metadata:
     name: Verify publisher metadata
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'

@@ -575,6 +575,9 @@ internal sealed class ControlledDapAdapter
     private readonly AdapterOptions _options;
     private readonly JsonElement _outputScript;
     private int _outputBatchIndex;
+    private int _stepLocationReference = 42;
+    private bool StepLocationReferences => _outputScript.ValueKind == JsonValueKind.Object
+        && _outputScript.TryGetProperty("stepLocationReferences", out var enabled) && enabled.ValueKind == JsonValueKind.True;
     private readonly string _transcriptPath;
     private readonly Mutex _transcriptWriteMutex;
     private readonly string[] _processArguments;
@@ -608,6 +611,7 @@ internal sealed class ControlledDapAdapter
     private int _independentThreadsRequests;
     private bool _recordPauseWire;
     private bool _launchCompleted;
+    private bool _launchAcknowledgedBeforeConfiguration;
     private int _runtimeBreakpointRequests;
     private int _exceptionFilterRequests;
     private bool _inspectionResponseHeld;
@@ -944,6 +948,14 @@ internal sealed class ControlledDapAdapter
                 SetLaunchEnvironment(root);
                 _pendingLaunch = request.Detach();
                 await RecordAsync(new { kind = "launch-gated", sequence }, cancellationToken);
+                if (_options.SupportsConfigurationDone && _outputScript.ValueKind == JsonValueKind.Object
+                    && _outputScript.TryGetProperty("acknowledgeLaunchBeforeConfiguration", out var earlyAcknowledgment)
+                    && earlyAcknowledgment.ValueKind == JsonValueKind.True)
+                {
+                    await WriteResponseAsync(sequence, command, body: null, cancellationToken);
+                    _launchAcknowledgedBeforeConfiguration = true;
+                    await RecordAsync(new { kind = "launch-ack-before-configuration", sequence }, cancellationToken);
+                }
                 if (!_options.SupportsConfigurationDone)
                 {
                     await CompleteLaunchAsync(cancellationToken);
@@ -1083,6 +1095,17 @@ internal sealed class ControlledDapAdapter
             case "readMemory":
             case "disassemble":
             case "locations":
+                if (command == "locations" && StepLocationReferences)
+                {
+                    var reference = root.GetProperty("arguments").GetProperty("locationReference").GetInt32();
+                    var current = reference == _stepLocationReference;
+                    await RecordAsync(new { kind = "inspection-location", sequence, reference, current }, cancellationToken);
+                    object location = current
+                        ? new { source = new { path = "C:/src/Program.cs", name = "Program.cs" }, line = 12 + reference - 42, column = 3, endLine = 13 + reference - 42, endColumn = 8 }
+                        : new { message = "Variable location is no longer available" };
+                    await WriteResponseAsync(sequence, command, location, cancellationToken, success: current);
+                    return false;
+                }
                 var memoryMode = _outputScript.ValueKind == JsonValueKind.Object
                     && _outputScript.TryGetProperty("memoryInspectionMode", out var memoryModeElement)
                     ? memoryModeElement.GetString() : null;
@@ -1500,7 +1523,11 @@ internal sealed class ControlledDapAdapter
         var launchRefused = _outputScript.ValueKind == JsonValueKind.Object
             && _outputScript.TryGetProperty(startupCommand == "attach" ? "attachRefused" : "launchRefused", out var refusal) && refusal.GetBoolean();
         _launchCompleted = !launchRefused;
-        await WriteResponseAsync(launch.Document.RootElement.GetProperty("seq").GetInt32(), startupCommand, body: null, cancellationToken, success: !launchRefused);
+        if (!_launchAcknowledgedBeforeConfiguration)
+        {
+            await WriteResponseAsync(launch.Document.RootElement.GetProperty("seq").GetInt32(), startupCommand, body: null, cancellationToken, success: !launchRefused);
+        }
+        _launchAcknowledgedBeforeConfiguration = false;
         await RecordAsync(new { kind = "launch-released" }, cancellationToken);
         if (_options.ExitAfterLaunchResponse)
         {
@@ -1566,6 +1593,15 @@ internal sealed class ControlledDapAdapter
             await RecordAsync(
                 new { kind = "second-windowed-descendant-published", processId = _secondDescendant.Id },
                 cancellationToken);
+        }
+
+        if (_outputScript.ValueKind == JsonValueKind.Object
+            && _outputScript.TryGetProperty("initialStopRelease", out var initialStopRelease))
+        {
+            var release = initialStopRelease.GetString()!;
+            await RecordAsync(new { kind = "initial-stop-gated" }, cancellationToken);
+            while (!File.Exists(release))
+                await Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken);
         }
 
         switch (_options.LifecycleMode)
@@ -1932,10 +1968,11 @@ internal sealed class ControlledDapAdapter
         }
     }
 
-    private async Task CompleteHeldStackTraceResponseAsync(int sequence, CancellationToken cancellationToken)
+    private async Task CompleteHeldStackTraceResponseAsync(int sequence, CancellationToken cancellationToken, bool includeLocation = false)
     {
         await WaitForStackTraceResponseReleaseAsync(cancellationToken);
-        await WriteResponseAsync(sequence, "stackTrace", new { stackFrames = StackFrames(1, "frame") }, cancellationToken);
+        var stackFrames = includeLocation ? StackFrames(1, "Inspection.StepMarker", "C:/markers/Inspected.cs", line: 42) : StackFrames(1, "frame");
+        await WriteResponseAsync(sequence, "stackTrace", new { stackFrames }, cancellationToken);
     }
 
     private async Task CompleteHeldThreadsResponseAsync(int sequence, CancellationToken cancellationToken)
@@ -1960,6 +1997,7 @@ internal sealed class ControlledDapAdapter
     {
         await WaitForNextResponseReleaseAsync(cancellationToken);
         await WriteResponseAsync(sequence, command, body: null, cancellationToken);
+        await RecordAsync(new { kind = "held-next-ack", sequence }, cancellationToken);
         await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken, reason: "step");
     }
 
@@ -2303,6 +2341,7 @@ internal sealed class ControlledDapAdapter
     {
         var threadId = ReadRequiredNextThreadId(root);
         var differentThreadId = threadId == int.MaxValue ? int.MinValue : threadId + 1;
+        if (StepLocationReferences) _stepLocationReference++;
         switch (_options.NextResponseMode)
         {
             case "success":
@@ -2998,6 +3037,12 @@ internal sealed class ControlledDapAdapter
             throw new InvalidOperationException($"Unknown inspection response mode '{mode}'.");
         }
 
+        if (command == "variables" && StepLocationReferences)
+        {
+            var reference = _stepLocationReference;
+            entries = [new { name = "linked", value = "current", variablesReference = 0, valueLocationReference = reference }];
+            await RecordAsync(new { kind = "inspection-location-issued", sequence, reference }, cancellationToken);
+        }
         var body = new Dictionary<string, object?> { [command] = entries };
         if ((mode is "hold" or "hold-then-invalidated") && !_inspectionResponseHeld)
         {
@@ -3132,6 +3177,16 @@ internal sealed class ControlledDapAdapter
                 await WriteContinuedEventAsync(threadId: 1, allThreadsContinued: null, cancellationToken);
                 _heldStackTraceResponse = CompleteHeldStackTraceResponseAsync(sequence, _lifecycleEventsCancellation.Token);
                 return false;
+            case "hold-location":
+            case "hold-location-then-restop":
+                await RecordAsync(new { kind = "stack-trace-response-gated", sequence }, cancellationToken);
+                if (_options.StackTraceResponseMode == "hold-location-then-restop")
+                {
+                    await WriteContinuedEventAsync(threadId: 1, allThreadsContinued: true, cancellationToken);
+                    await WriteStoppedEventAsync(threadId: 1, allThreadsStopped: true, cancellationToken, "restopped-event", reason: "step");
+                }
+                _heldStackTraceResponse = CompleteHeldStackTraceResponseAsync(sequence, _lifecycleEventsCancellation.Token, includeLocation: true);
+                return false;
             case "hold-then-continued-restop":
                 await RecordAsync(new { kind = "stack-trace-response-gated", sequence }, cancellationToken);
                 await WriteContinuedEventAsync(threadId: 1, allThreadsContinued: true, cancellationToken);
@@ -3146,7 +3201,7 @@ internal sealed class ControlledDapAdapter
         }
     }
 
-    private static List<Dictionary<string, object?>> StackFrames(int count, string name, string? path = null)
+    private static List<Dictionary<string, object?>> StackFrames(int count, string name, string? path = null, ulong line = 0)
     {
         var frames = new List<Dictionary<string, object?>>(count);
         for (var id = 1; id <= count; id++)
@@ -3155,7 +3210,7 @@ internal sealed class ControlledDapAdapter
             {
                 ["id"] = id,
                 ["name"] = name,
-                ["line"] = 0UL,
+                ["line"] = line,
                 ["column"] = 0UL,
             };
             if (path is not null)
