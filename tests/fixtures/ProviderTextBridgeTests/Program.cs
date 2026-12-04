@@ -3,6 +3,12 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
 
+if (args is ["--clipboard-sta", var bridge])
+{
+    ClipboardStaChecks.Run(bridge);
+    return;
+}
+
 var passed = 0;
 void Check(string name, Action action)
 {

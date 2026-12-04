@@ -8,7 +8,7 @@ on:
       scope:
         description: Installed comparison or narrow native lifetime and wire checks
         type: choice
-        options: [installed, native-target, provider-wire]
+        options: [installed, native-target, provider-wire, clipboard-sta]
         default: installed
 
 permissions:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   native-target:
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.scope == 'native-target' || inputs.scope == 'provider-wire')
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.scope == 'native-target' || inputs.scope == 'provider-wire' || inputs.scope == 'clipboard-sta')
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -34,7 +34,11 @@ jobs:
         run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire
       - name: Stage the shipped helper for the parser-only boundary check
         run: dotnet publish bridge/FlaUIBridge.csproj -c Release -o host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge
+      - name: Propagate clipboard worker failures without opening the system clipboard
+        if: inputs.scope == 'clipboard-sta'
+        run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --clipboard-sta host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge/FlaUIBridge.dll
       - name: Check exact target lifetime without using the desktop or clipboard
+        if: inputs.scope != 'clipboard-sta'
         env:
           NCD_REQUIRE_PROVIDER_HELPER: "1"
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter "FullyQualifiedName~ProviderTextTarget_|FullyQualifiedName~FailedWindowsLaunch_"

@@ -17,6 +17,7 @@ public partial class MainWindow : Window
 
     private readonly string _root;
     private readonly DispatcherTimer _timer;
+    private readonly ClipboardWitness? _clipboard;
     private long _sequence;
     private readonly string _processStartTicks;
     private int _invokeCount;
@@ -40,6 +41,7 @@ public partial class MainWindow : Window
         _processStartTicks = process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
         _root = Environment.GetEnvironmentVariable("PROVIDER_ATTACH_ORACLE_DIR")
             ?? throw new InvalidOperationException("Missing fixture oracle directory.");
+        _clipboard = ClipboardWitness.Start(_root);
         if (!replacementHandled && File.Exists(Path.Combine(_root, "helper.request")))
         {
             var start = new System.Diagnostics.ProcessStartInfo(
@@ -76,7 +78,7 @@ public partial class MainWindow : Window
                 TargetBox.Select(1, 4);
             _timer.Start();
         };
-        Closed += (_, _) => _timer.Stop();
+        Closed += (_, _) => { _timer.Stop(); _clipboard?.Dispose(); };
     }
 
     private void PrepareJourneySurface()
@@ -182,6 +184,7 @@ public partial class MainWindow : Window
             selectionStart = TargetBox.SelectionStart,
             selectionLength = TargetBox.SelectionLength,
             selectedText = TargetBox.SelectedText,
+            clipboard = _clipboard?.Sample(new System.Windows.Interop.WindowInteropHelper(this).Handle),
             fieldFocused = TargetBox.IsKeyboardFocused,
             sibling = SiblingBox.Text,
             keyEvents = _keyEvents,
