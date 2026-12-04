@@ -25,8 +25,7 @@ internal sealed class PatternScene
         HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
         Margin = new System.Windows.Thickness(0, 4, 0, 0),
     };
-    private int _checked, _unchecked, _expanded, _collapsed;
-    private int _valueChanged, _selectionChanged;
+    private readonly NativeDiscoveryFixture.PatternCounters _events = new();
 
     internal GroupBox Root { get; } = new() { Header = "Patterns" };
 
@@ -62,41 +61,26 @@ internal sealed class PatternScene
             _list.SelectedIndex = 2;
 
         var panel = new StackPanel();
+        var button = new Button { Content = "Pattern action" };
+        AutomationProperties.SetAutomationId(button, "PatternInvoke");
+        AutomationProperties.SetName(button, "Pattern action");
+        button.Click += (_, _) => _events.Invoked();
+        button.PreviewMouseDown += (_, _) => _events.PointerPressed();
+        panel.Children.Add(button);
         panel.Children.Add(_toggle);
         panel.Children.Add(tree);
         panel.Children.Add(_range);
         panel.Children.Add(_list);
         Root.Content = panel;
 
-        _toggle.Checked += (_, _) => ++_checked;
-        _toggle.Unchecked += (_, _) => ++_unchecked;
-        _branch.Expanded += (_, e) => { if (ReferenceEquals(e.OriginalSource, _branch)) ++_expanded; };
-        _branch.Collapsed += (_, e) => { if (ReferenceEquals(e.OriginalSource, _branch)) ++_collapsed; };
-        _range.ValueChanged += (_, _) => ++_valueChanged;
-        _list.SelectionChanged += (_, _) => ++_selectionChanged;
+        _toggle.Checked += (_, _) => _events.ToggleChanged(true);
+        _toggle.Unchecked += (_, _) => _events.ToggleChanged(false);
+        _branch.Expanded += (_, e) => { if (ReferenceEquals(e.OriginalSource, _branch)) _events.ExpansionChanged(true); };
+        _branch.Collapsed += (_, e) => { if (ReferenceEquals(e.OriginalSource, _branch)) _events.ExpansionChanged(false); };
+        _range.ValueChanged += (_, _) => _events.ValueChanged();
+        _list.SelectionChanged += (_, _) => _events.SelectionChanged();
     }
 
-    internal JsonObject Observe()
-    {
-        var selected = new JsonArray();
-        for (var index = 0; index < _list.Items.Count; index++)
-        {
-            if (_list.Items[index] is ListBoxItem item && item.IsSelected)
-                selected.Add(index);
-        }
-
-        return new JsonObject
-        {
-            ["checked"] = _toggle.IsChecked == true,
-            ["expanded"] = _branch.IsExpanded,
-            ["checkedCount"] = _checked,
-            ["uncheckedCount"] = _unchecked,
-            ["expandedCount"] = _expanded,
-            ["collapsedCount"] = _collapsed,
-            ["value"] = _range.Value,
-            ["valueChangedCount"] = _valueChanged,
-            ["selected"] = selected,
-            ["selectionChangedCount"] = _selectionChanged,
-        };
-    }
+    internal JsonObject Observe() => _events.Observe(_toggle.IsChecked == true, _branch.IsExpanded, _range.Value,
+        Enumerable.Range(0, _list.Items.Count).Where(i => _list.Items[i] is ListBoxItem { IsSelected: true }));
 }

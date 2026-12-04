@@ -23,6 +23,7 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private PatternScene? _patterns;
 
     private string _rejectionReason = string.Empty;
 
@@ -86,6 +87,12 @@ internal sealed class DiscoveryScene
     {
         var marker = CreateMarker(DiscoveryContract.MarkerName(role));
         var root = CreateRoot(role, marker);
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
+        {
+            _patterns = new PatternScene();
+            root.Controls.Add(_patterns.Root);
+            height = 380;
+        }
 
         window.Text = title;
         window.Name = DiscoveryContract.WindowAutomationId(role);
@@ -302,6 +309,8 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.PatternSample:
+                return _patterns is not null || Refuse("pattern controls are not enabled");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.Exit:
@@ -425,6 +434,7 @@ internal sealed class DiscoveryScene
 
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
         _writer.Write(observation, force);
     }
 }

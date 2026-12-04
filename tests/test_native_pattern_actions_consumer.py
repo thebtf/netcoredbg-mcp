@@ -4,7 +4,7 @@ from .native_pattern_actions_consumer import FALLBACK_SELECTION_ERROR, NATIVE_SE
 from .native_window_discovery_consumer import ObservationError
 
 BASE = {
-    "checked": False,
+    "checked": False, "invokeCount": 0, "buttonPointerCount": 0,
     "expanded": False,
     "checkedCount": 0,
     "uncheckedCount": 0,
@@ -39,6 +39,15 @@ def test_select_add_requires_full_membership_not_just_the_requested_index():
     require_receiver(before, after, "selected", "selectionChangedCount", [0, 2])
     with pytest.raises(ObservationError):
         require_receiver(before, {**after, "selected": [2]}, "selected", "selectionChangedCount", [0, 2])
+
+
+def test_a_button_requires_one_invocation_and_no_sibling_effect():
+    require_effect(BASE, {**BASE, "invokeCount": 1}, "ui_invoke")
+    for changes in ({}, {"invokeCount": 2}, {"invokeCount": 1, "checked": True}, {"invokeCount": 1, "buttonPointerCount": 1}):
+        with pytest.raises(ObservationError):
+            require_effect(BASE, {**BASE, **changes}, "ui_invoke")
+    with pytest.raises(ObservationError):
+        require_effect(BASE, {**BASE, "invokeCount": 1}, "ui_invoke", refused=True)
 
 
 def test_toggle_must_change_both_the_value_and_the_matching_counter():

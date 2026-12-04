@@ -769,7 +769,9 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all"), f"unknown provider diagnostic slice: {scope}")
-    chosen = partial(journey, selection_only=scope != "all")
-    tools = ("ui_select_items", "ui_get_selected_item") if scope != "all" else TOOLS
-    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), fallback_only=scope == "selection-fallback")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia"), f"unknown provider diagnostic slice: {scope}")
+    selection_only = scope in ("selection", "selection-fallback")
+    chosen = partial(journey, selection_only=selection_only)
+    tools = ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
+    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), fallback_only=scope == "selection-fallback",
+        frameworks=("winforms", "avalonia") if scope == "winforms-avalonia" else ("wpf",))

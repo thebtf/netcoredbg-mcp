@@ -13,7 +13,7 @@ from .native_window_discovery_consumer import (
 )
 
 PATTERNS = ("ui_toggle", "ui_expand", "ui_collapse")
-TOOLS = (*PATTERNS, "ui_set_value", "ui_select_items", "ui_get_selected_item")
+TOOLS = (*PATTERNS, "ui_set_value", "ui_select_items", "ui_get_selected_item", "ui_invoke")
 RANGE = "PatternRange"
 LIST = "PatternList"
 TOGGLE = "PatternToggle"
@@ -24,7 +24,7 @@ FIELDS = {
     "checkedCount",
     "uncheckedCount",
     "expandedCount",
-    "collapsedCount", "value", "valueChangedCount", "selected", "selectionChangedCount",
+    "collapsedCount", "value", "valueChangedCount", "selected", "selectionChangedCount", "invokeCount", "buttonPointerCount",
 }
 UNSUPPORTED = "FlaUI bridge required for ExpandCollapsePattern"
 NO_XPATH = (
@@ -73,7 +73,9 @@ class PatternOracle(Oracle):
 def require_effect(before, after, tool, *, refused=False):
     expected = before.copy()
     if not refused:
-        if tool == "ui_toggle":
+        if tool == "ui_invoke":
+            expected["invokeCount"] += 1
+        elif tool == "ui_toggle":
             expected["checked"] = not before["checked"]
             expected["checkedCount" if expected["checked"] else "uncheckedCount"] += 1
         elif tool in ("ui_expand", "ui_collapse"):
@@ -90,7 +92,7 @@ def require_receiver(before, after, key, counter, value):
     require(after[key] == value, f"{key}: receiver reported {after[key]!r} instead of {value!r}")
     changed = before[key] != value
     if changed:
-        require(after[counter] > before[counter], f"{key}: no WPF change event")
+        require(after[counter] > before[counter], f"{key}: no change event")
     else:
         require(after[counter] == before[counter], f"{key}: an unchanged receiver emitted an event")
     require(all(before[field] == after[field] for field in before if field not in (key, counter)),
@@ -112,8 +114,9 @@ def selection_refusal(fallback, side, error, before, after):
     return error
 
 
-async def observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
-    for value in (3.5, 11):
+async def observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, framework):
+    # WinForms TrackBar uses integer positions; the other sliders accept a fractional value.
+    for value in (3 if framework == "winforms" else 3.5, 11):
         answer = await call(wire, "ui_set_value", {"automation_id": RANGE, "value": value})
         current = await oracle.sample(bound, wire.next_id)
         refusal = "FlaUI bridge required for RangeValuePattern" if fallback else None
@@ -137,7 +140,7 @@ async def observe_range(wire, oracle, bound, previous, calls, facts, fallback, c
     return previous
 
 
-async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope):
+async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope, framework):
     async def read_selection(sample):
         response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
         check_envelope(response, "running")
@@ -147,9 +150,11 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         indices = sample["selected"]
         if indices:
             index = body.get("index")
-            require(type(index) is int and index in indices and body.get("automationId") == f"PatternItem{index}"
+            require(type(index) is int and index in indices
+                    and (isinstance(body.get("automationId"), str) if framework == "winforms"
+                         else body.get("automationId") == f"PatternItem{index}")
                     and body.get("name") == f"Pattern item {index}" and body.get("controlType") == "ListItem",
-                    f"selected item disagrees with WPF: {body}, indices={indices}")
+                    f"selected item disagrees with the receiver: {body}, indices={indices}")
         else:
             require(body.get("index") == -1 and all(body.get(k) == "" for k in ("name", "controlType", "automationId")),
                     f"expected empty selection, got {body}")
@@ -213,13 +218,29 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     calls = {tool: [] for tool in tools}
     facts = {tool: [] for tool in tools}
     if not selection_only:
-        previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
-        previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
-    await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope)
+        # Only the fixture's ordinary Button is invoked. Never probe an unsupported control by clicking it.
+        answer = await call(wire, "ui_invoke", {"automation_id": "PatternInvoke"})
+        current = await oracle.sample(bound, wire.next_id)
+        refusal = answer.error
+        check_envelope(answer, "running", error=refusal)
+        require_effect(previous, current, "ui_invoke", refused=refusal is not None)
+        if refusal is None:
+            require(answer.body.get("method") == "InvokePattern" and answer.body.get("invoked") is True
+                    and answer.body.get("automationId") == "PatternInvoke" and answer.body.get("name") == "Pattern action"
+                    and answer.body.get("controlType") == "Button", f"unexpected invoke result: {answer.body}")
+        else:
+            require(recorder.side == "candidate" and refusal == "Find the element in the original window first.",
+                    f"no supported button invocation or unconfirmed dispatch: {refusal}")
+        calls["ui_invoke"].append(answer)
+        facts["ui_invoke"].append({"error": refusal, "method": answer.body.get("method"),
+                                   "receiverInvocations": current["invokeCount"]})
+        previous = await observe_patterns(wire, oracle, bound, current, calls, facts, fallback, check_envelope)
+        previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, recorder.framework)
+    await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope, recorder.framework)
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
     for tool in tools:
-        recorder.record("tool:" + tool, f"{tool}: compared the public reply with independent WPF state",
+        recorder.record("tool:" + tool, f"{tool}: compared the public reply with independent {recorder.framework} state",
                         {"observations": facts[tool]}, calls[tool])
 
 

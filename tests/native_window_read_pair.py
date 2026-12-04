@@ -1,4 +1,4 @@
-"""Run one read-only WPF tool slice on each installed backend; never issue a full-card receipt."""
+"""Compare one provider slice on isolated installed peers, without issuing a full-card receipt."""
 
 import asyncio
 import os
@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, fallback_only=False):
+def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=("wpf",)):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -71,7 +71,10 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False):
         return path
 
     package, adapter = inside(env["PARITY_PACKAGE"]), inside(env["PARITY_DEBUGGER"])
-    fixture = inside(scratch / "ProviderAttachFixture/ProviderAttachFixture.dll")
+    projects = {"wpf": "ProviderAttachFixture", "winforms": "SmokeTestApp", "avalonia": "AvaloniaSmokeApp"}
+    require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks),
+            "invalid fixture set")
+    fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
     reference_bridge = inside(scratch / "reference-bridge/FlaUIBridge.exe")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id)
     stamp.update(
@@ -79,10 +82,12 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False):
         scope="owned-reads",
         requestedProfiles=["fallback"] if fallback_only else ["primary", "fallback"],
         productStatus="NOT_QUALIFIED",
-        fixtureSha256=sha256(fixture),
+        fixtureDigests={framework: sha256(fixture) for framework, fixture in fixtures.items()},
         referenceBridgeSha256=sha256(reference_bridge),
         stockDebuggerSha256=sha256(adapter),
     )
+    if frameworks == ("wpf",):
+        stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
     root, output = scratch / "installed-read", scratch / "read-diagnostic"
     root.mkdir()
     output.mkdir()
@@ -105,6 +110,7 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False):
         raise ValueError("no .NET runtime for the fixture")
     runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
     errors = {}
+    completed = set()
     for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
         if fallback_only and profile != "fallback":
             continue
@@ -121,49 +127,53 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False):
                 root / "parked-fixture-bridge.exe"
             )  # The separate disposable install only.
             selected = None
-        sides = {}
-        for side, entry, helper in (
-            ("reference", reference, reference_bridge if selected else None),
-            ("candidate", host, selected),
-        ):
-            label = ("fallback-" if profile == "fallback" else "") + "wpf-" + side
-            try:
-                sides[side] = asyncio.run(
-                    capture_side(
-                        side,
-                        "wpf",
-                        (fixture, entry, helper, adapter, runtime),
-                        root / f"{profile}-{side}",
-                        output,
-                        {},
-                        profile,
-                        journey=callback,
-                        tools=tools,
+        for framework, fixture in fixtures.items():
+            cell = profile if framework == "wpf" else f"{profile}-{framework}"
+            sides = {}
+            for side, entry, helper in (
+                ("reference", reference, reference_bridge if selected else None),
+                ("candidate", host, selected),
+            ):
+                label = ("fallback-" if profile == "fallback" else "") + framework + "-" + side
+                try:
+                    sides[side] = asyncio.run(
+                        capture_side(
+                            side,
+                            framework,
+                            (fixture, entry, helper, adapter, runtime),
+                            root / f"{profile}-{framework}-{side}",
+                            output,
+                            {},
+                            profile,
+                            journey=callback,
+                            tools=tools,
+                        )
                     )
+                except Exception as exc:
+                    errors[label] = f"{type(exc).__name__}: {exc}"
+                    save(output / f"{label}-error.json", {"error": errors[label]})
+                cleanup = output / f"{label}-processes.json"
+                require(
+                    cleanup.is_file() and drained(load(cleanup)),
+                    f"{label}: cleanup unconfirmed; no further fixture may start",
                 )
-            except Exception as exc:
-                errors[label] = f"{type(exc).__name__}: {exc}"
-                save(output / f"{label}-error.json", {"error": errors[label]})
-            cleanup = output / f"{label}-processes.json"
-            require(
-                cleanup.is_file() and drained(load(cleanup)),
-                f"{label}: cleanup unconfirmed; no further fixture may start",
-            )
-        if set(sides) == {"reference", "candidate"}:
-            try:
-                save(
-                    output / f"{profile}-comparison.json",
-                    compare_pair(sides["reference"], sides["candidate"], tools),
-                )
-            except ValueError as exc:
-                errors[profile] = str(exc)
+            if set(sides) == {"reference", "candidate"}:
+                try:
+                    save(
+                        output / f"{cell}-comparison.json",
+                        compare_pair(sides["reference"], sides["candidate"], tools),
+                    )
+                    completed.add((profile, framework))
+                except ValueError as exc:
+                    errors[cell] = str(exc)
     save(
         output / "summary.json",
         {
             **stamp,
             "errors": errors,
+            "comparedCells": sorted(p.name.removesuffix("-comparison.json") for p in output.glob("*-comparison.json")),
             "comparedProfiles": [
-                p for p in ("primary", "fallback") if (output / f"{p}-comparison.json").is_file()
+                p for p in ("primary", "fallback") if all((p, f) in completed for f in frameworks)
             ],
         },
     )

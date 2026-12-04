@@ -27,6 +27,7 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private PatternScene? _patterns;
 
     private string _rejectionReason = string.Empty;
 
@@ -82,13 +83,23 @@ internal sealed class DiscoveryScene
         AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
         AutomationProperties.SetName(marker, DiscoveryContract.MarkerName(role));
 
+        Control content = marker;
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
+        {
+            _patterns = new PatternScene();
+            var panel = new StackPanel();
+            panel.Children.Add(marker);
+            panel.Children.Add(_patterns.Root);
+            content = panel;
+            height = 420;
+        }
         var window = new Window
         {
             Title = title,
             Width = width,
             Height = height,
             WindowStartupLocation = WindowStartupLocation.Manual,
-            Content = new DiscoveryRoot(role, marker),
+            Content = new DiscoveryRoot(role, content),
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
         window.Opened += (_, _) =>
@@ -256,6 +267,8 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.PatternSample:
+                return _patterns is not null || Refuse("pattern controls are not enabled");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.Exit:
@@ -412,6 +425,7 @@ internal sealed class DiscoveryScene
 
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
         _writer.Write(observation, force);
     }
 }
