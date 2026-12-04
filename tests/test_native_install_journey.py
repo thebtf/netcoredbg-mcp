@@ -6,6 +6,7 @@ import ctypes
 import errno
 import json
 import os
+import re
 
 import psutil
 import pytest
@@ -422,7 +423,10 @@ def test_an_undiscoverable_client_is_asserted_and_described(tmp_path):
 def test_a_launcher_on_the_private_path_breaks_the_claim(tmp_path):
     empty = tmp_path / 'empty-path'
     empty.mkdir()
-    (empty / ('dotnet.exe' if os.name == 'nt' else 'dotnet')).write_text('', encoding='utf-8')
+    launcher = empty / ('dotnet.exe' if os.name == 'nt' else 'dotnet')
+    launcher.write_text('', encoding='utf-8')
+    if os.name != 'nt':
+        launcher.chmod(0o700)
     found = {'results': [{'file': 'x'}], 'count': 1}
     with pytest.raises(ValueError, match='resolved a launcher'):
         journey.undiscoverable('cwd', {'PATH': str(empty)}, empty, Initialized(), found)
@@ -531,6 +535,34 @@ def test_cleanup_does_not_report_a_reused_pid_as_the_old_lifetime():
     assert closed['complete'] is True
 
 
+def test_unreadable_birth_never_turns_an_empty_cleanup_list_into_confirmed_exit():
+    class Unidentified(Fake):
+        def create_time(self):
+            raise psutil.AccessDenied(self.pid)
+
+    tree = Tree()
+    family = tree.family()
+    tree.born(0, Unidentified(11, 0))
+    assert not family.sample()
+    closed = asyncio.run(family.closed())
+    assert not closed['complete'] and not closed['windowComplete']
+    assert closed['unidentifiedPids'] == [11]
+    tree.processes[11].alive = False
+    assert asyncio.run(family.closed())['complete']
+
+
+def test_receipt_cannot_be_written_by_a_later_reuse_of_the_pid(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    (tmp_path / f".ncd-entry-{receipt['token']}.json").write_text(json.dumps({
+        'token': receipt['token'], 'pid': 12, 'utcUnixMs': 1_700_000_000_000}), encoding='utf-8')
+    tree = Tree()
+    family = tree.family()
+    program = fixture(tmp_path)
+    tree.born(0, Fake(12, 1_700_000_001.25, image='/usr/bin/dotnet', command=[str(program)]))
+    family.sample(program)
+    assert journey.entry_observed(receipt, family)['pidRelation'] == 'unconfirmed'
+
+
 def test_an_unreadable_retained_identity_prevents_a_clean_claim():
     class Unreadable(Fake):
         def status(self):
@@ -590,4 +622,4 @@ def test_each_start_request_gets_a_distinct_receipt_name(tmp_path):
     first = journey.entry_receipt(tmp_path)
     second = journey.entry_receipt(tmp_path)
     assert first['token'] != second['token']
-    assert len(first['token']) == 32 and first['token'].islower()
+    assert all(re.fullmatch(r'[0-9a-f]{32}', item['token']) for item in (first, second))

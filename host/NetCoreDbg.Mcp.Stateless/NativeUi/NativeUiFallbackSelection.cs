@@ -103,12 +103,12 @@ internal static class NativeUiFallbackSelection
     /// with no readable difference but an unread deciding property is
     /// <see cref="FallbackMatch.Unconfirmed"/> and may never be selected or discarded.
     /// </summary>
-    internal static FallbackMatch Judge(string? automationId, string? name, string? controlType, MatchFacts facts)
+    internal static FallbackMatch Judge(string? automationId, string? name, string? controlType, MatchFacts facts, bool visibleOnly)
     {
-        if (facts.VisibilityKnown && !facts.Visible)
+        if (visibleOnly && facts.VisibilityKnown && !facts.Visible)
             return FallbackMatch.Rejected;
 
-        var unconfirmed = !facts.VisibilityKnown;
+        var unconfirmed = visibleOnly && !facts.VisibilityKnown;
         if (automationId is not null)
         {
             if (facts.AutomationIdKnown && !string.Equals(facts.AutomationId, automationId, StringComparison.Ordinal))

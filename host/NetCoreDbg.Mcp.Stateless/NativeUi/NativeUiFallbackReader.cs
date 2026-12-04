@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Interop.UIAutomationClient;
+using NativeUiFocusObservation = FlaUIBridge.Commands.NativeUiFocusObservation;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
@@ -60,6 +61,7 @@ internal static class NativeUiFallbackContainment
 /// </summary>
 internal static class NativeUiFallbackReader
 {
+    internal enum SearchMode { Visible, VisibleRichTitle, RealizedFocus }
     private const int UiaProcessId = 30002;
     private const int UiaControlType = 30003;
     private const int UiaName = 30005;
@@ -81,6 +83,23 @@ internal static class NativeUiFallbackReader
     /// helper response. A refusal is a payload, never an exception the pipe must
     /// interpret.
     /// </summary>
+    internal static JsonObject ObserveInitialWindow(JsonObject request, NativeUiFallbackLaunch launch)
+    {
+        if (request.Count != 4 || (string?)request["operation"] != "bind_window_state_primary" ||
+            (int?)request["processId"] != launch.ProcessId || (string?)request["processIdentity"] != launch.ProcessIdentity ||
+            (long?)request["hwnd"] != launch.RootHwnd) return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        using var process = Process.GetProcessById(launch.ProcessId);
+        _ = process.SafeHandle;
+        var hwnd = new IntPtr(launch.RootHwnd);
+        var automation = new CUIAutomation8Class();
+        if (process.HasExited || !BirthIdentityHolds(process, launch.ProcessIdentity) || process.MainWindowHandle != hwnd ||
+            automation.ElementFromHandle(hwnd) is not { } root || !HoldsBoundProcess(root, launch.ProcessId, hwnd) || ReadRuntimeId(root) is not { } rid)
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedTargetChanged);
+        var window = NativeUiFallbackDiscovery.WindowIdentity(launch.RootHwnd, rid);
+        return Revalidate(automation, process, launch, window) ? new JsonObject { ["kind"] = "window_state_primary", ["window"] = window } :
+            NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedTargetChanged);
+    }
+
     internal static JsonObject Observe(NativeUiFallbackEnvelope envelope, NativeUiFallbackLaunch launch)
     {
         Process? process = null;
@@ -121,6 +140,8 @@ internal static class NativeUiFallbackReader
                     NativeUiFallbackDiscovery.ToolFind => FindWithinDeadline(automation, process, launch, top, envelope, window),
                     NativeUiFallbackDiscovery.ToolQuery => ObserveQuery(envelope, window),
                     NativeUiFallbackDiscovery.ToolSwitch => RefuseSwitch(envelope, window),
+                    NativeUiFallbackDiscovery.ToolFocus => RefuseFocus(envelope, window),
+                    NativeUiFallbackDiscovery.ToolFocusedElement => ObserveFocusedElement(automation, launch, envelope, window),
                     _ => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
                 };
             }
@@ -267,6 +288,83 @@ internal static class NativeUiFallbackReader
             selector = new JsonObject();
         return NativeUiFallbackDiscovery.Respond(window,
             NativeUiFallbackDiscovery.QueryBlocked(selector, fields), null);
+    }
+
+    /// <summary>
+    /// Released pywinauto <c>ui_focus(action="assert")</c>: the bridge-less backend cannot
+    /// prove focus containment, so every admitted call is refused with the released
+    /// UNSUPPORTED payload and no focus read is taken.
+    /// </summary>
+    private static JsonObject RefuseFocus(NativeUiFallbackEnvelope envelope, JsonObject window)
+    {
+        if (!NativeUiFocusObservation.FitsFocusArguments(envelope.Arguments))
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        return NativeUiFallbackDiscovery.Respond(window, NativeUiFocusObservation.UnsupportedAssert(), null);
+    }
+
+    /// <summary>
+    /// Take one focus sample and trace it to a window of the bound process. A proven
+    /// foreign focus is represented by the release's empty identity.
+    /// </summary>
+    private static JsonObject ObserveFocusedElement(CUIAutomation8Class automation, NativeUiFallbackLaunch launch,
+        NativeUiFallbackEnvelope envelope, JsonObject window)
+    {
+        if (envelope.Arguments.Count != 0)
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+
+        IUIAutomationElement? focused;
+        try { focused = automation.GetFocusedElement(); }
+        catch (COMException) { focused = null; }
+
+        // Containment is decided against the retained root handle, never against a handle
+        // the caller echoed. A proven foreign element answers with the released empty
+        // identity; an element whose own identity cannot be read refuses the observation
+        // instead of claiming the root holds no focus.
+        var context = new ReadContext(automation, envelope.ProcessId, new IntPtr(launch.RootHwnd));
+        NativeUiFocusObservation.FocusScope decision;
+        try
+        {
+            decision = focused is null
+                ? NativeUiFocusObservation.FocusScope.Absent
+                : FocusRoot(automation, focused, launch.ProcessId, context, envelope.SelectedWindow is null);
+        }
+        catch (InvalidOperationException)
+        {
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        }
+
+        if (decision == NativeUiFocusObservation.FocusScope.Undecidable)
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        if (decision == NativeUiFocusObservation.FocusScope.Absent)
+            return NativeUiFallbackDiscovery.Respond(window,
+                NativeUiFocusObservation.FocusedElementFields(null, null, null), null);
+
+        return NativeUiFallbackDiscovery.Respond(window, NativeUiFocusObservation.FocusedElementFields(
+            ReadString(focused!, UiaName),
+            ReadString(focused!, UiaAutomationId),
+            ControlTypeName(ReadInt(focused!, UiaControlType))), null);
+    }
+
+    private static NativeUiFocusObservation.FocusScope FocusRoot(CUIAutomation8Class automation,
+        IUIAutomationElement focused, int pid, ReadContext context, bool implicitWindow)
+    {
+        var walker = automation.ControlViewWalker;
+        IUIAutomationElement? current = focused;
+        for (var depth = 0; current is not null && depth < NativeUiFocusObservation.MaximumAncestorDepth; depth++)
+        {
+            if (RequireReadInt(current, UiaProcessId, "owning process") != pid)
+                return NativeUiFocusObservation.FocusScope.Absent;
+            var handle = RequireReadInt(current, UiaNativeWindowHandle, "native window handle");
+            if (handle != 0)
+            {
+                var root = GetAncestor(new IntPtr(handle), GetAncestorRoot);
+                if (root == IntPtr.Zero || automation.ElementFromHandle(root) is not { } top ||
+                    !HoldsBoundProcess(top, pid, root)) return NativeUiFocusObservation.FocusScope.Undecidable;
+                return NativeUiFocusObservation.ScopeOf(true, implicitWindow || context.Classify(current) == ElementScope.Content);
+            }
+            current = walker.GetParentElement(current);
+        }
+        return NativeUiFocusObservation.FocusScope.Undecidable;
     }
 
     /// <summary>
@@ -525,8 +623,8 @@ internal static class NativeUiFallbackReader
     /// single confirmed element look unique, nor a search with no confirmed element look
     /// empty. Only two confirmed matches prove ambiguity.
     /// </summary>
-    private static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false)
+    internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
+        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
     {
         var context = new ReadContext(automation, processId, rootHwnd);
         var pending = new Queue<IUIAutomationElement>();
@@ -556,7 +654,8 @@ internal static class NativeUiFallbackReader
                     continue;
 
                 case ElementScope.Content:
-                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType)))
+                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType, mode),
+                        visibleOnly: mode != SearchMode.RealizedFocus))
                     {
                         case FallbackMatch.Confirmed:
                             match ??= current;
@@ -592,16 +691,18 @@ internal static class NativeUiFallbackReader
     /// released default: the tolerant row reads exist for the published payload, where an
     /// unread field is reported as its default, and must not decide a match.
     /// </summary>
-    private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType)
+    private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType, SearchMode mode)
     {
-        var visible = TryReadInt(element, UiaIsOffscreen, out var offscreen);
+        var offscreen = 0;
+        var visible = mode != SearchMode.RealizedFocus && TryReadInt(element, UiaIsOffscreen, out offscreen);
         var actualId = string.Empty;
         var actualName = string.Empty;
         var actualType = 0;
         bool inspect = !visible || offscreen == 0;
         var automationId = inspect && wantedId is not null && TryReadString(element, UiaAutomationId, out actualId);
-        var name = inspect && wantedName is not null && TryReadString(element, UiaName, out actualName);
         var controlType = inspect && wantedType is not null && TryReadInt(element, UiaControlType, out actualType);
+        var viable = (!automationId || actualId == wantedId) && (!controlType || string.Equals(ControlTypeName(actualType), wantedType, StringComparison.OrdinalIgnoreCase));
+        var name = inspect && viable && wantedName is not null && (mode == SearchMode.VisibleRichTitle ? TryFocusTitle(element, wantedName, out actualName) : TryReadString(element, UiaName, out actualName));
         return new NativeUiFallbackSelection.MatchFacts(
             visible,
             visible && offscreen == 0,
@@ -613,7 +714,24 @@ internal static class NativeUiFallbackReader
             controlType ? ControlTypeName(actualType) : string.Empty);
     }
 
-    /// <summary>UIA control type id to the released pywinauto control type name.</summary>
+    // pywinauto uses a control's TextPattern document as its title when available.
+    private static bool TryFocusTitle(IUIAutomationElement element, string wanted, out string observed)
+    {
+        observed = string.Empty;
+        if (!TryReadString(element, UiaClassName, out var className)) return false;
+        if (className.Length == 0) return TryReadString(element, UiaName, out observed);
+        if (!TryReadInt(element, UIA_PropertyIds.UIA_IsTextPatternAvailablePropertyId, out var textAvailable)) return false;
+        if (textAvailable == 0) return TryReadString(element, UiaName, out observed);
+        if (!TryReadInt(element, UIA_PropertyIds.UIA_IsPasswordPropertyId, out var password) || password != 0) return false;
+        try
+        {
+            if (element.GetCurrentPattern(UIA_PatternIds.UIA_TextPatternId) is not IUIAutomationTextPattern text) return false;
+            observed = text.DocumentRange.GetText(wanted.Length + 1);
+            return observed is not null;
+        }
+        catch (COMException) { return false; }
+    }
+
     private static string ControlTypeName(int controlType) => controlType switch
     {
         50000 => "Button",
@@ -660,7 +778,7 @@ internal static class NativeUiFallbackReader
         _ => string.Empty,
     };
 
-    private enum SearchOutcome
+    internal enum SearchOutcome
     {
         Missing,
         Unique,
@@ -674,7 +792,7 @@ internal static class NativeUiFallbackReader
         Unobservable,
     }
 
-    private readonly record struct SearchResult(SearchOutcome Outcome, IUIAutomationElement? Element, int Matches);
+    internal readonly record struct SearchResult(SearchOutcome Outcome, IUIAutomationElement? Element, int Matches);
 
     private sealed class NodeBudget(int maximum)
     {

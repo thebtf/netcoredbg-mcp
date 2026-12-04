@@ -195,6 +195,7 @@ class Family:
         self.process = psutil.Process if process is None else process
         self.now, self.clock, self.cpu_clock = now, clock, cpu_clock
         self.seen, self.state, self.round = {}, {}, 0
+        self.unidentified = set()
         require(self._descendants(self.owner) == [], 'SDK observation requires an initially empty child tree')
         self.complete = True
         self.begin()
@@ -223,11 +224,11 @@ class Family:
                 self._observe(pid, program)
         finally:
             self.cost['samples'] += 1
-            self.cost['complete'] = self.cost['complete'] and pids is not None
+            self.cost['complete'] = self.cost['complete'] and pids is not None and not self.unidentified
             self.complete = self.complete and pids is not None
             self.cost['seconds'] += self.clock() - started
             self.cost['cpuSeconds'] += self.cpu_clock() - cpu
-        return pids is not None
+        return pids is not None and not self.unidentified
 
     def _observe(self, pid, program):
         # Ask the cheap identity every sighting: a reused pid is a different process, and a
@@ -236,9 +237,15 @@ class Family:
             process = self.process(pid)
             birth = process.create_time()
             if birth is None:
+                self.unidentified.add(pid)
                 return
-        except (OSError, psutil.Error):
+        except psutil.NoSuchProcess:
+            self.unidentified.discard(pid)
             return
+        except (OSError, psutil.Error):
+            self.unidentified.add(pid)
+            return
+        self.unidentified.discard(pid)
         key = (pid, birth)
         if key not in self.seen:
             self.seen[key] = {'pid': pid, 'birth': birth, 'image': None, 'target': False,
@@ -356,10 +363,20 @@ class Family:
                 except (OSError, psutil.Error):
                     # An identity we can no longer read cannot be called either way.
                     confirmed = False
+            for pid in tuple(self.unidentified):
+                try:
+                    p = self.process(pid)
+                    if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
+                        self.unidentified.discard(pid)
+                except psutil.NoSuchProcess:
+                    self.unidentified.discard(pid)
+                except (OSError, psutil.Error):
+                    pass  # This PID still has no confirmed lifetime or exit.
             if not alive or time.monotonic() >= deadline:
-                complete = self.complete and confirmed
+                complete = self.complete and confirmed and not self.unidentified
                 return {'observed': list(self.seen.values()), 'remaining': alive,
-                        'complete': complete, 'windowComplete': bool(self.cost['complete'])}
+                        'unidentifiedPids': sorted(self.unidentified), 'complete': complete,
+                        'windowComplete': bool(self.cost['complete'])}
             await asyncio.sleep(.1)
 
 
@@ -397,8 +414,12 @@ def entry_observed(receipt, family):
             return {'state': 'unconfirmed', 'token': receipt['token']}
         pid = int(body['pid'])
         birth = family.identities(current_only=True).get(pid)
-        current = birth is not None and family.entry_identity(pid, birth)
-        return {'state': 'created', 'token': receipt['token'], 'pid': pid, 'birth': birth,
+        written = body['utcUnixMs']
+        if type(written) is not int:
+            return {'state': 'unconfirmed', 'token': receipt['token']}
+        current = (birth is not None and birth * 1000 <= written and family.entry_identity(pid, birth) and
+                   sum(1 for target_pid, _ in family.current_targets() if target_pid == pid) == 1)
+        return {'state': 'created', 'token': receipt['token'], 'pid': pid, 'birth': birth if current else None,
                 'pidRelation': 'owned' if current else 'unconfirmed',
                 'entryMsAfterRequest': (None if receipt['asked'] is None else
                                         round(float(body['utcUnixMs']) - receipt['asked'] * 1000, 1))}

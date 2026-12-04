@@ -330,8 +330,7 @@ def test_case_record_is_written_once_with_the_persistent_state_reference(tmp_pat
     saved = json.loads((tmp_path / "collision.json").read_text(encoding="utf-8"))
     assert saved["actual"]["persistentStateTrace"] == "collision-profiles.json"
     assert saved["reference"] == {"r": 2}
-    assert [path.name for path in tmp_path.glob("collision*.json")] == ["collision-profiles.json",
-                                                                       "collision.json"]
+    assert sorted(path.name for path in tmp_path.glob("collision*.json")) == ["collision-profiles.json", "collision.json"]
 
 
 def port_of(endpoint: Endpoint) -> int:

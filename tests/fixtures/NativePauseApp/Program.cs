@@ -7,7 +7,14 @@ internal static class Program
     private static void Main()
     {
         Console.WriteLine("NATIVE_PAUSE_READY"); // NATIVE_PAUSE_BREAKPOINT
-        if (Environment.GetEnvironmentVariable("NCD_INSTALL_ENTRY_RECEIPT") is { } token) RecordEntry(token);
+        if (Environment.GetEnvironmentVariable("NCD_INSTALL_ENTRY_RECEIPT") is { } token)
+        {
+            try { RecordEntry(token); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine("NCD_INSTALL_ENTRY_UNAVAILABLE");
+            }
+        }
         var marker = Environment.GetEnvironmentVariable("NCD_INSTALL_PROFILE");
         if (marker is "from-profile" or "from-tool")
             Console.WriteLine($"NATIVE_INSTALL_PROFILE={marker}");
