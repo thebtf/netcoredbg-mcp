@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
@@ -8,6 +9,7 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
 internal sealed class NativeUiInvokeSession : IAsyncDisposable
 {
+    private const uint SnapshotHelperMemoryLimit = 128 * 1024 * 1024;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(2);
     private readonly object _gate = new();
@@ -54,7 +56,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
 
     internal Task<JsonObject> ObserveLegacyAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
         string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
-        NativeUiHelperLaunch? fallback = null)
+        NativeUiHelperLaunch? fallback, bool snapshot)
     {
         if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query") ||
             (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
@@ -65,12 +67,14 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         request["selectedWindow"] = selectedWindow?.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_LIMIT_EXCEEDED"));
-        return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken, fallback: fallback);
+        return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken,
+            fallback: fallback, snapshot: snapshot && !fallback.HasValue);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
-        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null)
+        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
+        NativeUiHelperLaunch? fallback = null, bool snapshot = false)
     {
         JsonObject Refused(string suffix) => observation
             ? NativeUiDiscoveryResult.Error("UI_DISCOVERY_" + suffix)
@@ -111,7 +115,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     ? Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } dotnetHost ? dotnetHost : "dotnet.exe"
                     : bridgePath;
                 var processId = target.ProcessId.ToString(CultureInfo.InvariantCulture);
-                var mode = observation ? "--native-ui-observe-pipe" : "--native-ui-invoke-pipe";
+                var mode = snapshot ? DiscoveryResponseJson.SnapshotPipeMode : observation ? "--native-ui-observe-pipe" : "--native-ui-invoke-pipe";
                 string[] arguments = isAssembly
                     ? [bridgePath, mode, pipeName, nonce, processId]
                     : [mode, pipeName, nonce, processId];
@@ -121,14 +125,16 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     arguments = [.. readOnly.Prefix, pipeName, nonce, processId, target.ProcessIdentity, hwnd.ToString(CultureInfo.InvariantCulture)];
                 }
                 // All observers and the two-phase invoke share the same owned helper slot.
-                launch = NetCoreDbgSession.WindowsProcessTreeOwnership.Start(executable, arguments);
+                launch = snapshot
+                    ? NetCoreDbgSession.WindowsProcessTreeOwnership.Start(executable, arguments, SnapshotHelperMemoryLimit)
+                    : NetCoreDbgSession.WindowsProcessTreeOwnership.Start(executable, arguments);
                 drains = Task.WhenAll(DrainHelperOutputAsync(launch.Output), DrainHelperOutputAsync(launch.Error));
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
                 result = observation
-                    ? await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
+                    ? await client.ObserveAsync(nonce, request, operation.Token, snapshot ? launch.Process : null).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
                 {

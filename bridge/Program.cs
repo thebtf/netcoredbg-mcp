@@ -35,13 +35,11 @@ public static class Program
                 return;
             }
 
-            if (args.Length > 0 && (string.Equals(args[0], "--native-ui-invoke-pipe", StringComparison.Ordinal) ||
-                string.Equals(args[0], "--native-ui-observe-pipe", StringComparison.Ordinal)))
+            if (args.Length > 0 && args[0] is "--native-ui-invoke-pipe" or "--native-ui-observe-pipe" or DiscoveryResponseJson.SnapshotPipeMode)
             {
                 if (TryParseNativeScenePipeArguments(args, out var pipeName, out var nonce, out var processId))
                 {
-                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId,
-                        observationOnly: string.Equals(args[0], "--native-ui-observe-pipe", StringComparison.Ordinal));
+                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId, args[0]);
                 }
 
                 return;
@@ -135,7 +133,7 @@ public static class Program
         }
     }
 
-    private static async Task RunNativeUiInvokePipeAsync(string pipeName, string nonce, int processId, bool observationOnly)
+    private static async Task RunNativeUiInvokePipeAsync(string pipeName, string nonce, int processId, string mode)
     {
         const int maximumInvokeFrameBytes = 8_192;
         using var pipe = new NamedPipeServerStream(
@@ -154,12 +152,16 @@ public static class Program
             }
 
             var correlationId = envelope["correlationId"]!.GetValue<string>();
-            if (observationOnly)
+            if (mode != "--native-ui-invoke-pipe")
             {
-                var observation = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request)
-                    ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation)
+                var legacy = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request);
+                var snapshot = mode == DiscoveryResponseJson.SnapshotPipeMode;
+                if (snapshot && (!legacy || request["tool"]?.GetValue<string>() != "ui_query"))
+                    return;
+                var observation = legacy
+                    ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation, snapshot)
                     : NativeUiWindowTreeCommand.Observe(request, processId, JsonRpcHandler.Automation);
-                await WriteFrameAsync(pipe, DiscoveryResponseJson.SerializeObservation(nonce, correlationId, observation));
+                await WriteFrameAsync(pipe, DiscoveryResponseJson.SerializeObservation(nonce, correlationId, observation, snapshot));
                 return; // A read-only exchange never accepts a second frame or enters the action commit.
             }
 

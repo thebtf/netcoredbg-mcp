@@ -185,7 +185,7 @@ internal static partial class Program
             arguments.Remove("snapshot");
             if (LegacySnapshotInputResult("ui_snapshot", name, arguments, state, scope.Snapshots) is { } invalid)
                 return invalid;
-            var result = await binding.ObserveLegacyDiscoveryAsync("ui_query", arguments, scope.Window, current, token)
+            var result = await binding.ObserveLegacySnapshotAsync(arguments, scope.Window, current, token)
                 .ConfigureAwait(false);
             return PublishLegacySnapshot(name, arguments, state, scope, current, result);
         }

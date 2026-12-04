@@ -363,12 +363,13 @@ public sealed class LegacyUiSnapshotEvidenceTests
         Assert.Equal("second", Get(store, "next")!["elements"]![0]!["text"]!.GetValue<string>());
     }
 
-    [Fact]
-    public void AProviderFramePublishesTheWholeSnapshotOrLeavesItsNameUnused()
+    [Theory]
+    [InlineData(false, 262_144)]
+    [InlineData(true, 1_048_576)]
+    public void AProviderFramePublishesTheWholeSnapshotOrLeavesItsNameUnused(bool snapshot, int limit)
     {
         // No window, pipe or session is opened. The synthetic input starts at the
         // provider output; framing, decoding and snapshot publication are production code.
-        const int limit = 262_144;
         string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         string correlation = Guid.NewGuid().ToString("N");
         var serializer = Host.GetType("FlaUIBridge.Commands.DiscoveryResponseJson", true)!;
@@ -376,7 +377,8 @@ public sealed class LegacyUiSnapshotEvidenceTests
         var decoder = Host.GetType(AssemblyName + ".NativeUi.NativeUiInvokeBridgeClient", true)!;
         var request = new JsonObject { ["operation"] = "legacy_discovery" };
         var samples = new JsonArray();
-        foreach (var bytes in new[] { limit - 1, limit, limit + 1 })
+        var sizes = snapshot ? new[] { 270_512, limit - 1, limit, limit + 1 } : new[] { limit - 1, limit, limit + 1 };
+        foreach (var bytes in sizes)
         {
             var scope = Scope();
             using var store = (IDisposable)StoreOf(scope);
@@ -399,7 +401,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
                 { ["hwnd"] = "1", ["runtimeId"] = new JsonArray(1, 2) },
                 ["data"] = data
             };
-            byte[] Encode() => (byte[])frame.Invoke(null, [nonce, correlation, observation])!;
+            byte[] Encode() => (byte[])frame.Invoke(null, [nonce, correlation, observation, snapshot])!;
             var text = new string('x', bytes - Encode().Length);
             value["text"] = text;
             Assert.Equal(bytes, JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId = correlation, response = observation }).Length);
@@ -410,14 +412,14 @@ public sealed class LegacyUiSnapshotEvidenceTests
             var body = Envelope(reply);
             var saved = Get(store, "s");
             var returned = body["data"]?["elements"]?[0]?["text"]?.GetValue<string>();
-            if (returned is not null)
+            if (bytes <= limit)
             {
                 Assert.Equal(text, returned);
                 Assert.Equal(text, saved!["elements"]![0]!["text"]!.GetValue<string>());
             }
             else
             {
-                Assert.Equal(limit + 1, bytes);
+                Assert.Null(returned);
                 Assert.Equal("UI_DISCOVERY_LIMIT_EXCEEDED", result["code"]?.GetValue<string>());
                 Assert.NotNull(body["error"]);
                 Assert.Null(saved);
@@ -431,7 +433,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
                 ["error"] = body["error"]?.DeepClone()
             });
         }
-        if (Environment.GetEnvironmentVariable("SNAPSHOT_PROVIDER_SAMPLE") is { Length: > 0 } output)
+        if (!snapshot && Environment.GetEnvironmentVariable("SNAPSHOT_PROVIDER_SAMPLE") is { Length: > 0 } output)
         {
             using var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             JsonSerializer.Serialize(stream, samples);

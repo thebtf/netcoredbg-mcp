@@ -5717,6 +5717,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         private const uint ExtendedStartupInfoPresent = 0x00080000;
         private const uint HandleFlagInherit = 0x00000001;
         private const uint JobObjectExtendedLimitInformationClass = 9;
+        private const uint JobObjectLimitJobMemory = 0x00000200;
         private const uint JobObjectLimitKillOnJobClose = 0x00002000;
         private const uint StartfUseStdHandles = 0x00000100;
 
@@ -5739,13 +5740,17 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments) =>
             StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory: null);
 
+        internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments, uint jobMemoryLimit) =>
+            StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory: null,
+                jobMemoryLimit: jobMemoryLimit);
+
         internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments, string workingDirectory) =>
             StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory);
 
         private static WindowsProcessTreeLaunch StartCore(
             string executablePath, IReadOnlyList<string> arguments, bool atomicJobAssignment, WindowsChildEnvironmentBlock? environment, string? workingDirectory,
             Action<object>? jobObservationForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
-            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null)
+            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null, uint jobMemoryLimit = 0)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
             ArgumentNullException.ThrowIfNull(arguments);
@@ -5774,7 +5779,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 CreatePipe(out standardOutput, out childOutput, parentReads: true);
                 CreatePipe(out standardError, out childError, parentReads: true);
 
-                job = CreateKillOnCloseJob();
+                job = CreateKillOnCloseJob(jobMemoryLimit);
                 var commandLine = new StringBuilder(QuoteCommandLineArgument(executablePath));
                 for (var index = 0; index < arguments.Count; index++)
                     commandLine.Append(' ').Append(QuoteCommandLineArgument(arguments[index]));
@@ -6097,7 +6102,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
         }
 
-        private static SafeKernelHandle CreateKillOnCloseJob()
+        private static SafeKernelHandle CreateKillOnCloseJob(uint memoryLimit)
         {
             var job = new SafeKernelHandle(CreateJobObject(IntPtr.Zero, null));
             if (job.IsInvalid)
@@ -6111,8 +6116,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 BasicLimitInformation = new JobObjectBasicLimitInformation
                 {
-                    LimitFlags = JobObjectLimitKillOnJobClose,
+                    LimitFlags = JobObjectLimitKillOnJobClose | (memoryLimit == 0 ? 0 : JobObjectLimitJobMemory),
                 },
+                JobMemoryLimit = new UIntPtr(memoryLimit),
             };
             if (!SetInformationJobObject(
                     job.DangerousGetHandle(),

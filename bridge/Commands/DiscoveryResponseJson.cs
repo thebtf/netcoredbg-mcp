@@ -24,11 +24,14 @@ internal static class DiscoveryResponseJson
         JsonSerializer.SerializeToUtf8Bytes(value, SerializerOptions);
 
     internal const int MaximumObservationFrameBytes = 262_144;
+    internal const int MaximumSnapshotFrameBytes = 1_048_576;
+    internal const string SnapshotPipeMode = "--native-ui-snapshot-pipe";
 
-    internal static byte[] SerializeObservation(string nonce, string correlationId, JsonObject observation)
+    internal static byte[] SerializeObservation(string nonce, string correlationId, JsonObject observation, bool snapshot)
     {
+        var limit = snapshot ? MaximumSnapshotFrameBytes : MaximumObservationFrameBytes;
         var bytes = SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
-        return bytes.Length <= MaximumObservationFrameBytes ? bytes : SerializeToUtf8Bytes(new
+        return bytes.Length <= limit ? bytes : SerializeToUtf8Bytes(new
         {
             nonce,
             correlationId,

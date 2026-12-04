@@ -536,6 +536,12 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests'
 
+      - name: Check both snapshot frame ceilings before opening the WPF fixture
+        if: env.PARITY_CARD == 'NCD-035' && env.PARITY_SNAPSHOT_CASE == 'large'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~AProviderFramePublishesTheWholeSnapshotOrLeavesItsNameUnused'
+
       - name: Inspect one installed WinForms modal without running the other desktop journeys
         if: env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'winforms-modal'
         shell: pwsh

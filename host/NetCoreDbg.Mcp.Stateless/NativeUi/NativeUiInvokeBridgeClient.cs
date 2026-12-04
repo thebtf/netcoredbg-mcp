@@ -1,8 +1,12 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
+using Microsoft.Win32.SafeHandles;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
@@ -81,7 +85,8 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
     }
 
-    internal async Task<JsonObject> ObserveAsync(string authorizationNonce, JsonObject request, CancellationToken cancellationToken)
+    internal async Task<JsonObject> ObserveAsync(string authorizationNonce, JsonObject request, CancellationToken cancellationToken,
+        Process? snapshotHelper = null)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
@@ -89,9 +94,13 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         {
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
             await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            if (snapshotHelper is not null &&
+                (!GetNamedPipeServerProcessId(_pipe.SafePipeHandle, out var serverPid) || serverPid != snapshotHelper.Id || snapshotHelper.HasExited))
+                throw new InvalidDataException("The snapshot pipe is not served by the owned helper.");
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
             var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken,
-                NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
+                snapshotHelper is null ? NativeUiDiscoveryContract.MaximumHelperBytes : DiscoveryResponseJson.MaximumSnapshotFrameBytes)
+                .ConfigureAwait(false);
             return ObservationResult(request, response);
         }
         catch (OperationCanceledException) { throw; }
@@ -109,6 +118,10 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         finally { ClosePipe(); }
     }
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint processId);
 
     private static JsonObject ObservationResult(JsonObject request, JsonObject response)
     {
