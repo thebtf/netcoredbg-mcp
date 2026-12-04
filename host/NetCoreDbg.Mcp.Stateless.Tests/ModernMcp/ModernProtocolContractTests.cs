@@ -341,6 +341,49 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_ProjectSearch_CancelledRequestAnswersAndNextReadCompletes()
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(scratch, "Marker.cs"), "public class CancelMarker {}\n");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var calls = 0;
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+                AdditionalEnvironment: new Dictionary<string, string?> { ["NETCOREDBG_PROJECT_ROOT"] = null, ["MCP_PROJECT_ROOT"] = null },
+                RootsHandler: async token =>
+                {
+                    if (Interlocked.Increment(ref calls) == 1)
+                    {
+                        entered.TrySetResult();
+                        await release.Task.WaitAsync(token);
+                    }
+                    return new ListRootsResult { Roots = [new Root { Uri = new Uri(scratch).AbsoluteUri }] };
+                }), deadline.Token);
+            try
+            {
+                var id = new RequestId("cancel-search");
+                var arguments = new JsonObject { ["name"] = "CancelMarker" };
+                var pending = driver.CallToolRawAsync("find_code_symbol", arguments, new JsonObject(), id, deadline.Token);
+                await entered.Task.WaitAsync(deadline.Token);
+                await driver.Client.SendNotificationAsync(NotificationMethods.CancelledNotification,
+                    new CancelledNotificationParams { RequestId = id }, cancellationToken: deadline.Token);
+                var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await pending.WaitAsync(deadline.Token));
+                Assert.Equal(0, (int)error.ErrorCode);
+                Assert.Equal("Request cancelled", error.Message);
+                release.TrySetResult();
+                var next = await LegacyConsoleCallAsync(driver, "find_code_symbol", arguments, new JsonObject());
+                Assert.Equal(1, next["data"]?["count"]?.GetValue<int>());
+            }
+            finally { release.TrySetResult(); }
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Fact]
     public async Task LegacyCompat_ProjectSearch_DoesNotHoldLifecycleDuringClientRoots()
     {
         var scratch = ModernMcpScratchDirectory.Create();

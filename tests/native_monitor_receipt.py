@@ -1026,7 +1026,7 @@ def _explained(cell, side, states, pages, transitions, *, forward):
 
 
 def _cancellations(capture, cell, side):
-    """Keep the real optional reply, and require bounded same-session history AND a new UI read."""
+    """Match the terminal cancellation and require bounded same-session recovery."""
     index, frames = capture.wire(cell, side)
     positions, tools, cancels = {}, [], []
     for pos, frame in enumerate(frames):
@@ -1059,9 +1059,8 @@ def _cancellations(capture, cell, side):
                 found = [msg for msg in late if msg.get("id") == key]
                 require(len(found) <= 1, "duplicate late cancellation reply")
                 ack = next(iter(found), None)
-        if side == "reference" or ack is not None:
-            require(ack == {"jsonrpc": "2.0", "id": key, "error": {"code": 0, "message": "Request cancelled"}},
-                    f"{cell}/{side}: expected the recorded legacy cancellation response, got {ack}")
+        require(ack == {"jsonrpc": "2.0", "id": key, "error": {"code": 0, "message": "Request cancelled"}},
+                f"{cell}/{side}: expected the recorded legacy cancellation response, got {ack}")
         cursor = {"monitor_id": args.get("monitor_id"), "after_cursor": args.get("after_cursor")}
         require(cursor == {"monitor_id": "monitor", "after_cursor": 4}, "cancelled another monitor or cursor")
         barrier = [rid for issued, rid in tools if positions["sent", key] < issued < pos]

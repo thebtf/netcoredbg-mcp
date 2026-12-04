@@ -350,8 +350,7 @@ def primary_journey(side="reference"):
               monitor("monitor", cursor=4, next_cursor=4, retained=4))
     wire.cancel(identity)
     wire.frames[-1]["monotonicNs"] = 1_000_000_000
-    if side == "reference":
-        wire.reply(identity, None, error={"code": 0, "message": "Request cancelled"})
+    wire.reply(identity, None, error={"code": 0, "message": "Request cancelled"})
     for number, name in enumerate(("ui_monitor_events", "ui_monitor_poll"), 1):
         wire.call(name, {"monitor_id": "monitor", "after_cursor": 4},
                   monitor("monitor", cursor=4, next_cursor=4, retained=4))
@@ -1214,7 +1213,7 @@ def test_a_trace_whose_provenance_differs_is_refused(tmp_path):
         recheck_record(capture, write, "tool:ui_snapshot")
 
 
-@pytest.mark.parametrize("damage", ["missing-reference-ack", "late-recovery", "wrong-monitor", "unexpected-success"])
+@pytest.mark.parametrize("damage", ["missing-reference-ack", "missing-candidate-ack", "late-recovery", "wrong-monitor", "unexpected-success"])
 def test_cancel_needs_a_live_recovery_and_never_credits_an_unrelated_response(tmp_path, damage):
     write, stamp = journey_capture(tmp_path, keys=list(CASES))
     capture = Capture(write, stamp)
@@ -1224,7 +1223,7 @@ def test_cancel_needs_a_live_recovery_and_never_credits_an_unrelated_response(tm
     messages = [json.loads(f["text"]) for f in frames]
     cancel = next(m for m in messages if m.get("method") == "notifications/cancelled")
     request = cancel["params"]["requestId"]
-    if damage == "missing-reference-ack":
+    if damage in ("missing-reference-ack", "missing-candidate-ack"):
         frames = [f for f, m in zip(frames, messages) if not (f["direction"] == "received" and m.get("id") == request)]
     elif damage == "unexpected-success":
         frames.append({"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": request, "result": {}})})

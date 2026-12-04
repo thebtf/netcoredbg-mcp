@@ -119,16 +119,29 @@ internal static partial class Program
                 if (sessions.LegacyCompat)
                 {
                     var name = context.Params.Name;
-                    if (NativeCodeSearch.IsNativeTool(name) || name == "search_source")
-                        return await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false);
-                    var legacy = await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
-                    if (context.JsonRpcRequest.Context?.ProtocolVersion != "2026-07-28" &&
-                        (IsLegacySnapshotTool(name) || IsLegacyEventTool(name)))
+                    var version = context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion;
+                    var releasedProtocol = version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
+                    try
                     {
-                        legacy.StructuredContent = null;
-                        legacy.ResultType = null;
+                        var search = NativeCodeSearch.IsNativeTool(name) || name == "search_source";
+                        var legacy = search
+                            ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
+                            : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                        if (releasedProtocol) cancellationToken.ThrowIfCancellationRequested();
+                        if (context.JsonRpcRequest.Context?.ProtocolVersion != "2026-07-28" &&
+                            (IsLegacySnapshotTool(name) || IsLegacyEventTool(name)))
+                        {
+                            legacy.StructuredContent = null;
+                            legacy.ResultType = null;
+                        }
+                        return legacy;
                     }
-                    return legacy;
+                    catch (OperationCanceledException) when (releasedProtocol && cancellationToken.IsCancellationRequested &&
+                        !sessions.ShutdownToken.IsCancellationRequested)
+                    {
+                        // Signal the wheel's terminal error before the SDK starts writing the ordinary response.
+                        throw new McpProtocolException("Request cancelled", (McpErrorCode)0);
+                    }
                 }
                 if (!NativeCodeSearch.IsNativeTool(context.Params.Name))
                     return await sessions.CallAsync(context, cancellationToken).ConfigureAwait(false);
@@ -148,6 +161,14 @@ internal static partial class Program
                         }
                         && TryReadCancelledRequestId(parameters["requestId"], out var requestId))
                     {
+                        if (sessions.LegacyCompat)
+                        {
+                            // Cancel the MCP-owned token before waking any narrower server-side operation.
+                            await next(context, cancellationToken).ConfigureAwait(false);
+                            sessions.CancelStepOver(requestId);
+                            sessions.CancelUiInvoke(requestId);
+                            return;
+                        }
                         sessions.CancelStepOver(requestId);
                         sessions.CancelUiInvoke(requestId);
                     }
