@@ -463,7 +463,12 @@ internal sealed class DiscoveryScene
 
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
-        if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
+        if (_patterns is not null)
+        {
+            observation["patternControls"] = _patterns.Observe();
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SELECTION_WITNESS") == "1" && _main?.Visible == true)
+                observation["nativeListSelection"] = _patterns.ReadNativeSelection();
+        }
         if (_main is not null && _emptyReadMarker is not null)
             observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject
             {

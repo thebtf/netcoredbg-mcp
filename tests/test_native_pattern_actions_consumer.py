@@ -226,6 +226,18 @@ def test_scope_refusal_must_identify_the_missing_target_not_an_unavailable_helpe
             require_scoped_invoke_refusal(answer, root)
 
 
+def test_winforms_replacement_requires_native_and_managed_selection_to_agree():
+    from .native_pattern_actions_consumer import require_selection_witness
+
+    receiver = {**BASE, "selected": [1]}
+    sample = {"patternControls": receiver, "nativeListSelection": [1]}
+    assert require_selection_witness(sample, [1]) == receiver
+    with pytest.raises(ObservationError, match="managed selected-index cache"):
+        require_selection_witness({**sample, "patternControls": {**receiver, "selected": [0, 1, 2]}}, [1])
+    with pytest.raises(ObservationError, match="native list bits"):
+        require_selection_witness({**sample, "nativeListSelection": [0, 2]}, [1])
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using System.Windows.Forms;
 using NativeDiscoveryFixture;
@@ -81,6 +82,24 @@ internal sealed class PatternScene
         replacement.MouseDown += (_, _) => _events.PointerPressed();
         panel.Controls.Add(replacement);
         return true;
+    }
+
+    private const uint LbGetSel = 0x0187;
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern nint SendMessage(nint handle, uint message, nuint wParam, nint lParam);
+
+    internal JsonArray ReadNativeSelection()
+    {
+        if (!_list.IsHandleCreated) throw new InvalidOperationException("The hosted list does not own its native window.");
+        var selected = new JsonArray();
+        for (int i = 0; i < _list.Items.Count; ++i)
+        {
+            var state = SendMessage(_list.Handle, LbGetSel, (nuint)i, 0);
+            if (state < 0) throw new InvalidOperationException("The hosted list did not publish its native selection.");
+            if (state > 0) selected.Add(i);
+        }
+        return selected;
     }
 
     internal JsonObject Observe()

@@ -496,11 +496,10 @@ internal static class NativeUiActionContract
     }
 
     /// <summary>
-    /// The released <c>method</c> of a selection applied through SelectionItemPattern on
-    /// the bridge profile. The release also has a Ctrl+Click fallback; this route never
-    /// clicks, so the pattern name is the only method it can report.
+    /// The bridge reports the provider used for the selection. It does not fall back to physical input.
     /// </summary>
     internal const string SelectionMethod = "SelectionItemPattern";
+    internal const string LegacySelectionMethod = "LegacyIAccessible";
 
     // 0.23.17 cannot dispatch a nonempty request on this route. Never turn an
     // upgrade into a selection write or emulate its internal Python exception.

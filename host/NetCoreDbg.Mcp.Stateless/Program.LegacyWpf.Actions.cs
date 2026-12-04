@@ -202,7 +202,7 @@ internal static partial class Program
                 "RangeValuePattern.SetValue may have run. Its result was not confirmed; do not automatically " +
                 "retry. Inspect the application and debugger state.",
             UiActionKind.SelectItems =>
-                "SelectionItemPattern may have run. Its result was not confirmed; do not automatically retry. " +
+                "The list selection action may have run. Its result was not confirmed; do not automatically retry. " +
                 "Inspect the application and debugger state.",
             _ =>
                 "ExpandCollapsePattern.Collapse may have run. Its result was not confirmed; do not automatically " +

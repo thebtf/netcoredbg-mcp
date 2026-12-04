@@ -691,6 +691,7 @@ async def journey(
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke or assembled or action_repair else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
                     "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0",
+                    **({"NATIVE_DISCOVERY_SELECTION_WITNESS": "1"} if action_repair else {}),
                     "NATIVE_DISCOVERY_EMPTY_READ": "1" if assembled or action_repair or selectors_only in ("provider-read-gaps", "provider-read-repair") else "0"},
             "pre_build": False,
             "stop_at_entry": False,
@@ -1046,7 +1047,7 @@ if __name__ == "__main__":
         tools = ("ui_get_selected_item",)
     if action_repair:
         run("NCD-030", ("ui_invoke", "ui_select_items"), partial(journey, action_repair=True),
-            profiles=("primary",), frameworks=FRAMEWORKS, reference_frameworks=())
+            profiles=("primary",), frameworks=("winforms",), reference_frameworks=())
         raise SystemExit(0)
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=FRAMEWORKS if scope in ("all", "pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),

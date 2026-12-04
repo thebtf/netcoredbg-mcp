@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
+using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using FlaUI.Core.Patterns;
@@ -15,10 +16,8 @@ namespace FlaUIBridge.Commands;
 /// re-verified against the runtime identity captured by prepare immediately before the
 /// provider call.
 ///
-/// Only three provider operations exist here — <c>TogglePattern.Toggle</c>,
-/// <c>ExpandCollapsePattern.Expand</c> and <c>ExpandCollapsePattern.Collapse</c>. There is no
-/// click, no focus change, no keyboard or pointer input, and no retry: a provider call that
-/// throws has already been dispatched and is reported as unknown.
+/// Provider writes do not click or send input. Once a write has been attempted, an
+/// unconfirmed outcome is reported as unknown and is never retried.
 ///
 /// Selection follows the released bridge: <c>ui_toggle</c> runs the released priority
 /// cascade over its published criteria (exact AutomationId, then XPath, then name and
@@ -345,15 +344,15 @@ internal sealed class NativeUiActionCommand : IDisposable
             }
         }
 
+        var method = NativeUiActionContract.SelectionMethod;
         if (requested.Length != 0)
         {
             var failure = mode == NativeUiActionContract.ReplaceMode
-                ? ReplaceSelection(container, windows, main, targets, requested)
+                ? ReplaceSelection(container, windows, main, targets, requested, out method)
                 : AddSelection(targets, requested);
             if (failure is not null) return failure;
         }
-        return Succeeded(NativeUiActionContract.SelectItemsPayload(
-            automationId, requested, mode, NativeUiActionContract.SelectionMethod));
+        return Succeeded(NativeUiActionContract.SelectItemsPayload(automationId, requested, mode, method));
     }
 
     private static JsonObject? AddSelection(List<AutomationElement> targets, int[] requested)
@@ -376,13 +375,14 @@ internal sealed class NativeUiActionCommand : IDisposable
         catch (Exception) { return Unknown(); }
     }
 
-    private readonly record struct SelectionRow(string RuntimeKey, ISelectionItemPattern Pattern, bool Selected);
+    private readonly record struct SelectionRow(string RuntimeKey, ISelectionItemPattern Pattern);
 
     private JsonObject? ReplaceSelection(AutomationElement container, List<AutomationElement> windows,
-        AutomationElement main, List<AutomationElement> targets, int[] requested)
+        AutomationElement main, List<AutomationElement> targets, int[] requested, out string method)
     {
+        method = NativeUiActionContract.SelectionMethod;
         var before = new SelectionRow[targets.Count];
-        var identities = new HashSet<string>(StringComparer.Ordinal);
+        var indices = new Dictionary<string, int>(targets.Count, StringComparer.Ordinal);
         var expected = new bool[targets.Count];
         foreach (var index in requested) expected[index] = true;
         for (int i = 0; i < targets.Count; ++i)
@@ -390,38 +390,45 @@ internal sealed class NativeUiActionCommand : IDisposable
             if (!targets[i].Patterns.SelectionItem.TryGetPattern(out var pattern))
                 return Refused(NativeUiActionContract.RefusedPatternUnsupported);
             var key = SelectionRuntimeKey(targets[i]);
-            if (!identities.Add(key) || !pattern.IsSelected.TryGetValue(out var selected))
+            if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out _) ||
+                (expected[i] && !BelongsToContainer(pattern)))
                 return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
-            before[i] = new(key, pattern, selected);
+            before[i] = new(key, pattern);
         }
-        if (!ReportsOnlyBoundSelection(container, identities))
+        if (!CheckAggregate(beforeDispatch: true))
             return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+
+        var firstIndex = requested[0];
+        ILegacyIAccessiblePattern? legacy = null;
+        if (container.FrameworkType == FrameworkType.WinForms && container.ControlType == ControlType.List &&
+            container.Properties.ClassName.ValueOrDefault is { } className &&
+            (className == "ListBox" || className.StartsWith("WindowsForms10.LISTBOX.", StringComparison.OrdinalIgnoreCase)))
+        {
+            // WinForms 8 ListBox SelectItem adds via SelectedIndex and its RemoveFromSelection
+            // is a no-op. Use the same row's MSAA replacement, without TAKEFOCUS or input.
+            if (!targets[firstIndex].Patterns.LegacyIAccessible.TryGetPattern(out legacy))
+                return Refused(NativeUiActionContract.RefusedPatternUnsupported);
+            method = NativeUiActionContract.LegacySelectionMethod;
+        }
         if (!ContainerCurrent()) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
         try
         {
-            before[requested[0]].Pattern.Select();
+            if (legacy is null) before[firstIndex].Pattern.Select();
+            else legacy.Select(0x0002); // SELFLAG_TAKESELECTION
             for (int i = 1; i < requested.Length; ++i) before[requested[i]].Pattern.AddToSelection();
 
-            var after = new SelectionRow[before.Length];
-            if (!ReadCurrentSelection(after)) return Unknown();
-            var hasResidual = false;
-            for (int i = 0; i < after.Length; ++i)
+            if (!ContainerCurrent()) return Unknown();
+            var current = NativeUiLegacyDiscoveryCommand.ActionSelectionTargets(container, _process.Id, windows, main);
+            if (current.Count != before.Length) return Unknown();
+            for (int i = 0; i < current.Count; ++i)
             {
-                if (expected[i] == after[i].Selected) continue;
-                if (expected[i] || !before[i].Selected || !BelongsToContainer(after[i].Pattern)) return Unknown();
-                hasResidual = true;
+                if (SelectionRuntimeKey(current[i]) != before[i].RuntimeKey ||
+                    !current[i].Patterns.SelectionItem.TryGetPattern(out var pattern) ||
+                    !pattern.IsSelected.TryGetValue(out var selected) || expected[i] != selected ||
+                    (selected && !BelongsToContainer(pattern))) return Unknown();
             }
-            if (!hasResidual) return null;
-
-            // Some multi-select providers implement Select as an additive write. Clear
-            // only confirmed residual selections from this container, never newly selected rows.
-            for (int i = 0; i < after.Length; ++i)
-                if (!expected[i] && after[i].Selected) after[i].Pattern.RemoveFromSelection();
-            if (!ReadCurrentSelection(after)) return Unknown();
-            for (int i = 0; i < after.Length; ++i)
-                if (expected[i] != after[i].Selected) return Unknown();
-            return null;
+            return CheckAggregate(beforeDispatch: false) && ContainerCurrent() ? null : Unknown();
         }
         catch (Exception) { return Unknown(); }
 
@@ -432,34 +439,28 @@ internal sealed class NativeUiActionCommand : IDisposable
             owner is not null && owner.Properties.ProcessId.TryGetValue(out var pid) && pid == _process.Id &&
             NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId);
 
-        bool ReadCurrentSelection(SelectionRow[] rows)
+        bool CheckAggregate(bool beforeDispatch)
         {
-            if (!ContainerCurrent()) return false;
-            var current = NativeUiLegacyDiscoveryCommand.ActionSelectionTargets(container, _process.Id, windows, main);
-            if (current.Count != rows.Length) return false;
-            for (int i = 0; i < rows.Length; ++i)
+            if (!container.Patterns.Selection.TryGetPattern(out var selection)) return true;
+            if (!selection.Selection.TryGetValue(out var selected) || selected is null || selected.Length > MaximumNodes) return false;
+            foreach (var row in selected)
             {
-                var key = SelectionRuntimeKey(current[i]);
-                if (key != before[i].RuntimeKey || !current[i].Patterns.SelectionItem.TryGetPattern(out var pattern) ||
-                    !pattern.IsSelected.TryGetValue(out var selected)) return false;
-                rows[i] = new(key, pattern, selected);
+                if (!row.Properties.ProcessId.TryGetValue(out var pid) || pid != _process.Id) return false;
+                if (indices.TryGetValue(SelectionRuntimeKey(row), out var index))
+                {
+                    if (!beforeDispatch && !expected[index]) return false;
+                }
+                // A virtualized but genuinely owned row can be selected before replacement.
+                // It cannot remain selected once the exact requested set has been applied.
+                else if (!beforeDispatch || !row.Patterns.SelectionItem.TryGetPattern(out var pattern) ||
+                    !BelongsToContainer(pattern)) return false;
             }
-            return ReportsOnlyBoundSelection(container, identities) && ContainerCurrent();
+            return true;
         }
     }
 
     private static string SelectionRuntimeKey(AutomationElement item) =>
         string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(item));
-
-    private bool ReportsOnlyBoundSelection(AutomationElement container, HashSet<string> rows)
-    {
-        if (!container.Patterns.Selection.TryGetPattern(out var selection)) return true;
-        if (!selection.Selection.TryGetValue(out var selected) || selected is null || selected.Length > rows.Count) return false;
-        foreach (var row in selected)
-            if (!row.Properties.ProcessId.TryGetValue(out var pid) || pid != _process.Id || !rows.Contains(SelectionRuntimeKey(row)))
-                return false;
-        return true;
-    }
 
     /// <summary>
     /// The released expand/collapse: an element already in the requested state is answered

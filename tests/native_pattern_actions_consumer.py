@@ -173,7 +173,8 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         for indices, spelling, expected in batches:
             reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": indices, "mode": spelling})
             require(not reply.error and reply.body == {"selected": len(indices), "selected_count": len(indices), "automationId": LIST,
-                    "indices": indices, "mode": spelling.lower(), "method": "SelectionItemPattern"}, f"wrong batch reply: {reply.envelope}")
+                    "indices": indices, "mode": spelling.lower(),
+                    "method": selection_method(recorder.side, recorder.framework, spelling.lower())}, f"wrong batch reply: {reply.envelope}")
             require_receiver(before, after, "selected", "selectionChangedCount", expected)
             note("ui_select_items", reply, {"reply": reply.body, "selected": after["selected"]})
             before = after
@@ -595,6 +596,10 @@ def selected_row_observation(body, indices, fallback, framework, side):
     return {"reply": reply, "receiver": indices, "falseEmpty": false_empty}
 
 
+def selection_method(side, framework, mode):
+    return "LegacyIAccessible" if side == "candidate" and framework == "winforms" and mode == "replace" else "SelectionItemPattern"
+
+
 async def require_list_patterns(wire, oracle, bound, previous):
     for index in range(3):
         name = f"Pattern item {index}"
@@ -647,7 +652,7 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
             expected = sorted(set(previous["selected"]) | {index}) if mode == "add" else [index]
             require_receiver(previous, current, "selected", "selectionChangedCount", expected)
             reply = {"selected": 1, "indices": [index], "mode": mode or "replace",
-                     "method": "pattern" if fallback else "SelectionItemPattern"}
+                     "method": "pattern" if fallback else selection_method(side, framework, mode or "replace")}
             if not fallback:
                 reply.update(selected_count=1, automationId=LIST)
             require(answer.body == reply and type(answer.body["selected"]) is int,
@@ -812,37 +817,13 @@ def can_invoke_released_button(report, selector):
 
 
 async def observe_action_repair(wire, recorder, directory, bound, decoy, check_envelope):
+    require(recorder.framework == "winforms" and recorder.side == "candidate", "only the changed WinForms peer is admitted")
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
     require(previous["selected"] == [2] and previous["invokeCount"] == 0, "missing fresh preselected receiver")
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-patterns", witness[1], next_request=wire.next_id)
-    calls, cases = [], []
-    if recorder.framework == "winforms":
-        for indices, supplied_mode, expected in (([0], None, [0]), ([2], "add", [0, 2]),
-                                                  ([1], "replace", [1]), ([2, 0, 2], "RePlAcE", [0, 2])):
-            selector = {"automation_id": LIST, "indices": indices}
-            if supplied_mode is not None:
-                selector["mode"] = supplied_mode
-            answer = await call(wire, "ui_select_items", selector)
-            current = await oracle.sample(bound, wire.next_id)
-            check_envelope(answer, "running")
-            mode = (supplied_mode or "replace").lower()
-            require(not answer.error and answer.body == {"selected": len(indices), "selected_count": len(indices),
-                    "automationId": LIST, "indices": indices, "mode": mode, "method": "SelectionItemPattern"},
-                    f"list selection reported the wrong result: {answer.envelope}")
-            require_receiver(previous, current, "selected", "selectionChangedCount", expected)
-            calls.append(answer)
-            cases.append({"before": previous["selected"], "after": current["selected"], "request": selector})
-            previous = current
-        invalid = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [1, 99]})
-        same = await oracle.sample(bound, wire.next_id)
-        require(invalid.error and "Index 99 out of range (0..2)" in invalid.error and same == previous,
-                "invalid mixed selection was not rejected before any row changed")
-        recorder.record("tool:ui_select_items", "exact WinForms list replacement and untouched invalid batch",
-                        {"cases": cases, "invalidError": invalid.error}, [*calls, invalid])
-
     report = await inspect_owned_patterns(bound)
     require_invoke_window(report, bound)
     witness_log(directory, "owned-provider-patterns", report, next_request=wire.next_id)
@@ -862,8 +843,49 @@ async def observe_action_repair(wire, recorder, directory, bound, decoy, check_e
         previous = current
     recorder.record("tool:ui_invoke", "exact ID, name and scoped name each fired one receiver without input",
                     {"cases": cases}, calls)
-    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
-    witness_log(decoy.directory, "after-patterns", foreign, next_request=wire.next_id)
+    try:
+        await observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope)
+    finally:
+        foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+        witness_log(decoy.directory, "after-patterns", foreign, next_request=wire.next_id)
+
+
+def require_selection_witness(sample, expected):
+    require(sample.get("nativeListSelection") == expected, "native list bits disagree with the requested selection")
+    managed = sample["patternControls"]
+    require(managed["selected"] == expected, "managed selected-index cache disagrees with the native list")
+    return managed
+
+
+async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope):
+    sample = await oracle.snapshot(bound, wire.next_id, label="selection-before-first")
+    require(require_selection_witness(sample, [2]) == previous, "preselection or sibling state changed")
+    calls, cases = [], []
+    for indices, supplied_mode, expected in (([0], None, [0]), ([2], "add", [0, 2]),
+                                              ([1], "replace", [1]), ([2, 0, 2], "RePlAcE", [0, 2])):
+        selector = {"automation_id": LIST, "indices": indices}
+        if supplied_mode is not None:
+            selector["mode"] = supplied_mode
+        answer = await call(wire, "ui_select_items", selector)
+        sample = await oracle.snapshot(bound, wire.next_id, label=f"selection-after-{len(calls)}")
+        current = require_selection_witness(sample, expected)
+        check_envelope(answer, "running")
+        mode = (supplied_mode or "replace").lower()
+        require(not answer.error and answer.body == {"selected": len(indices), "selected_count": len(indices),
+                "automationId": LIST, "indices": indices, "mode": mode,
+                "method": "LegacyIAccessible" if mode == "replace" else "SelectionItemPattern"},
+                f"list selection reported the wrong result: {answer.envelope}")
+        require_receiver(previous, current, "selected", "selectionChangedCount", expected)
+        calls.append(answer)
+        cases.append({"before": previous["selected"], "after": current["selected"], "request": selector})
+        previous = current
+    invalid = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [1, 99]})
+    sample = await oracle.snapshot(bound, wire.next_id, label="selection-after-invalid")
+    same = require_selection_witness(sample, previous["selected"])
+    require(invalid.error and "Index 99 out of range (0..2)" in invalid.error and same == previous,
+            "invalid mixed selection was not rejected before any row changed")
+    recorder.record("tool:ui_select_items", "matched WinForms native bits, managed selection and change event",
+                    {"cases": cases, "invalidError": invalid.error}, [*calls, invalid])
 
 
 async def inspect_owned_patterns(bound):
