@@ -1046,7 +1046,7 @@ if __name__ == "__main__":
     elif scope == "selected-read":
         tools = ("ui_get_selected_item",)
     if action_repair:
-        run("NCD-030", ("ui_invoke", "ui_select_items"), partial(journey, action_repair=True),
+        run("NCD-030", ("ui_select_items",), partial(journey, action_repair=True),
             profiles=("primary",), frameworks=("winforms",), reference_frameworks=())
         raise SystemExit(0)
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),

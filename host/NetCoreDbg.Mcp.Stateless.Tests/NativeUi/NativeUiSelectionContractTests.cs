@@ -163,6 +163,18 @@ public sealed class NativeUiSelectionContractTests
         Assert.Equal(4, payload["selected"]!.GetValue<int>());
     }
 
+    [Theory]
+    [InlineData("WindowsForms10.LISTBOX.app.0.1f550a4_r3_ad1", 0x50000008, true)]
+    [InlineData("ListBox", 0x50000800, true)]
+    [InlineData("ListBox", 0x50000001, false)]
+    [InlineData("WindowsForms10.SysListView32.app.0.1f550a4_r3_ad1", 0x50000800, false)]
+    public void StockListWriteGuardDoesNotClassifySingleSelectOrDifferentControls(string className, int style, bool guarded)
+    {
+        var isListBox = (bool)Method(ActionContract, "IsWinFormsListBoxClass", typeof(string)).Invoke(null, [className])!;
+        var multiple = (bool)Method(ActionContract, "IsMultiSelectListBoxStyle", typeof(int)).Invoke(null, [style])!;
+        Assert.Equal(guarded, isListBox && multiple);
+    }
+
     [Fact]
     public void TheSelectItemsPayloadKeepsTheReleasedKeyOrder()
     {

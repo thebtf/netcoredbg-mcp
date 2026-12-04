@@ -499,7 +499,15 @@ internal static class NativeUiActionContract
     /// The bridge reports the provider used for the selection. It does not fall back to physical input.
     /// </summary>
     internal const string SelectionMethod = "SelectionItemPattern";
-    internal const string LegacySelectionMethod = "LegacyIAccessible";
+    internal const string StockListReplacementUnsupported =
+        "This WinForms list cannot replace the existing selection safely. No items were changed.";
+
+    internal static bool IsWinFormsListBoxClass(string? className) =>
+        string.Equals(className, "ListBox", StringComparison.OrdinalIgnoreCase) ||
+        className?.StartsWith("WindowsForms10.LISTBOX.", StringComparison.OrdinalIgnoreCase) == true;
+
+    // LBS_MULTIPLESEL (MultiSimple) and LBS_EXTENDEDSEL (MultiExtended).
+    internal static bool IsMultiSelectListBoxStyle(int style) => (style & (0x0008 | 0x0800)) != 0;
 
     // 0.23.17 cannot dispatch a nonempty request on this route. Never turn an
     // upgrade into a selection write or emulate its internal Python exception.

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
@@ -344,15 +345,14 @@ internal sealed class NativeUiActionCommand : IDisposable
             }
         }
 
-        var method = NativeUiActionContract.SelectionMethod;
         if (requested.Length != 0)
         {
             var failure = mode == NativeUiActionContract.ReplaceMode
-                ? ReplaceSelection(container, windows, main, targets, requested, out method)
+                ? ReplaceSelection(container, windows, main, targets, requested)
                 : AddSelection(targets, requested);
             if (failure is not null) return failure;
         }
-        return Succeeded(NativeUiActionContract.SelectItemsPayload(automationId, requested, mode, method));
+        return Succeeded(NativeUiActionContract.SelectItemsPayload(automationId, requested, mode, NativeUiActionContract.SelectionMethod));
     }
 
     private static JsonObject? AddSelection(List<AutomationElement> targets, int[] requested)
@@ -378,10 +378,10 @@ internal sealed class NativeUiActionCommand : IDisposable
     private readonly record struct SelectionRow(string RuntimeKey, ISelectionItemPattern Pattern);
 
     private JsonObject? ReplaceSelection(AutomationElement container, List<AutomationElement> windows,
-        AutomationElement main, List<AutomationElement> targets, int[] requested, out string method)
+        AutomationElement main, List<AutomationElement> targets, int[] requested)
     {
-        method = NativeUiActionContract.SelectionMethod;
         var before = new SelectionRow[targets.Count];
+        var hasSelectionToClear = false;
         var indices = new Dictionary<string, int>(targets.Count, StringComparer.Ordinal);
         var expected = new bool[targets.Count];
         foreach (var index in requested) expected[index] = true;
@@ -390,32 +390,33 @@ internal sealed class NativeUiActionCommand : IDisposable
             if (!targets[i].Patterns.SelectionItem.TryGetPattern(out var pattern))
                 return Refused(NativeUiActionContract.RefusedPatternUnsupported);
             var key = SelectionRuntimeKey(targets[i]);
-            if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out _) ||
+            if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out var selected) ||
                 (expected[i] && !BelongsToContainer(pattern)))
                 return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            hasSelectionToClear |= selected && !expected[i];
             before[i] = new(key, pattern);
         }
         if (!CheckAggregate(beforeDispatch: true))
             return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
 
-        var firstIndex = requested[0];
-        ILegacyIAccessiblePattern? legacy = null;
-        if (container.FrameworkType == FrameworkType.WinForms && container.ControlType == ControlType.List &&
-            container.Properties.ClassName.ValueOrDefault is { } className &&
-            (className == "ListBox" || className.StartsWith("WindowsForms10.LISTBOX.", StringComparison.OrdinalIgnoreCase)))
+        if (hasSelectionToClear && container.FrameworkType == FrameworkType.WinForms && container.ControlType == ControlType.List &&
+            NativeUiActionContract.IsWinFormsListBoxClass(container.Properties.ClassName.ValueOrDefault))
         {
-            // WinForms 8 ListBox SelectItem adds via SelectedIndex and its RemoveFromSelection
-            // is a no-op. Use the same row's MSAA replacement, without TAKEFOCUS or input.
-            if (!targets[firstIndex].Patterns.LegacyIAccessible.TryGetPattern(out legacy))
-                return Refused(NativeUiActionContract.RefusedPatternUnsupported);
-            method = NativeUiActionContract.LegacySelectionMethod;
+            var handle = ElementCommands.SafeHandle(container);
+            if (handle == IntPtr.Zero || ElementCommands.GetWindowThreadProcessId(handle, out var owner) == 0 || owner != (uint)_process.Id)
+                return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            var style = GetWindowLong(handle, GwlStyle);
+            if (style == 0 && Marshal.GetLastPInvokeError() != 0)
+                return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            // UIA adds via SelectedIndex on this control; MSAA changes HWND selection without updating WinForms.
+            if (NativeUiActionContract.IsMultiSelectListBoxStyle(style))
+                return Failed(NativeUiActionContract.StockListReplacementUnsupported);
         }
         if (!ContainerCurrent()) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
         try
         {
-            if (legacy is null) before[firstIndex].Pattern.Select();
-            else legacy.Select(0x0002); // SELFLAG_TAKESELECTION
+            before[requested[0]].Pattern.Select();
             for (int i = 1; i < requested.Length; ++i) before[requested[i]].Pattern.AddToSelection();
 
             if (!ContainerCurrent()) return Unknown();
@@ -448,16 +449,23 @@ internal sealed class NativeUiActionCommand : IDisposable
                 if (!row.Properties.ProcessId.TryGetValue(out var pid) || pid != _process.Id) return false;
                 if (indices.TryGetValue(SelectionRuntimeKey(row), out var index))
                 {
-                    if (!beforeDispatch && !expected[index]) return false;
+                    if (expected[index]) continue;
+                    if (!beforeDispatch) return false;
                 }
                 // A virtualized but genuinely owned row can be selected before replacement.
                 // It cannot remain selected once the exact requested set has been applied.
                 else if (!beforeDispatch || !row.Patterns.SelectionItem.TryGetPattern(out var pattern) ||
                     !BelongsToContainer(pattern)) return false;
+                hasSelectionToClear = true;
             }
             return true;
         }
     }
+
+    private const int GwlStyle = -16;
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+    private static extern int GetWindowLong(IntPtr hwnd, int index);
 
     private static string SelectionRuntimeKey(AutomationElement item) =>
         string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(item));
