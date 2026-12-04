@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from .native_inspection_oracle import read_journal
-from .native_inspection_runner import InspectionWire
+from .native_inspection_runner import InspectionWire, Journal, inspect
 
 NONCE = "f1e2d3c4b5a64789a0b1c2d3e4f50617"
 TARGET = (9120, 1_800_000_000.0)
@@ -80,3 +80,43 @@ def test_pause_notice_and_reverse_order_replies_are_not_misattributed():
     first, second, frames = asyncio.run(probe())
     assert first["thread_id"] == 209 and second["data"]["paused"] is True
     assert frames is not None and json.loads(frames[0]["text"])["method"] == "notifications/resources/updated"
+
+
+@pytest.mark.parametrize(("reason", "pid", "failure"), [
+    ("entry", TARGET[0], None),
+    ("breakpoint", TARGET[0], "not an entry stop"),
+    ("entry", TARGET[0] + 1, "not the original owned console"),
+])
+def test_first_running_reply_does_not_decide_entry_or_allow_wrong_stop(tmp_path, reason, pid, failure):
+    class FirstBreakpoint(Exception):
+        pass
+
+    async def probe():
+        process = SimpleNamespace(create_time=lambda: TARGET[1], status=lambda: "running")
+        family = SimpleNamespace(sample=lambda _: True, current_targets=lambda: [TARGET], process=lambda _: process)
+        program = tmp_path / "NativeInspectApp.dll"
+        journal = Journal(tmp_path, NONCE, family, program)
+        running = {"state": "running", "data": {"state": "running", "debuggeePid": TARGET[0],
+                                                 "stopReason": None, "currentThreadId": None}}
+        stopped = {"state": "stopped", "data": {"state": "stopped", "debuggeePid": pid,
+                                                 "stopReason": reason, "currentThreadId": 37}}
+        states = iter([running, running, stopped])
+
+        async def tool(_label, name, **_arguments):
+            if name == "start_debug":
+                return {"state": "running", "data": {"success": True}}
+            if name == "get_debug_state":
+                return next(states)
+            if name == "add_breakpoint":
+                assert journal.target == TARGET
+                raise FirstBreakpoint
+            raise AssertionError(f"Unexpected operation before entry proof: {name}")
+
+        await inspect(SimpleNamespace(tool=tool), journal, tmp_path / "Program.cs", program, {"A_CALL": 20})
+
+    if failure is None:
+        with pytest.raises(FirstBreakpoint):
+            asyncio.run(probe())
+    else:
+        with pytest.raises(ValueError, match=failure):
+            asyncio.run(probe())

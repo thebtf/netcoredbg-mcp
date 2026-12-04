@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import shutil
+from itertools import count
 from pathlib import Path
 from uuid import uuid4
 
@@ -107,28 +108,74 @@ class Journal:
             return {}
         return read_journal(self.path.read_bytes(), nonce=self.nonce, target=self.target, closed=closed)
 
+    def sample(self):
+        self.family.sample(self.program)
+        births = self.family.current_targets()
+        if births:
+            require(len(births) == 1 and self.target in (None, births[0]), "Ambiguous or replaced inspection target")
+            self.target = births[0]
+
+    def alive(self):
+        if self.target is None:
+            return False
+        pid, birth = self.target
+        try:
+            current = self.family.process(pid)
+            return current.create_time() == birth and current.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
     async def wait(self, *phases):
         async with asyncio.timeout(12):
             while True:
-                self.family.sample(self.program)
-                births = self.family.current_targets()
-                if births:
-                    require(len(births) == 1 and self.target in (None, births[0]), "Ambiguous or replaced inspection target")
-                    self.target = births[0]
+                self.sample()
+                if self.alive():
                     rows = self.rows()
                     if all(phase in rows for phase in phases):
                         return rows
                 await asyncio.sleep(.035)
 
 
+async def start_and_observe_entry(wire, journal, source, program):
+    launch = asyncio.create_task(wire.tool("entry", "start_debug", program=str(program), cwd=str(source.parent),
+        pre_build=False, stop_at_entry=True,
+        env={"NCD038_ORACLE_DIR": str(journal.directory), "NCD038_ORACLE_NONCE": journal.nonce}))
+    try:
+        while not launch.done():
+            journal.sample()
+            await asyncio.wait((launch,), timeout=.05)
+        require(data(await launch)["success"] is True, "Inspection launch was refused")
+    finally:
+        if not launch.done():
+            launch.cancel()
+            await asyncio.gather(launch, return_exceptions=True)
+
+    try:
+        async with asyncio.timeout(12):
+            for ordinal in count(1):
+                body = await wire.tool(f"entry-state-{ordinal}", "get_debug_state")
+                state = data(body)
+                journal.sample()
+                if body.get("state") == "stopped":
+                    require(state.get("state") == "stopped" and state.get("stopReason") == "entry",
+                            "The first observed stop was not an entry stop")
+                    pid, thread = state.get("debuggeePid"), state.get("currentThreadId")
+                    require(type(pid) is int and pid > 0 and type(thread) is int and thread > 0,
+                            "Entry stop did not identify a target PID and thread")
+                    if journal.target is not None:
+                        require(journal.target[0] == pid and journal.alive(),
+                                "The entry PID is not the original owned console")
+                        require(not journal.rows(), "Fixture ran before its observed entry stop")
+                        return
+                else:
+                    require(body.get("state") == "running", f"Unexpected state before entry: {body}")
+                await asyncio.sleep(.075)
+    except TimeoutError as exc:
+        raise TimeoutError("No observed entry stop for the original owned console") from exc
+
+
 async def inspect(wire, journal, source, program, lines):
-    started = await wire.tool("entry", "start_debug", program=str(program), cwd=str(source.parent),
-                              pre_build=False, stop_at_entry=True,
-                              env={"NCD038_ORACLE_DIR": str(journal.directory), "NCD038_ORACLE_NONCE": journal.nonce})
-    require(data(started)["success"] is True, "Inspection launch was refused")
-    if started.get("state") != "stopped":
-        entry = await wire.tool("entry-readback", "get_debug_state")
-        require(entry.get("state") == "stopped", "No actual stop at entry")
+    await start_and_observe_entry(wire, journal, source, program)
     for tag in ("A_CALL", "B_BEGIN", "B_AFTER_FILTERED", "B_BEFORE_FATAL"):
         data(await wire.tool(f"breakpoint-{tag}", "add_breakpoint", file=str(source), line=lines[tag]))
 
@@ -238,16 +285,8 @@ async def inspect(wire, journal, source, program, lines):
             "Terminal filter did not reach the originally owned fatal throw")
     await wire.tool("continue-exit", "continue_execution")
     require(journal.target is not None, "Missing target identity at terminal exception")
-    pid, birth = journal.target
     async with asyncio.timeout(8):
-        while True:
-            try:
-                current = psutil.Process(pid)
-                original_gone = current.create_time() != birth or current.status() == psutil.STATUS_ZOMBIE
-            except psutil.NoSuchProcess:
-                original_gone = True
-            if original_gone:
-                break
+        while journal.alive():
             await asyncio.sleep(.035)
     await wire.tool("stop-owner", "stop_debug")
 
