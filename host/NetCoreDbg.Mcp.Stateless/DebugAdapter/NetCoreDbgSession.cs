@@ -1437,10 +1437,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         int variablesReference,
         int? start,
         int? count,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? filter = null)
     {
         var response = await SendInspectionRequestAsync(
-            "variables", new DapVariablesArguments(variablesReference, start, count), inspectionContextId, cancellationToken).ConfigureAwait(false);
+            "variables", new DapVariablesArguments(variablesReference, start, count, filter), inspectionContextId, cancellationToken).ConfigureAwait(false);
         if (response is null || !response.Success || !response.TargetCurrent)
         {
             return DapVariablesResult.Refused;
@@ -7302,7 +7303,8 @@ internal sealed record DapCallStackResult(
 internal sealed record DapVariablesArguments(
     [property: JsonPropertyName("variablesReference")] int VariablesReference,
     [property: JsonPropertyName("start"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Start,
-    [property: JsonPropertyName("count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Count);
+    [property: JsonPropertyName("count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Count,
+    [property: JsonPropertyName("filter"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Filter);
 
 internal sealed record DapScope(
     [property: JsonPropertyName("name")] string Name,

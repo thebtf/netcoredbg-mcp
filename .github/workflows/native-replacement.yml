@@ -119,7 +119,7 @@ jobs:
             8.0.x
             10.0.x
       - name: Observe released value defaults and filtered paging
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging|FullyQualifiedName~LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging|FullyQualifiedName~LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~VariablesPaging_|FullyQualifiedName~LegacyCompat_BreakpointsLocalsAndEvaluation_UseCurrentStoppedEpoch|FullyQualifiedName~LegacyCompat_InspectionUtilities_SnapshotDiffCollectionAndRetention'
 
   console-inspection:
     name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}

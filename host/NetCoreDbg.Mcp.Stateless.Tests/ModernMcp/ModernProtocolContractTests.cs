@@ -6039,14 +6039,6 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("Locals", locals["name"]?.GetValue<string>());
         var reference = locals["variablesReference"]!.GetValue<int>();
         Assert.Equal(1001, reference);
-        var beforeFilter = await driver.ReadNativeActionsAsync();
-        var filtered = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
-        {
-            ["variables_reference"] = reference,
-            ["filter"] = "indexed",
-        }, owner);
-        Assert.NotNull(filtered["error"]);
-        Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(beforeFilter.Count), action => action.Command == "variables");
         var variables = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
         {
             ["variables_reference"] = JsonNode.Parse($"{reference}.0"),
