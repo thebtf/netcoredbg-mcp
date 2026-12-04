@@ -341,6 +341,64 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_ProjectSearch_CancelledRequestAnswersAndNextReadCompletes()
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(scratch, "Marker.cs"), "public class CancelMarker {}\n");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = deadline.Token;
+            await using var driver = await ModernMcpProcessDriver.StartFirstWireAsync(token, options: new ModernMcpStartOptions(
+                HostArguments: ["--legacy-compat"],
+                AdditionalEnvironment: new Dictionary<string, string?> { ["NETCOREDBG_PROJECT_ROOT"] = null, ["MCP_PROJECT_ROOT"] = null }));
+            var initialized = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("initialize", new JsonObject
+            {
+                ["protocolVersion"] = "2025-11-25",
+                ["clientInfo"] = new JsonObject { ["name"] = "wire-cancellation-test", ["version"] = "1" },
+                ["capabilities"] = new JsonObject { ["roots"] = new JsonObject() },
+            }, new RequestId("init"), token));
+            Assert.Equal("2025-11-25", initialized.Result?["protocolVersion"]?.GetValue<string>());
+            await driver.SendNotificationAsync("notifications/initialized", token);
+
+            var tool = new JsonObject
+            {
+                ["name"] = "find_code_symbol",
+                ["arguments"] = new JsonObject { ["name"] = "CancelMarker" },
+            };
+            var error = Assert.IsType<JsonRpcError>(await driver.SendFirstRequestAsync("tools/call", tool,
+                new RequestId("cancel-search"), token, timeout: TimeSpan.FromSeconds(5), answerServerRequest: request =>
+                {
+                    Assert.Equal("roots/list", request.Method);
+                    return new JsonRpcNotification
+                    {
+                        Method = NotificationMethods.CancelledNotification,
+                        Params = new JsonObject { ["requestId"] = "cancel-search" },
+                    };
+                }));
+            Assert.Equal(0, error.Error.Code);
+            Assert.Equal("Request cancelled", error.Error.Message);
+
+            var response = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("tools/call", tool,
+                new RequestId("next-search"), token, answerServerRequest: request =>
+                {
+                    Assert.Equal("roots/list", request.Method);
+                    return new JsonRpcResponse
+                    {
+                        Id = request.Id,
+                        Result = new JsonObject
+                        {
+                            ["roots"] = new JsonArray(new JsonObject { ["uri"] = new Uri(scratch).AbsoluteUri }),
+                        },
+                    };
+                }));
+            var payload = ModernMcpProcessDriver.LegacyPayload(ModernMcpProcessDriver.RequireResult(response));
+            Assert.Equal(1, payload?["data"]?["count"]?.GetValue<int>());
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Fact]
     public async Task LegacyCompat_ProjectSearch_DoesNotHoldLifecycleDuringClientRoots()
     {
         var scratch = ModernMcpScratchDirectory.Create();
@@ -679,10 +737,11 @@ public sealed class ModernProtocolContractTests
         var released = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(RepositoryLayout.Root,
             "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!["catalog"]!["tools"]!;
         var listed = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("windows-list")));
-        foreach (var name in new[] { "ui_find_element", "ui_get_window_tree", "ui_query", "ui_switch_window", "ui_wait_for" })
+        foreach (var name in new[] { "ui_find_element", "ui_get_window_tree", "ui_query", "ui_snapshot", "ui_diff", "ui_switch_window", "ui_wait_for" })
         {
             var tool = Assert.Single(listed["tools"]!.AsArray(), entry => entry!["name"]!.GetValue<string>() == name)!;
             Assert.True(JsonNode.DeepEquals(released[name]!["inputSchema"], tool["inputSchema"]), name);
+            if (name is "ui_snapshot" or "ui_diff") continue;
             var args = name switch
             {
                 "ui_get_window_tree" => new JsonObject(),
@@ -692,12 +751,35 @@ public sealed class ModernProtocolContractTests
             var refused = await LegacyConsoleCallAsync(driver, name, args, new JsonObject());
             Assert.Contains("owned local launch", refused["error"]!.GetValue<string>());
         }
+        // With no session there is no store, so the diff answers on data alone and never asks for
+        // a launch. Stopping a session nulls the same scope, so this is also the after-stop shape.
+        var diff = await LegacyConsoleCallAsync(driver, "ui_diff",
+            new JsonObject { ["before"] = "before", ["after"] = "after", ["fields"] = new JsonArray("text") }, new JsonObject());
+        Assert.Null(diff["error"]);
+        Assert.Equal("FAIL", diff["data"]?["status"]?.GetValue<string>());
+        Assert.Equal("snapshot not found", diff["data"]?["reason"]?.GetValue<string>());
+        Assert.Equal("before", diff["data"]?["before"]?.GetValue<string>());
+        Assert.Equal("after", diff["data"]?["after"]?.GetValue<string>());
+        Assert.Empty(Assert.IsType<JsonArray>(diff["data"]?["available_snapshots"]));
+        var unknownDiff = await LegacyConsoleCallAsync(driver, "ui_diff",
+            new JsonObject { ["before"] = "before", ["after"] = "after", ["fields"] = new JsonArray("noSuchField") }, new JsonObject());
+        Assert.Equal("unknown UI fields", unknownDiff["data"]?["reason"]?.GetValue<string>());
+        Assert.Equal("noSuchField", unknownDiff["data"]?["invalid_fields"]?[0]?.GetValue<string>());
+        var idleSnapshot = await LegacyConsoleCallAsync(driver, "ui_snapshot",
+            new JsonObject { ["snapshot"] = "idle", ["fields"] = new JsonArray("text") }, new JsonObject());
+        Assert.Contains("owned local launch", idleSnapshot["error"]!.GetValue<string>());
+        var refusedSnapshot = await LegacyConsoleCallAsync(driver, "ui_snapshot",
+            new JsonObject { ["snapshot"] = "idle", ["fields"] = new JsonArray("noSuchField") }, new JsonObject());
+        Assert.Equal("unknown UI fields", refusedSnapshot["data"]?["reason"]?.GetValue<string>());
         foreach (var (tool, args) in new (string, JsonObject)[]
         {
             ("ui_query", new() { ["fields"] = new JsonArray(7) }),
             ("ui_find_element", new() { ["hwnd"] = "1" }),
             ("ui_wait_for", new() { ["timeout"] = "slow" }),
             ("ui_get_window_tree", new() { ["max_depth"] = 1.5 }),
+            ("ui_snapshot", new() { ["snapshot"] = "s", ["fields"] = new JsonArray(7) }),
+            ("ui_snapshot", new() { ["fields"] = new JsonArray("text") }),
+            ("ui_diff", new() { ["before"] = "b", ["fields"] = new JsonArray("text") }),
         })
         {
             var invalid = await LegacyConsoleCallAsync(driver, tool, args, new JsonObject());
@@ -722,12 +804,19 @@ public sealed class ModernProtocolContractTests
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
         var owner = new JsonObject { ["muxSessionId"] = "wpf-owner" };
         var foreign = new JsonObject { ["muxSessionId"] = "another-client" };
+        var unrelated = new JsonObject { ["before"] = "before", ["after"] = "after", ["fields"] = new JsonArray("text") };
+        var idleDiff = await LegacyConsoleCallAsync(driver, "ui_diff", unrelated, owner);
+        Assert.Null(idleDiff["error"]);
+        Assert.Equal("snapshot not found", idleDiff["data"]?["reason"]?.GetValue<string>());
+        Assert.Empty(Assert.IsType<JsonArray>(idleDiff["data"]?["available_snapshots"]));
         var start = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
         {
             ["program"] = driver.InertProgramPath,
             ["pre_build"] = false,
         }, owner);
         Assert.True(start["data"]?["success"]?.GetValue<bool>());
+        var foreignDiff = await LegacyConsoleCallAsync(driver, "ui_diff", unrelated, foreign);
+        Assert.Contains("owned by another", foreignDiff["error"]!.GetValue<string>());
         foreach (var tool in new[] { "ui_find_element", "ui_invoke", "ui_take_screenshot" })
         {
             var args = tool == "ui_take_screenshot" ? new JsonObject { ["format"] = "png" } : new JsonObject { ["automation_id"] = "button" };
@@ -755,6 +844,10 @@ public sealed class ModernProtocolContractTests
         var extra = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", new JsonObject { ["format"] = "png", ["evidence"] = true }, owner);
         Assert.Contains("invalid argument", extra["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+        var stoppedDiff = await LegacyConsoleCallAsync(driver, "ui_diff", unrelated, owner);
+        Assert.Null(stoppedDiff["error"]);
+        Assert.Equal("snapshot not found", stoppedDiff["data"]?["reason"]?.GetValue<string>());
+        Assert.Empty(Assert.IsType<JsonArray>(stoppedDiff["data"]?["available_snapshots"]));
     }
 
     [Fact]
@@ -2814,6 +2907,13 @@ public sealed class ModernProtocolContractTests
             ["pre_build"] = false,
         }, owner, TimeSpan.FromSeconds(45));
         Assert.Equal("DAP_BREAKPOINTS_PROTOCOL_ERROR", result["error"]?.GetValue<string>());
+        // The returned code alone cannot show why the start failed, so the diagnostic the
+        // legacy route actually emitted is read too. A timeout must not be reported as a
+        // malformed result, and the reverse.
+        await driver.WaitForHostDiagnosticAsync(
+            phase: "set-function-breakpoints",
+            category: failure == "timeout" ? "timeout-or-cancellation" : "dap-protocol-shape",
+            timeout: TimeSpan.FromSeconds(30));
         var actions = await driver.ReadNativeActionsAsync();
         Assert.Single(actions, static action => action.Command == "setFunctionBreakpoints");
         Assert.DoesNotContain(actions, static action => action.Command == "launch");

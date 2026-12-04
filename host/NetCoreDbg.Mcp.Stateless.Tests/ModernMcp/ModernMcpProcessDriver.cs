@@ -859,7 +859,9 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                     lastTransition = request.CompletedOrder;
                 }
                 else if (IsComplete(request.Result, false) && payload?["state"]?.GetValue<string>() == "idle"
-                    && StringValue(payload["error"]) is "DAP_LAUNCH_REFUSED" or "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED" or "DAP_BREAKPOINTS_PROTOCOL_ERROR")
+                    && StringValue(payload["error"]) is { } refusal
+                    && (refusal is "DAP_LAUNCH_REFUSED" or "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED" or "DAP_BREAKPOINTS_PROTOCOL_ERROR"
+                        || IsLegacyStartRefusalWording(refusal)))
                 {
                     // These results are emitted only after owned failed-start cleanup succeeds.
                     lastTransition = request.CompletedOrder;
@@ -1079,6 +1081,43 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             ("dap_breakpoints_refused", "DAP_BREAKPOINTS_REFUSED") or
             ("dap_breakpoints_protocol_error", "DAP_BREAKPOINTS_PROTOCOL_ERROR") or
             ("dap_launch_refused", "DAP_LAUNCH_REFUSED");
+    }
+
+    // The legacy route reports an adapter refusal as the released "Launch failed:" /
+    // "Configuration failed:" wording rather than an error code, so a caller that tracks
+    // owned cleanup must recognise that shape explicitly. A run whose cleanup stayed
+    // unconfirmed says so in the same text and is not an owner-cleaned result.
+    internal static bool IsLegacyStartRefusalWording(string error) =>
+        (error.StartsWith("Launch failed:", StringComparison.Ordinal)
+            || error.StartsWith("Configuration failed:", StringComparison.Ordinal))
+        && !error.Contains("unconfirmed", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The legacy route writes one redacted startup diagnostic to stderr when a start fails.
+    /// Stderr is observed asynchronously, so this polls a bounded window rather than
+    /// assuming the line arrived with the tool reply. It returns the emitting line so a
+    /// caller can assert on the whole text, never just that something was written.
+    /// </summary>
+    internal async Task<string> WaitForHostDiagnosticAsync(string phase, string category,
+        TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        var deadline = Stopwatch.StartNew();
+        var limit = timeout ?? TimeSpan.FromSeconds(10);
+        string marker = $"Debugger startup failed (phase: {phase}; category: {category};";
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var lines = StandardErrorLines();
+            var match = lines.FirstOrDefault(line => line.Contains(marker, StringComparison.Ordinal));
+            if (match is not null) return match;
+            if (deadline.Elapsed >= limit)
+            {
+                throw new Xunit.Sdk.XunitException(
+                    $"No startup diagnostic for phase '{phase}' and category '{category}'. Bounded host stderr:\n"
+                    + string.Join("\n", lines.TakeLast(8)));
+            }
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private void AddStandardErrorLine(string line)

@@ -3295,6 +3295,98 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyStart_UnadoptedStageSettlesBeforeFailureIsReported(bool refuseCleanup)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var layout = new NativeShimStageTests.Fixture();
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(),
+            debuggerPathFactory: _ => layout.DebuggerPath,
+            provisioner: _ => throw new InvalidOperationException("The debugger is already staged."),
+            diagnostic: text =>
+            {
+                // The stage exists but the adapter has not started: no child can own it yet.
+                if (text.StartsWith("Debugger shim stage is owned at ", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Controlled failure before session creation.");
+            });
+        harness.SetProjectRoot(layout.Scratch);
+        harness.EnableLegacyCompat();
+        string? stagedPath = null;
+        int attempts = 0;
+        layout.OnCleanup(path =>
+        {
+            stagedPath = path;
+            attempts++;
+            if (refuseCleanup) throw new IOException("Controlled stage retention.");
+        });
+        try
+        {
+            var result = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
+            {
+                ["program"] = layout.ProgramPath,
+                ["pre_build"] = false,
+            }, "failed-before-launch").WaitAsync(ObservationTimeout));
+            Assert.Equal(refuseCleanup ? "DEBUG_SESSION_CLEANUP_UNCONFIRMED" : "DEBUG_SESSION_NOT_FOUND",
+                result["error"]?.GetValue<string>());
+            Assert.Equal(1, attempts);
+            Assert.NotNull(stagedPath);
+            Assert.Equal(refuseCleanup, Directory.Exists(stagedPath));
+        }
+        finally { layout.OnCleanup(null); }
+        await harness.StopAsync(CancellationToken.None);
+        Assert.False(Directory.Exists(stagedPath));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession(bool sendProcess, bool includePid)
+    {
+        var script = new JsonObject { ["configurationDoneRefused"] = true };
+        if (sendProcess)
+        {
+            var body = new JsonObject { ["name"] = "fixture" };
+            if (includePid) body["systemProcessId"] = 42;
+            script["processBeforeRefusal"] = body;
+        }
+        var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var harness = await RegistryHostHarness.CreateAsync(
+            new FixtureConfiguration(SuppressLifecycleEvents: true), outputScript: script,
+            provisioner: _ => throw new InvalidOperationException("Fixture adapter is installed."),
+            diagnostic: diagnostics.Enqueue);
+        harness.EnableLegacyCompat();
+        try
+        {
+            var result = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
+            {
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
+            }, "configuration-refused-start").WaitAsync(TimeSpan.FromSeconds(20)));
+
+            // The fixture refuses configurationDone with no message, so the bounded wording
+            // must appear. A refused configuration is reported as such, never as a missing
+            // session, and the adapter's own text is never echoed.
+            var error = Assert.IsType<string>(result["error"]?.GetValue<string>());
+            Assert.StartsWith("Configuration failed: the debugger refused the configurationDone request during startup.",
+                error, StringComparison.Ordinal);
+            Assert.DoesNotContain("DEBUG_SESSION_NOT_FOUND", error, StringComparison.Ordinal);
+            Assert.Equal("idle", result["state"]?.GetValue<string>());
+            Assert.Null(result["data"]);
+            Assert.Contains(diagnostics, message => message.Contains(
+                "DAP process event observed: " + (sendProcess ? "yes;" : "no;"), StringComparison.Ordinal));
+            Assert.Contains(await harness.Fixture.ReadTranscriptAsync(),
+                static entry => entry.Kind == "request" && entry.Command == "configurationDone");
+        }
+        finally
+        {
+            await Record.ExceptionAsync(async () => await harness.CallLegacyAsync("stop_debug", new JsonObject(),
+                "configuration-refused-cleanup").WaitAsync(TimeSpan.FromSeconds(20)));
+        }
+    }
+
     [Fact]
     public async Task LegacyAttach_ConfigurationRefused_RetainsUnconfirmedOwner()
     {
@@ -4478,6 +4570,13 @@ public sealed class RegistryShutdownContractTests
         {
             var result = await harness.CallAsync("start_debug", new JsonObject { ["program"] = harness.ProgramPath }, "pre-session-wait");
             Assert.True(result.IsError == true);
+            // The failed launch retained an assigned creation handle because the exit wait
+            // did not settle, so the start did not end in a settled state. Reporting
+            // "no such session" would deny the cleanup the host still owes.
+            var failedStart = Content(result);
+            Assert.Equal("debug_session_cleanup_unconfirmed", failedStart["kind"]?.GetValue<string>());
+            Assert.Equal("DEBUG_SESSION_CLEANUP_UNCONFIRMED", failedStart["error"]?.GetValue<string>());
+            Assert.Null(failedStart["debugSessionId"]);
             harness.AssertNoPublishedSessions();
             var process = Assert.IsType<SafeProcessHandle>(witness);
             var job = Assert.IsType<SafeFileHandle>(jobWitness);
@@ -5592,8 +5691,8 @@ public sealed class RegistryShutdownContractTests
                         .Invoke([debuggerPath, failedStartCleanupCompleted]);
                 }
                 var buildHost = programType.GetMethod("BuildHost", BindingFlags.Static | BindingFlags.NonPublic,
-                    binder: null, types: [registryType], modifiers: null)!;
-                host = (IHost)buildHost.Invoke(null, [registry])!;
+                    binder: null, types: [registryType, typeof(Microsoft.Extensions.Logging.ILoggerProvider)], modifiers: null)!;
+                host = (IHost)buildHost.Invoke(null, [registry, null])!;
                 // Resolve the real SDK server without starting the stdio transport or consuming test-runner stdin.
                 var server = host.Services.GetRequiredService<McpServer>();
                 var call = registryType.GetMethod("CallAsync", BindingFlags.Instance | BindingFlags.NonPublic,

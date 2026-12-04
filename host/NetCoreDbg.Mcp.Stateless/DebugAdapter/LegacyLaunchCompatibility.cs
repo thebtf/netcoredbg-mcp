@@ -20,11 +20,24 @@ internal static class LegacyLaunchCompatibility
 
         var target = InspectTarget(targetPath);
         var active = InspectActive(debuggerPath);
-        var candidate = target.Major is { } major ? InspectCandidate(major) : new CandidateEvidence(null, null, null, null, "not_attempted", "not_attempted");
-        var decision = Decide(target.Status, target.Major, active.Status, active.Major, candidate.Status, candidate.Path is not null);
-        string verdict = decision.Verdict;
-        bool? compatible = decision.Compatible;
-        string? warning = decision.Warning;
+        var intelPackaged = IntelNet8Debugger.IsPackaged;
+        var candidate = intelPackaged
+            ? InspectIntelCandidate(targetPath, debuggerPath)
+            : target.Major is { } major ? InspectCandidate(major) : new CandidateEvidence(null, null, null, null, "not_attempted", "not_attempted");
+        var (verdict, compatible, warning) = Decide(target.Status, target.Major, active.Status, active.Major,
+            candidate.Status, candidate.Path is not null);
+        if (intelPackaged && target.Status == "known")
+        {
+            var adjacentMatches = active.Status == "known" && target.Major == active.Major;
+            verdict = adjacentMatches ? "compatible" : "unknown";
+            compatible = adjacentMatches ? true : null;
+            warning = candidate.Status switch
+            {
+                "available" => "The packaged Intel .NET 8 debugger is eligible for the current inputs. Build output and launch profile environment may change selection; the loaded shim is not verified.",
+                "invalid_package" => "The packaged Intel .NET 8 debugger could not be verified and will not be launched for these inputs.",
+                _ => "No packaged Intel .NET 8 debugger was selected for the inspected inputs; the loaded shim is not verified.",
+            };
+        }
         if (!Path.IsPathFullyQualified(program))
             warning = (warning is null ? "" : warning + " ") + "The diagnostic resolves a relative program against the project root; native launch resolves it against the server working directory.";
         if (linksResolved)
@@ -233,9 +246,26 @@ internal static class LegacyLaunchCompatibility
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return Result("unreadable"); }
     }
 
+    private static CandidateEvidence InspectIntelCandidate(string target, string? debuggerPath)
+    {
+        const string selection = "verified_packaged_intel_net8";
+        try
+        {
+            var executable = debuggerPath is null ? null : IntelNet8Debugger.Select(debuggerPath, target, null, default);
+            return executable is not null
+                ? new(IntelNet8Debugger.CompanionVersion, 8, Path.Combine(Path.GetDirectoryName(executable)!, "libdbgshim.dylib"),
+                    "packaged_microsoft_dbgshim", selection, "available")
+                : new(null, null, null, null, selection, "not_applicable");
+        }
+        catch (InvalidDataException)
+        {
+            return new(null, null, null, null, selection, "invalid_package");
+        }
+    }
+
     private static ActiveEvidence InspectActive(string? debuggerPath)
     {
-        var filename = OperatingSystem.IsWindows() ? "dbgshim.dll" : "libdbgshim.so";
+        var filename = OperatingSystem.IsWindows() ? "dbgshim.dll" : OperatingSystem.IsMacOS() ? "libdbgshim.dylib" : "libdbgshim.so";
         var source = OperatingSystem.IsWindows() ? "windows_file_version" : "unsupported_platform";
         if (string.IsNullOrWhiteSpace(debuggerPath)) return new(null, null, null, source, "missing");
         if (!Path.IsPathFullyQualified(debuggerPath)) return new(null, null, null, "unresolved_debugger_path", "unavailable");

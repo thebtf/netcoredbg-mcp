@@ -957,6 +957,8 @@ internal sealed class ControlledDapAdapter
             case "configurationDone":
                 var refuseConfiguration = _outputScript.ValueKind == JsonValueKind.Object
                     && _outputScript.TryGetProperty("configurationDoneRefused", out var configurationRefused) && configurationRefused.GetBoolean();
+                if (refuseConfiguration && _outputScript.TryGetProperty("processBeforeRefusal", out var processBody))
+                    await WriteEventAsync("process", processBody, cancellationToken);
                 await WriteResponseAsync(sequence, command, body: null, cancellationToken, success: !refuseConfiguration);
                 await RecordAsync(new { kind = "configuration-done", sequence }, cancellationToken);
                 if (!refuseConfiguration) await CompleteLaunchAsync(cancellationToken);

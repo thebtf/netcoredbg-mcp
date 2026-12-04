@@ -224,7 +224,11 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     /// </summary>
     internal Task<JsonObject> ObserveLegacyDiscoveryAsync(string tool, JsonObject arguments, JsonObject? selectedWindow,
         InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
-            tool, arguments, selectedWindow, initial, isSessionCurrent, cancellationToken);
+            tool, arguments, selectedWindow, initial, isSessionCurrent, cancellationToken, snapshot: false);
+
+    internal Task<JsonObject> ObserveLegacySnapshotAsync(JsonObject arguments, JsonObject? selectedWindow,
+        InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
+            "ui_query", arguments, selectedWindow, initial, isSessionCurrent, cancellationToken, snapshot: true);
 
     private async Task<JsonObject> ObserveBoundAsync(Func<bool> isSessionCurrent, CancellationToken cancellationToken,
         Func<string, NativeSceneTargetIdentity, long, Func<bool>, Task<JsonObject>> observe, bool allowUnconfiguredBridge = false)

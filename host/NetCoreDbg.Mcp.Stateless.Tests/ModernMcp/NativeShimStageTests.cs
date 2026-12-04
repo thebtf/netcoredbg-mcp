@@ -504,7 +504,7 @@ public sealed class NativeShimStageTests
         foreach (var child in Directory.EnumerateDirectories(source)) CopyTree(child, Path.Combine(destination, Path.GetFileName(child)));
     }
 
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         private readonly string _scratch = ModernMcpScratchDirectory.Create();
         private readonly string? _previousHome = Environment.GetEnvironmentVariable("USERPROFILE");
@@ -513,6 +513,9 @@ public sealed class NativeShimStageTests
         private readonly string _program;
         internal bool PreserveScratch { get; set; }
         internal string Scratch => _scratch;
+        internal string DebuggerPath => _executable;
+        internal string ProgramPath => _program;
+        internal void OnCleanup(Action<string>? callback) => Hook("BeforeCleanupForTest", callback);
         internal string OriginalShim { get; }
 
         internal Fixture(bool largeExecutable = false, bool defaultCache = true, bool longHome = false)
