@@ -71,12 +71,14 @@ internal static class NativeControlFocus
             if (Read(null, out var id) is not { } req) return 1;
             void Send(JsonObject response) => NativeUiFallbackHelper.WriteFrame(pipe, new JsonObject { ["nonce"] = launch.Nonce, ["correlationId"] = id, ["response"] = response });
             if (mode == NativeForeground.Mode) return NativeForeground.Exchange(launch, req, Send, () => Read(id, out _));
+            var tool = (string?)req["tool"];
+            var scroll = tool == NativeProviderScroll.Tool;
             if (req.Count != 9 || (string?)req["operation"] != "prepare_window_state" ||
-                (string?)req["tool"] != "ui_set_focus" || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
+                tool is not ("ui_set_focus" or NativeProviderScroll.Tool) || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
                 (long?)req["hwnd"] != launch.RootHwnd || !req.ContainsKey("windowTitle") || req["windowTitle"] is not null ||
-                !req.ContainsKey("selectedWindow") || req["focusSelector"] is not JsonObject args || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
+                !req.ContainsKey("selectedWindow") || req[scroll ? "scrollSelector" : "focusSelector"] is not JsonObject args || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
             int Fail(string reason) { Send(new JsonObject { ["status"] = "failed", ["message"] = reason }); return 0; }
-            if (SelectorRefusal(args, primary) is { } reason) return Fail(reason);
+            if (!scroll && SelectorRefusal(args, primary) is { } reason) return Fail(reason);
             using var retained = Process.GetProcessById(launch.ProcessId);
             _ = retained.SafeHandle;
             var anchor = new IntPtr(launch.RootHwnd);
@@ -94,15 +96,18 @@ internal static class NativeControlFocus
             {
                 if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(pin, out handle, out required) || !primary && handle != launch.RootHwnd) return 1;
             }
-            else return Fail("No confirmed original window is available for control focus.");
+            else return Fail("No confirmed original window is available for the requested control operation.");
             var hwnd = new IntPtr(handle);
-            if (!SessionHolds() || !OwnedHandle(hwnd, launch.ProcessId)) return Fail("The owned window changed before focus.");
+            if (!SessionHolds() || !OwnedHandle(hwnd, launch.ProcessId)) return Fail("The owned window changed before the control operation.");
             var automation = new CUIAutomation8Class();
             bool HoldsRoot(IUIAutomationElement e) => e.CurrentProcessId == launch.ProcessId && new IntPtr(e.CurrentNativeWindowHandle) == hwnd && OwnedHandle(hwnd, launch.ProcessId);
             var root = automation.ElementFromHandle(hwnd);
             var rootId = root.GetRuntimeId();
             if (!HoldsRoot(root) || rootId is not { Length: > 0 and <= 64 } || required is not null && !rootId.AsSpan().SequenceEqual(required)) return Fail("The selected window is no longer available.");
             var window = new JsonObject { ["hwnd"] = handle.ToString(CultureInfo.InvariantCulture), ["runtimeId"] = JsonSerializer.SerializeToNode(rootId) };
+            if (scroll)
+                return NativeProviderScroll.Exchange(args, automation, hwnd, launch.ProcessId, rootId, root,
+                    window, SessionHolds, HoldsRoot, InPinnedRoot, Send, () => Read(id, out _));
             string? Arg(string key) => (string?)args[key] is { Length: > 0 } value ? value : null;
             var autoId = Arg("automation_id"); var name = Arg("name"); var type = Arg("control_type"); var rootKey = Arg("root_id");
             var scopeIsWindow = autoId is null && name is null && type is null && rootKey is null;

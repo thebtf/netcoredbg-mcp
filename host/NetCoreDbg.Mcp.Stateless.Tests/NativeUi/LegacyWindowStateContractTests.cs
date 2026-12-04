@@ -38,6 +38,43 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
+    [InlineData(true, "{\"scrolled\":true,\"direction\":\"down\",\"amount\":3}", true)]
+    [InlineData(false, "{\"scrolled\":true,\"direction\":\"down\",\"amount\":3}", false)]
+    [InlineData(true, "{\"scrolled\":true,\"direction\":\"right\",\"amount\":3}", false)]
+    [InlineData(true, "{\"scrolled\":true,\"direction\":\"down\",\"amount\":2}", false)]
+    [InlineData(true, "{\"scrolled\":false,\"direction\":\"down\",\"amount\":3}", false)]
+    public void ScrollReceiptMustMatchThePinnedWindowAndRequestedMovement(bool sameRoot, string body, bool expected)
+    {
+        var request = new JsonObject
+        {
+            ["tool"] = "ui_scroll",
+            ["selectedWindow"] = Window(7),
+            ["scrollSelector"] = new JsonObject { ["automation_id"] = "list", ["direction"] = "down", ["amount"] = 3 }
+        };
+        Assert.Equal(expected, (bool)Client.GetMethod("IsCommittedWindowReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [request, Window(sameRoot ? 7 : 9), JsonNode.Parse(body)])!);
+    }
+
+    [Theory]
+    [InlineData("{\"automation_id\":\"list\"}", "down", 3L)]
+    [InlineData("{\"automation_id\":\"list\",\"direction\":\"left\",\"amount\":2e0}", "left", 2L)]
+    [InlineData("{\"automation_id\":\"list\",\"amount\":2.1}", null, 0L)]
+    [InlineData("{\"automation_id\":\"list\",\"direction\":\"diagonal\"}", null, 0L)]
+    [InlineData("{\"automation_id\":\"list\",\"hwnd\":31}", null, 0L)]
+    [InlineData("{\"direction\":\"down\"}", null, 0L)]
+    public void ScrollWithoutOptionsMeansThreePagesDownAndNeverAcceptsForeignTargetOverrides(string body, string? direction, long amount)
+    {
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeProviderScroll", true)!
+            .GetMethod("TryReadArguments", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object?[] parameters = [JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(body), null];
+        Assert.Equal(direction is not null, (bool)method.Invoke(null, parameters)!);
+        if (direction is null) return;
+        var normalized = Assert.IsType<JsonObject>(parameters[1]);
+        Assert.Equal(direction, (string?)normalized["direction"]);
+        Assert.Equal(amount, (long?)normalized["amount"]);
+    }
+
+    [Theory]
     [InlineData(false, "{}", "At least one search criterion must be provided")]
     [InlineData(false, "{\"xpath\":\"//Edit\"}", "At least one search criterion must be provided")]
     [InlineData(false, "{\"root_id\":\"Root\",\"xpath\":\"//Edit\"}", "cannot confirm the requested XPath")]

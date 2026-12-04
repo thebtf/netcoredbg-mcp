@@ -88,6 +88,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
         Func<JsonObject, bool> authorizeWindow, Process helper, CancellationToken token)
     {
+        var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var windowPreparationApproved = false;
         JsonObject Failed(string message) => new()
         {
@@ -118,13 +119,14 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError)
                 return Failed(beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
-            if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
+            var control = focus || scroll;
+            if (ready.Count != (control ? 3 : 2) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
-            if (focus) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
+            if (control) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
@@ -160,7 +162,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
-        return Failed(commitStarted ? "Window state change could not be confirmed; do not automatically retry."
+        return Failed(commitStarted ? (scroll ? NativeProviderScroll.Unconfirmed : "Window state change could not be confirmed; do not automatically retry.")
             : "The window state provider was unavailable before dispatch.");
     }
 
@@ -168,6 +170,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     {
         var tool = (string?)request["tool"];
         if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
+        if (tool == NativeProviderScroll.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeProviderScroll.IsReport(request, body);
         if (tool == "ui_set_focus")
         {
             if (request["focusSelector"] is not JsonObject selector || (bool?)body["focused"] != true) return false;

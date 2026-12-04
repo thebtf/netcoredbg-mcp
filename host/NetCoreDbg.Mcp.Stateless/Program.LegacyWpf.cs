@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
+using NetCoreDbg.Mcp.Stateless.NativeUi;
 
 namespace NetCoreDbg.Mcp.Stateless;
 
@@ -60,10 +61,11 @@ internal static partial class Program
             return g.Second <= 0 ? WindowStateReply(state, null, $"height must be positive, got {g.Second}") : null;
         }
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front";
+        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or NativeProviderScroll.Tool;
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_bring_to_front") return args.Count == 0;
             if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
                 p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
@@ -245,12 +247,24 @@ internal static partial class Program
                     if (!Current()) data["activated"] = false;
                     return WindowStateReply(state, data);
                 }
+                if (name == NativeProviderScroll.Tool)
+                {
+                    if (state == "stopped") return WindowStateReply(state, null, "The app is stopped at a breakpoint. Resume with continue_execution() first.");
+                    if (!NativeProviderScroll.TryReadArguments(args, out var scroll)) return WindowStateReply(state, null, "Invalid scroll arguments.");
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.ChangeControlAsync(name, scroll, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                    if (!Current()) return WindowStateReply(state, null, "The session changed during the scroll request; do not automatically retry.");
+                    return (string?)reply["status"] == "complete" && reply["data"] is JsonObject scrolled
+                        ? WindowStateReply(state, scrolled)
+                        : WindowStateReply(state, null, (string?)reply["message"] ?? NativeProviderScroll.Unconfirmed);
+                }
                 if (name == "ui_set_focus")
                 {
                     var selector = new JsonObject();
                     foreach (var pair in args) if (pair.Value.GetString() is { Length: > 0 } value) selector[pair.Key] = value;
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                    var focusReply = await binding.SetControlFocusAsync(selector, scope.WindowExplicitlySelected ? scope.Window : null,
+                    var focusReply = await binding.ChangeControlAsync(name, selector, scope.WindowExplicitlySelected ? scope.Window : null,
                         scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
                     if (!Current()) return WindowStateReply(state, null, "The session changed during the control focus request; do not automatically retry.");
                     if ((string?)focusReply["status"] == "complete" && focusReply["data"] is JsonObject focused)
