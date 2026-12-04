@@ -27,6 +27,7 @@ internal sealed class PatternScene
     };
     private readonly NativeDiscoveryFixture.PatternCounters _events = new();
 
+    private readonly Func<JsonObject>? _edges;
     internal GroupBox Root { get; } = new() { Header = "Patterns" };
 
     internal PatternScene()
@@ -71,6 +72,24 @@ internal sealed class PatternScene
         panel.Children.Add(tree);
         panel.Children.Add(_range);
         panel.Children.Add(_list);
+        if (NativeDiscoveryFixture.PatternCounters.EdgeSceneEnabled)
+        {
+            var tri = new CheckBox { Content = "Three states", IsThreeState = true, IsChecked = true };
+            AutomationProperties.SetAutomationId(tri, "PatternTriState");
+            var progress = new ProgressBar { Minimum = 0, Maximum = 10, Value = 4, Height = 10 };
+            AutomationProperties.SetAutomationId(progress, "PatternReadOnlyRange");
+            int changes = 0, pointerDown = 0, keyDown = 0;
+            Root.AddHandler(System.Windows.UIElement.PreviewMouseDownEvent,
+                new System.Windows.Input.MouseButtonEventHandler((_, _) => ++pointerDown), true);
+            Root.AddHandler(System.Windows.UIElement.PreviewKeyDownEvent,
+                new System.Windows.Input.KeyEventHandler((_, _) => ++keyDown), true);
+            tri.Checked += (_, _) => ++changes;
+            tri.Unchecked += (_, _) => ++changes;
+            tri.Indeterminate += (_, _) => ++changes;
+            panel.Children.Add(tri);
+            panel.Children.Add(progress);
+            _edges = () => NativeDiscoveryFixture.PatternCounters.EdgeState(tri.IsChecked, changes, progress.Value, pointerDown, keyDown);
+        }
         Root.Content = panel;
 
         _toggle.Checked += (_, _) => _events.ToggleChanged(true);
@@ -81,6 +100,11 @@ internal sealed class PatternScene
         _list.SelectionChanged += (_, _) => _events.SelectionChanged();
     }
 
-    internal JsonObject Observe() => _events.Observe(_toggle.IsChecked == true, _branch.IsExpanded, _range.Value,
-        Enumerable.Range(0, _list.Items.Count).Where(i => _list.Items[i] is ListBoxItem { IsSelected: true }));
+    internal JsonObject Observe()
+    {
+        var state = _events.Observe(_toggle.IsChecked == true, _branch.IsExpanded, _range.Value,
+            Enumerable.Range(0, _list.Items.Count).Where(i => _list.Items[i] is ListBoxItem { IsSelected: true }));
+        if (_edges is not null) state["edges"] = _edges();
+        return state;
+    }
 }

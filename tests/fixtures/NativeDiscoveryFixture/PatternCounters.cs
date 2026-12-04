@@ -6,6 +6,17 @@ public sealed class PatternCounters
 {
     private int _checked, _unchecked, _expanded, _collapsed, _valueChanges, _selectionChanges, _invocations, _pointerPresses, _replacementInvocations;
 
+    public static bool EdgeSceneEnabled => Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_EDGES") == "1";
+
+    public static JsonObject EdgeState(bool? triState, int transitions, double readOnlyValue, int pointerDown, int keyDown) => new()
+    {
+        ["triState"] = triState switch { true => "On", false => "Off", null => "Indeterminate" },
+        ["triTransitions"] = transitions,
+        ["readOnlyValue"] = readOnlyValue,
+        ["pointerDown"] = pointerDown,
+        ["keyDown"] = keyDown,
+    };
+
     public void ToggleChanged(bool value) { if (value) ++_checked; else ++_unchecked; }
     public void ExpansionChanged(bool value) { if (value) ++_expanded; else ++_collapsed; }
     public void ValueChanged() => ++_valueChanges;

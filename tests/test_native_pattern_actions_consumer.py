@@ -26,6 +26,19 @@ def test_idless_observation_requires_explicit_empty_id_and_independent_nonphysic
         named_receiver({"namedButton": {k: v for k, v in row.items() if k != "automationId"}})
 
 
+def test_three_state_result_requires_one_real_transition_and_no_sibling_effect():
+    from .native_pattern_actions_consumer import require_tri_transition
+    old = {**BASE, "edges": {"triState": "On", "triTransitions": 0, "readOnlyValue": 4}}
+    changed = {**old, "edges": {**old["edges"], "triState": "Indeterminate", "triTransitions": 1}}
+    reply = {"automationId": "PatternTriState", "controlType": "CheckBox", "toggled": True, "newState": "Indeterminate"}
+    require_tri_transition(old, changed, reply)
+    for bad in (old, {**changed, "checked": True}, {**changed, "edges": {**changed["edges"], "triTransitions": 2}}):
+        with pytest.raises(ObservationError):
+            require_tri_transition(old, bad, reply)
+    with pytest.raises(ObservationError):
+        require_tri_transition(old, changed, {**reply, "newState": "Off"})
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)

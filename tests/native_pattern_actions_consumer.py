@@ -36,9 +36,12 @@ NO_XPATH = (
 class PatternOracle(Oracle):
     commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root")
 
-    def __init__(self, directory, framework):
+    def __init__(self, directory, framework, *, edges=False):
         super().__init__(directory)
         self.expected_fields = FIELDS | ({"unsupportedValue", "unsupportedChangedCount"} if framework == "winforms" else set())
+
+        if edges:
+            self.expected_fields = self.expected_fields | {"edges"}
 
     async def sample(self, bound, next_request, *, action="pattern-sample"):
         return (await self.snapshot(bound, next_request, action=action))["patternControls"]
@@ -75,6 +78,98 @@ class PatternOracle(Oracle):
                     witness_log(self.directory, action, raw, next_request=next_request)
                     return raw
                 await asyncio.sleep(0.08)
+
+
+def require_tri_transition(before, after, reply):
+    old, actual = before["edges"], after["edges"]
+    state = reply.get("newState")
+    require(reply.get("toggled") is True and reply.get("automationId") == "PatternTriState" and
+            reply.get("controlType") == "CheckBox" and state in ("On", "Off", "Indeterminate") and state != old["triState"],
+            "wrong tri-state response or unchanged state")
+    require(after == {**before, "edges": {**old, "triState": state, "triTransitions": old["triTransitions"] + 1}},
+            f"tri-state response does not match exactly one isolated transition: {actual}")
+
+
+async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback):
+    oracle = PatternOracle(directory, recorder.framework, edges=True)
+    oracle.sequence = read_observation(directory)["seq"]
+    before = await oracle.sample(bound, wire.next_id)
+    require(before["edges"] == {"triState": "On", "triTransitions": 0, "readOnlyValue": 4, "pointerDown": 0, "keyDown": 0} and
+            before["selected"] == [2] and before["value"] == 0, "fixture does not expose its initial edge states")
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-pattern-edges", witness[1], next_request=wire.next_id)
+    rows, facts = {}, {}
+
+    def note(tool, reply, observed):
+        rows.setdefault(tool, []).append(reply)
+        facts.setdefault(tool, []).append(observed)
+
+    async def checked(tool, args):
+        reply = await call(wire, tool, args)
+        return reply, await oracle.sample(bound, wire.next_id)
+
+    states = []
+    for _ in range(3):
+        reply, after = await checked("ui_toggle", {"automation_id": "PatternTriState"})
+        require(not reply.error, f"three-state provider refused: {reply.error}")
+        require_tri_transition(before, after, reply.body)
+        states.append(after["edges"]["triState"])
+        note("ui_toggle", reply, {"state": states[-1], "transitions": after["edges"]["triTransitions"]})
+        before = after
+    require(set(states) == {"On", "Off", "Indeterminate"} and states[-1] == "On", "provider did not complete a three-state cycle")
+
+    if fallback:
+        for mode in ("ADD", "RePlAcE", ""):
+            reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": [], "mode": mode})
+            require(not reply.error and reply.body == {"selected": 0, "indices": [], "mode": mode, "method": "pattern"} and
+                    after == before, "optional empty list lost its supplied mode or changed an existing selection")
+            note("ui_select_items", reply, {"reply": reply.body, "selected": after["selected"]})
+    else:
+        # The released bridge can fall back to physical input. No historical selection is sent unless
+        # every row of this fixed nonvirtualized list actually exposes SelectionItemPattern.
+        for index in range(3):
+            row, after = await checked("ui_find_element", {"name": f"Pattern item {index}", "control_type": "ListItem", "root_id": LIST})
+            require(not row.error and row.body.get("found") is True and row.body.get("name") == f"Pattern item {index}" and
+                    "SelectionItem" in (row.body.get("patterns") or []) and after == before,
+                    "unqualified provider row; refusing to exercise a physical fallback")
+        for indices, spelling, expected in (([0, 2], "RePlAcE", [0, 2]), ([2, 1, 1], "ADD", [0, 1, 2])):
+            reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": indices, "mode": spelling})
+            require(not reply.error and reply.body == {"selected": len(indices), "selected_count": len(indices), "automationId": LIST,
+                    "indices": indices, "mode": spelling.lower(), "method": "SelectionItemPattern"}, f"wrong batch reply: {reply.envelope}")
+            require_receiver(before, after, "selected", "selectionChangedCount", expected)
+            note("ui_select_items", reply, {"reply": reply.body, "selected": after["selected"]})
+            before = after
+        # The release validates indices one at a time. Retain a partial release write as a delta,
+        # never reproduce it in the native client or call it equivalent to zero changes.
+        reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": [0, 99]})
+        require(bool(reply.error), "out-of-range mixed batch claimed success")
+        if recorder.side == "candidate":
+            require(after == before, "native mixed invalid batch applied some indices")
+        else:
+            require(after["selected"] in ([0], before["selected"]), "unexpected receiver of partial released selection")
+            require_receiver(before, after, "selected", "selectionChangedCount", after["selected"])
+        note("ui_select_items", reply, {"error": reply.error, "selected": after["selected"]})
+        before = after
+
+    if not fallback:
+        for value in (-1, 0, 10, 10):
+            reply, after = await checked("ui_set_value", {"automation_id": RANGE, "value": value})
+            require(not reply.error and reply.body.get("set") is (value >= 0) and reply.body.get("minimum") == 0 and
+                    reply.body.get("maximum") == 10 and reply.body.get("automation_id") == RANGE, f"range bounds response: {reply.envelope}")
+            require_receiver(before, after, "value", "valueChangedCount", before["value"] if value < 0 else value)
+            note("ui_set_value", reply, {"reply": reply.body, "value": after["value"]})
+            before = after
+        progress, after = await checked("ui_find_element", {"automation_id": "PatternReadOnlyRange"})
+        require(not progress.error and progress.body.get("controlType") == "ProgressBar" and
+                "RangeValue" in (progress.body.get("patterns") or []) and after == before,
+                "the progress bar lacks RangeValuePattern; it cannot prove a read-only range")
+    reply, after = await checked("ui_set_value", {"automation_id": "PatternReadOnlyRange", "value": 6})
+    require(bool(reply.error) and after == before, "read-only/control-profile refusal missing, or receiver changed")
+    note("ui_set_value", reply, {"error": reply.error, "value": after["edges"]["readOnlyValue"]})
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-pattern-edges", foreign, next_request=wire.next_id)
+    for tool, calls in rows.items():
+        recorder.record("tool:" + tool, "provider edge states checked against independent counters", {"cases": facts[tool]}, calls)
 
 
 IDLESS_NAME = "Named receiver without ID"

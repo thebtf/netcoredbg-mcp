@@ -12,6 +12,7 @@ internal sealed class PatternScene
     private readonly ComboBox _branch = new();
     private readonly Slider _range = new() { Minimum = 0, Maximum = 10, Width = 180 };
     private readonly ListBox _list = new() { SelectionMode = SelectionMode.Multiple, Height = 100 };
+    private readonly Func<JsonObject>? _edges;
     internal Control Root { get; }
 
     private readonly Button _button = new() { Content = "Pattern action" };
@@ -39,6 +40,22 @@ internal sealed class PatternScene
         panel.Children.Add(_branch);
         panel.Children.Add(_range);
         panel.Children.Add(_list);
+        if (PatternCounters.EdgeSceneEnabled)
+        {
+            var tri = new CheckBox { Content = "Three states", IsThreeState = true, IsChecked = true };
+            Identify(tri, "PatternTriState", "Three states");
+            var progress = new ProgressBar { Minimum = 0, Maximum = 10, Value = 4 };
+            Identify(progress, "PatternReadOnlyRange", "Read-only range");
+            int changes = 0, pointerDown = 0, keyDown = 0;
+            panel.AddHandler(Avalonia.Input.InputElement.PointerPressedEvent, (_, _) => ++pointerDown,
+                Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
+            panel.AddHandler(Avalonia.Input.InputElement.KeyDownEvent, (_, _) => ++keyDown,
+                Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
+            tri.IsCheckedChanged += (_, _) => ++changes;
+            panel.Children.Add(tri);
+            panel.Children.Add(progress);
+            _edges = () => PatternCounters.EdgeState(tri.IsChecked, changes, progress.Value, pointerDown, keyDown);
+        }
         var group = new DiscoveryRoot("patterns", panel);
         Identify(group, "PatternGroup", "PatternGroup");
         Root = group;
@@ -72,6 +89,11 @@ internal sealed class PatternScene
         AutomationProperties.SetName(control, name);
     }
 
-    internal JsonObject Observe() => _events.Observe(_toggle.IsChecked == true, _branch.IsDropDownOpen, _range.Value,
-        Enumerable.Range(0, _list.Items.Count).Where(i => _list.SelectedItems?.Contains(_list.Items[i]) == true));
+    internal JsonObject Observe()
+    {
+        var state = _events.Observe(_toggle.IsChecked == true, _branch.IsDropDownOpen, _range.Value,
+            Enumerable.Range(0, _list.Items.Count).Where(i => _list.SelectedItems?.Contains(_list.Items[i]) == true));
+        if (_edges is not null) state["edges"] = _edges();
+        return state;
+    }
 }
