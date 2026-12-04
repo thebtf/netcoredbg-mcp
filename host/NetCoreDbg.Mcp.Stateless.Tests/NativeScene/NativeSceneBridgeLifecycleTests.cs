@@ -249,6 +249,67 @@ public sealed class NativeSceneBridgeLifecycleTests
         await observer.AssertClientDisconnectedAsync(deadline.Token);
     }
 
+    private static ModelContextProtocol.Protocol.CallToolResult PublicToggleCompletion(JsonObject transport, bool current)
+    {
+        const string assemblyName = "NetCoreDbg.Mcp.Stateless";
+        var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
+            RepositoryLayout.Root, Path.Combine("host", assemblyName), assemblyName));
+        var type = assembly.GetType(assemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var method = type.GetMethod("LegacyActionCompletionIssue", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var kind = Enum.Parse(method.GetParameters()[0].ParameterType, "Toggle");
+        return (ModelContextProtocol.Protocol.CallToolResult)method.Invoke(null, [kind, transport, current, "running"])!;
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task ActionPipe_LostToggleReplyCannotBecomeANondeliveryClaim(bool current, bool cleanupUnconfirmed)
+    {
+        using var deadline = new CancellationTokenSource(TestTimeout);
+        await using var observer = new LocalNamedPipeObserver();
+        await using var client = NativeUiInvokeBridgeClientDriver.Create(observer.PipeName);
+        var request = new JsonObject { ["operation"] = "prepare_action", ["action"] = "toggle", ["selector"] = new JsonObject { ["automation_id"] = "Check" } };
+        var pending = client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        var prepare = await observer.ReadRequestAsync(deadline.Token);
+        var id = new JsonArray(3, 17);
+        await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = id }), deadline.Token);
+        var commit = await observer.ReadRequestAsync(deadline.Token);
+        Assert.Equal("action", Text(commit.Request["operation"]));
+        Assert.True(JsonNode.DeepEquals(id, commit.Request["elementRuntimeId"]));
+        await observer.DisposeAsync();
+        var transport = await pending;
+        Assert.Equal("unknown", Text(transport["status"]));
+        if (cleanupUnconfirmed) transport["cleanupUnconfirmed"] = true;
+        var body = PublicToggleCompletion(transport, current).StructuredContent!.Value;
+        var message = body.GetProperty("message").GetString()!;
+        Assert.Contains("TogglePattern may have run", message);
+        Assert.Contains("do not automatically retry", message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Try one of the suggested", message);
+        Assert.Equal(current ? "running" : "unknown", body.GetProperty("state").GetString());
+        Assert.Equal(cleanupUnconfirmed, message.Contains("cleanup", StringComparison.OrdinalIgnoreCase));
+        Assert.False(body.TryGetProperty("data", out _));
+        var reuse = await client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        Assert.Equal("refused", Text(reuse["status"]));
+        Assert.Equal(2, observer.RequestsObserved);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ActionPipe_CleanupDoesNotEraseAnAcknowledgedResponseOrExposeItAcrossSessions(bool current)
+    {
+        var transport = new JsonObject { ["status"] = "succeeded", ["result"] = new JsonObject { ["toggleState"] = "On" }, ["cleanupUnconfirmed"] = true };
+        var body = PublicToggleCompletion(transport, current).StructuredContent!.Value;
+        Assert.Equal(current, body.TryGetProperty("data", out var data));
+        if (current) Assert.Equal("On", data.GetProperty("toggleState").GetString());
+        var message = body.GetProperty("message").GetString()!;
+        Assert.Contains("confirmed its response", message);
+        Assert.Contains("cleanup", message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("could not be dispatched", message);
+        Assert.DoesNotContain("Try one of the suggested", message);
+    }
+
     [Theory]
     [InlineData("disconnect", "prepare", "ui_invoke")]
     [InlineData("cancel", "prepare", "ui_invoke")]

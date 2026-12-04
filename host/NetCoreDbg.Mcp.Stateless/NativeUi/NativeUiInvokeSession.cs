@@ -200,7 +200,11 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         operation.Dispose();
         completion.TrySetResult(cleaned);
         if (!cleaned)
-            return observation ? Refused("CLEANUP_UNCONFIRMED") : NativeUiInvokeResult.CleanupUnconfirmed(result, observedInvoke);
+        {
+            if (observation) return Refused("CLEANUP_UNCONFIRMED");
+            if (!action) return NativeUiInvokeResult.CleanupUnconfirmed(result, observedInvoke);
+            result["cleanupUnconfirmed"] = true;
+        }
         return result;
     }
 

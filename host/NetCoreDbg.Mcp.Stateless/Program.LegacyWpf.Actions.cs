@@ -117,8 +117,7 @@ internal static partial class Program
                 return LegacyError("The action selector is invalid.", state);
 
             var result = await binding.ActAsync(kind, request, current, cancellationToken, bridgeRoute ? selectedWindow : null).ConfigureAwait(false);
-            if (!current())
-                return LegacyError("The session or its bound window changed during the action.", state);
+            if (LegacyActionCompletionIssue(kind, result, current(), state) is { } issue) return issue;
 
             switch (NativeUiActionContract.ReadStatus(result))
             {
@@ -135,8 +134,6 @@ internal static partial class Program
                         state);
                 case "failed":
                     return LegacyError(RaisedText(result, bridgeRoute), state);
-                case "unknown":
-                    return LegacyUncertainError(UnknownActionText(kind), state);
                 default:
                     return LegacyError(RefusalText(result), state);
             }
@@ -153,11 +150,34 @@ internal static partial class Program
             return bridgeRoute ? NativeUiActionContract.BridgeRaisedPrefix + message : message;
         }
 
+        private static CallToolResult? LegacyActionCompletionIssue(UiActionKind kind, JsonObject result, bool current, string state)
+        {
+            var status = NativeUiActionContract.ReadStatus(result);
+            var held = NativeUiActionContract.ReadCode(result) == NativeUiActionContract.RefusedCleanupUnconfirmed;
+            var cleanup = held || result["cleanupUnconfirmed"]?.GetValue<bool>() == true;
+            if (current && !cleanup && status != "unknown") return null;
+            var detail = status switch
+            {
+                "unknown" => UnknownActionText(kind),
+                "succeeded" => "The provider confirmed its response for the original target. Do not automatically retry.",
+                "blocked" or "refused" => "This request was refused without applying the action.",
+                "failed" => "The provider reported a failure on the original request. Do not automatically retry.",
+                _ => UnknownActionText(kind),
+            };
+            if (!current) detail += " The original session is no longer current.";
+            if (cleanup) detail += " Owned helper cleanup is unconfirmed; new helpers remain blocked.";
+            var responseState = current ? state : "unknown";
+            return current && status == "succeeded" && result["result"] is JsonObject data
+                ? LegacyUncertainError(detail, responseState, data)
+                : LegacyUncertainError(detail, responseState);
+        }
+
         private static string RefusalText(JsonObject result) =>
             NativeUiActionRefusals.Describe(NativeUiActionContract.ReadCode(result));
 
         private static string UnknownActionText(UiActionKind kind) => kind switch
         {
+            UiActionKind.Invoke => "InvokePattern may have run. Do not automatically retry. Inspect the application state.",
             UiActionKind.Toggle =>
                 "TogglePattern may have run. Its result was not confirmed; do not automatically retry. " +
                 "Inspect the application and debugger state.",

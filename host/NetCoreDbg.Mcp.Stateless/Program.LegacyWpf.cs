@@ -202,12 +202,11 @@ internal static partial class Program
                 if (!string.IsNullOrEmpty(request.XPath)) return LegacyError(
                     "XPath search requires FlaUI backend. Use automationId/name/controlType for invoke on pywinauto.", state);
                 var fallback = await binding.ActAsync(request.Kind, request, current, token, scope.Window, scope.ObservedElement).ConfigureAwait(false);
-                if (fallback["code"]?.GetValue<string>() == "UI_INVOKE_CLEANUP_UNCONFIRMED")
-                    return LegacyUncertainError(fallback["message"]!.GetValue<string>(), state);
+                if (LegacyActionCompletionIssue(request.Kind, fallback, current(), state) is { } issue) return issue;
                 return FlaUIBridge.Commands.NativeUiActionContract.ReadStatus(fallback) switch
                 {
                     "succeeded" when fallback["result"] is JsonObject data && current() => LegacyResponse(data.DeepClone(), state),
-                    "succeeded" or "unknown" => LegacyUncertainError("InvokePattern may have run; do not automatically retry. Inspect the application state.", state),
+                    "succeeded" => LegacyUncertainError("The provider confirmed its response for the original target. Do not automatically retry.", "unknown"),
                     "blocked" when fallback["result"] is JsonObject blocked => LegacyResponse(FlaUIBridge.Commands.NativeUiActionContract.BlockedEnvelope(request, blocked), state),
                     "failed" => LegacyError(RaisedText(fallback, false), state),
                     _ => LegacyError(RefusalText(fallback), state),
