@@ -162,6 +162,13 @@ def test_live_breakpoint_observation_requires_silence_and_owned_cleanup(
     assert runner.breakpoint_observation(live)["complete"] is complete
 
 
+def test_two_deliveries_for_one_observed_update_are_not_released_parity():
+    reference = {"complete": True, "resource": {"addDeliveries": 1, "clearDeliveries": 1}}
+    candidate = {"complete": True, "resource": {"addDeliveries": 2, "clearDeliveries": 1}}
+    with pytest.raises(ValueError, match="addDeliveries: wheel delivered 1, native delivered 2"):
+        runner.require_matching_breakpoint_updates({"reference": reference, "candidate": candidate})
+
+
 def test_the_summary_never_issues_a_product_receipt():
     stamp = {"platform": "linux-x64", "sourceSha": "a" * 40, "runnerImage": "img", "runId": 1, "attempt": 1}
     report = {

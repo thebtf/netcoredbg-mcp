@@ -661,6 +661,15 @@ def breakpoint_observation(side: dict) -> dict:
     return {"complete": complete, "error": error, "resource": row, "cleanup": cleanup, "eof": side["eof"]}
 
 
+def require_matching_breakpoint_updates(observations: dict) -> None:
+    require(all(side["complete"] for side in observations.values()),
+            "the installed breakpoint subscriptions or owned cleanup did not agree")
+    reference, candidate = (observations[side]["resource"] for side in SIDES)
+    for key in ("addDeliveries", "clearDeliveries"):
+        require(reference[key] == candidate[key],
+                f"{key}: wheel delivered {reference[key]}, native delivered {candidate[key]}")
+
+
 def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, *, breakpoints_only=False):
     """Drive both installed peers; a failure leaves its own gap archive and re-raises."""
     recorded, frames = {}, {}
@@ -785,8 +794,7 @@ def main() -> None:
     summary = run(args, checkout)
     if args.journey == "breakpoints":
         print("NCD-043 LIVE BREAKPOINTS " + json.dumps(summary["breakpoints"], separators=(",", ":")))
-        require(all(side["complete"] for side in summary["breakpoints"].values()),
-                "the installed breakpoint subscriptions or owned cleanup did not agree")
+        require_matching_breakpoint_updates(summary["breakpoints"])
         return
     if args.journey == "encoding":
         print("NCD-043 ENCODING DIAGNOSTIC " + json.dumps(summary["encoding"], separators=(",", ":")))

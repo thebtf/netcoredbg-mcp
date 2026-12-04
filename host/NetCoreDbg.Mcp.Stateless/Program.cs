@@ -548,6 +548,7 @@ internal static partial class Program
             private int _carry;
             private bool _dispatching;
             private bool _closed;
+            private bool _breakpointBatch;
 
             internal sealed class Generation(LegacyResourceOwner owner)
             {
@@ -605,6 +606,24 @@ internal static partial class Program
                 }
             }
 
+            internal void BeginBreakpointBatch()
+            {
+                lock (_gate) _breakpointBatch = true;
+            }
+
+            internal void EndBreakpointBatch()
+            {
+                lock (_gate)
+                {
+                    _breakpointBatch = false;
+                    if (!_closed && _current is { Published: true } current && (current.Pending & 4) != 0)
+                        Schedule();
+                }
+            }
+
+            private int DispatchablePending(Generation generation) =>
+                _breakpointBatch ? generation.Pending & ~4 : generation.Pending;
+
             internal void SignalBreakpoints()
             {
                 lock (_gate)
@@ -626,7 +645,7 @@ internal static partial class Program
                 var uri = bits == 1 ? "debug://output" : bits == 2 ? "debug://threads" : bits == 4 ? "debug://breakpoints" : "debug://state";
                 if (!_subscriptions.Contains(uri)) return;
                 generation.Pending |= bits;
-                if (generation.Published) Schedule();
+                if (generation.Published && DispatchablePending(generation) != 0) Schedule();
             }
 
             private void Schedule()
@@ -649,13 +668,15 @@ internal static partial class Program
                         int bit;
                         lock (_gate)
                         {
-                            if (_closed || _current is not { Published: true } current || current.Pending == 0)
+                            var current = _current;
+                            var pending = !_closed && current is { Published: true } ? DispatchablePending(current) : 0;
+                            if (current is null || pending == 0)
                             {
                                 _dispatching = false;
                                 return;
                             }
                             generation = current;
-                            bit = (generation.Pending & 1) != 0 ? 1 : (generation.Pending & 2) != 0 ? 2 : (generation.Pending & 4) != 0 ? 4 : 8;
+                            bit = (pending & 1) != 0 ? 1 : (pending & 2) != 0 ? 2 : (pending & 4) != 0 ? 4 : 8;
                             generation.Pending &= ~bit;
                             uri = bit == 1 ? "debug://output" : bit == 2 ? "debug://threads" : bit == 4 ? "debug://breakpoints" : "debug://state";
                             server = _subscriptions.Contains(uri) ? _server : null;
@@ -1006,6 +1027,7 @@ internal static partial class Program
                     name == RestartDebug ? LegacyLaunchMode.Restart : LegacyLaunchMode.Start);
             var gateHeld = false;
             var breakpointHeld = false;
+            var breakpointBatchHeld = false;
             var compositeEvaluationHeld = false;
             var smokeDrainPending = false;
             TaskCompletionSource<bool>? traceResumePending = null;
@@ -1599,6 +1621,8 @@ internal static partial class Program
                             if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
                             breakpointHeld = true;
                             _legacyBreakpointSessionId = _legacySessionId;
+                            _legacyResources.BeginBreakpointBatch();
+                            breakpointBatchHeld = true;
                         }
                         cancellationToken.ThrowIfCancellationRequested();
                         _legacyTraceRevision++;
@@ -1718,6 +1742,8 @@ internal static partial class Program
                         if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
                         breakpointHeld = true;
                         _legacyBreakpointSessionId = _legacySessionId;
+                        _legacyResources.BeginBreakpointBatch();
+                        breakpointBatchHeld = true;
                         cancellationToken.ThrowIfCancellationRequested();
                         if (name == AddBreakpoint || index >= 0) _legacyTraceRevision++;
                         breakpointRemoved = ApplyLegacyBreakpoint(breakpointFile!, breakpointLine, name == RemoveBreakpoint, breakpointCondition, breakpointHitCondition);
@@ -3339,6 +3365,7 @@ internal static partial class Program
                         gateHeld = true;
                     }
                     _legacyBreakpointSessionId = null;
+                    if (breakpointBatchHeld) _legacyResources.EndBreakpointBatch();
                     _legacyBreakpointGate.Release();
                 }
                 if (gateHeld) _legacyGate.Release();

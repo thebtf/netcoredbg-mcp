@@ -912,6 +912,11 @@ jobs:
         shell: pwsh
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~LegacyResultEncodingTests'
 
+      - name: Verify breakpoint observation and adjacent resource behavior
+        if: runner.os == 'Windows' && inputs.mcp_journey == 'breakpoints'
+        shell: pwsh
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_BreakpointInspection|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList'
+
       - name: Run the installed content diagnostic
         shell: pwsh
         run: |
