@@ -1,6 +1,7 @@
 """Read the WPF receiver's actual pattern state on the existing installed client session."""
 
 import asyncio
+import json
 
 from .native_window_discovery_consumer import (
     Oracle,
@@ -530,6 +531,59 @@ def toggle_result(body, current):
             data["automationId"] == TOGGLE and data["name"] == "Pattern option" and
             data["controlType"] == "CheckBox", f"toggle reply differs from its receiver: {data}")
     return data
+
+
+HELD_INVOKE = "PatternHeldInvoke"
+HELD_INVOKE_UNKNOWN = ("InvokePattern on the runtime-ID-selected element may have run. "
+                       "Its result was not confirmed; do not automatically retry. Inspect the application and debugger state.")
+
+
+def require_held_invoke_effect(before, after, envelope, effect, expected, returned):
+    require(all(effect.get(key) == value for key, value in expected.items()) and effect.get("automationId") == HELD_INVOKE
+            and all(isinstance(effect.get(key), str) and effect[key] for key in ("runtime", "wpf"))
+            and returned == {"released": True}, "the original fixture did not hold the completed action")
+    require(envelope.get("error") == HELD_INVOKE_UNKNOWN and envelope.get("message") == "Error: " + HELD_INVOKE_UNKNOWN
+            and "data" not in envelope and "invoked" not in envelope, "the caller did not receive an honest unknown result")
+    require_effect(before, after, "ui_invoke")
+
+
+async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, token):
+    require(recorder.side == "candidate" and recorder.framework == "wpf" and recorder.cell == "primary",
+            "reply-loss capture admits only the native primary WPF receiver")
+    oracle = PatternOracle(directory, recorder.framework, edges=True)
+    oracle.sequence = read_observation(directory)["seq"]
+    before = await oracle.sample(bound, wire.next_id)
+    require(before["invokeCount"] == before["buttonPointerCount"] == before["edges"]["keyDown"] == 0,
+            "the fixture started with an input or activation")
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-invoke-reply-loss", witness[1], next_request=wire.next_id)
+    effect_path = directory / "invoke-effect-1.json"
+    returned_path = directory / "invoke-return-1.json"
+    release_path = directory / "invoke-release"
+    require(not any(directory.glob("invoke-*")), "invoke barrier evidence is not fresh")
+    pending = asyncio.create_task(call(wire, "ui_invoke", {"automation_id": HELD_INVOKE}))
+    try:
+        async with asyncio.timeout(13):
+            while not effect_path.is_file():
+                require(not pending.done(), "the tool returned before a fixture click was observed")
+                await asyncio.sleep(.02)
+        require(not pending.done() and not returned_path.exists(), "provider was not held after the effect")
+        effect = json.loads(effect_path.read_text(encoding="utf-8"))
+        answer = await pending
+        require(not returned_path.exists(), "provider returned before the MCP client observed the lost reply")
+    finally:
+        release_path.touch(exist_ok=False)
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+    after = await oracle.sample(bound, wire.next_id)
+    returned = json.loads(returned_path.read_text(encoding="utf-8"))
+    require_held_invoke_effect(before, after, answer.envelope, effect, {"token": token, "pid": bound["pid"], "ordinal": 1}, returned)
+    require(sorted(p.name for p in directory.glob("invoke-effect-*.json")) == [effect_path.name], "the provider was invoked again")
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-invoke-reply-loss", foreign, next_request=wire.next_id)
+    recorder.record("tool:ui_invoke", "real button activation before the owned helper reply deadline",
+                    {"effect": effect, "afterClientReply": returned, "activations": after["invokeCount"] - before["invokeCount"]}, [answer])
 
 
 async def observe_wpf_pattern_gaps(wire, recorder, directory, bound, decoy, *, fallback, check_envelope):

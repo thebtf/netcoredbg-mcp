@@ -1,5 +1,10 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 
 namespace ProviderAttachFixture;
@@ -30,7 +35,7 @@ internal sealed class PatternScene
     private readonly Func<JsonObject>? _edges;
     internal GroupBox Root { get; } = new() { Header = "Patterns" };
 
-    internal PatternScene()
+    internal PatternScene(string? oracle = null, Guid? heldInvoke = null)
     {
         AutomationProperties.SetAutomationId(Root, "PatternGroup");
         AutomationProperties.SetAutomationId(_toggle, "PatternToggle");
@@ -68,6 +73,15 @@ internal sealed class PatternScene
         button.Click += (_, _) => _events.Invoked();
         button.PreviewMouseDown += (_, _) => _events.PointerPressed();
         panel.Children.Add(button);
+        if (oracle is not null && heldInvoke is Guid token)
+        {
+            var held = new HeldInvokeButton(oracle, token) { Content = "Held pattern action", Focusable = false, IsHitTestVisible = false };
+            AutomationProperties.SetAutomationId(held, HeldInvokeButton.Id);
+            AutomationProperties.SetName(held, "Held pattern action");
+            held.Click += (_, _) => _events.Invoked();
+            held.PreviewMouseDown += (_, _) => _events.PointerPressed();
+            panel.Children.Add(held);
+        }
         panel.Children.Add(_toggle);
         panel.Children.Add(tree);
         panel.Children.Add(_range);
@@ -98,6 +112,49 @@ internal sealed class PatternScene
         _branch.Collapsed += (_, e) => { if (ReferenceEquals(e.OriginalSource, _branch)) _events.ExpansionChanged(false); };
         _range.ValueChanged += (_, _) => _events.ValueChanged();
         _list.SelectionChanged += (_, _) => _events.SelectionChanged();
+    }
+
+    private sealed class HeldInvokeButton(string oracle, Guid token) : Button
+    {
+        internal const string Id = "PatternHeldInvoke";
+        private int _ordinal;
+
+        protected override AutomationPeer OnCreateAutomationPeer() => new HeldInvokePeer(this);
+
+        private void InvokeAndWithhold()
+        {
+            if (!IsEnabled) throw new ElementNotEnabledException();
+            var ordinal = ++_ordinal;
+            OnClick();
+            Publish($"invoke-effect-{ordinal}", new
+            {
+                token = token.ToString("N"),
+                pid = Environment.ProcessId,
+                ordinal,
+                automationId = Id,
+                runtime = Environment.Version.ToString(),
+                wpf = FileVersionInfo.GetVersionInfo(typeof(Button).Assembly.Location).ProductVersion,
+            });
+            var hold = Stopwatch.StartNew();
+            var release = Path.Combine(oracle, "invoke-release");
+            while (hold.Elapsed < TimeSpan.FromSeconds(20) && !File.Exists(release)) Thread.Sleep(20);
+            Publish($"invoke-return-{ordinal}", new { released = File.Exists(release) });
+        }
+
+        private void Publish(string name, object value)
+        {
+            var path = Path.Combine(oracle, name + ".json");
+            File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(value));
+            File.Move(path + ".tmp", path);
+        }
+
+        private sealed class HeldInvokePeer(HeldInvokeButton owner) : ButtonAutomationPeer(owner), IInvokeProvider
+        {
+            public override object GetPattern(PatternInterface patternInterface) =>
+                patternInterface == PatternInterface.Invoke ? this : base.GetPattern(patternInterface);
+
+            void IInvokeProvider.Invoke() => owner.InvokeAndWithhold();
+        }
     }
 
     internal JsonObject Observe()

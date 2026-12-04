@@ -88,7 +88,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks),
             "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
-    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids"), "unknown candidate-only slice")
+    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss"), "unknown candidate-only slice")
+    if candidate_slice == "invoke-reply-loss":
+        require(card == "NCD-030" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_invoke",),
+                "reply loss requires one native primary WPF invoke")
     if reference_frameworks is None:
         reference_frameworks = () if candidate_slice else frameworks
     require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
@@ -106,7 +109,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     )
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
-    stamp["journey"] = env.get("PARITY_STATE_CASE")
+    stamp["journey"] = "invoke-reply-loss" if candidate_slice == "invoke-reply-loss" else env.get("PARITY_STATE_CASE")
     root = scratch / ("installed-foreground" if maintained_foreground else "installed-read")
     output = scratch / "read-diagnostic"
     if maintained_foreground: output /= "foreground"

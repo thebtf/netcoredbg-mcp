@@ -3,6 +3,7 @@ name: Native replacement
 run-name: >-
   ${{ inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-reply-loss' && 'Installed WPF invoke reply timeout / NCD-030' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -66,6 +67,7 @@ on:
             winforms-avalonia,
             invoke,
             invoke-pins,
+            invoke-reply-loss,
             expanded-root,
             winforms-controls,
             wpf-pattern-gaps,
@@ -587,7 +589,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'Window discovery requires an isolated interactive desktop.' }
           $scratch = $env:PARITY_SCRATCH
-          if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids')) {
+          if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss')) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -604,7 +606,7 @@ jobs:
           }
 
       - name: Check provider action contracts without opening a window
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind|FullyQualifiedName~NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow'

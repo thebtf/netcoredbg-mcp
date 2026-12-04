@@ -337,6 +337,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 not any(p.name.lower().startswith(("python", "pypy")) for p in images),
                 "candidate launched Python",
             )
+        if os.environ.get("PROVIDER_SLICE") == "invoke-reply-loss":
+            require(sorted(path.name for path in oracle.glob("invoke-effect-*.json")) == ["invoke-effect-1.json"],
+                    "a further provider action was observed during teardown")
         if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("controls", "control-focus"):
             from .native_control_focus_consumer import verify_executions
             witnesses = [json.loads(line) for line in (oracle / "witnesses.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -363,6 +366,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 shutil.copyfile(
                     root / "witnesses.jsonl", output / f"{label}-{root.name}-witnesses.jsonl"
                 )
+        if os.environ.get("PROVIDER_SLICE") == "invoke-reply-loss":
+            for path in sorted(oracle.glob("invoke-*.json")):
+                shutil.copyfile(path, output / f"{label}-{path.name}")
         for peer in ("peer", "decoy"):
             error = workspace / (peer + ".stderr")
             if error.is_file():

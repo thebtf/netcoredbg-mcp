@@ -114,7 +114,9 @@ internal sealed class DiscoveryScene
         }
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
-            _patterns = new PatternScene();
+            var heldInvoke = Guid.TryParseExact(Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_INVOKE"), "N", out var token)
+                ? token : (Guid?)null;
+            _patterns = new PatternScene(_directory, heldInvoke);
             content.Children.Add(_patterns.Root);
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_DUPLICATES") == "1")
             {
