@@ -76,7 +76,7 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
             "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
     reference_bridge = None if candidate_pins else inside(scratch / "reference-bridge/FlaUIBridge.exe")
-    stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id)
+    stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=not candidate_pins)
     stamp.update(
         card=card,
         scope="owned-reads",
