@@ -58,6 +58,36 @@ public static class DiscoveryContract
     public const string Exit = "exit";
 
     /// <summary>
+    /// NCD-029 focus scene. Opted into with <c>NATIVE_DISCOVERY_FOCUS=1</c>: the owned
+    /// fixture then owns a second top-level window and moves keyboard focus between its
+    /// own controls on command, publishing what it observes. Nothing outside this
+    /// process's two windows is activated or inspected.
+    /// </summary>
+    public const string FocusVariable = "NATIVE_DISCOVERY_FOCUS";
+
+    public const string FocusControlA = "focus-control-a";
+    public const string FocusControlA2 = "focus-control-a2";
+    public const string FocusControlB = "focus-control-b";
+    public const string FocusSample = "focus-sample";
+    public const string DeferFocusField = "defer-control-a2";
+    public const string ClipFocusField = "clip-control-a2";
+
+
+    public const string FocusControlType = "Edit";
+    public const string FocusWindowTitleB = "Discovery Focus Second";
+    public const string FocusWindowAutomationIdB = "DiscoveryFocusSecondWindow";
+    public const string FocusRootAutomationIdB = "ScopedFocusRootB";
+    public const string FocusControlAAutomationId = "FocusControlA";
+    public const string FocusControlA2AutomationId = "FocusControlA2";
+    public const string FocusControlBAutomationId = "FocusControlB";
+    public const string FocusControlNameA = "Focus control A";
+    public const string FocusControlNameA2 = "Focus control A2";
+    public const string FocusControlNameB = "Focus control B";
+    public const string FocusControlValueA = "focus control A value";
+    public const string FocusControlValueA2 = "focus control A2 value";
+    public const string FocusControlValueB = "focus control B value";
+
+    /// <summary>
     /// A private freshness probe the foreign <em>decoy</em> alone honours. It opens,
     /// closes, reads and activates nothing: it republishes the decoy's own observation at
     /// the sequence the caller names, so a consumer can bind the state it compares to a
@@ -100,6 +130,16 @@ public static class DiscoveryContract
             Environment.GetEnvironmentVariable(RoleVariable)?.Trim(),
             RoleDecoy,
             StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True only when this process was asked for the NCD-029 focus scene. The ordinary
+    /// discovery scene and the decoy keep their existing behaviour without it.
+    /// </summary>
+    public static bool IsFocusScene()
+        => string.Equals(
+            Environment.GetEnvironmentVariable(FocusVariable)?.Trim(),
+            "1",
+            StringComparison.Ordinal);
 
     public static string WindowAutomationId(string role) => role switch
     {
@@ -527,6 +567,13 @@ public static class DiscoveryCommands
         DiscoveryContract.CloseChild,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
+        DiscoveryContract.FocusControlA,
+        DiscoveryContract.FocusControlA2,
+        DiscoveryContract.FocusControlB,
+        DiscoveryContract.FocusSample,
+        DiscoveryContract.DeferFocusField,
+        DiscoveryContract.ClipFocusField,
+
     };
 
     /// <summary>
@@ -658,7 +705,8 @@ public static class DiscoveryObservation
         bool exitRequested,
         IReadOnlyList<DiscoveryRejection>? rejections = null,
         DiscoveryInputFact? input = null,
-        DiscoveryPostResult? post = null)
+        DiscoveryPostResult? post = null,
+        JsonObject? focus = null)
     {
         string? titleFor(string role)
             => liveWindows.FirstOrDefault(window => window.Role == role)?.Title;
@@ -696,7 +744,7 @@ public static class DiscoveryObservation
             });
         }
 
-        return new JsonObject
+        var observation = new JsonObject
         {
             ["schemaVersion"] = DiscoveryContract.SchemaVersion,
             ["seq"] = sequence,
@@ -724,6 +772,11 @@ public static class DiscoveryObservation
             ["exitRequested"] = exitRequested,
             ["cleanup"] = exitRequested ? "closed-all" : "none",
         };
+        // Absent, never null, outside the focus scene: the NCD-028 observation stays
+        // byte-identical for every cell that did not ask for focus.
+        if (focus is not null)
+            observation["focus"] = focus.DeepClone();
+        return observation;
     }
 }
 

@@ -241,7 +241,7 @@ public static class FocusCommands
         }
     }
 
-    private static string FocusedValue(AutomationElement focused)
+    internal static string FocusedValue(AutomationElement focused)
     {
         try
         {
