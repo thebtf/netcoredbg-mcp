@@ -80,15 +80,16 @@ def marker_observation(text="Main marker"):
 
 
 @pytest.mark.parametrize("fallback", [True, False])
-def test_first_selected_row_must_identify_the_fixture_row_not_just_a_selected_index(fallback):
+@pytest.mark.parametrize("framework,automation_id", [("wpf", "PatternItem1"), ("winforms", "")])
+def test_first_selected_row_must_identify_the_fixture_row_not_just_a_selected_index(fallback, framework, automation_id):
     from .native_provider_reads_consumer import selected_row_evidence
-    row = {"index": 1, "name": "Pattern item 1", "automationId": "PatternItem1", "controlType": "ListItem"}
+    row = {"index": 1, "name": "Pattern item 1", "automationId": automation_id, "controlType": "ListItem"}
     if not fallback:
         row.update(selected=True, selected_count=2, method="SelectionPattern")
-    assert selected_row_evidence(row, [1, 2], fallback)["index"] == 1
+    assert selected_row_evidence(row, [1, 2], fallback, framework)["index"] == 1
     for change in ({"index": 2}, {"name": "Pattern item 2"}, {"automationId": "PatternItem2"}, {"controlType": "Text"}):
         with pytest.raises(ObservationError):
-            selected_row_evidence({**row, **change}, [1, 2], fallback)
+            selected_row_evidence({**row, **change}, [1, 2], fallback, framework)
 
 
 def test_the_accepted_property_names_are_the_released_seven():

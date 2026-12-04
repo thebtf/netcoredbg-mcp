@@ -445,6 +445,10 @@ async def observe_range(wire, oracle, bound, previous, calls, facts, fallback, c
     return previous
 
 
+def item_automation_id(framework, index):
+    return "" if framework == "winforms" else f"PatternItem{index}"
+
+
 async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope, framework):
     async def read_selection(sample):
         response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
@@ -456,8 +460,7 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         if indices:
             index = body.get("index")
             require(type(index) is int and index in indices
-                    and (isinstance(body.get("automationId"), str) if framework == "winforms"
-                         else body.get("automationId") == f"PatternItem{index}")
+                    and body.get("automationId") == item_automation_id(framework, index)
                     and body.get("name") == f"Pattern item {index}" and body.get("controlType") == "ListItem",
                     f"selected item disagrees with the receiver: {body}, indices={indices}")
         else:
