@@ -92,6 +92,21 @@ def effective_annotations(raw):
     return result
 
 
+def state_change_differences(catalog):
+    repeatable = {'remove_breakpoint', 'remove_function_breakpoint', 'output_checkpoint'}
+    bounded = repeatable | {'remove_tracepoint', 'pause_execution', 'configure_exceptions', 'clear_breakpoints',
+                            'clear_trace_log', 'get_output', 'stop_debug', 'terminate_debug'}
+    evaluating = {'evaluate_expression', 'quick_evaluate'}
+    different = []
+    for name in sorted(bounded | evaluating):
+        hints = effective_annotations(catalog.get(name))
+        if (name not in catalog or hints['readOnlyHint'] is not False or hints['destructiveHint'] is not True
+                or hints['openWorldHint'] is not (name in evaluating)
+                or hints['idempotentHint'] is not (name in repeatable)):
+            different.append(name)
+    return different
+
+
 def listed_annotations(messages, modern):
     meta = {'_meta': META} if modern else {}
     expected = meta
@@ -182,7 +197,7 @@ def compare(peers):
         rows[label]['sameDecodedBody'] = left.get('decoded', left.get('error')) == right.get('decoded', right.get('error'))
     return {'schemaDifferences': schema_delta, 'encodingDifferences': differences, 'calls': rows,
             'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected),
-            'annotationDifferences': hint_delta,
+            'annotationDifferences': hint_delta, 'stateChangeDifferences': state_change_differences(native),
             'effectiveAnnotationDifferences': [name for name, pair in hint_delta.items()
                                                if effective_annotations(pair['reference']) != effective_annotations(pair['candidate'])],
             'retainedReadDifferences': sorted((RETAINED_READS - native.keys()) | (RETAINED_READS & hint_delta.keys()))}

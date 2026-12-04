@@ -163,6 +163,16 @@ def test_effective_annotations_do_not_hide_safety_or_display_changes():
         assert effective(None) != effective({field: value})
 
 
+def test_state_change_check_refuses_to_recommend_repeating_evaluation_or_clearing_output_as_additive():
+    from tests.native_protocol_encoding import state_change_differences
+    descriptors = {'remove_breakpoint': {'openWorldHint': False, 'idempotentHint': True},
+                   'get_output': {'openWorldHint': False, 'destructiveHint': False},
+                   'quick_evaluate': {'idempotentHint': True}, 'evaluate_expression': {'readOnlyHint': True}}
+    bad = state_change_differences(descriptors)
+    assert 'remove_breakpoint' not in bad
+    assert {'get_output', 'quick_evaluate', 'evaluate_expression', 'remove_function_breakpoint'} <= set(bad)
+
+
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"
