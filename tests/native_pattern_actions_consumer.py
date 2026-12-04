@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import os
+import subprocess
+from pathlib import Path
 
 from .native_window_discovery_consumer import (
     Oracle,
@@ -675,6 +678,33 @@ async def observe_wpf_pattern_gaps(wire, recorder, directory, bound, decoy, *, f
                         {"cases": facts[tool]}, replies)
 
 
+def require_invoke_witness(report, bound):
+    require(report.get("pid") == bound["pid"] and report.get("started") == bound["started"]
+            and report.get("hwnd") == bound["windows"]["main"]["hwnd"],
+            "pattern witness does not concern the owned window")
+    button = report.get("button", {})
+    require(all(type(button.get(key)) is int and button[key] == 1 for key in ("ids", "names", "roots")) and
+            button.get("receiver") == {"automationId": "PatternInvoke", "name": "Pattern action",
+                                      "type": "ControlType.Button", "enabled": True, "hasPattern": True},
+            "button identity or InvokePattern unconfirmed; refusing to risk a physical fallback")
+
+
+async def inspect_owned_patterns(bound):
+    from .native_target_binding_consumer import require_runner
+
+    require_runner(os.environ["GITHUB_SHA"])
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    inspect = Path(__file__).with_name("native_provider_owned_patterns.ps1")
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [str(shell), "-NonInteractive", "-NoProfile", "-File", str(inspect), "-TargetPid", str(bound["pid"]),
+         "-ExpectedStartTicks", bound["started"], "-WindowHandle", bound["windows"]["main"]["hwnd"]],
+        capture_output=True, timeout=12, encoding="ascii", errors="replace",
+    )
+    require(result.returncode == 0, f"owned pattern inspection failed: {result.stderr[:512]}")
+    return json.loads(result.stdout)
+
+
 async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, preselected=False):
     oracle = PatternOracle(directory, recorder.framework)
     oracle.sequence = read_observation(directory)["seq"]
@@ -689,7 +719,11 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     facts = {tool: [] for tool in tools}
     if not selection_only and not pins_only and not controls_only:
         cases = [{"automation_id": "PatternInvoke"}]
-        if invoke_only:
+        if preselected:
+            proof = await inspect_owned_patterns(bound)
+            witness_log(directory, "owned-provider-patterns", proof, next_request=wire.next_id)
+            require_invoke_witness(proof, bound)
+        if invoke_only or preselected:
             cases += [{"name": "Pattern action"},
                       {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
                       {"xpath": "//*[@AutomationId='PatternInvoke']"}]

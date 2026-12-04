@@ -156,6 +156,24 @@ def test_selected_row_refuses_false_empty_on_either_backend(fallback):
         selected_row_evidence(reply, [2], fallback, "avalonia")
 
 
+def test_direct_invoke_requires_the_unique_owned_pattern_before_any_dispatch():
+    from .native_pattern_actions_consumer import require_invoke_witness
+
+    bound = {"pid": 47, "started": "1200", "windows": {"main": {"hwnd": "6500"}}}
+    target = {"automationId": "PatternInvoke", "name": "Pattern action", "type": "ControlType.Button",
+              "enabled": True, "hasPattern": True}
+    button = {"roots": 1, "ids": 1, "names": 1, "receiver": target}
+    proof = {"pid": 47, "started": "1200", "hwnd": "6500", "button": button}
+    require_invoke_witness(proof, bound)
+    for wrong in ({**proof, "started": "1201"}, {**proof, "hwnd": "6510"}, {**proof, "pid": 48}):
+        with pytest.raises(ObservationError, match="does not concern the owned window"):
+            require_invoke_witness(wrong, bound)
+    for wrong in ({**button, "names": 2}, {**button, "roots": 0}, {**button, "receiver": None},
+                  {**button, "receiver": {**target, "hasPattern": False}}):
+        with pytest.raises(ObservationError, match="refusing to risk a physical fallback"):
+            require_invoke_witness({**proof, "button": wrong}, bound)
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)
