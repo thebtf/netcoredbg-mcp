@@ -1,7 +1,15 @@
 import pytest
 
 from .native_window_discovery_consumer import Call, ObservationError, Recorder
-from .native_window_read_pair import compare_pair, drained
+from .native_window_read_pair import compare_pair, diagnostic_profiles, drained
+
+
+def test_only_the_requested_backend_runs_in_a_diagnostic():
+    assert diagnostic_profiles("primary") == ("primary",)
+    assert diagnostic_profiles("fallback") == ("fallback",)
+    assert diagnostic_profiles("both") == ("primary", "fallback")
+    with pytest.raises(ValueError, match="unknown installed backend"):
+        diagnostic_profiles("other")
 
 
 def test_a_missing_decoy_or_an_unobserved_exit_cannot_admit_another_window():
@@ -11,6 +19,7 @@ def test_a_missing_decoy_or_an_unobserved_exit_cannot_admit_another_window():
     assert not drained({"peer": row})
     for key, value in (("forced", True), ("remaining_observed_processes", 1), ("exit_code", None),
                        ("exit_code", False), ("remaining_observed_processes", False)):
+        assert not drained({"peer": row, "decoy": {**other, key: value}})
         assert not drained({"peer": row, "decoy": {**other, key: value}})
 
 

@@ -94,7 +94,40 @@ internal static class NativeUiDiscoveryContract
         long.TryParse(Text(window, "hwnd"), NumberStyles.None, CultureInfo.InvariantCulture, out var hwnd) && hwnd > 0 &&
         IsRuntimeId(window["runtimeId"]);
 
-    internal static bool IsLegacyObservation(JsonObject result, JsonObject request, string processIdentity, long mainHwnd)
+    /// <summary>
+    /// The handle an answer names as its root when that root is not the launch window and
+    /// no window was explicitly selected. This is only the argument shape of the claim: it
+    /// says the tool is a read-only focus route, that the caller supplied no selection, and
+    /// that the answer names a different well-formed handle. Whether that handle really is
+    /// a live top-level window of the bound process is a separate question the host asks
+    /// the operating system, and this seam answers only when there is something to ask
+    /// about, so an absent claim yields no handle at all.
+    /// </summary>
+    internal static bool TryReadAlternateRoot(JsonObject request, JsonObject result, long mainHwnd, out long hwnd)
+    {
+        hwnd = 0;
+        if (request["selectedWindow"] is not null ||
+            Text(request, "tool") is not ("ui_focus" or "ui_get_focused_element") ||
+            result["window"] is not JsonObject window ||
+            !long.TryParse(Text(window, "hwnd"), NumberStyles.None, CultureInfo.InvariantCulture, out var claimed) ||
+            claimed <= 0 || claimed == mainHwnd)
+            return false;
+        hwnd = claimed;
+        return true;
+    }
+
+    /// <summary>
+    /// Accepts one private helper answer. An explicit selection must come back as the full
+    /// window identity the caller supplied. An implicit read must come back as the launch
+    /// window, or as the exact handle the host independently re-proved to be a live
+    /// top-level window of the bound process (<paramref name="attestedOwnedWindow"/> is that
+    /// handle, and null when no such proof was made). The release resolves an implicit read
+    /// against its primary window, which is not always the launch window, so the helper's
+    /// own score-selected root is admitted only through that separate proof; an implicit
+    /// alternate root never mints an action target.
+    /// </summary>
+    internal static bool IsLegacyObservation(JsonObject result, JsonObject request, string processIdentity, long mainHwnd,
+        long? attestedOwnedWindow = null)
     {
         if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "error" or "errorType")))
             return false;
@@ -104,16 +137,24 @@ internal static class NativeUiDiscoveryContract
             return !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
         if (result["data"] is not JsonObject data || result["window"] is not JsonObject window || !IsWindowIdentity(window))
             return false;
+        var implicitAlternate = false;
         if (Text(request, "tool") == "ui_switch_window")
         {
             if (!Boolean(data["switched"], out var switched) || !switched) return false;
         }
-        else
+        else if (request["selectedWindow"] is JsonObject selected)
         {
-            if (request["selectedWindow"] is JsonObject selected ? !JsonNode.DeepEquals(window, selected) :
-                Text(window, "hwnd") != mainHwnd.ToString(CultureInfo.InvariantCulture)) return false;
+            if (!JsonNode.DeepEquals(window, selected)) return false;
+        }
+        else if (Text(window, "hwnd") != mainHwnd.ToString(CultureInfo.InvariantCulture))
+        {
+            if (attestedOwnedWindow is not { } attested ||
+                !TryReadAlternateRoot(request, result, mainHwnd, out var claimed) || claimed != attested)
+                return false;
+            implicitAlternate = true;
         }
         if (!result.ContainsKey("target")) return true;
+        if (implicitAlternate) return false;
         return Text(request, "tool") == "ui_find_element" && result["target"] is JsonObject target && target.Count == 4 &&
             Text(target, "processIdentity") == processIdentity && Text(target, "hwnd") == Text(window, "hwnd") &&
             JsonNode.DeepEquals(target["rootRuntimeId"], window["runtimeId"]) && IsRuntimeId(target["elementRuntimeId"]);

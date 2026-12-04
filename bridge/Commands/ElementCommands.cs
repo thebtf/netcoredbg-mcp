@@ -58,7 +58,7 @@ public static class ElementCommands
         }
     }
 
-    private static AutomationElement? SelectPrimaryWindow(AutomationElement[] windows)
+    internal static AutomationElement? SelectPrimaryWindow(IEnumerable<AutomationElement> windows)
     {
         return windows
             .Select(window => new
@@ -456,10 +456,12 @@ public static class ElementCommands
                 "then pass rootAutomationId without ambiguity.");
         }
 
-        throw new InvalidOperationException(
-            $"Root element not found: '{rootId}'. Use get_tree to verify the element exists " +
-            "or use set_active_window to target a top-level window by name.");
+        throw new InvalidOperationException(MissingRootMessage(rootId));
     }
+
+    internal static string MissingRootMessage(string rootId) =>
+        $"Root element not found: '{rootId}'. Use get_tree to verify the element exists " +
+        "or use set_active_window to target a top-level window by name.";
 
     private static bool MatchesWindowIdentity(AutomationElement window, string rootId)
     {

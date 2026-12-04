@@ -196,6 +196,13 @@ try
     File.WriteAllText(commandPath, """{"seq": 41, "action": "sample"}""");
     Check("the owned fixture never honours a sample",
         DiscoveryCommands.TryRead(directory, 40) is null, "the fixture accepted a sample");
+    File.WriteAllText(commandPath, """{"seq": 42, "action": "focus-sample"}""");
+    Check("a fresh focus sample reaches the owned fixture only",
+        DiscoveryCommands.TryRead(directory, 41) is { Action: DiscoveryContract.FocusSample, Sequence: 42 } &&
+        DiscoveryCommands.TryRead(directory, 42) is null, "missing or replayed focus sample");
+    File.WriteAllText(decoyProbePath, """{"seq": 42, "action": "focus-sample"}""");
+    Check("the decoy does not accept a focus-fixture sample",
+        DiscoveryCommands.TryRead(directory, 41, decoy: true) is null, "decoy accepted a different fixture's command");
     File.WriteAllText(decoyProbePath, """{"seq": 42, "action": "open-modal"}""");
     Check("the decoy still refuses every UI action",
         DiscoveryCommands.TryRead(directory, 41, decoy: true) is null, "the decoy accepted a UI action");

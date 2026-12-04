@@ -1,7 +1,9 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' || inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
+  ${{ inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
+      inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
+      inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
       (inputs.scope == 'winforms-modal' || (!inputs.scope && github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[diagnose-winforms]'))) && 'Window diagnostic / NCD-028' ||
@@ -16,7 +18,7 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-035]
+        options: [NCD-027, NCD-028, NCD-008, NCD-035, NCD-029]
         default: NCD-027
         required: true
       scope:
@@ -29,9 +31,29 @@ on:
             winforms-modal,
             owned-reads,
             monitor-lifetime,
+            owned-window-states,
           ]
         default: qualification
         required: true
+      read_profile:
+        type: choice
+        description: Backends to compare in a window-read diagnostic only
+        default: both
+        options: [both, primary, fallback]
+      state_case:
+        type: choice
+        description: Only for window states; the initial-default case requires the primary profile
+        options:
+          [
+            transitions,
+            initial-default,
+            geometry-close,
+            control-focus,
+            foreground,
+            foreground-denial,
+            remaining-optional,
+          ]
+        default: transitions
       snapshot_case:
         description: Run the normal monitor diagnostic, large capture, or late selection compatibility
         type: choice
@@ -49,14 +71,14 @@ permissions:
 
 jobs:
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope) && inputs.card != 'NCD-035') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028'))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   monitor-data:
     name: Monitor contracts / windows-x64
-    if: inputs.card == 'NCD-035' && inputs.scope == 'preflight'
+    if: inputs.card == 'NCD-035' && inputs.scope == 'preflight' && (inputs.snapshot_case || 'normal') == 'normal'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -384,7 +406,7 @@ jobs:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_SNAPSHOT_CASE: ${{ inputs.snapshot_case || 'normal' }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) || (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) || (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) && (inputs.card == 'NCD-029' || (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) || (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) || (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ inputs.snapshot_case == 'large' && 15 || (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
@@ -402,8 +424,16 @@ jobs:
           if ($env:PARITY_SNAPSHOT_CASE -eq 'large' -and ($env:PARITY_CARD -ne 'NCD-035' -or $env:PARITY_MODE -ne 'owned-reads')) {
             throw 'The large snapshot probe is an owned-reads diagnostic only.'
           }
-          if (($env:PARITY_MODE -in 'owned-reads','monitor-lifetime' -and $env:PARITY_CARD -ne 'NCD-035') -or
-              ($env:PARITY_CARD -eq 'NCD-035' -and $env:PARITY_MODE -notin 'owned-reads','monitor-lifetime','qualification')) {
+          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-035')) {
+            throw 'Invalid scope for window qualification.'
+          }
+          if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
+            throw 'Invalid scope for window qualification.'
+          }
+          if ($env:PARITY_MODE -eq 'monitor-lifetime' -and $env:PARITY_CARD -ne 'NCD-035') {
+            throw 'Installed monitor session retirement is an NCD-035 scenario only.'
+          }
+          if ($env:PARITY_CARD -eq 'NCD-035' -and $env:PARITY_MODE -notin @('qualification','owned-reads','monitor-lifetime')) {
             throw 'NCD-035 supports an owned-reads diagnostic or full monitor qualification.'
           }
           if ($env:PARITY_MODE -eq 'winforms-modal' -and $env:PARITY_CARD -ne 'NCD-028') {
@@ -561,7 +591,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Prepare the released reference bridge and owned desktop fixtures
-        if: (env.PARITY_CARD == 'NCD-028' && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035'
+        if: ((env.PARITY_CARD == 'NCD-028' || env.PARITY_CARD == 'NCD-029') && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'owned-window-states'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -583,7 +613,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Cannot build the prior compatible bridge' }
           }
           $fixtures = @('ProviderAttachFixture')
-          if ($env:PARITY_CARD -eq 'NCD-028') {
+          if ($env:PARITY_CARD -eq 'NCD-028' -and $env:PARITY_MODE -eq 'qualification') {
             dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
             $fixtures += 'SmokeTestApp', 'AvaloniaSmokeApp'
           }
@@ -591,12 +621,40 @@ jobs:
             dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
           }
 
+      - name: Check legacy focus response and root identity contracts
+        if: env.PARITY_MODE == 'owned-reads' && env.PARITY_CARD != 'NCD-035'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyDiscoveryFocusTests|FullyQualifiedName~LegacyDiscoveryContractTests'
+
+      - name: Compare installed focus reads against the WPF fixture's own keyboard focus
+        if: env.PARITY_MODE == 'owned-reads' && env.PARITY_CARD != 'NCD-035'
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
+        run: python -m tests.native_window_focus_consumer
+
+      - name: Compare the three window states on the same installed session
+        if: env.PARITY_MODE == 'owned-window-states'
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
+          PARITY_STATE_CASE: ${{ inputs.state_case || 'transitions' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $filter = 'FullyQualifiedName~LegacyWindowStateContractTests'
+          if ($env:PARITY_STATE_CASE -in @('control-focus','remaining-optional','foreground','foreground-denial')) {
+            $filter += '|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput'
+          }
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter
+          python -m tests.native_window_state_consumer
+
       - name: Run the selected installed monitor diagnostic
-        if: env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime'
+        if: env.PARITY_CARD == 'NCD-035' && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime')
         run: python -m tests.native_snapshot_consumer
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime')
+        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -619,6 +677,9 @@ jobs:
             python -m tests.native_snapshot_consumer
           } elseif ($env:PARITY_CARD -eq 'NCD-028') {
             python -m tests.native_window_discovery_runner @capture --reference-bridge (Join-Path $scratch 'reference-bridge/FlaUIBridge.exe') --wpf (Join-Path $scratch 'ProviderAttachFixture/ProviderAttachFixture.dll') --winforms (Join-Path $scratch 'SmokeTestApp/SmokeTestApp.dll') --avalonia (Join-Path $scratch 'AvaloniaSmokeApp/AvaloniaSmokeApp.dll')
+          } elseif ($env:PARITY_CARD -eq 'NCD-029') {
+            dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput'
+            python -m tests.native_window_life_qualification capture
           } else {
             python -m tests.native_replacement_bootstrap @capture
           }
@@ -655,6 +716,10 @@ jobs:
             exit $LASTEXITCODE
           }
           $archive = $env:PARITY_ARCHIVE_DIGEST -creplace '^sha256:', ''
+          if ($env:PARITY_CARD -eq 'NCD-029') {
+            python -m tests.native_window_life_qualification receipt
+            exit $LASTEXITCODE
+          }
           $module = if ($env:PARITY_CARD -eq 'NCD-028') { 'tests.native_window_discovery_runner' } else { 'tests.native_replacement_bootstrap' }
           python -m $module receipt --output (Join-Path $env:PARITY_SCRATCH 'evidence') --package $env:PARITY_PACKAGE --archive-sha256 $archive --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --job-id $env:PARITY_JOB_ID --runner-image "$env:PARITY_RUNNER_IMAGE"
 
@@ -668,7 +733,7 @@ jobs:
           overwrite: false
 
       - name: Remove only this run's scratch
-        if: always() && (env.PARITY_MODE != 'owned-reads' || success())
+        if: always() && ((env.PARITY_MODE != 'owned-reads' && env.PARITY_MODE != 'owned-window-states') || success())
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

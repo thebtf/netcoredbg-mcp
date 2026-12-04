@@ -2,9 +2,9 @@
 
 import asyncio
 import json
-import subprocess
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 from .installed_python_reference import (
@@ -38,18 +38,51 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=False, prior_bridge=False):
+def diagnostic_profiles(selection):
+    if selection == "both":
+        return ("primary", "fallback")
+    if selection in ("primary", "fallback"):
+        return (selection,)
+    raise ValueError(f"unknown installed backend: {selection!r}")
+
+
+def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_foreground=False,
+        qualification_stage=None, after_stop=None, primary_only=False, prior_bridge=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
     mode = env["PARITY_MODE"]
     qualifying = card == "NCD-035" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
-    require(
-        env["PARITY_CARD"] == card and (mode == "owned-reads" or qualifying or lifetime_only)
-        and (not primary_only or mode == 'owned-reads'),
-        "wrong hosted read scope",
+    allowed_stages = {
+        'reads': 'owned-reads',
+        'controls': 'owned-window-states',
+        'foreground': 'owned-window-states',
+        'foreground-denial': 'owned-window-states',
+    }
+    mode_ok = (
+        env['PARITY_MODE'] == 'qualification' and card == 'NCD-029'
+        and allowed_stages.get(qualification_stage) == scope
+        if qualification_stage is not None
+        else env['PARITY_MODE'] == scope
+        or (card == 'NCD-035' and env['PARITY_MODE'] in ('qualification', 'monitor-lifetime'))
     )
+    require(
+        env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and mode_ok
+        and (not primary_only or scope == 'owned-reads'),
+        "wrong hosted diagnostic scope",
+    )
+    profiles = diagnostic_profiles(env.get("PARITY_READ_PROFILE", "both"))
+    require(
+        not (qualification_stage or maintained_foreground) or profiles == ('primary', 'fallback'),
+        'qualification requires both installed backends',
+    )
+    if primary_only or lifetime_only:
+        profile_calls = [("primary", journey)]
+        if prior_bridge and primary_only:
+            profile_calls.append(("configured-prior", journey))
+    else:
+        profile_calls = [(name, (fallback or journey) if name == "fallback" else journey) for name in profiles]
     run_id, attempt, job_id = (
         int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "PARITY_JOB_ID")
     )
@@ -74,27 +107,54 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id)
     stamp.update(
         card=card,
-        scope=mode,
+        scope=mode if card == "NCD-035" else scope,
+        requestedProfiles=[name for name, _ in profile_calls],
         productStatus="NOT_QUALIFIED",
         fixtureSha256=sha256(fixture),
         referenceBridgeSha256=sha256(reference_bridge),
         stockDebuggerSha256=sha256(adapter),
     )
-    if primary_only:
-        stamp["diagnostic"] = "late-snapshot-selection" if prior_bridge else "large-snapshot-acquisition"
+    stamp["journey"] = env.get("PARITY_STATE_CASE")
     previous_bridge = inside(scratch / 'prior-bridge/FlaUIBridge.exe') if prior_bridge else None
     if previous_bridge is not None:
         stamp['priorBridgeSha256'] = sha256(previous_bridge)
-    root = scratch / "installed-read"
+    if primary_only:
+        stamp["diagnostic"] = "late-snapshot-selection" if prior_bridge else "large-snapshot-acquisition"
+    root = scratch / ("installed-foreground" if maintained_foreground else "installed-read")
     output = scratch / ("evidence" if qualifying else "read-diagnostic")
+    if maintained_foreground:
+        output /= "foreground"
+    cached = scratch / "installed-read"
+    if qualification_stage:
+        root = scratch / ('qualification-' + qualification_stage)
+        output = scratch / 'evidence' / 'raw' / qualification_stage
+        cached = scratch / 'qualification-reads'
     root.mkdir()
-    output.mkdir()
-    wheel = fetch_wheel(root)
-    compare(
-        REFERENCE,
-        install_and_capture(root / "released", wheel, release_dependencies(root), adapter),
-    )
-    reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
+    output.mkdir(parents=True)
+    reference_root = root
+    if (maintained_foreground or qualification_stage) and (cached / "released/captured").is_dir():
+        from .installed_python_reference import WHEEL
+        require(sha256(cached / WHEEL) == DIGEST, "wrong immutable published wheel in this run")
+        compare(REFERENCE, cached / "released/captured")
+        dependencies = cached / 'lock/dependencies.txt'
+        reference_root = cached
+    else:
+        wheel = fetch_wheel(root)
+        dependencies = release_dependencies(root)
+        compare(REFERENCE, install_and_capture(root / "released", wheel, dependencies, adapter))
+    if maintained_foreground:
+        from .native_foreground_consumer import maintained_install
+        require(
+            env.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial")
+            and tuple(tools) == ("ui_bring_to_front",),
+            "wrong maintained foreground scope",
+        )
+        reference, maintained_bridge, active_reference = maintained_install(root, dependencies, 'primary' in profiles)
+        stamp["activeReference"] = active_reference
+        if maintained_bridge is not None:
+            reference_bridge = maintained_bridge
+    else:
+        reference = (reference_root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
     if qualifying:
         python = reference.with_name("python.exe")
         data = subprocess.run([python, "-I", Path(__file__).with_name("native_snapshot_reference_retention.py")],
@@ -117,12 +177,7 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
 
     lifetime_results = {}
     primary_reference = None
-    profiles = [("primary", journey)]
-    if prior_bridge:
-        profiles.append(("configured-prior", journey))
-    elif not (lifetime_only or primary_only):
-        profiles.append(("fallback", fallback or journey))
-    for profile, callback in profiles:
+    for profile, callback in profile_calls:
         host, selected = candidate, bridge
         if profile == "fallback":
             host = unpack(package, root / "optional-bridge-install")
@@ -148,6 +203,7 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
             paths = (fixture, entry, helper, adapter, runtime)
             lifetime = Lifetime(side, paths, root / ("lifetime-" + side), output) if profile == "primary" and (qualifying or lifetime_only) else None
             if lifetime_only:
+                require(lifetime is not None, f"{label}: monitor lifetime requires the primary profile")
                 try:
                     asyncio.run(lifetime.standalone())
                     lifetime_results[side] = verify_lifetime(lifetime.trace)
@@ -194,10 +250,12 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
             primary_reference = sides.get("reference")
         if set(sides) == {"reference", "candidate"}:
             try:
-                save(
-                    output / f"{profile}-comparison.json",
-                    compare_pair(sides["reference"], sides["candidate"], tools),
-                )
+                if maintained_foreground:
+                    from .native_foreground_consumer import compare_foreground
+                    comparison = compare_foreground(sides["reference"], sides["candidate"])
+                else:
+                    comparison = compare_pair(sides["reference"], sides["candidate"], tools)
+                save(output / f"{profile}-comparison.json", comparison)
             except ValueError as exc:
                 errors[profile] = str(exc)
     if (qualifying or lifetime_only) and (set(lifetime_results) != {"reference", "candidate"}
@@ -210,7 +268,7 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
             "errors": errors,
             "verifiedSessionLifetimes": lifetime_results,
             "comparedProfiles": [
-                p for p, _ in profiles if (output / f"{p}-comparison.json").is_file()
+                name for name, _ in profile_calls if (output / f"{name}-comparison.json").is_file()
             ],
         },
     )

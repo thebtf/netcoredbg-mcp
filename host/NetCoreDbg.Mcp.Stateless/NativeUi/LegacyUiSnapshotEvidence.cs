@@ -156,20 +156,24 @@ internal static class LegacyUiSnapshotProjection
 internal sealed class LegacyUiSnapshotStore : IDisposable
 {
     internal const int ResidentPayloadBudget = 16 * 1024 * 1024;
+    internal const int MappedPayloadBudget = 48 * 1024 * 1024;
     private const int ChunkBytes = 1024 * 1024;
     private readonly Dictionary<string, Entry> _snapshots = new(StringComparer.Ordinal);
     private readonly List<MemoryMappedFile> _chunks = [];
     private int _residentRemaining;
+    private int _mappedRemaining;
     private int _chunkOffset;
     private int _chunkCapacity;
     private bool _retired;
 
     private readonly record struct Entry(byte[]? Bytes, MemoryMappedFile? Chunk, int Offset, int Length);
 
-    internal LegacyUiSnapshotStore(int residentBudget = ResidentPayloadBudget)
+    internal LegacyUiSnapshotStore(int residentBudget = ResidentPayloadBudget, int mappedBudget = MappedPayloadBudget)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(residentBudget);
+        ArgumentOutOfRangeException.ThrowIfNegative(mappedBudget);
         _residentRemaining = residentBudget;
+        _mappedRemaining = mappedBudget;
     }
 
     internal bool Contains(string name)
@@ -194,36 +198,54 @@ internal sealed class LegacyUiSnapshotStore : IDisposable
     }
 
     // The caller transfers the serialized capture from an already admitted UI observation.
-    internal LegacyUiSnapshotSave Save(string name, byte[] bytes)
+    internal LegacyUiSnapshotSave Save(string name, byte[] bytes, Func<bool> isCurrent)
     {
         lock (_snapshots)
         {
-            if (_retired) return LegacyUiSnapshotSave.Retired;
+            if (_retired || !isCurrent()) return LegacyUiSnapshotSave.Retired;
             if (_snapshots.ContainsKey(name)) return LegacyUiSnapshotSave.Duplicate;
-            Entry entry;
-            if (bytes.Length <= _residentRemaining)
-            {
-                entry = new(bytes, null, 0, bytes.Length);
-                _residentRemaining -= bytes.Length;
-            }
-            else
-            {
-                if (_chunks.Count == 0 || bytes.Length > _chunkCapacity - _chunkOffset)
-                {
-                    var capacity = Math.Max(ChunkBytes, bytes.Length);
-                    _chunks.Add(MemoryMappedFile.CreateNew(null, capacity, MemoryMappedFileAccess.ReadWrite));
-                    _chunkCapacity = capacity;
-                    _chunkOffset = 0;
-                }
-                var chunk = _chunks[^1];
-                using (var view = chunk.CreateViewStream(_chunkOffset, bytes.Length, MemoryMappedFileAccess.Write))
-                    view.Write(bytes);
-                entry = new(null, chunk, _chunkOffset, bytes.Length);
-                _chunkOffset += bytes.Length;
-            }
-            _snapshots.Add(name, entry);
+            if (bytes.Length > _residentRemaining) return SaveMapped(name, bytes, isCurrent);
+
+            _snapshots.Add(name, new(bytes, null, 0, bytes.Length));
+            _residentRemaining -= bytes.Length;
             return LegacyUiSnapshotSave.Saved;
         }
+    }
+
+    private LegacyUiSnapshotSave SaveMapped(string name, byte[] bytes, Func<bool> isCurrent)
+    {
+        MemoryMappedFile? pending = null;
+        var capacity = 0;
+        var offset = _chunkOffset;
+        if (_chunks.Count == 0 || bytes.Length > _chunkCapacity - offset)
+        {
+            var pageSize = Environment.SystemPageSize;
+            var minimum = ((long)bytes.Length + pageSize - 1) / pageSize * pageSize;
+            if (minimum > _mappedRemaining) return LegacyUiSnapshotSave.CapacityExceeded;
+            capacity = Math.Max(Math.Min(ChunkBytes, _mappedRemaining), (int)minimum);
+            pending = MemoryMappedFile.CreateNew(null, capacity, MemoryMappedFileAccess.ReadWrite);
+            offset = 0;
+        }
+
+        try
+        {
+            var chunk = pending ?? _chunks[^1];
+            using (var view = chunk.CreateViewStream(offset, bytes.Length, MemoryMappedFileAccess.Write))
+                view.Write(bytes);
+            if (!isCurrent()) return LegacyUiSnapshotSave.Retired;
+            if (pending is not null)
+            {
+                _chunks.Add(pending);
+                pending = null;
+                _mappedRemaining -= capacity;
+                _chunkCapacity = capacity;
+                _chunkOffset = 0;
+            }
+            _snapshots.Add(name, new(null, chunk, offset, bytes.Length));
+            _chunkOffset = offset + bytes.Length;
+            return LegacyUiSnapshotSave.Saved;
+        }
+        finally { pending?.Dispose(); }
     }
 
     public void Dispose()
@@ -238,4 +260,4 @@ internal sealed class LegacyUiSnapshotStore : IDisposable
     }
 }
 
-internal enum LegacyUiSnapshotSave { Saved, Duplicate, Retired }
+internal enum LegacyUiSnapshotSave { Saved, Duplicate, Retired, CapacityExceeded }

@@ -42,16 +42,21 @@ public sealed class LegacyUiSnapshotEvidenceTests
         }
     }
 
-    private static object NewStore(int? maximumRetainedBytes = null) =>
+    private static object NewStore(int? maximumRetainedBytes = null, int? mappedBudget = null) =>
         Activator.CreateInstance(Store, BindingFlags.Instance | BindingFlags.NonPublic, binder: null,
-            args: [maximumRetainedBytes ?? DefaultCeiling], culture: null)!;
+            args: [maximumRetainedBytes ?? DefaultCeiling, mappedBudget ?? DefaultMappedCeiling], culture: null)!;
 
     private static readonly int DefaultCeiling = (int)Store
         .GetField("ResidentPayloadBudget", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)!
         .GetRawConstantValue()!;
 
+    private static readonly int DefaultMappedCeiling = (int)Store
+        .GetField("MappedPayloadBudget", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)!
+        .GetRawConstantValue()!;
+
     private static string Save(object store, JsonObject snapshot) =>
-        Method(Store, "Save").Invoke(store, [snapshot["snapshot"]!.GetValue<string>(), JsonSerializer.SerializeToUtf8Bytes(snapshot)])!.ToString()!;
+        Method(Store, "Save").Invoke(store, [snapshot["snapshot"]!.GetValue<string>(),
+            JsonSerializer.SerializeToUtf8Bytes(snapshot), (Func<bool>)(() => true)])!.ToString()!;
 
     private static JsonObject? Get(object store, string name) =>
         (JsonObject?)Method(Store, "Get").Invoke(store, [name]);
@@ -221,6 +226,58 @@ public sealed class LegacyUiSnapshotEvidenceTests
     }
 
     [Fact]
+    public void Store_RejectsExhaustedBackingWithoutEvictingAdmittedNames()
+    {
+        using var store = (IDisposable)NewStore(32, 1024 * 1024);
+        var text = new string('x', 500_000);
+        foreach (var name in new[] { "first", "second" })
+            Assert.Equal("Saved", Save(store, Capture(name, ("r", new JsonObject { ["text"] = text }))));
+
+        Assert.Equal("CapacityExceeded", Save(store, Capture("late", ("r", new JsonObject { ["text"] = text }))));
+        Assert.Null(Get(store, "late"));
+        Assert.Equal(text, Get(store, "first")!["elements"]![0]!["text"]!.GetValue<string>());
+        Assert.Equal(text, Get(store, "second")!["elements"]![0]!["text"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SnapshotReplyAgreesWithCommittedNameWhenAuthorityChanges(bool beforeCommit)
+    {
+        var scope = Scope();
+        using var store = (IDisposable)StoreOf(scope);
+        var args = new JsonObject { ["fields"] = new JsonArray("text") };
+        var observation = new JsonObject
+        {
+            ["kind"] = "legacy_discovery",
+            ["window"] = new JsonObject { ["hwnd"] = "1", ["runtimeId"] = new JsonArray(1, 2) },
+            ["data"] = new JsonObject
+            {
+                ["status"] = "PASS",
+                ["fields"] = new JsonArray("text"),
+                ["elements"] = new JsonArray(new JsonObject { ["element_id"] = "r", ["text"] = "whole" }),
+                ["returned_count"] = 1,
+                ["element_count"] = 1,
+                ["omitted_count"] = 0,
+            },
+        };
+        bool IsCurrent() => !beforeCommit && Get(store, "s") is null;
+        var reply = (CallToolResult)Method(Registry, "PublishLegacySnapshot").Invoke(null,
+            ["s", args, "running", scope, (Func<bool>)IsCurrent, observation])!;
+        var body = Envelope(reply);
+        if (beforeCommit)
+        {
+            Assert.NotNull(body["error"]);
+            Assert.Null(Get(store, "s"));
+        }
+        else
+        {
+            Assert.Equal("whole", body["data"]!["elements"]![0]!["text"]!.GetValue<string>());
+            Assert.Equal("whole", Get(store, "s")!["elements"]![0]!["text"]!.GetValue<string>());
+        }
+    }
+
+    [Fact]
     public void Store_AdmitsTheSixtyFifthNameAcrossTheFormerProductionBoundary()
     {
         using var store = (IDisposable)NewStore();
@@ -376,9 +433,9 @@ public sealed class LegacyUiSnapshotEvidenceTests
         var frame = Method(serializer, "SerializeObservation");
         var decoder = Host.GetType(AssemblyName + ".NativeUi.NativeUiInvokeBridgeClient", true)!;
         var request = new JsonObject { ["operation"] = "legacy_discovery" };
-        var samples = new JsonArray();
         var sizes = snapshot ? new[] { 270_512, limit - 1, limit, limit + 1 } : new[] { limit - 1, limit, limit + 1 };
-        foreach (var bytes in sizes)
+
+        (string Text, string? Returned, string? SavedText, JsonObject Result, JsonObject Body) Measure(int bytes, bool snapshotFrame)
         {
             var scope = Scope();
             using var store = (IDisposable)StoreOf(scope);
@@ -401,7 +458,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
                 { ["hwnd"] = "1", ["runtimeId"] = new JsonArray(1, 2) },
                 ["data"] = data
             };
-            byte[] Encode() => (byte[])frame.Invoke(null, [nonce, correlation, observation, snapshot])!;
+            byte[] Encode() => (byte[])frame.Invoke(null, [nonce, correlation, observation, snapshotFrame])!;
             var text = new string('x', bytes - Encode().Length);
             value["text"] = text;
             Assert.Equal(bytes, JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId = correlation, response = observation }).Length);
@@ -410,33 +467,50 @@ public sealed class LegacyUiSnapshotEvidenceTests
             var reply = (CallToolResult)Method(Registry, "PublishLegacySnapshot").Invoke(null,
                 ["s", args, "running", scope, (Func<bool>)(() => true), result])!;
             var body = Envelope(reply);
-            var saved = Get(store, "s");
             var returned = body["data"]?["elements"]?[0]?["text"]?.GetValue<string>();
+            var saved = Get(store, "s")?["elements"]?[0]?["text"]?.GetValue<string>();
+            return (text, returned, saved, result, body);
+        }
+
+        foreach (var bytes in sizes)
+        {
+            var measured = Measure(bytes, snapshot);
             if (bytes <= limit)
             {
-                Assert.Equal(text, returned);
-                Assert.Equal(text, saved!["elements"]![0]!["text"]!.GetValue<string>());
+                Assert.Equal(measured.Text, measured.Returned);
+                Assert.Equal(measured.Text, measured.SavedText);
             }
             else
             {
-                Assert.Null(returned);
-                Assert.Equal("UI_DISCOVERY_LIMIT_EXCEEDED", result["code"]?.GetValue<string>());
-                Assert.NotNull(body["error"]);
-                Assert.Null(saved);
+                Assert.Null(measured.Returned);
+                Assert.Equal("UI_DISCOVERY_LIMIT_EXCEEDED", measured.Result["code"]?.GetValue<string>());
+                Assert.NotNull(measured.Body["error"]);
+                Assert.Null(measured.SavedText);
             }
-            samples.Add(new JsonObject
-            {
-                ["inputFrameBytes"] = bytes,
-                ["fieldBytes"] = text.Length,
-                ["returnedBytes"] = returned?.Length,
-                ["saved"] = saved is not null,
-                ["error"] = body["error"]?.DeepClone()
-            });
         }
         if (!snapshot && Environment.GetEnvironmentVariable("SNAPSHOT_PROVIDER_SAMPLE") is { Length: > 0 } output)
         {
+            // The handoff rows are measured through the named-snapshot serializer: the
+            // ordinary 256 KiB boundary is admitted whole by the snapshot route, so the
+            // three rows the released Python comparator replays come from that serializer
+            // rather than from the ordinary observation ceiling it would otherwise hit.
+            var rows = new JsonArray();
+            foreach (var bytes in new[] { 262_143, 262_144, 262_145 })
+            {
+                var measured = Measure(bytes, snapshotFrame: true);
+                Assert.Equal(measured.Text, measured.Returned);
+                Assert.Equal(measured.Text, measured.SavedText);
+                rows.Add(new JsonObject
+                {
+                    ["inputFrameBytes"] = bytes,
+                    ["fieldBytes"] = measured.Text.Length,
+                    ["returnedBytes"] = measured.Returned?.Length,
+                    ["saved"] = measured.SavedText is not null,
+                    ["error"] = measured.Body["error"]?.DeepClone()
+                });
+            }
             using var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            JsonSerializer.Serialize(stream, samples);
+            JsonSerializer.Serialize(stream, rows);
         }
     }
 

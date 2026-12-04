@@ -25,6 +25,8 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private int _decoyStateChanges;
+    private HostedForegroundGuard? _foregroundGuard;
 
     private string _rejectionReason = string.Empty;
 
@@ -35,6 +37,7 @@ internal sealed class DiscoveryScene
 
     private DiscoveryPostResult? _post;
     private SnapshotScene? _snapshotScene;
+    private readonly FocusSceneState? _focus;
 
     private long _sequence;
     private bool _exitRequested;
@@ -45,11 +48,13 @@ internal sealed class DiscoveryScene
     private string? _modalHandle;
     private string? _popupHandle;
 
-    private DiscoveryScene(string directory, bool decoy)
+    private DiscoveryScene(string directory, bool decoy, bool focus)
     {
         _directory = directory;
         if (decoy)
             _decoy = new DecoySceneState();
+        else if (focus)
+            _focus = new FocusSceneState();
         _writer = new DiscoveryObservationWriter(
             directory,
             decoy ? DiscoveryContract.DecoyObservationFileName : null);
@@ -57,8 +62,8 @@ internal sealed class DiscoveryScene
         _timer.Tick += OnTick;
     }
 
-    public static void Run(string directory, bool decoy)
-        => new DiscoveryScene(directory, decoy).Start(decoy);
+    public static void Run(string directory, bool decoy, bool focus = false)
+        => new DiscoveryScene(directory, decoy, focus).Start(decoy);
 
     private void Start(bool decoy)
     {
@@ -68,12 +73,18 @@ internal sealed class DiscoveryScene
         if (decoy)
         {
             _main = CreateDecoyWindow();
+            _main.StateChanged += (_, _) => _decoyStateChanges++;
             _main.Show();
+            if (HostedForegroundGuard.Enabled("owner"))
+                _foregroundGuard = new HostedForegroundGuard(_main, _directory);
         }
         else
         {
             _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, 320);
+            if (HostedForegroundGuard.Enabled("background-target")) _main.ShowActivated = false;
             _main.Show();
+            _main.UpdateLayout();
+            _focus?.Start(_main);
         }
 
         _timer.Start();
@@ -92,6 +103,12 @@ internal sealed class DiscoveryScene
 
         var content = new StackPanel();
         content.Children.Add(marker);
+        if (role == "main" && _focus is not null)
+        {
+            // NCD-029: two named controls inside one root, so a "focus is somewhere in
+            // this window" answer is distinguishable from "focus is on this control".
+            _focus.AddMainControls(content);
+        }
         if (role == "main")
         {
             // NCD-028: the released ui_query(fields=["selection"]) route reads a
@@ -348,6 +365,17 @@ internal sealed class DiscoveryScene
                 return _snapshotScene?.Restore() == true || Refuse("the snapshot scene is already at its start");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
+            case DiscoveryContract.FocusControlA:
+            case DiscoveryContract.FocusControlA2:
+            case DiscoveryContract.FocusControlB:
+                return ApplyFocus(command.Action);
+
+            case DiscoveryContract.ClipFocusField:
+                return _focus?.ClipRealizedControl() == true || Refuse("the original field was not clipped");
+            case DiscoveryContract.DeferFocusField:
+                return _focus?.DeferControlUntilActivated() == true || Refuse("the original field was not deferred in its background window");
+            case DiscoveryContract.FocusSample:
+                return _focus is not null || Refuse("the focus scene is not enabled");
             case DiscoveryContract.Exit:
                 Exit();
                 return true;
@@ -458,6 +486,28 @@ internal sealed class DiscoveryScene
     }
 
     /// <summary>
+    /// Moves keyboard focus between the fixture's own controls. A refused move is a
+    /// published rejection, so no window is reported focused that the desktop did not
+    /// actually focus.
+    /// </summary>
+    private bool ApplyFocus(string action)
+    {
+        if (_focus is null)
+            return Refuse("the focus scene is not enabled for this fixture");
+        var key = action switch
+        {
+            DiscoveryContract.FocusControlA => "A",
+            DiscoveryContract.FocusControlA2 => "A2",
+            DiscoveryContract.FocusControlB => "B",
+            _ => string.Empty,
+        };
+        if (!_focus.TryFocus(key, out var reason))
+            return Refuse(reason);
+        Publish(force: true);
+        return true;
+    }
+
+    /// <summary>
     /// Closes one owned child window. With no popup and no modal there is nothing this
     /// command owns to close, so it refuses: the main window is never a child, and a
     /// command that names a child must not close the window that owns the scene.
@@ -480,10 +530,12 @@ internal sealed class DiscoveryScene
     private void Exit()
     {
         _exitRequested = true;
+        _foregroundGuard?.End("exit");
         _timer.Stop();
 
         _popup?.Close();
         _modal?.Close();
+        _focus?.CloseRemainingWindow();
         _main?.Close();
         _popup = null;
         _modal = null;
@@ -502,7 +554,16 @@ internal sealed class DiscoveryScene
     {
         if (_decoy is not null)
         {
-            _writer.Write(_decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested), force);
+            var snapshot = _decoy.Snapshot(_mainHandle, _main?.IsVisible ?? false, _exitRequested);
+            snapshot["visualState"] = _main?.WindowState.ToString();
+            snapshot["stateChanges"] = _decoyStateChanges;
+            if (_main is { IsVisible: true } window)
+            {
+                snapshot["rect"] = FocusSceneState.WindowRectOf(window);
+                snapshot["dpi"] = FocusSceneState.DpiOf(window);
+            }
+            if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
+            _writer.Write(snapshot, force);
             return;
         }
 
@@ -518,7 +579,8 @@ internal sealed class DiscoveryScene
                 _mainHandle, null, DiscoveryContract.MarkerName("popup")));
 
         var observation = DiscoveryObservation.Create(
-            _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+            _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
+            _focus?.Snapshot());
         if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
         if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
         _writer.Write(observation, force);
