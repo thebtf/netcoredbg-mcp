@@ -80,6 +80,15 @@ def observations(frames, expected):
             for (label, (field, _)), key in zip(expected.items(), sent, strict=True)}
 
 
+def require_released_validation(records, expected):
+    for label in expected:
+        reference, candidate = (records[side][label] for side in ("reference", "candidate"))
+        require(reference["channel"] == candidate["channel"] == "tool-error"
+                and reference["wireKeys"] == candidate["wireKeys"] == ["content", "isError"]
+                and reference["namedField"] and candidate["namedField"] and not candidate["echoedInput"],
+                f"{label}: the installed candidate did not return the released argument-error channel and field")
+
+
 async def capture(entry, flags, workspace, debugger, output, side, expected):
     workspace.mkdir()
     env = environment(workspace, entry, debugger)
@@ -140,6 +149,7 @@ def main():
     save(output / "summary.json", {**stamp,
          "card": "NCD-030", "journey": "required-fields", "wheelSha256": DIGEST, "observations": records,
          "differences": {label: fields for label, fields in differences.items() if fields}, "productStatus": "NOT_QUALIFIED"})
+    require_released_validation(records, expected)
 
 
 if __name__ == "__main__":

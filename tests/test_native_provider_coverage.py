@@ -67,6 +67,18 @@ def test_missing_required_wire_distinguishes_validation_from_an_application_refu
         observations([*frames, frames[-1]], expected)
 
 
+def test_released_validation_keeps_the_error_channel_without_copying_input_values():
+    from .native_provider_argument_probe import require_released_validation
+
+    label = "ui_select_items.indices"
+    expected = {"channel": "tool-error", "wireKeys": ["content", "isError"], "namedField": True, "echoedInput": True}
+    native = {**expected, "echoedInput": False}
+    require_released_validation({"reference": {label: expected}, "candidate": {label: native}}, [label])
+    for wrong in ({"echoedInput": True}, {"namedField": False}, {"wireKeys": ["content", "isError", "resultType"]}):
+        with pytest.raises(ValueError, match="released argument-error channel and field"):
+            require_released_validation({"reference": {label: expected}, "candidate": {label: {**native, **wrong}}}, [label])
+
+
 def test_successful_action_cannot_count_as_a_missing_argument_refusal():
     from .native_provider_argument_probe import refusal
 

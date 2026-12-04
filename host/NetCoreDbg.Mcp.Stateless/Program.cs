@@ -117,9 +117,16 @@ internal static partial class Program
             .WithCallToolHandler(async (context, cancellationToken) =>
             {
                 if (sessions.LegacyCompat)
-                    return NativeCodeSearch.IsNativeTool(context.Params.Name) || context.Params.Name == "search_source"
+                {
+                    var name = context.Params.Name;
+                    var version = context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion;
+                    if (ToolCatalog.IsReleasedEncoding(version) &&
+                        ToolCatalog.CheckReleasedRequiredInput(name, context.Params.Arguments) is { } invalid)
+                        return invalid;
+                    return NativeCodeSearch.IsNativeTool(name) || name == "search_source"
                         ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
                         : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                }
                 if (!NativeCodeSearch.IsNativeTool(context.Params.Name))
                     return await sessions.CallAsync(context, cancellationToken).ConfigureAwait(false);
 
@@ -9683,7 +9690,35 @@ internal static partial class Program
     {
         private const string OptionalStoppedThreadSchema = """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1},"threadId":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["debugSessionId"],"additionalProperties":false,"allOf":[{"not":{"required":["threadId","thread_id"]}}]}""";
         private const string OptionalStoppedThreadStrictSessionSchema = """{"type":"object","properties":{"debugSessionId":{"type":"string","minLength":1,"pattern":"\\S"},"threadId":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["debugSessionId"],"additionalProperties":false,"allOf":[{"not":{"required":["threadId","thread_id"]}}]}""";
-        internal static ListToolsResult LegacyList() => new()
+        private static class ReleasedCatalog
+        {
+            internal static readonly ListToolsResult Definitions = CreateLegacyList();
+            internal static readonly Dictionary<string, string[]> RequiredInputs = Definitions.Tools
+                .Where(static tool => tool.Name is "ui_collapse" or "ui_expand" or "ui_get_selected_item" or
+                    "ui_property" or "ui_select_items" or "ui_set_value")
+                .ToDictionary(static tool => tool.Name, static tool => tool.InputSchema.GetProperty("required")
+                    .EnumerateArray().Select(static field => field.GetString()!).ToArray(), StringComparer.Ordinal);
+        }
+
+        internal static ListToolsResult LegacyList() => new() { Tools = ReleasedCatalog.Definitions.Tools };
+
+        internal static bool IsReleasedEncoding(string? version) =>
+            version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
+
+        internal static CallToolResult? CheckReleasedRequiredInput(string name, IDictionary<string, JsonElement>? arguments)
+        {
+            if (!ReleasedCatalog.RequiredInputs.TryGetValue(name, out var fields)) return null;
+            foreach (var key in fields)
+                if (arguments?.ContainsKey(key) != true)
+                    return new CallToolResult
+                    {
+                        IsError = true,
+                        Content = [new TextContentBlock { Text = $"Invalid arguments for {name}: missing required field '{key}'." }]
+                    };
+            return null;
+        }
+
+        private static ListToolsResult CreateLegacyList() => new()
         {
             Tools =
             [
