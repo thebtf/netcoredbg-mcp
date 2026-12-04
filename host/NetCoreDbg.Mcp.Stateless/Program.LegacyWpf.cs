@@ -61,13 +61,13 @@ internal static partial class Program
             return g.Second <= 0 ? WindowStateReply(state, null, $"height must be positive, got {g.Second}") : null;
         }
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or NativeProviderScroll.Tool;
+        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_click" or "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or NativeProviderScroll.Tool;
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_bring_to_front") return args.Count == 0;
-            if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
+            if (name is "ui_set_focus" or "ui_click") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
                 p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
             if (IsWindowStateTool(name))
             {
@@ -258,6 +258,26 @@ internal static partial class Program
                     return (string?)reply["status"] == "complete" && reply["data"] is JsonObject scrolled
                         ? WindowStateReply(state, scrolled)
                         : WindowStateReply(state, null, (string?)reply["message"] ?? NativeProviderScroll.Unconfirmed);
+                }
+                if (name == "ui_click")
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (!args.TryGetValue("automation_id", out var rawId) || rawId.GetString() is not { } id || !IsValidUiInvokeAutomationId(id) ||
+                        args.Any(p => p.Key != "automation_id" && !string.IsNullOrEmpty(p.Value.GetString())))
+                        return LegacyError("This click route requires only an AutomationId and does not send physical pointer input.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var window = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
+                    if (window is null || !Current()) return LegacyError("The original window could not be verified for the click.", state);
+                    var match = await binding.ObserveLegacyDiscoveryAsync("ui_find_element", new JsonObject { ["automation_id"] = id },
+                        window, scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                    if (match["target"] is not JsonObject target || (bool?)match["data"]?["found"] != true || (string?)match["data"]?["automationId"] != id ||
+                        !JsonNode.DeepEquals(window, match["window"]) || !Current())
+                        return LegacyError((string?)match["error"] ?? (string?)match["message"] ?? "No unique click target in the original window.", state);
+                    var result = await binding.InvokeAsync(id, Current, cancellation.Token, target).ConfigureAwait(false);
+                    if (!Current()) return LegacyError("The session changed during the click request; do not automatically retry.", state);
+                    return (string?)result["kind"] == "ui_invoke_success"
+                        ? LegacyResponse(new { clicked = true, automationId = id, method = "InvokePattern" }, state)
+                        : LegacyError((string?)result["message"] ?? "The click outcome could not be confirmed; do not automatically retry.", state);
                 }
                 if (name == "ui_set_focus")
                 {

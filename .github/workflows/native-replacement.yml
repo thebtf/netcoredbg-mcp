@@ -1,7 +1,7 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && 'Installed provider scroll / NCD-031' || 'Pointer fixture contract / NCD-031') ||
+  ${{ inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -39,6 +39,11 @@ on:
         description: Backends to compare in a window-read diagnostic only
         default: both
         options: [both, primary, fallback]
+      pointer_case:
+        type: choice
+        description: One owned provider action for NCD-031 (click requires the primary profile)
+        default: scroll
+        options: [scroll, click]
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
@@ -554,16 +559,17 @@ jobs:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_window_focus_consumer
 
-      - name: Check scroll commit, selection, and window identity
+      - name: Check provider commit, selection, and window identity
         if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
 
-      - name: Compare installed page scroll against the WPF receiver
+      - name: Compare the selected installed provider action against the WPF receiver
         if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case || 'scroll' }}
         run: python -m tests.native_pointer_scroll_consumer
 
       - name: Compare the three window states on the same installed session

@@ -1,6 +1,6 @@
 import pytest
 
-from .native_pointer_scroll_consumer import expected_scroll, require_effect
+from .native_pointer_scroll_consumer import expected_scroll, require_click_effect, require_effect
 from .native_window_discovery_consumer import ObservationError
 
 
@@ -23,3 +23,16 @@ def test_scroll_cannot_credit_a_click_or_movement_on_the_wrong_axis():
                   {'scrollViewport': 60}, {'packets': [{'seq': 1, 'kind': 'wheel'}], 'lastSequence': 1}):
         with pytest.raises(ObservationError):
             require_effect(before, {**after, **wrong}, 'down', 2)
+
+
+def test_provider_click_requires_one_activation_without_pointer_input():
+    before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
+              'dropped': 0, 'packets': [], 'buttonClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0}
+    valid = {**before, 'seq': 2, 'buttonClicks': 1}
+    require_click_effect(before, valid, True)
+    for invalid in ({'buttonClicks': 0}, {'buttonClicks': 2}, {'scrollOffset': 50},
+                    {'packets': [{'seq': 1, 'kind': 'left-down'}], 'lastSequence': 1}):
+        with pytest.raises(ObservationError):
+            require_click_effect(before, {**valid, **invalid}, True)
+    with pytest.raises(ObservationError):
+        require_click_effect(before, valid, False)

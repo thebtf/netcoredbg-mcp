@@ -1,7 +1,8 @@
-"""Compare one installed MCP scroll route with the WPF receiver, never the desktop pointer."""
+"""Compare one installed provider action with the owned WPF receiver."""
 
 import asyncio
 import json
+import os
 from functools import partial
 from math import isclose, isfinite
 
@@ -42,7 +43,42 @@ def require_effect(before, after, direction=None, amount=0):
             'the scroll provider changed dimensions while the receiver was being observed')
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profile):
+def require_click_effect(before, after, applied):
+    require(after['buttonClicks'] == before['buttonClicks'] + int(applied), 'unexpected button activation count')
+    require(not delta(before, after), 'provider click generated a pointer message')
+    require(match_offsets(after, {k: before[k] for k in ('scrollOffset', 'horizontalOffset')}), 'click changed the viewport')
+
+
+async def click_cases(wire, sample, previous, side):
+    cases = [({'automation_id': 'PointerTarget'}, True)]
+    if side == 'candidate':
+        cases += [({'automation_id': 'MissingPointerButton'}, False),
+                  ({'automation_id': 'PointerScroll'}, False),
+                  ({'automation_id': 'PointerTarget', 'name': 'Different control'}, False)]
+    calls = []
+    initial_count = previous['buttonClicks']
+    for args, applied in cases:
+        reply = await call(wire, 'ui_click', args)
+        calls.append(reply)
+        if applied:
+            require(not reply.error and reply.body == {'clicked': True, 'automationId': 'PointerTarget', 'method': 'InvokePattern'},
+                    f'provider click did not return the released result: {reply.body}')
+        else:
+            require(reply.error, f'invalid click accepted: {args}')
+        after = await sample()
+        if applied:
+            async with asyncio.timeout(3):
+                while after['buttonClicks'] == previous['buttonClicks']:
+                    after = await sample()
+        else:
+            require_click_effect(previous, after, False)
+            after = await sample()
+        require_click_effect(previous, after, applied)
+        previous = after
+    return {'result': calls[0].body, 'buttonActivations': previous['buttonClicks'] - initial_count}, calls
+
+
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profile, action='scroll'):
     require(framework == 'wpf' and directory != decoy_dir, 'wrong owned fixture or foreign witness')
     recorder = Recorder(framework, side, profile)
     started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
@@ -52,7 +88,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
     bound = await wait_for_phase(Oracle(directory), 'main', required=('main',), next_request=wire.next_id)
     decoy = DecoyOracle(decoy_dir)
     witness = await decoy.bracket()
-    witness_log(decoy_dir, 'before-scroll', witness[1], next_request=wire.next_id)
+    witness_log(decoy_dir, 'before-' + action, witness[1], next_request=wire.next_id)
     sequence = 0
 
     async def sample():
@@ -73,10 +109,17 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
         for key in {part for axis in AXES.values() for part in axis[:3]}:
             require(type(reading[key]) in (int, float) and isfinite(reading[key]) and reading[key] >= 0,
                     f'missing or invalid scroll observation {key}')
-        witness_log(directory, 'scroll-sample', reading, next_request=wire.next_id)
+        witness_log(directory, action + '-sample', reading, next_request=wire.next_id)
         return reading
 
     previous = await sample()
+    if action == 'click':
+        require(profile == 'primary', 'provider click evidence requires the packaged path')
+        data, calls = await click_cases(wire, sample, previous, side)
+        after = require_fresh_pair(witness, await decoy.bracket(), bound)
+        witness_log(decoy_dir, 'after-click', after, next_request=wire.next_id)
+        recorder.record('tool:ui_click', 'the WPF receiver observed one activation without input', data, calls)
+        return recorder
     require(previous['scrollOffset'] == previous['horizontalOffset'] == 0 and
             previous['scrollExtent'] > 3 * previous['scrollViewport'] > 0 and
             previous['horizontalExtent'] > previous['horizontalViewport'] > 0, 'not a fresh, scrollable two-axis fixture')
@@ -119,4 +162,9 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
 
 
 if __name__ == '__main__':
-    run('NCD-031', (TOOL,), partial(journey, profile='primary'), fallback=partial(journey, profile='fallback'))
+    action = os.environ.get('PARITY_POINTER_CASE', 'scroll')
+    require(action in ('scroll', 'click'), 'unknown pointer provider case')
+    if action == 'click':
+        require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'the click comparison must select the packaged path')
+    run('NCD-031', ('ui_click' if action == 'click' else TOOL,), partial(journey, profile='primary', action=action),
+        fallback=partial(journey, profile='fallback', action=action))
