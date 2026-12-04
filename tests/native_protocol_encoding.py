@@ -106,7 +106,8 @@ def effective_annotations(raw):
 def state_change_differences(catalog):
     repeatable = {'remove_breakpoint', 'remove_function_breakpoint', 'output_checkpoint'}
     bounded = repeatable | {'remove_tracepoint', 'pause_execution', 'configure_exceptions', 'clear_breakpoints',
-                            'clear_trace_log', 'get_output', 'stop_debug', 'terminate_debug'}
+                            'clear_trace_log', 'get_output', 'stop_debug', 'terminate_debug',
+                            'continue_execution', 'step_into', 'step_out', 'step_over'}
     evaluating = {'evaluate_expression', 'quick_evaluate'}
     different = []
     for name in sorted(bounded | evaluating):

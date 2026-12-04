@@ -167,10 +167,13 @@ def test_state_change_check_refuses_to_recommend_repeating_evaluation_or_clearin
     from tests.native_protocol_encoding import state_change_differences
     descriptors = {'remove_breakpoint': {'openWorldHint': False, 'idempotentHint': True},
                    'get_output': {'openWorldHint': False, 'destructiveHint': False},
-                   'quick_evaluate': {'idempotentHint': True}, 'evaluate_expression': {'readOnlyHint': True}}
-    bad = state_change_differences(descriptors)
-    assert 'remove_breakpoint' not in bad
-    assert {'get_output', 'quick_evaluate', 'evaluate_expression', 'remove_function_breakpoint'} <= set(bad)
+                   'quick_evaluate': {'idempotentHint': True}, 'evaluate_expression': {'readOnlyHint': True},
+                   'continue_execution': {'openWorldHint': False}, 'step_into': {'openWorldHint': False},
+                   'step_over': {'openWorldHint': False, 'idempotentHint': True}, 'step_out': None}
+    bad = set(state_change_differences(descriptors))
+    assert {'remove_breakpoint', 'continue_execution', 'step_into'}.isdisjoint(bad)
+    assert {'get_output', 'quick_evaluate', 'evaluate_expression', 'remove_function_breakpoint',
+            'step_over', 'step_out'} <= bad
 
 
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
