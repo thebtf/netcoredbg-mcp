@@ -101,6 +101,9 @@ def prepare(label, fixture: str = 'NativePauseApp'):
     root.mkdir()
     evidence = root / 'evidence'
     evidence.mkdir()
+    requirements = release_dependencies(root)
+    readme = subprocess.check_output(['git', 'show', f'{RELEASE}:README.md'], cwd=REPO)
+    (evidence / 'released-readme.md').write_bytes(readme)
     windows = label == 'windows-x64'
     _, _, rid, clr = PLATFORMS[label]
     published = root / 'publish'
@@ -137,15 +140,13 @@ def prepare(label, fixture: str = 'NativePauseApp'):
     require(archive_member(archive, 'NetCoreDbg.Mcp.Stateless.dll') == server_digest,
             'received server DLL is not the member carried by the candidate package')
     wheel = fetch_wheel(root)
-    _, reference = install_reference(root / 'oracle', wheel, release_dependencies(root))
+    _, reference = install_reference(root / 'oracle', wheel, requirements)
     require(reference.is_file(), 'released console script missing')
     sample = TESTS / 'fixtures' / fixture
     project_dir = root / 'project'
     shutil.copytree(sample, project_dir, ignore=shutil.ignore_patterns('bin', 'obj'))
     project = project_dir / f'{fixture}.csproj'
     run(sdk, 'build', project, '-c', 'Debug', cwd=project_dir)
-    readme = subprocess.check_output(['git', 'show', f'{RELEASE}:README.md'], cwd=REPO)
-    (evidence / 'released-readme.md').write_bytes(readme)
     settings = release_settings(wheel)
     (evidence / 'released-settings.json').write_text(json.dumps(settings, indent=2), encoding='utf-8')
     receipt = {'sourceSha': os.environ['GITHUB_SHA'], 'platform': label, 'rid': rid, 'buildSdk': sdk,
