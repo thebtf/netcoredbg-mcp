@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import psutil
@@ -27,6 +29,40 @@ class RecordingWire(Wire):
     def __init__(self, process):
         super().__init__(process, frames=[])
         self.exchanges = []
+        self._abandoned = {}
+
+    async def abandon(self, request_id, reason):
+        """Cancel our in-flight request. MCP clients ignore its optional late response."""
+        self._abandoned[request_id] = False
+        await self.send(method="notifications/cancelled", params={"requestId": request_id, "reason": reason})
+        self.frames[-1]["monotonicNs"] = time.monotonic_ns()
+
+    async def receive(self):
+        while True:
+            message = await super().receive()  # Keeps the actual bytes, including late replies.
+            if not self._abandoned:
+                return message
+            self.frames[-1]["monotonicNs"] = time.monotonic_ns()
+            if not self._accept_abandoned(message):
+                return message
+
+    def _accept_abandoned(self, message):
+        key = message.get("id")
+        if type(key) is not int or key not in self._abandoned or "method" in message:
+            return False
+        require(message.get("jsonrpc") == "2.0" and (("result" in message) != ("error" in message)),
+                "invalid abandoned response")
+        require(not self._abandoned[key], f"duplicate reply to abandoned request {key}")
+        self._abandoned[key] = True
+        return True
+
+    def accept_tail(self, tail):
+        for line in tail.splitlines(keepends=True):
+            require(line.endswith(b"\n"), "incomplete EOF message")
+            text = line.decode("utf-8")
+            message = json.loads(text)
+            require(isinstance(message, dict) and self._accept_abandoned(message), "unrelated EOF message")
+            self.frames.append({"direction": "received", "text": text, "monotonicNs": time.monotonic_ns()})
 
     async def call(self, method, params):
         key = await self.begin(method, params)

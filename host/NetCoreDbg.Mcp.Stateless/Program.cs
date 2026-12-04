@@ -117,9 +117,32 @@ internal static partial class Program
             .WithCallToolHandler(async (context, cancellationToken) =>
             {
                 if (sessions.LegacyCompat)
-                    return NativeCodeSearch.IsNativeTool(context.Params.Name) || context.Params.Name == "search_source"
-                        ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
-                        : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                {
+                    var name = context.Params.Name;
+                    var version = context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion;
+                    var releasedProtocol = version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
+                    try
+                    {
+                        var search = NativeCodeSearch.IsNativeTool(name) || name == "search_source";
+                        var legacy = search
+                            ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
+                            : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                        if (releasedProtocol) cancellationToken.ThrowIfCancellationRequested();
+                        if (context.JsonRpcRequest.Context?.ProtocolVersion != "2026-07-28" &&
+                            (IsLegacySnapshotTool(name) || IsLegacyEventTool(name)))
+                        {
+                            legacy.StructuredContent = null;
+                            legacy.ResultType = null;
+                        }
+                        return legacy;
+                    }
+                    catch (OperationCanceledException) when (releasedProtocol && cancellationToken.IsCancellationRequested &&
+                        !sessions.ShutdownToken.IsCancellationRequested)
+                    {
+                        // Signal the wheel's terminal error before the SDK starts writing the ordinary response.
+                        throw new McpProtocolException("Request cancelled", (McpErrorCode)0);
+                    }
+                }
                 if (!NativeCodeSearch.IsNativeTool(context.Params.Name))
                     return await sessions.CallAsync(context, cancellationToken).ConfigureAwait(false);
 
@@ -138,6 +161,14 @@ internal static partial class Program
                         }
                         && TryReadCancelledRequestId(parameters["requestId"], out var requestId))
                     {
+                        if (sessions.LegacyCompat)
+                        {
+                            // Cancel the MCP-owned token before waking any narrower server-side operation.
+                            await next(context, cancellationToken).ConfigureAwait(false);
+                            sessions.CancelStepOver(requestId);
+                            sessions.CancelUiInvoke(requestId);
+                            return;
+                        }
                         sessions.CancelStepOver(requestId);
                         sessions.CancelUiInvoke(requestId);
                     }
@@ -1021,7 +1052,7 @@ internal static partial class Program
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
                     {
-                        Volatile.Write(ref _legacyWpfScope, null);
+                        RetireLegacyWpfScope();
                         _legacyHasOwner = false;
                         _legacyOwner = null;
                     }
@@ -1034,20 +1065,46 @@ internal static partial class Program
                     }
                     if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
-                if (name is StartDebug or StopDebug or RestartDebug or TerminateDebug or AttachDebug)
-                    Volatile.Write(ref _legacyWpfScope, null);
+                if (name is StartDebug or StopDebug or TerminateDebug or AttachDebug)
+                    RetireLegacyWpfScope();
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
+                    if (name == "ui_diff")
+                    {
+                        // The released diff reads only this session's saved captures: it never opens
+                        // or reads a window, so it answers the same with no launch, before start and
+                        // after stop. Only the current owner's scope is visible.
+                        return LegacyUiDiff(LegacySnapshotArguments(arguments), state, CurrentSnapshotStore(muxId));
+                    }
+                    if (IsLegacyEventTool(name) &&
+                        LegacyEventInputResult(name, LegacySnapshotArguments(arguments), state, CurrentEventStore(muxId)) is { } pureEvent)
+                        return pureEvent;
                     if (InvalidResize(name, arguments, state) is { } invalidSize) return invalidSize;
                     if ((IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front") && state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                         return WindowStateReply(state, null, "No debug session is active. Start debugging first.");
                     if (_legacyAttachSession is not null || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
-                        return LegacyDiscoveryInputResult(name, arguments, state) ?? LegacyError("An owned local launch is required.", state);
-                    if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
-                        Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
-                    if (Interlocked.CompareExchange(ref scope.Busy, 1, 0) != 0)
+                    {
+                        // A bad field list or an existing name is answered from data alone; only a
+                        // real capture needs a current owned target.
+                        if (LegacyDiscoveryInputResult(name, arguments, state) is { } refused) return refused;
+                        if (name == "ui_snapshot" && LegacySnapshotInputResult(name, arguments["snapshot"].GetString(),
+                            LegacySnapshotArguments(arguments), state, CurrentSnapshotStore(muxId)) is { } snapshotRefusal)
+                            return snapshotRefusal;
+                        return LegacyError("An owned local launch is required.", state);
+                    }
+                    LegacyWpfScope scope;
+                    lock (_lifetimeGate)
+                    {
+                        if (_shutdownRequested) return LegacyError("The debug session is shutting down.", state);
+                        if (_legacyWpfScope is { } existing && existing.SessionId == id && existing.Owner == muxId)
+                            scope = existing;
+                        else
+                            Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Retire();
+                    }
+                    var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+                    if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
                     _legacyGate.Release();
                     gateHeld = false;
@@ -1056,7 +1113,7 @@ internal static partial class Program
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug,
                             context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
                     }
-                    finally { Volatile.Write(ref scope.Busy, 0); }
+                    finally { if (!monitorRead) scope.Exit(); }
                 }
                 if (_legacyAttachClosing && mutation && name != StopDebug)
                     return LegacyError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
@@ -1689,6 +1746,7 @@ internal static partial class Program
                     if (_legacySessionId is { } previous)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        RetireLegacyWpfScope();
                         if (_sessions.TryGetValue(previous, out var restartSession)) restartSession.VetoQuickPause();
                         _legacySessionGeneration++;
                         _legacyStopping = true;
@@ -4571,7 +4629,7 @@ internal static partial class Program
             return Read("NETCOREDBG_MAX_VARS_PER_SNAPSHOT", 200, 256, out variables) && valid;
         }
 
-        private CallToolResult LegacyBoundedUtilityResponse(object data, string state)
+        private static CallToolResult LegacyBoundedUtilityResponse(object data, string state)
         {
             var result = LegacyResponse(data, state);
             return result.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
@@ -7951,6 +8009,7 @@ internal static partial class Program
                 cancelProvision = !_startShutdownDisposed;
                 shutdownToken = _startShutdownDisposed ? cancellationToken : _startShutdown.Token;
             }
+            RetireLegacyWpfScope();
             var provisionCancellation = cancelProvision ? _provisionShutdown.CancelAsync() : Task.CompletedTask;
 
             var closes = slots.ToDictionary(static slot => slot, slot => slot.CloseAndDrainAsync(shutdownToken));
@@ -9654,6 +9713,13 @@ internal static partial class Program
                 Tool("ui_get_window_tree", "Read the top-level windows and bounded UI trees of the original debuggee without taking focus.", """{"properties":{"max_children":{"default":50,"title":"Max Children","type":"integer"},"max_depth":{"default":3,"title":"Max Depth","type":"integer"}},"title":"ui_get_window_treeArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_switch_window", "Select an owned top-level window by AutomationId or name for subsequent discovery.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"}},"title":"ui_switch_windowArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
                 Tool("ui_query", "Read selected fields of matching elements in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["fields"],"title":"ui_queryArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_snapshot", "Capture a named field-limited UI snapshot.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"snapshot":{"title":"Snapshot","type":"string"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["snapshot","fields"],"title":"ui_snapshotArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_diff", "Diff two named UI snapshots.", """{"properties":{"after":{"title":"After","type":"string"},"before":{"title":"Before","type":"string"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"}},"required":["before","after","fields"],"title":"ui_diffArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_events", "Start, read, or stop a bounded selector-scoped UI event buffer.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"buffer_id":{"title":"Buffer Id","type":"string"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"type":"null"}],"default":null,"title":"Fields"},"max_events":{"default":20,"title":"Max Events","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action","buffer_id"],"title":"ui_eventsArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_start", "Start a selector-scoped semantic UI monitor.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"type":"null"}],"default":null,"title":"Fields"},"max_events":{"default":20,"title":"Max Events","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["monitor_id"],"title":"ui_monitor_startArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_poll", "Poll a semantic UI monitor once and return cursor-filtered events.", """{"properties":{"after_cursor":{"default":0,"title":"After Cursor","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"}},"required":["monitor_id"],"title":"ui_monitor_pollArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_wait", "Wait for a semantic UI monitor event or return a bounded timeout.", """{"properties":{"after_cursor":{"default":0,"title":"After Cursor","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"},"poll_interval_ms":{"default":100,"title":"Poll Interval Ms","type":"integer"},"timeout_ms":{"default":1000,"title":"Timeout Ms","type":"integer"}},"required":["monitor_id"],"title":"ui_monitor_waitArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_events", "Return retained semantic UI monitor history without polling.", """{"properties":{"after_cursor":{"default":0,"title":"After Cursor","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"}},"required":["monitor_id"],"title":"ui_monitor_eventsArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_find_element", "Find an element by selector inside the selected owned window. Observe the element before an action.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_find_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_wait_for", "Wait for a matching element in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"timeout":{"default":5,"title":"Timeout","type":"number"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_wait_forArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_maximize_window", "Maximize a top-level window via WindowPattern.\n\n        Args:\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_maximize_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),

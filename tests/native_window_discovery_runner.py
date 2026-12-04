@@ -155,8 +155,15 @@ def _confirm_windows_wait(processes, inventory):
     return remaining, evidence
 
 
+def exited_cleanly(row):
+    return (isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
+            and type(row.get("exit_code")) is int and row["exit_code"] == 0
+            and row.get("forced") is False and type(row.get("remaining_observed_processes")) is int
+            and row["remaining_observed_processes"] == 0)
+
+
 @asynccontextmanager
-async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
+async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=None):
     is_peer = decoy_dir is None
     proc = await asyncio.create_subprocess_exec(
         *command,
@@ -200,6 +207,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
     forced = False
     try:
         yield proc, seen
+    except BaseException as failure:
+        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+        raise
     finally:
         try:
             observe()
@@ -212,7 +222,13 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
             if proc.stdin is not None:
                 proc.stdin.close()
             tail, _ = await asyncio.wait_for(proc.communicate(), 20)
-            require(not tail or not tail.strip(), "unexpected MCP messages on EOF")
+            if tail and tail.strip():
+                try:
+                    require(on_eof is not None, "unexpected MCP messages on EOF")
+                    on_eof(tail)
+                except Exception:
+                    proof["unexpectedEofOutput"] = {"bytes": len(tail), "prefix": tail[:4096].decode("utf-8", errors="replace")}
+                    raise
             _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
             remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
             require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")
@@ -244,7 +260,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 )
 
 
-async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *, journey=None, tools=TOOLS):
+async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
+                       journey=None, tools=TOOLS, after_stop=None, reopen=None, configured_bridge=False):
     if journey is None:
         if cell == "fallback":
             from .native_window_fallback_consumer import fallback_journey as journey
@@ -256,7 +273,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     oracle.mkdir(parents=True)
     decoy.mkdir()
     env = private_environment(
-        workspace, host, debugger, bridge if side == "reference" else None, dotnet
+        workspace, host, debugger, bridge if side == "reference" or configured_bridge else None, dotnet
     )
     label = f"{framework}-{side}" if cell == "primary" else f"{cell}-{framework}-{side}"
     if side == "candidate":
@@ -286,7 +303,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 shares["decoy"],
                 decoy_dir=decoy,
             ) as (decoy_proc, _):
-                async with managed(command, fixture.parent, env, pe, shares["peer"]) as (
+                async with managed(command, fixture.parent, env, pe, shares["peer"], on_eof=lambda tail: wire.accept_tail(tail)) as (
                     proc,
                     seen,
                 ):
@@ -320,6 +337,12 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     require(
                         not stopped.get("isError") and not _tool_error(stopped), "stop_debug failed"
                     )
+                    if after_stop is not None:
+                        async with asyncio.timeout(15):
+                            await after_stop(wire, observations)
+                    if reopen is not None:
+                        async with asyncio.timeout(120):
+                            await reopen(wire, proc, seen, oracle, shares["peer"])
         for root, name in ((oracle, "observation.json"), (decoy, "decoy.json")):
             require(not (root / (name + ".failed.json")).exists(),
                     f"{label}: final {name} was not published")
