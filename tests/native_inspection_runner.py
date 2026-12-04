@@ -361,7 +361,7 @@ async def inspect(wire, journal, source, program, lines):
     require(not mismatches, f"Stopped coordinates or excerpts disagree with the fixture: {mismatches}")
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, source, lines):
+async def observe(side, entry, adapter, environment, cwd, out, program, source, lines, *, controlled=None):
     family = Family()
     journal = Journal(cwd, uuid4().hex, family, program)
     args = ["--legacy-compat"] if side == "candidate" else []
@@ -381,7 +381,10 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             await wire.send(method="notifications/initialized", params={})
             family.sample()
             family.begin()
-            await inspect(wire, journal, source, program, lines)
+            if controlled is None:
+                await inspect(wire, journal, source, program, lines)
+            else:
+                await controlled.capture(wire, family, program)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -404,18 +407,48 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             save(out / "frames.json", wire.frames)
             if journal.path.is_file():
                 shutil.copyfile(journal.path, out / "fixture.jsonl")
+            if controlled is not None and controlled.transcript.is_file():
+                shutil.copyfile(controlled.transcript, out / "controlled.jsonl")
+                save(out / "controlled-observations.json", {"adapterBirth": controlled.adapter_birth, "replies": controlled.observed})
             save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
                  "calls": wire.calls, "target": journal.target, "nonce": journal.nonce, "eof": eof,
                  "forced": forced, "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure})
     require(failure is None, f"{side} inspection reached a real difference or failed: {failure}")
+    fixture_proved = (journal.target is not None if controlled is None
+                      else controlled.adapter_birth is not None and not family.current_targets())
     require(eof and not forced and proc.returncode == 0 and cleanup["complete"] and not cleanup["remaining"]
-            and journal.target is not None and family.current_adapters(str(adapter)),
+            and fixture_proved and family.current_adapters(str(adapter)),
             f"{side} did not prove the entire original family drained")
     if side == "candidate":
         require(any(row["image"] and Path(row["image"]).resolve() == entry.resolve() for row in cleanup["observed"])
                 and not any(Path(row["image"] or "").name.lower().startswith(("python", "pypy"))
                             for row in cleanup["observed"]), "Native inspection did not stay on the standalone route")
-    journal.rows(closed=True)
+    if controlled is None:
+        journal.rows(closed=True)
+
+
+async def capture_controlled(platform):
+    from .native_inspection_adapter import ControlledInspection, publish_adapter
+
+    root, inputs = prepare(platform, FIXTURE)
+    evidence = root / "evidence"
+    native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
+    program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
+    adapter = publish_adapter(root, inputs)
+    save(evidence / "identity.json", {**inputs, "controlledAdapterSha256": sha256(adapter), "diagnostic": True})
+    failures = []
+    for side, entry in (("candidate", native), ("reference", wheel)):
+        directory = root / side
+        directory.mkdir()
+        fixture = ControlledInspection(adapter, directory)
+        environment = private_env(directory, platform, sdk, entry, side == "candidate")
+        try:
+            await observe(side, entry, adapter, {**environment, **fixture.environment()}, directory, evidence / side,
+                          program, project.with_name("Program.cs"), {}, controlled=fixture)
+        except ValueError as exc:
+            failures.append(str(exc))
+    save(evidence / "summary.json", {"diagnostic": True, "card": "NCD-038", "failures": failures, "receipt": None})
+    require(not failures, "; ".join(failures))
 
 
 async def capture(platform):
@@ -456,4 +489,6 @@ async def capture(platform):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    asyncio.run(capture(parser.parse_args().platform))
+    parser.add_argument("--controlled-only", action="store_true")
+    args = parser.parse_args()
+    asyncio.run((capture_controlled if args.controlled_only else capture)(args.platform))

@@ -5,6 +5,7 @@ run-name: >-
       inputs.card == 'NCD-038' && inputs.scope == 'inspection-movement' && 'Native inspection movement and capabilities / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'inspection-source' && 'Native inspection bounded source / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'inspection-windows-path' && 'Native inspection Windows source casing / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-adapter' && 'Native inspection installed controlled adapter / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
@@ -44,6 +45,7 @@ on:
             inspection-movement,
             inspection-source,
             inspection-windows-path,
+            inspection-adapter,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -97,13 +99,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'inspection-source' && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (inputs.scope == 'qualification' || inputs.scope == 'inspection-movement') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'inspection-source' && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (inputs.scope == 'qualification' || inputs.scope == 'inspection-movement' || inputs.scope == 'inspection-adapter') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
     steps:
       - name: Reject an unrelated inspection scope
-        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement' && inputs.scope != 'inspection-source' && inputs.scope != 'inspection-windows-path'
+        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement' && inputs.scope != 'inspection-source' && inputs.scope != 'inspection-windows-path' && inputs.scope != 'inspection-adapter'
         shell: bash
         run: |
-          echo 'Use qualification, preflight, inspection-cancellation, inspection-movement, inspection-source or inspection-windows-path for NCD-038.' >&2
+          echo 'Use a registered inspection scope for NCD-038.' >&2
           exit 1
       - uses: actions/checkout@v6
         with:
@@ -131,17 +133,20 @@ jobs:
         if: inputs.scope == 'inspection-windows-path'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory'
       - uses: actions/setup-python@v6
-        if: inputs.scope == 'qualification'
+        if: inputs.scope == 'qualification' || inputs.scope == 'inspection-adapter'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
-        if: inputs.scope == 'qualification'
+        if: inputs.scope == 'qualification' || inputs.scope == 'inspection-adapter'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe advertised capabilities and held-step cancellation on the installed peers
+        if: inputs.scope == 'inspection-adapter'
+        run: python -m tests.native_inspection_runner ${{ matrix.platform }} --controlled-only
       - name: Observe two installed console peers and their owned debuggee lifetimes
         if: inputs.scope == 'qualification'
         run: python -m tests.native_inspection_runner ${{ matrix.platform }}
       - name: Retain the original client, fixture and ownership evidence
-        if: always() && inputs.scope == 'qualification'
+        if: always() && (inputs.scope == 'qualification' || inputs.scope == 'inspection-adapter')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-038-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
