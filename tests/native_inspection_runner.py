@@ -1,0 +1,350 @@
+"""One stock-adapter inspection diagnostic per installed peer, on hosted console workers."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+from pathlib import Path
+from uuid import uuid4
+
+import psutil
+
+from .installed_reference_consumer import PROTOCOL, Wire
+from .native_inspection_oracle import marker_lines, read_journal
+from .native_install_journey import Family, private_env
+from .native_install_preservation import run
+from .native_install_runner import prepare, require, save, sha256
+
+FIXTURE = "NativeInspectApp"
+PLATFORMS = ("windows-x64", "linux-x64")
+
+
+class InspectionWire(Wire):
+    """One reader retains notices and correlates even out-of-order pause/continue replies."""
+
+    def __init__(self, process):
+        super().__init__(process, frames=[])
+        self.outstanding: dict[int, str] = {}
+        self.inbox: dict[int, dict] = {}
+        self.calls: dict[str, int] = {}
+
+    async def request_tool(self, label, name, **arguments):
+        require(label not in self.calls, f"Duplicate inspection operation: {label}")
+        key = await self.begin("tools/call", {"name": name, "arguments": arguments})
+        self.calls[label] = key
+        self.outstanding[key] = label
+        return key
+
+    async def take(self, key):
+        require(key in self.outstanding, f"Unregistered inspection request: {key}")
+        while key not in self.inbox:
+            frame = await self.receive()
+            if "id" not in frame:
+                require(isinstance(frame.get("method"), str) and "result" not in frame and "error" not in frame,
+                        "Malformed inspection stream notification")
+                continue
+            incoming = frame["id"]
+            require(type(incoming) is int and incoming in self.outstanding and incoming not in self.inbox
+                    and "method" not in frame and (("result" in frame) != ("error" in frame)),
+                    "Unexpected or duplicate response in inspection stream")
+            self.inbox[incoming] = frame
+        self.outstanding.pop(key)
+        frame = self.inbox.pop(key)
+        if "error" in frame:
+            return {"protocolError": frame["error"]}
+        result = frame["result"]
+        content, = result["content"]
+        require(content["type"] == "text", "The tool did not deliver a released text reply")
+        text = content["text"]
+        try:
+            body = json.loads(text)
+        except json.JSONDecodeError:
+            require(result.get("isError") is True, "Non-JSON success in inspection stream")
+            return {"error": text}
+        require(isinstance(body, dict), "Inspection tool body is not an object")
+        require(not result.get("isError") or "error" in body, "Tool error arrived without an explicit refusal")
+        return body
+
+    async def tool(self, label, name=None, **arguments):
+        return await self.take(await self.request_tool(label, name or label, **arguments))
+
+
+def data(reply, *, state=None):
+    require("error" not in reply and "protocolError" not in reply and "data" in reply,
+            f"Expected a successful inspection reply: {reply}")
+    if state is not None:
+        require(reply.get("state") == state, f"Unexpected inspection state: {reply}")
+    return reply["data"]
+
+
+def top_fixture_frame(reply, marker, source, method):
+    frames = data(reply, state="stopped")["frames"]
+    require(isinstance(frames, list) and bool(frames), "Missing actual stack")
+    top = frames[0]
+    location = top.get("source")
+    if isinstance(location, dict):
+        location = location.get("path")
+    require(isinstance(location, str) and Path(location).resolve() == source.resolve()
+            and marker(top["line"]) and method(top["name"]),
+            f"Unexpected source or frame for the actual stop: {top}")
+    return top
+
+
+class Journal:
+    def __init__(self, directory, nonce, family, program):
+        self.directory, self.nonce, self.family, self.program = directory, nonce, family, program
+        self.path = directory / f"{nonce}.jsonl"
+        self.target = None
+
+    def release(self, phase):
+        (self.directory / f"{self.nonce}.{phase}.release").touch(exist_ok=False)
+
+    def rows(self, *, closed=False):
+        if self.target is None or not self.path.is_file():
+            return {}
+        return read_journal(self.path.read_bytes(), nonce=self.nonce, target=self.target, closed=closed)
+
+    async def wait(self, *phases):
+        async with asyncio.timeout(12):
+            while True:
+                self.family.sample(self.program)
+                births = self.family.current_targets()
+                if births:
+                    require(len(births) == 1 and self.target in (None, births[0]), "Ambiguous or replaced inspection target")
+                    self.target = births[0]
+                    rows = self.rows()
+                    if all(phase in rows for phase in phases):
+                        return rows
+                await asyncio.sleep(.035)
+
+
+async def inspect(wire, journal, source, program, lines):
+    started = await wire.tool("entry", "start_debug", program=str(program), cwd=str(source.parent),
+                              pre_build=False, stop_at_entry=True,
+                              env={"NCD038_ORACLE_DIR": str(journal.directory), "NCD038_ORACLE_NONCE": journal.nonce})
+    require(data(started)["success"] is True, "Inspection launch was refused")
+    if started.get("state") != "stopped":
+        entry = await wire.tool("entry-readback", "get_debug_state")
+        require(entry.get("state") == "stopped", "No actual stop at entry")
+    for tag in ("A_CALL", "B_BEGIN", "B_AFTER_FILTERED", "B_BEFORE_FATAL"):
+        data(await wire.tool(f"breakpoint-{tag}", "add_breakpoint", file=str(source), line=lines[tag]))
+
+    pending = await wire.request_tool("continue-to-a", "continue_execution")
+    ready = await journal.wait("a-ready", "b-ready")
+    require(not {"inner", "b-begin"} & ready.keys(), "A worker advanced before its gate")
+    journal.release("a-call")
+    first = await wire.take(pending)
+    thread_a = first.get("thread_id")
+    require(first.get("state") == "stopped" and first.get("reason") == "breakpoint"
+            and type(thread_a) is int and thread_a > 0, "A's breakpoint did not identify a live thread")
+    top_fixture_frame(await wire.tool("default-stack", "get_call_stack"),
+                      lambda line: line == lines["A_CALL"], source, lambda name: "WorkerA" in name)
+    threads = data(await wire.tool("live-threads", "get_threads"), state="stopped")
+    require(isinstance(threads, list) and any(t["id"] == thread_a for t in threads), "Breakpoint thread absent from live inventory")
+    parked = []
+    for thread in threads:
+        if thread["id"] == thread_a:
+            continue
+        label = f"parked-stack-{thread['id']}"
+        reply = await wire.tool(label, "get_call_stack", thread_id=thread["id"], levels=20)
+        if any("WorkerB" in f["name"] for f in (reply.get("data") or {}).get("frames", [])):
+            parked.append(thread["id"])
+    require(len(parked) == 1, "Could not independently identify worker B from its managed method")
+    thread_b, = parked
+    await wire.tool("invalid-live-thread", "get_call_stack", thread_id=max(t["id"] for t in threads) + 1, levels=1)
+    await wire.tool("modules", "get_modules")
+    await wire.tool("sources", "get_loaded_sources")
+    await wire.tool("live-progress", "get_progress")
+    await wire.tool("stop-context-default", "get_stop_context")
+    await wire.tool("stop-context-explicit", "get_stop_context", include_variables=False, include_output_tail=0)
+    await wire.tool("targets-default", "get_step_in_targets")
+    # Acquire A's frame again after reading other threads; native inspection references are scoped.
+    a = top_fixture_frame(await wire.tool("bound-a-stack", "get_call_stack", thread_id=thread_a, levels=1),
+                          lambda line: line == lines["A_CALL"], source, lambda name: "WorkerA" in name)
+    await wire.tool("targets-explicit", "get_step_in_targets", frame_id=a["id"])
+    location = a.get("locationReference")
+    if type(location) is int and location > 0:
+        await wire.tool("real-location", "get_locations", location_reference=location)
+    else:
+        await wire.tool("location-without-advertised-reference", "get_locations", location_reference=1)
+
+    into = await wire.tool("step-into-a", "step_into", thread_id=thread_a)
+    require(into.get("state") == "stopped" and "error" not in into, f"Step into A did not stop: {into}")
+    await wire.tool("old-a-frame", "get_step_in_targets", frame_id=a["id"])
+    if type(location) is int and location > 0:
+        await wire.tool("old-location", "get_locations", location_reference=location)
+    inner = top_fixture_frame(await wire.tool("step-in-stack", "get_call_stack", thread_id=thread_a, levels=2),
+                              lambda line: lines["INNER_VALUE"] - 1 <= line <= lines["INNER_EFFECT"],
+                              source, lambda name: "Inner" in name)
+    over = await wire.tool("step-over-inner", "step_over", thread_id=thread_a)
+    require(over.get("state") == "stopped" and "error" not in over, f"Step over did not stop: {over}")
+    top_fixture_frame(await wire.tool("step-over-stack", "get_call_stack", thread_id=thread_a, levels=2),
+                      lambda line: inner["line"] < line <= lines["INNER_EFFECT"] + 2,
+                      source, lambda name: "Inner" in name)
+    out = await wire.tool("step-out-inner", "step_out")
+    require(out.get("state") == "stopped" and "error" not in out, f"Step out did not stop: {out}")
+    top_fixture_frame(await wire.tool("step-out-stack", "get_call_stack", thread_id=thread_a, levels=1),
+                      lambda line: lines["A_CALL"] <= line <= lines["A_CALL"] + 2,
+                      source, lambda name: "WorkerA" in name)
+
+    for ordinal in (1, 2):
+        resume = await wire.request_tool(f"run-a-{ordinal}", "continue_execution")
+        rows = await journal.wait(f"a-running-{ordinal}")
+        require("b-begin" not in rows, "Worker B bypassed the running-phase gate")
+        pause = await wire.request_tool(f"pause-a-{ordinal}", "pause_execution", **({"thread_id": thread_a} if ordinal == 1 else {}))
+        pause_body, resumed = await wire.take(pause), await wire.take(resume)
+        require("error" not in pause_body and resumed.get("state") == "stopped", "Pause did not settle the running request")
+        await wire.tool(f"pause-stack-{ordinal}", "get_call_stack")
+        journal.release(f"a-resume-{ordinal}")
+
+    pending = await wire.request_tool("continue-to-b", "continue_execution", thread_id=thread_b)
+    journal.release("b-begin")
+    second = await wire.take(pending)
+    require(second.get("state") == "stopped" and second.get("reason") == "breakpoint"
+            and second.get("thread_id") == thread_b, "Breakpoint did not reach independent worker B")
+    top_fixture_frame(await wire.tool("b-stack", "get_call_stack", thread_id=thread_b, levels=1),
+                      lambda line: line == lines["B_BEGIN"], source, lambda name: "WorkerB" in name)
+    data(await wire.tool("filters-none", "configure_exceptions", filters=[]))
+    await wire.tool("continue-filtered", "continue_execution")
+    top_fixture_frame(await wire.tool("filtered-checkpoint", "get_call_stack", thread_id=thread_b, levels=1),
+                      lambda line: line == lines["B_AFTER_FILTERED"], source, lambda name: "WorkerB" in name)
+    require("catch-filtered" in journal.rows(), "The filtered throw did not safely reach its catch")
+    data(await wire.tool("filters-all", "configure_exceptions", filters=["all"]))
+    for ordinal in (1, 2):
+        await wire.tool(f"continue-exception-{ordinal}", "continue_execution")
+        top_fixture_frame(await wire.tool(f"exception-stack-{ordinal}", "get_call_stack", thread_id=thread_b, levels=2),
+                          lambda line: line == lines["B_THROW"], source, lambda name: "Throw" in name)
+        rows = journal.rows()
+        require(f"throw-caught-{ordinal}" in rows and f"catch-caught-{ordinal}" not in rows,
+                "Exception stop was not the distinct still-uncaught iteration")
+        await wire.tool(f"exception-info-{ordinal}", "get_exception_info", thread_id=thread_b)
+        await wire.tool(f"exception-context-{ordinal}", "get_exception_context")
+        await wire.tool(f"exception-shallow-{ordinal}", "get_exception_context", max_frames=1,
+                        include_variables_for_frames=0, max_inner_exceptions=0)
+        await wire.tool(f"exception-inner-{ordinal}", "get_exception_context", max_frames=2,
+                        include_variables_for_frames=1, max_inner_exceptions=1)
+    await wire.tool("continue-terminal-checkpoint", "continue_execution")
+    top_fixture_frame(await wire.tool("terminal-checkpoint", "get_call_stack", thread_id=thread_b, levels=1),
+                      lambda line: line == lines["B_BEFORE_FATAL"], source, lambda name: "WorkerB" in name)
+    require({"catch-caught-1", "catch-caught-2"} <= journal.rows().keys(), "Repeated exception did not complete two distinct catches")
+    data(await wire.tool("filters-unhandled", "configure_exceptions", filters=["user-unhandled"]))
+    await wire.tool("continue-fatal", "continue_execution")
+    await wire.tool("fatal-stack", "get_call_stack", thread_id=thread_b, levels=2)
+    await wire.tool("fatal-exception", "get_exception_info")
+    require({"catch-terminal-filter-sentinel", "b-fatal-about-to-throw"} <= journal.rows().keys(),
+            "Terminal filter did not reach the originally owned fatal throw")
+    await wire.tool("continue-exit", "continue_execution")
+    require(journal.target is not None, "Missing target identity at terminal exception")
+    pid, birth = journal.target
+    async with asyncio.timeout(8):
+        while True:
+            try:
+                current = psutil.Process(pid)
+                original_gone = current.create_time() != birth or current.status() == psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                original_gone = True
+            if original_gone:
+                break
+            await asyncio.sleep(.035)
+    await wire.tool("stop-owner", "stop_debug")
+
+
+async def observe(side, entry, adapter, environment, cwd, out, program, source, lines):
+    family = Family()
+    journal = Journal(cwd, uuid4().hex, family, program)
+    args = ["--legacy-compat"] if side == "candidate" else []
+    args += ["--project", str(source.parent)]
+    env = {**environment, "NETCOREDBG_PATH": str(adapter)}
+    out.mkdir()
+    with (out / "stderr.log").open("xb") as stderr:
+        proc = await asyncio.create_subprocess_exec(str(entry), *args, cwd=cwd, env=env,
+                                                   stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                   stderr=stderr, limit=4 * 1024 * 1024)
+        wire = InspectionWire(proc)
+        failure, eof, forced = None, False, False
+        try:
+            init = await wire.request("initialize", {"protocolVersion": PROTOCOL,
+                                      "clientInfo": {"name": "native-inspection", "version": "1"}, "capabilities": {}})
+            require(init.get("protocolVersion") == PROTOCOL, "Wrong installed MCP dialect")
+            await wire.send(method="notifications/initialized", params={})
+            family.sample()
+            family.begin()
+            await inspect(wire, journal, source, program, lines)
+        except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
+            failure = f"{type(exc).__name__}: {exc}"
+        finally:
+            proc.stdin.close()
+            try:
+                async with asyncio.timeout(10):
+                    remaining = await proc.stdout.read()
+                    if remaining:
+                        (out / "stdout-after-input-eof.log").write_bytes(remaining)
+                    require(not remaining, "Unexpected stdout remained after inspection requests")
+                    await proc.wait()
+                    eof = True
+            except (TimeoutError, ValueError) as exc:
+                failure = failure or f"{type(exc).__name__}: {exc}"
+                if proc.returncode is None:
+                    forced = True
+                    proc.kill()
+                    await proc.wait()
+            cleanup = await family.closed()
+            save(out / "frames.json", wire.frames)
+            if journal.path.is_file():
+                shutil.copyfile(journal.path, out / "fixture.jsonl")
+            save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
+                 "calls": wire.calls, "target": journal.target, "nonce": journal.nonce, "eof": eof,
+                 "forced": forced, "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure})
+    require(failure is None, f"{side} inspection reached a real difference or failed: {failure}")
+    require(eof and not forced and proc.returncode == 0 and cleanup["complete"] and not cleanup["remaining"]
+            and journal.target is not None and family.current_adapters(str(adapter)),
+            f"{side} did not prove the entire original family drained")
+    if side == "candidate":
+        require(any(row["image"] and Path(row["image"]).resolve() == entry.resolve() for row in cleanup["observed"])
+                and not any(Path(row["image"] or "").name.lower().startswith(("python", "pypy"))
+                            for row in cleanup["observed"]), "Native inspection did not stay on the standalone route")
+    journal.rows(closed=True)
+
+
+async def capture(platform):
+    root, inputs = prepare(platform, FIXTURE)
+    evidence = root / "evidence"
+    native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
+    source = project.with_name("Program.cs")
+    program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
+    pdb = program.with_suffix(".pdb")
+    lines = marker_lines(source)
+    setup_dir = root / "stock-setup"
+    setup_dir.mkdir()
+    env = private_env(setup_dir, platform, sdk, native, True)
+    setup = await run(native, ["--legacy-compat", "--setup"], cwd=setup_dir, env=env)
+    save(evidence / "stock-setup.json", setup)
+    require(setup["code"] == 0, "Could not provision verified stock adapter on the isolated worker")
+    config = json.loads(setup["stdout"])["mcpServers"]["netcoredbg"]
+    stock = Path(config["env"]["NETCOREDBG_PATH"]).resolve(strict=True)
+    require(stock.is_relative_to(setup_dir / "home"), "Unexpected adapter path outside the private setup")
+    save(evidence / "identity.json", {**inputs, "stockSha256": sha256(stock), "fixtureSha256": sha256(program),
+         "pdbSha256": sha256(pdb), "sourceSha256": sha256(source), "sourceMarkers": lines, "diagnostic": True})
+    failures = []
+    for side, entry in (("candidate", native), ("reference", wheel)):
+        directory = root / side
+        directory.mkdir()
+        private = private_env(directory, platform, sdk, entry, side == "candidate")
+        shutil.copytree(stock.parent, directory / "stock")
+        adapter = directory / "stock" / stock.name
+        require(sha256(adapter) == sha256(stock), "The two sides did not start with the same stock adapter")
+        try:
+            await observe(side, entry, adapter, private, directory, evidence / side, program, source, lines)
+        except ValueError as exc:
+            failures.append(str(exc))
+    save(evidence / "summary.json", {"diagnostic": True, "card": "NCD-038", "failures": failures, "receipt": None})
+    require(not failures, "; ".join(failures))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=PLATFORMS)
+    asyncio.run(capture(parser.parse_args().platform))

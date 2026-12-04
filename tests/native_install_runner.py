@@ -96,7 +96,7 @@ def admit(label):
     return Path(env['RUNNER_TEMP']).resolve(strict=True) / f"install-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
 
 
-def prepare(label):
+def prepare(label, fixture: str = 'NativePauseApp'):
     root = admit(label)
     root.mkdir()
     evidence = root / 'evidence'
@@ -139,10 +139,10 @@ def prepare(label):
     wheel = fetch_wheel(root)
     _, reference = install_reference(root / 'oracle', wheel, release_dependencies(root))
     require(reference.is_file(), 'released console script missing')
-    sample = TESTS / 'fixtures/NativePauseApp'
+    sample = TESTS / 'fixtures' / fixture
     project_dir = root / 'project'
     shutil.copytree(sample, project_dir, ignore=shutil.ignore_patterns('bin', 'obj'))
-    project = project_dir / 'NativePauseApp.csproj'
+    project = project_dir / f'{fixture}.csproj'
     run(sdk, 'build', project, '-c', 'Debug', cwd=project_dir)
     readme = subprocess.check_output(['git', 'show', f'{RELEASE}:README.md'], cwd=REPO)
     (evidence / 'released-readme.md').write_bytes(readme)
