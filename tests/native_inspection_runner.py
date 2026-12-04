@@ -14,7 +14,7 @@ from uuid import uuid4
 import psutil
 
 from .installed_reference_consumer import PROTOCOL, Wire
-from .native_inspection_oracle import marker_lines, read_journal
+from .native_inspection_oracle import marker_lines, matches_execution_location, read_journal
 from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
@@ -175,6 +175,12 @@ async def start_and_observe_entry(wire, journal, source, program):
 
 
 async def inspect(wire, journal, source, program, lines):
+    mismatches = []
+
+    def compare_location(label, reply, frame):
+        if not matches_execution_location(reply, frame):
+            mismatches.append(label)
+
     await start_and_observe_entry(wire, journal, source, program)
     for tag in ("A_CALL", "B_BEGIN", "B_AFTER_FILTERED", "B_BEFORE_FATAL"):
         data(await wire.tool(f"breakpoint-{tag}", "add_breakpoint", file=str(source), line=lines[tag]))
@@ -187,8 +193,9 @@ async def inspect(wire, journal, source, program, lines):
     thread_a = first.get("thread_id")
     require(first.get("state") == "stopped" and first.get("reason") == "breakpoint"
             and type(thread_a) is int and thread_a > 0, "A's breakpoint did not identify a live thread")
-    top_fixture_frame(await wire.tool("default-stack", "get_call_stack"),
-                      lambda line: line == lines["A_CALL"], source, lambda name: "WorkerA" in name)
+    entry_frame = top_fixture_frame(await wire.tool("default-stack", "get_call_stack"),
+                                    lambda line: line == lines["A_CALL"], source, lambda name: "WorkerA" in name)
+    compare_location("continue-to-a", first, entry_frame)
     threads = data(await wire.tool("live-threads", "get_threads"), state="stopped")
     require(isinstance(threads, list) and any(t["id"] == thread_a for t in threads), "Breakpoint thread absent from live inventory")
     parked = []
@@ -226,16 +233,19 @@ async def inspect(wire, journal, source, program, lines):
     inner = top_fixture_frame(await wire.tool("step-in-stack", "get_call_stack", thread_id=thread_a, levels=2),
                               lambda line: lines["INNER_VALUE"] - 1 <= line <= lines["INNER_EFFECT"],
                               source, lambda name: "Inner" in name)
+    compare_location("step-into-a", into, inner)
     over = await wire.tool("step-over-inner", "step_over", thread_id=thread_a)
     require(over.get("state") == "stopped" and "error" not in over, f"Step over did not stop: {over}")
-    top_fixture_frame(await wire.tool("step-over-stack", "get_call_stack", thread_id=thread_a, levels=2),
-                      lambda line: inner["line"] < line <= lines["INNER_EFFECT"] + 2,
-                      source, lambda name: "Inner" in name)
+    over_frame = top_fixture_frame(await wire.tool("step-over-stack", "get_call_stack", thread_id=thread_a, levels=2),
+                                   lambda line: inner["line"] < line <= lines["INNER_EFFECT"] + 2,
+                                   source, lambda name: "Inner" in name)
+    compare_location("step-over-inner", over, over_frame)
     out = await wire.tool("step-out-inner", "step_out")
     require(out.get("state") == "stopped" and "error" not in out, f"Step out did not stop: {out}")
-    top_fixture_frame(await wire.tool("step-out-stack", "get_call_stack", thread_id=thread_a, levels=1),
-                      lambda line: lines["A_CALL"] <= line <= lines["A_CALL"] + 2,
-                      source, lambda name: "WorkerA" in name)
+    out_frame = top_fixture_frame(await wire.tool("step-out-stack", "get_call_stack", thread_id=thread_a, levels=1),
+                                  lambda line: lines["A_CALL"] <= line <= lines["A_CALL"] + 2,
+                                  source, lambda name: "WorkerA" in name)
+    compare_location("step-out-inner", out, out_frame)
 
     for ordinal in (1, 2):
         resume = await wire.request_tool(f"run-a-{ordinal}", "continue_execution")
@@ -244,7 +254,9 @@ async def inspect(wire, journal, source, program, lines):
         pause = await wire.request_tool(f"pause-a-{ordinal}", "pause_execution", **({"thread_id": thread_a} if ordinal == 1 else {}))
         pause_body, resumed = await wire.take(pause), await wire.take(resume)
         require("error" not in pause_body and resumed.get("state") == "stopped", "Pause did not settle the running request")
-        await wire.tool(f"pause-stack-{ordinal}", "get_call_stack")
+        pause_frames = data(await wire.tool(f"pause-stack-{ordinal}", "get_call_stack"), state="stopped")["frames"]
+        require(bool(pause_frames), "Pause left no inspectable stack")
+        compare_location(f"run-a-{ordinal}", resumed, pause_frames[0])
         journal.release(f"a-resume-{ordinal}")
 
     pending = await wire.request_tool("continue-to-b", "continue_execution", thread_id=thread_b)
@@ -252,18 +264,21 @@ async def inspect(wire, journal, source, program, lines):
     second = await wire.take(pending)
     require(second.get("state") == "stopped" and second.get("reason") == "breakpoint"
             and second.get("thread_id") == thread_b, "Breakpoint did not reach independent worker B")
-    top_fixture_frame(await wire.tool("b-stack", "get_call_stack", thread_id=thread_b, levels=1),
-                      lambda line: line == lines["B_BEGIN"], source, lambda name: "WorkerB" in name)
+    b_frame = top_fixture_frame(await wire.tool("b-stack", "get_call_stack", thread_id=thread_b, levels=1),
+                                lambda line: line == lines["B_BEGIN"], source, lambda name: "WorkerB" in name)
+    compare_location("continue-to-b", second, b_frame)
     data(await wire.tool("filters-none", "configure_exceptions", filters=[]))
-    await wire.tool("continue-filtered", "continue_execution")
-    top_fixture_frame(await wire.tool("filtered-checkpoint", "get_call_stack", thread_id=thread_b, levels=1),
-                      lambda line: line == lines["B_AFTER_FILTERED"], source, lambda name: "WorkerB" in name)
+    filtered = await wire.tool("continue-filtered", "continue_execution")
+    filtered_frame = top_fixture_frame(await wire.tool("filtered-checkpoint", "get_call_stack", thread_id=thread_b, levels=1),
+                                       lambda line: line == lines["B_AFTER_FILTERED"], source, lambda name: "WorkerB" in name)
+    compare_location("continue-filtered", filtered, filtered_frame)
     require("catch-filtered" in journal.rows(), "The filtered throw did not safely reach its catch")
     data(await wire.tool("filters-all", "configure_exceptions", filters=["all"]))
     for ordinal in (1, 2):
-        await wire.tool(f"continue-exception-{ordinal}", "continue_execution")
-        top_fixture_frame(await wire.tool(f"exception-stack-{ordinal}", "get_call_stack", thread_id=thread_b, levels=2),
-                          lambda line: line == lines["B_THROW"], source, lambda name: "Throw" in name)
+        thrown = await wire.tool(f"continue-exception-{ordinal}", "continue_execution")
+        thrown_frame = top_fixture_frame(await wire.tool(f"exception-stack-{ordinal}", "get_call_stack", thread_id=thread_b, levels=2),
+                                        lambda line: line == lines["B_THROW"], source, lambda name: "Throw" in name)
+        compare_location(f"continue-exception-{ordinal}", thrown, thrown_frame)
         rows = journal.rows()
         require(f"throw-caught-{ordinal}" in rows and f"catch-caught-{ordinal}" not in rows,
                 "Exception stop was not the distinct still-uncaught iteration")
@@ -273,13 +288,16 @@ async def inspect(wire, journal, source, program, lines):
                         include_variables_for_frames=0, max_inner_exceptions=0)
         await wire.tool(f"exception-inner-{ordinal}", "get_exception_context", max_frames=2,
                         include_variables_for_frames=1, max_inner_exceptions=1)
-    await wire.tool("continue-terminal-checkpoint", "continue_execution")
-    top_fixture_frame(await wire.tool("terminal-checkpoint", "get_call_stack", thread_id=thread_b, levels=1),
-                      lambda line: line == lines["B_BEFORE_FATAL"], source, lambda name: "WorkerB" in name)
+    terminal = await wire.tool("continue-terminal-checkpoint", "continue_execution")
+    terminal_frame = top_fixture_frame(await wire.tool("terminal-checkpoint", "get_call_stack", thread_id=thread_b, levels=1),
+                                     lambda line: line == lines["B_BEFORE_FATAL"], source, lambda name: "WorkerB" in name)
+    compare_location("continue-terminal-checkpoint", terminal, terminal_frame)
     require({"catch-caught-1", "catch-caught-2"} <= journal.rows().keys(), "Repeated exception did not complete two distinct catches")
     data(await wire.tool("filters-unhandled", "configure_exceptions", filters=["user-unhandled"]))
-    await wire.tool("continue-fatal", "continue_execution")
-    await wire.tool("fatal-stack", "get_call_stack", thread_id=thread_b, levels=2)
+    fatal = await wire.tool("continue-fatal", "continue_execution")
+    fatal_frame = top_fixture_frame(await wire.tool("fatal-stack", "get_call_stack", thread_id=thread_b, levels=2),
+                                    lambda line: line == lines["B_THROW"], source, lambda name: "Throw" in name)
+    compare_location("continue-fatal", fatal, fatal_frame)
     await wire.tool("fatal-exception", "get_exception_info")
     require({"catch-terminal-filter-sentinel", "b-fatal-about-to-throw"} <= journal.rows().keys(),
             "Terminal filter did not reach the originally owned fatal throw")
@@ -289,6 +307,7 @@ async def inspect(wire, journal, source, program, lines):
         while journal.alive():
             await asyncio.sleep(.035)
     await wire.tool("stop-owner", "stop_debug")
+    require(not mismatches, f"Movement locations disagree with the independently observed stopped stack: {mismatches}")
 
 
 async def observe(side, entry, adapter, environment, cwd, out, program, source, lines):

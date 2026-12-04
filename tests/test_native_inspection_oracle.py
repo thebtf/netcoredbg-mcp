@@ -6,11 +6,28 @@ from types import SimpleNamespace
 
 import pytest
 
-from .native_inspection_oracle import read_journal
+from .native_inspection_oracle import matches_execution_location, read_journal
 from .native_inspection_runner import InspectionWire, Journal, inspect
 
 NONCE = "f1e2d3c4b5a64789a0b1c2d3e4f50617"
 TARGET = (9120, 1_800_000_000.0)
+
+
+@pytest.mark.parametrize("frame", [
+    {"source": {"path": "src/Program.cs"}, "line": 42, "name": "Managed.Run()"},
+    {"source": None, "line": 0, "name": "System.Threading.Monitor.Wait()"},
+])
+def test_execution_location_requires_current_frame_coordinates(frame):
+    file = frame["source"]["path"] if frame["source"] else None
+    location = {"file": file, "line": frame["line"], "function": frame["name"]}
+    reply = {"state": "stopped", "location": location}
+    assert matches_execution_location(reply, frame)
+    assert not matches_execution_location({"state": "stopped"}, frame)
+    assert not matches_execution_location({**reply, "state": "unknown"}, frame)
+    assert not matches_execution_location({**reply, "error": "unconfirmed"}, frame)
+    for key, wrong in [("line", frame["line"] + 1), ("file", "Different.cs"), ("function", "Stale.Stop"), ("line", False)]:
+        assert not matches_execution_location({**reply, "location": {**location, key: wrong}}, frame)
+    assert not matches_execution_location({**reply, "location": {"line": frame["line"], "function": frame["name"]}}, frame)
 
 
 def sample(n, worker, phase, value=None):

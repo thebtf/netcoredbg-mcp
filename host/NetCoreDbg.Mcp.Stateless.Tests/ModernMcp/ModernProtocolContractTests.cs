@@ -1772,6 +1772,7 @@ public sealed class ModernProtocolContractTests
     [InlineData("step_over", "hold-location", "next", true)]
     [InlineData("step_into", "hold-location", "stepIn", true)]
     [InlineData("step_out", "hold-location", "stepOut", true)]
+    [InlineData("step_over", "success", "next", true)]
     [InlineData("step_over", "hold-location-then-restop", "next", false)]
     [InlineData("step_over", "refused", "next", false)]
     public async Task LegacyCompat_ExecutionLocation_DescribesOnlyTheObservedStop(string tool, string stackMode, string command, bool hasLocation)
@@ -1794,7 +1795,7 @@ public sealed class ModernProtocolContractTests
             await driver.WaitForFixtureEventAsync("stopped", observation.Token);
             _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
             var pending = LegacyConsoleCallAsync(driver, tool, new JsonObject(), owner, TimeSpan.FromSeconds(10));
-            if (stackMode != "refused")
+            if (stackMode.StartsWith("hold-location", StringComparison.Ordinal))
             {
                 try
                 {
@@ -1811,9 +1812,9 @@ public sealed class ModernProtocolContractTests
             if (hasLocation)
                 Assert.True(JsonNode.DeepEquals(new JsonObject
                 {
-                    ["file"] = "C:/markers/Inspected.cs",
-                    ["line"] = 42,
-                    ["function"] = "Inspection.StepMarker",
+                    ["file"] = stackMode == "success" ? null : "C:/markers/Inspected.cs",
+                    ["line"] = stackMode == "success" ? 0 : 42,
+                    ["function"] = stackMode == "success" ? "frame" : "Inspection.StepMarker",
                 }, stepped["location"]));
             else
                 Assert.False(stepped.ContainsKey("location"));

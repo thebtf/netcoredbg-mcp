@@ -25,6 +25,18 @@ MARKERS = (
 )
 
 
+def matches_execution_location(reply: dict, frame: dict) -> bool:
+    location = reply.get("location")
+    source = frame.get("source")
+    if isinstance(source, dict):
+        source = source.get("path")
+    return (reply.get("state") == "stopped" and "error" not in reply and "protocolError" not in reply
+            and isinstance(location, dict) and "file" in location
+            and type(location.get("line")) is int and location["line"] == frame.get("line")
+            and isinstance(location.get("function"), str) and location["function"] == frame.get("name")
+            and location["file"] == source)
+
+
 def marker_lines(source: Path) -> dict[str, int]:
     lines = source.read_text(encoding="utf-8-sig").splitlines()
     result = {}

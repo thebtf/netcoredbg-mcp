@@ -5418,7 +5418,7 @@ internal static partial class Program
             int? exit_code, string message, string[] next_actions,
             [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LegacyExecutionLocation? location);
 
-        private sealed record LegacyExecutionLocation(string file, long line, string function);
+        private sealed record LegacyExecutionLocation(string? file, long line, string function);
 
         private sealed class LegacyExecutionObservation
         {
@@ -5434,7 +5434,7 @@ internal static partial class Program
                 try
                 {
                     var frame = await session.GetExecutionFrameAsync(stop, deadline.Token).ConfigureAwait(false);
-                    if (frame is { Source.Length: > 0, Line: > 0 })
+                    if (frame is not null)
                     {
                         Session = session;
                         Stop = stop;
