@@ -1064,7 +1064,7 @@ def _cancellations(capture, cell, side):
         cursor = {"monitor_id": args.get("monitor_id"), "after_cursor": args.get("after_cursor")}
         require(cursor == {"monitor_id": "monitor", "after_cursor": 4}, "cancelled another monitor or cursor")
         barrier = [rid for issued, rid in tools if positions["sent", key] < issued < pos]
-        require(len(barrier) == 1, f"{cell}/{side}: no live read while wait was outstanding")
+        require(len(barrier) == 2, f"{cell}/{side}: no live history and window read while wait was outstanding")
         bid = barrier[0]
         req = index["sent", bid]
         res = index.get(("received", bid))
@@ -1072,6 +1072,16 @@ def _cancellations(capture, cell, side):
                 and positions["received", bid] < pos, f"{cell}/{side}: no reply to the pre-cancel history read")
         require(_page(Call("ui_monitor_events", cursor, req, res))["body"]["next_cursor"] == 4,
                 "wait was not on the retained cursor")
+        query_id = barrier[1]
+        qr, qp = index["sent", query_id], index.get(("received", query_id))
+        query_args = {"automation_id": KEPT, "fields": ["enabled"]}
+        require(qr["params"] == {"name": "ui_query", "arguments": query_args} and qp is not None
+                and positions["received", bid] < positions["sent", query_id] < positions["received", query_id] < pos,
+                f"{cell}/{side}: owned window read did not return before cancellation")
+        query = Call("ui_query", query_args, qr, qp)
+        require(query.error is None and query.body.get("status") == "PASS"
+                and query.body.get("elements") == [{"element_id": KEPT, "enabled": True}],
+                f"{cell}/{side}: expected a live read of the retained control")
         next_two = [(p, i) for p, i in tools if p > pos][:2]
         require(len(next_two) == 2, f"{cell}/{side}: no same-session recovery after cancel")
         start = frames[pos].get("monotonicNs")

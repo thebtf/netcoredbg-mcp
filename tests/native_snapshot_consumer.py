@@ -312,6 +312,9 @@ class Session:
         again = await self.capture("again")
         calls.append(again)
         capture_rows(again, "again", after)
+        restarted = await call(self.wire, "restart_debug", {"rebuild": True})
+        require(restarted.error == "Cannot rebuild on restart: no build_project in saved configuration",
+                f"invalid rebuild did not refuse before retirement: {restarted.envelope}")
         return_capture = await call(self.wire, "ui_diff",
                                     {"before": "later", "after": "again", "fields": FIELDS})
         calls.append(return_capture)
@@ -401,6 +404,25 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     return recorder
 
 
+async def compare_retained_field(wire, name, selector, field):
+    projection = await call(wire, 'ui_snapshot', {'snapshot': 'projection', 'fields': ['enabled'], **selector})
+    rows = checked(projection, 'PASS')['elements']
+    require(len(rows) == 1 and field not in rows[0], 'comparator snapshot did not omit the measured field')
+    diff = await call(wire, 'ui_diff', {'before': name, 'after': 'projection', 'fields': [field]})
+    return projection, diff, rows[0]['element_id']
+
+
+def retained_before(result, name, field, element_id):
+    data = checked(result, 'PASS')
+    changes = data.get('changed')
+    require(data.get('before') == name and data.get('after') == 'projection' and data.get('fields') == [field]
+            and data.get('added') == data.get('removed') == [] and isinstance(changes, list) and len(changes) == 1
+            and changes[0].get('element_id') == element_id, 'stored snapshot did not differ at the observed element')
+    values = changes[0].get('changes', {}).get(field, {})
+    require(set(values) == {'before', 'after'} and values['after'] is None, 'stored field comparison used another value')
+    return values['before']
+
+
 async def large_snapshot_journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side):
     require(framework == 'wpf' and oracle_dir != decoy_dir, 'expected a separate owned WPF fixture')
     oracle = SnapshotOracle(oracle_dir)
@@ -421,7 +443,7 @@ async def large_snapshot_journey(wire, fixture_dll, oracle_dir, decoy_dir, frame
     fields = ['text']
     selector = {'automation_id': 'SnapshotLargeText'}
     snapshot = await call(wire, 'ui_snapshot', {'snapshot': 'large', 'fields': fields, **selector})
-    unchanged = await call(wire, 'ui_diff', {'before': 'large', 'after': 'large', 'fields': fields})
+    projection, compared, element_id = await compare_retained_field(wire, 'large', selector, 'text')
     after, actual = await oracle.observe('snapshot-sample', wire.next_id, large=True)
     require(actual == fingerprint and (after['pid'], after['started'], after['windows']['main']['hwnd']) ==
             (before['pid'], before['started'], before['windows']['main']['hwnd']), 'receiver changed during snapshot')
@@ -440,21 +462,23 @@ async def large_snapshot_journey(wire, fixture_dll, oracle_dir, decoy_dir, frame
         result = 'complete' if observed == fingerprint else 'incomplete'
     else:
         require(snapshot.error or capture.get('status') in ('FAIL', 'BLOCKED'), 'capture did not report a recognized outcome')
-    diff = unchanged.body
-    stored = not unchanged.error and diff.get('status') == 'PASS'
+    stored = not compared.error and compared.body.get('status') == 'PASS'
     if stored:
-        require(diff.get('before') == diff.get('after') == 'large' and diff.get('fields') == fields and
-                all(diff.get(k) == [] for k in ('added', 'removed', 'changed')), 'same-name snapshot diff was not unchanged')
+        retained = retained_before(compared, 'large', 'text', element_id)
+        require(isinstance(retained, str) and {'length': len(retained), 'sha256': sha256(retained.encode()).hexdigest()} == fingerprint,
+                'retained text differs from the independently sampled field')
     else:
-        require(not unchanged.error and diff.get('status') == 'FAIL' and diff.get('reason') == 'snapshot not found'
-                and diff.get('available_snapshots') == [], 'same-name diff did not establish the absence of the snapshot')
+        diff = checked(compared, 'FAIL')
+        require(result == 'refused' and diff.get('reason') == 'snapshot not found'
+                and diff.get('available_snapshots') == ['projection'], 'diff did not establish the absence of the refused snapshot')
 
     recorder = Recorder(framework, side, 'primary')
     recorder.record('tool:ui_snapshot', 'one field observed independently in the original fixture', {
         'status': result, 'observed': observed, 'expected': fingerprint,
         'refusal': snapshot.error or capture.get('reason'),
     }, [snapshot])
-    recorder.record('tool:ui_diff', 'stored name checked without recapture', {'stored': stored}, [unchanged])
+    recorder.record('tool:ui_diff', 'stored text checked against the fixture with a field-omitting projection',
+                    {'stored': stored}, [projection, compared])
     return recorder
 
 
@@ -477,7 +501,8 @@ async def late_selection_journey(wire, fixture_dll, oracle_dir, decoy_dir, frame
     witness_log(decoy_dir, 'before-late-selection', foreign[1], next_request=wire.next_id)
     args = {'snapshot': 'late', 'automation_id': 'SnapshotLargeText', 'fields': ['selection']}
     reply = await call(wire, 'ui_snapshot', args)
-    stored = await call(wire, 'ui_diff', {'before': 'late', 'after': 'late', 'fields': ['selection']})
+    projection, compared, element_id = await compare_retained_field(
+        wire, 'late', {'automation_id': 'SnapshotLargeText'}, 'selection')
     after, _ = await oracle.observe('snapshot-sample', wire.next_id)
     require(read_observation(oracle_dir)['snapshotLargeText'] == field, 'fixture selection changed across reads')
     require((after['pid'], after['started'], after['windows']['main']['hwnd']) ==
@@ -490,11 +515,12 @@ async def late_selection_journey(wire, fixture_dll, oracle_dir, decoy_dir, frame
     selection = capture['elements'][0].get('selection', {})
     require(selection.get('selected_text') == 'L' and selection.get('start') == field['selectionStart'] and
             selection.get('end') == field['selectionStart'] + field['selectionLength'], 'selection text or offset differs from the fixture')
-    diff = checked(stored, 'PASS')
-    require(all(diff.get(k) == [] for k in ('added', 'removed', 'changed')), 'same-name selection snapshot was not retained')
+    require(retained_before(compared, 'late', 'selection', element_id) == selection,
+            'retained selection text or offsets differ from the independently sampled field')
     recorder = Recorder(framework, side, 'primary')
     recorder.record('tool:ui_snapshot', 'one character selected after a large document prefix', selection, [reply])
-    recorder.record('tool:ui_diff', 'stored selection checked without recapture', {'stored': True}, [stored])
+    recorder.record('tool:ui_diff', 'stored selection checked against the fixture with a field-omitting projection',
+                    {'stored': True}, [projection, compared])
     return recorder
 
 

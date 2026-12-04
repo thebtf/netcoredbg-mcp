@@ -14,6 +14,8 @@ internal sealed class LegacyUiEventBufferStore
     internal const int MaximumEvents = 20;
     internal static readonly string[] DefaultFields = ["focus", "selection", "text"];
 
+    private const int MaximumReservedObservations = 512;
+    private int _reservedObservations;
     private readonly Dictionary<string, LegacyUiEventBuffer> _buffers = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
@@ -70,8 +72,18 @@ internal sealed class LegacyUiEventBufferStore
         {
             if (_buffers.ContainsKey(bufferId))
                 return Duplicate(bufferId);
-            _buffers[bufferId] = new LegacyUiEventBuffer(selector.DeepClone().AsObject(), [.. fields],
-                Math.Clamp(maxEvents, 1, MaximumEvents), baseline.DeepClone().AsObject());
+            var limit = Math.Clamp(maxEvents, 1, MaximumEvents);
+            var reservation = ObservationReservation(limit);
+            if (reservation > MaximumReservedObservations - _reservedObservations)
+                return new JsonObject
+                {
+                    ["status"] = "BLOCKED",
+                    ["reason"] = "UI event buffer capacity reached",
+                    ["buffer_id"] = bufferId,
+                };
+            _buffers.Add(bufferId, new LegacyUiEventBuffer(selector.DeepClone().AsObject(), [.. fields],
+                limit, baseline.DeepClone().AsObject()));
+            _reservedObservations += reservation;
         }
 
         return new JsonObject
@@ -141,6 +153,7 @@ internal sealed class LegacyUiEventBufferStore
         {
             if (!_buffers.Remove(bufferId, out var buffer))
                 return null;
+            _reservedObservations -= ObservationReservation(buffer.MaximumEvents);
             return new JsonObject
             {
                 ["status"] = "PASS",
@@ -207,6 +220,9 @@ internal sealed class LegacyUiEventBufferStore
             : baseline["element_count"] is JsonValue total && total.TryGetValue<int>(out var reported) && reported >= 0
                 ? reported
                 : 0;
+
+    // Each event can keep fields from both adjacent bounded observations, plus the active baseline.
+    private static int ObservationReservation(int maxEvents) => 1 + 2 * maxEvents;
 
     private static int OldestCursor(LegacyUiEventBuffer buffer) =>
         buffer.Events.Count != 0 ? buffer.Events[0]["sequence"]!.GetValue<int>() : buffer.NextSequence;

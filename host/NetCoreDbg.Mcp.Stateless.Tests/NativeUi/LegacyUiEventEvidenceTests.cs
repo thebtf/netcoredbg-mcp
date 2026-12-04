@@ -229,6 +229,37 @@ public sealed class LegacyUiEventEvidenceTests
     }
 
     [Fact]
+    public void Store_RefusesNewHistoryAtCapacityWithoutEvictionAndReleasesCapacityOnStop()
+    {
+        var store = NewStore();
+        var baseline = Observation("row-1", ("text", "before"));
+        JsonObject Start(string name) => Call(store, "MonitorStart", name, Selector(), new[] { "text" }, 20, baseline)!;
+        Assert.Equal("PASS", (string?)Start("original")["status"]);
+        Assert.Equal("PASS", (string?)Start("to-stop")["status"]);
+        JsonObject? full = null;
+        string? refused = null;
+        for (var index = 0; index < 64; index++)
+        {
+            var name = $"buffer-{index}";
+            var started = Start(name);
+            if ((string?)started["status"] == "PASS") continue;
+            full = started;
+            refused = name;
+            break;
+        }
+        Assert.Equal("BLOCKED", (string?)full?["status"]);
+        Assert.Null(Call(store, "MonitorEvents", refused!, JsonValue.Create(0)));
+        var existing = Call(store, "MonitorPoll", "original", Observation("row-1", ("text", "after")), JsonValue.Create(0))!;
+        var recorded = Assert.Single(existing["events"]!.AsArray());
+        Assert.Equal("before", (string?)recorded?["changes"]?["text"]?["before"]);
+        Assert.Equal("after", (string?)recorded?["changes"]?["text"]?["after"]);
+
+        Assert.Equal("PASS", (string?)Call(store, "Stop", "to-stop")?["status"]);
+        Assert.Equal("PASS", (string?)Start(refused!)["status"]);
+        Assert.Single(Call(store, "MonitorEvents", "original", JsonValue.Create(0))!["events"]!.AsArray());
+    }
+
+    [Fact]
     public void Store_ReportsAMissingBufferWithSortedAvailableNames()
     {
         var store = NewStore();
@@ -294,27 +325,6 @@ public sealed class LegacyUiEventEvidenceTests
 
     private static JsonObject Envelope(CallToolResult result) =>
         JsonNode.Parse(result.StructuredContent!.Value.GetRawText())!.AsObject();
-
-    [Fact]
-    public void MonitorRead_CanJoinACancelDrainingWaitButCannotRetargetTheWindow()
-    {
-        var scope = NewScope();
-        var enter = scope.GetType().GetMethod("TryEnter", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var exit = scope.GetType().GetMethod("Exit", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        bool Try(bool monitor) => (bool)enter.Invoke(scope, [monitor])!;
-        void Leave(bool monitor) => exit.Invoke(scope, [monitor]);
-        Assert.True(Try(true));  // waiting on a quiet cursor
-        Assert.True(Try(true));  // a fresh poll can line up for the next provider read
-        Assert.False(Try(false));
-        Leave(true);
-        Assert.False(Try(false));
-        Leave(true);
-        Assert.True(Try(false));
-        Assert.False(Try(true));
-        Leave(false);
-        Assert.True(Try(true));
-        Leave(true);
-    }
 
     [Fact]
     public void Host_RefusesUnknownFieldsBeforeAnyWindowForBothStartTools()

@@ -1,5 +1,6 @@
 """Exercise retirement and live EOF through two ordinary, independently registered stdio clients."""
 
+import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
@@ -143,7 +144,23 @@ class Lifetime:
             require_success(await self.invoke('B', second, 'B-before-eof', 'ui_monitor_events', {'monitor_id': b}))
         self.trace['steps'].append({'owner': 'B', 'label': 'B-eof'})
         await self.observe_change('A', wire, 'A2', a_oracle, a)
+        pending = None
+        params = {'name': 'ui_monitor_wait', 'arguments': {
+            'monitor_id': a, 'after_cursor': 1, 'timeout_ms': 60_000, 'poll_interval_ms': 30_000,
+        }}
+        if self.side == 'candidate':
+            pending = await wire.begin('tools/call', params)
+            read = await call(wire, 'ui_query', {'automation_id': MUTABLE, 'fields': FIELDS})
+            require(read.body.get('elements') == [{'element_id': MUTABLE, 'enabled': False}]
+                    and not any(f['direction'] == 'received' and json.loads(f['text']).get('id') == pending
+                                for f in wire.frames), 'wait was not pending on the unchanged live window')
         require_success(await self.invoke('A', wire, 'A2-stop', 'stop_debug', {}))
+        if pending is not None:
+            response = await asyncio.wait_for(wire.response(pending), 8)
+            request = {'jsonrpc': '2.0', 'id': pending, 'method': 'tools/call', 'params': params}
+            ended = Call('ui_monitor_wait', params['arguments'], request, response)
+            require(ended.error == 'The selected window is no longer observable.',
+                    f'waiting request did not return the scope-retirement error: {response}')
 
     async def standalone(self):
         async with self.registration('A') as (wire, proc, seen):

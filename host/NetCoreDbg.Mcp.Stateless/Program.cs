@@ -1065,7 +1065,7 @@ internal static partial class Program
                     }
                     if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
-                if (name is StartDebug or StopDebug or RestartDebug or TerminateDebug or AttachDebug)
+                if (name is StartDebug or StopDebug or TerminateDebug or AttachDebug)
                     RetireLegacyWpfScope();
                 if (IsLegacyWpfTool(name))
                 {
@@ -1101,10 +1101,10 @@ internal static partial class Program
                         if (_legacyWpfScope is { } existing && existing.SessionId == id && existing.Owner == muxId)
                             scope = existing;
                         else
-                            Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Snapshots.Dispose();
+                            Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Retire();
                     }
                     var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
-                    if (!scope.TryEnter(monitorRead))
+                    if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
                     _legacyGate.Release();
                     gateHeld = false;
@@ -1113,7 +1113,7 @@ internal static partial class Program
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug,
                             context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
                     }
-                    finally { scope.Exit(monitorRead); }
+                    finally { if (!monitorRead) scope.Exit(); }
                 }
                 if (_legacyAttachClosing && mutation && name != StopDebug)
                     return LegacyError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
@@ -1746,6 +1746,7 @@ internal static partial class Program
                     if (_legacySessionId is { } previous)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        RetireLegacyWpfScope();
                         if (_sessions.TryGetValue(previous, out var restartSession)) restartSession.VetoQuickPause();
                         _legacySessionGeneration++;
                         _legacyStopping = true;

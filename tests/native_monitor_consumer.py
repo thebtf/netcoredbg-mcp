@@ -255,6 +255,10 @@ async def cancelled_wait(wire) -> list[Call]:
     before = await call(wire, "ui_monitor_events", cursor)
     monitor_body(checked(before, "PASS"), monitor="monitor", cursor=4, event_count=0,
                  oldest=1, next_cursor=4, stale=False, dropped=0, retained=4)
+    async with asyncio.timeout(8):
+        query = await call(wire, "ui_query", {"automation_id": KEPT, "fields": FIELDS})
+    require(checked(query, "PASS")["elements"] == [{"element_id": KEPT, "enabled": True}],
+            "a quiet monitor wait blocked a live read of the owned window")
     await wire.abandon(pending, "ordinary owned monitor wait")
     responses = [before]
     # The history read alone does not require the UI slot. The subsequent poll actually does.

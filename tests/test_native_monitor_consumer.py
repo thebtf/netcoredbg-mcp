@@ -108,18 +108,20 @@ async def test_recovery_never_depends_on_when_or_whether_a_cancel_reply_arrives(
     wire = RecordingWire(SimpleNamespace(stdin=writer, stdout=reader))
     ack = {"jsonrpc": "2.0", "id": 1, "error": {"code": 0, "message": "Request cancelled"}}
     replies = [{"jsonrpc": "2.0", "id": key, "result": {"structuredContent": {"data": monitor()}}}
-               for key in (2, 3, 4)]
+               for key in (2, 4, 5)]
+    replies.insert(1, {"jsonrpc": "2.0", "id": 3, "result": {"structuredContent": {"data":
+        {"status": "PASS", "elements": [{"element_id": observer.KEPT, "enabled": True}]}}}})
     if ack_position is not None:
-        replies.insert(ack_position + 1, ack)
-    replies.append({"jsonrpc": "2.0", "id": 5, "result": {}})
+        replies.insert(ack_position + 2, ack)
+    replies.append({"jsonrpc": "2.0", "id": 6, "result": {}})
     reader.feed_data(b"".join(json.dumps(msg).encode() + b"\n" for msg in replies))
     reader.feed_eof()
     before, history, poll = await observer.cancelled_wait(wire)
-    assert (before.request["id"], history.request["id"], poll.request["id"]) == (2, 3, 4)
+    assert (before.request["id"], history.request["id"], poll.request["id"]) == (2, 4, 5)
     assert await wire.request("tools/list", {}) == {}
     received = [json.loads(frame["text"]) for frame in wire.frames if frame["direction"] == "received"]
     assert received == replies
-    assert json.loads(writer.getvalue().splitlines()[2])["params"]["requestId"] == 1
+    assert json.loads(writer.getvalue().splitlines()[3])["params"]["requestId"] == 1
 
 
 def test_shutdown_retains_only_one_late_response_to_the_abandoned_request():

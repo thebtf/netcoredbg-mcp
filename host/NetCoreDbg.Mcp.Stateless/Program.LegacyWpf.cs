@@ -20,29 +20,25 @@ internal static partial class Program
     {
         private LegacyWpfScope? _legacyWpfScope;
 
-        private void RetireLegacyWpfScope() => Interlocked.Exchange(ref _legacyWpfScope, null)?.Snapshots.Dispose();
+        private void RetireLegacyWpfScope() => Interlocked.Exchange(ref _legacyWpfScope, null)?.Retire();
 
         private sealed class LegacyWpfScope(string sessionId, string? owner)
         {
             internal string SessionId { get; } = sessionId;
             internal string? Owner { get; } = owner;
-            // Admissions are serialized by the registry gate; completions run outside it.
-            // Negative means exclusive. Positive owners share the fixed window, never a UIA sample.
-            private int _operations;
-            internal SemaphoreSlim MonitorSample { get; } = new(1, 1);
+            private readonly CancellationTokenSource _retired = new();
+            private int _exclusiveOperation;
+            internal CancellationToken Retirement => _retired.Token;
+            internal SemaphoreSlim WindowSample { get; } = new(1, 1);
 
-            internal bool TryEnter(bool monitor)
-            {
-                if (!monitor) return Interlocked.CompareExchange(ref _operations, -1, 0) == 0;
-                if (Volatile.Read(ref _operations) < 0) return false;
-                Interlocked.Increment(ref _operations);
-                return true;
-            }
+            internal bool TryEnter() => Interlocked.CompareExchange(ref _exclusiveOperation, 1, 0) == 0;
 
-            internal void Exit(bool monitor)
+            internal void Exit() => Volatile.Write(ref _exclusiveOperation, 0);
+
+            internal void Retire()
             {
-                if (monitor) Interlocked.Decrement(ref _operations);
-                else Volatile.Write(ref _operations, 0);
+                _retired.Cancel();
+                Snapshots.Dispose();
             }
             internal JsonObject? Window;
             internal bool WindowExplicitlySelected;
@@ -428,16 +424,17 @@ internal static partial class Program
                         var remaining = timeout - (long)Stopwatch.GetElapsedTime(began).TotalMilliseconds;
                         if (remaining <= 0) deadline.Cancel();
                         else if (timeout > int.MaxValue && remaining <= int.MaxValue) deadline.CancelAfter((int)remaining);
-                        await scope.MonitorSample.WaitAsync(deadline.Token).ConfigureAwait(false);
+                        await scope.WindowSample.WaitAsync(deadline.Token).ConfigureAwait(false);
                         try
                         {
-                            if (!current()) return LegacyError("The selected window changed before the wait could confirm an event.", state);
+                            if (!current()) return LegacyError("The selected window is no longer observable.", state);
                             if (scope.Events.QueryArguments(id) is not { } queryArgs)
                                 return LegacyResponse(scope.Events.Missing(id), state);
                             var observed = await binding.ObserveLegacyDiscoveryAsync("ui_query", queryArgs, scope.Window, scope.InitialStateWindow, current, deadline.Token)
                                 .ConfigureAwait(false);
                             deadline.Token.ThrowIfCancellationRequested();
-                            if (!current() || observed["kind"]?.GetValue<string>() != "legacy_discovery")
+                            if (!current()) return LegacyError("The selected window is no longer observable.", state);
+                            if (observed["kind"]?.GetValue<string>() != "legacy_discovery")
                                 return LegacyError(observed["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
                             if (observed["data"] is not JsonObject waitedData)
                                 return LegacyError(observed["error"]?.GetValue<string>() ?? "No observation was returned.", state);
@@ -447,7 +444,7 @@ internal static partial class Program
                                 return LegacyResponse(scope.Events.Missing(id), state);
                             if (polled["events"]!.AsArray().Count != 0) return LegacyResponse(polled, state);
                         }
-                        finally { scope.MonitorSample.Release(); }
+                        finally { scope.WindowSample.Release(); }
                         remaining = timeout - (long)Stopwatch.GetElapsedTime(began).TotalMilliseconds;
                         for (var delay = Math.Min(interval, remaining); delay > 0;)
                         {
@@ -459,7 +456,7 @@ internal static partial class Program
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
                 {
-                    if (!current()) return LegacyError("The selected window changed before the wait could confirm an event.", state);
+                    if (!current()) return LegacyError("The selected window is no longer observable.", state);
                     var latest = scope.Events.MonitorEvents(id, afterCursor);
                     return LegacyResponse(latest is null ? scope.Events.Missing(id)
                         : latest["events"]!.AsArray().Count != 0 ? latest
@@ -611,7 +608,10 @@ internal static partial class Program
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, RequestId requestId, CancellationToken cancellationToken)
         {
-            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+            using var cancellation = monitorRead
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
+                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var deadline = name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
                 ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30) : 15;
             if (name != "ui_monitor_wait") cancellation.CancelAfter(TimeSpan.FromSeconds(deadline));
@@ -620,8 +620,15 @@ internal static partial class Program
                 _sessions.TryGetValue(scope.SessionId, out var current) && ReferenceEquals(current, session) &&
                 _nativeSceneBindings.TryGetValue(scope.SessionId, out var active) && ReferenceEquals(active, binding) &&
                 _slots.ContainsKey(scope.SessionId) && !cancellation.IsCancellationRequested;
+            var ownsWindowSample = false;
             try
             {
+                if (name != "ui_monitor_wait")
+                {
+                    await scope.WindowSample.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                    ownsWindowSample = true;
+                    if (!Current()) return LegacyError("The selected window is no longer observable.", state);
+                }
                 if (name == "ui_bring_to_front")
                 {
                     var reply = await binding.RequestForegroundAsync(Current, cancellation.Token).ConfigureAwait(false);
@@ -668,17 +675,7 @@ internal static partial class Program
                 }
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                if (name == "ui_monitor_poll")
-                {
-                    await scope.MonitorSample.WaitAsync(cancellation.Token).ConfigureAwait(false);
-                    try
-                    {
-                        cancellation.Token.ThrowIfCancellationRequested();
-                        if (!Current()) return LegacyError("The selected window is no longer observable.", state);
-                        return await CallLegacyEventAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                    }
-                    finally { scope.MonitorSample.Release(); }
-                }
+
                 if (IsLegacyEventTool(name))
                     return await CallLegacyEventAsync(name, args, state, scope, binding, Current, cancellation.Token)
                         .ConfigureAwait(false);
@@ -725,7 +722,15 @@ internal static partial class Program
                 };
                 return Current() ? resultImage : LegacyError("Window authority changed before image delivery.", state);
             }
-            finally { _uiInvokeRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, cancellation)); }
+            catch (OperationCanceledException) when (monitorRead && !cancellationToken.IsCancellationRequested && scope.Retirement.IsCancellationRequested)
+            {
+                return LegacyError("The selected window is no longer observable.", state);
+            }
+            finally
+            {
+                if (ownsWindowSample) scope.WindowSample.Release();
+                _uiInvokeRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, cancellation));
+            }
         }
     }
 }

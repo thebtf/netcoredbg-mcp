@@ -651,6 +651,8 @@ jobs:
 
       - name: Run the selected installed monitor diagnostic
         if: env.PARITY_CARD == 'NCD-035' && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime')
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_snapshot_consumer
 
       - name: Retain the read diagnostic and original client frames

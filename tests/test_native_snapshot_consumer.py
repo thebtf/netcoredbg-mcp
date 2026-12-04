@@ -27,20 +27,25 @@ async def test_retirement_with_a_visible_old_name_is_not_an_empty_store(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_large_capture_keeps_the_checked_decoy_acknowledgment(tmp_path, monkeypatch):
+@pytest.mark.parametrize('truncated', (False, True))
+async def test_large_capture_checks_retention_separately_from_the_reply(tmp_path, monkeypatch, truncated):
     own = {'pid': 12, 'started': '1500', 'windows': {'main': {'hwnd': '77'}}}
     fingerprint = {'length': observer.LARGE_TEXT_LENGTH, 'sha256': observer.LARGE_TEXT_SHA256}
     foreign = {'pid': 13, 'processStartTicks': '1600', 'handle': '88'}
     before, after = ((seq, {**foreign, 'seq': seq, 'sampledSeq': seq}) for seq in (1, 2))
     samples = iter((before, after))
+    text = 'L' * observer.LARGE_TEXT_LENGTH
     replies = {
         'start_debug': {'success': True},
         'get_debug_state': {'debuggeePid': 12},
-        'ui_snapshot': {'status': 'PASS', 'snapshot': 'large', 'fields': ['text'],
-                        'selector': {'automation_id': 'SnapshotLargeText'},
-                        'elements': [{'text': 'L' * observer.LARGE_TEXT_LENGTH}]},
-        'ui_diff': {'status': 'PASS', 'before': 'large', 'after': 'large', 'fields': ['text'],
-                    'added': [], 'removed': [], 'changed': []},
+        'large': {'status': 'PASS', 'snapshot': 'large', 'fields': ['text'],
+                  'selector': {'automation_id': 'SnapshotLargeText'},
+                  'elements': [{'element_id': 'SnapshotLargeText', 'text': text}]},
+        'projection': {'status': 'PASS', 'elements': [{'element_id': 'SnapshotLargeText', 'enabled': True}]},
+        'ui_diff': {'status': 'PASS', 'before': 'large', 'after': 'projection', 'fields': ['text'],
+                    'added': [], 'removed': [], 'changed': [
+                        {'element_id': 'SnapshotLargeText',
+                         'changes': {'text': {'before': text[:-1] if truncated else text, 'after': None}}}]},
     }
 
     async def observe(*_args, **_kwargs):
@@ -49,15 +54,23 @@ async def test_large_capture_keeps_the_checked_decoy_acknowledgment(tmp_path, mo
     async def bracket():
         return next(samples)
 
-    async def call(_wire, name, _arguments=None):
+    async def call(_wire, name, arguments=None):
+        if name == 'ui_snapshot':
+            assert arguments is not None
+            return answer(name, replies.pop(arguments['snapshot']))
         return answer(name, replies.pop(name))
 
     monkeypatch.setattr(observer, 'wait_for_phase', observe)
     monkeypatch.setattr(observer, 'SnapshotOracle', lambda _: SimpleNamespace(observe=observe))
     monkeypatch.setattr(observer, 'DecoyOracle', lambda _: SimpleNamespace(bracket=bracket))
     monkeypatch.setattr(observer, 'call', call)
-    report = await observer.large_snapshot_journey(SimpleNamespace(next_id=7), tmp_path / 'fixture.dll',
-                                                    tmp_path / 'owned', tmp_path, 'wpf', 'reference')
+    journey = observer.large_snapshot_journey(SimpleNamespace(next_id=7), tmp_path / 'fixture.dll',
+                                               tmp_path / 'owned', tmp_path, 'wpf', 'reference')
+    if truncated:
+        with pytest.raises(ObservationError, match='retained text differs'):
+            await journey
+        return
+    report = await journey
     samples_seen = [json.loads(line) for line in (tmp_path / 'witnesses.jsonl').read_text().splitlines()]
     assert samples_seen[-1]['observation'] == after[1]
     assert report.rows['tool:ui_snapshot']['facts']['status'] == 'complete'
