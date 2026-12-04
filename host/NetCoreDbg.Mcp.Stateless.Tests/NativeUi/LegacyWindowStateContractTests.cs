@@ -124,6 +124,42 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [WindowsPipeTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AuthenticatedObservationReturnsTheWindowFromItsOwnRoute(bool snapshot)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance, null,
+            [key, TimeSpan.FromSeconds(4)], null)!;
+        using var expectedHelper = System.Diagnostics.Process.GetCurrentProcess();
+        var operation = snapshot ? "legacy_discovery" : "bind_window_state_primary";
+        var kind = snapshot ? "legacy_discovery" : "window_state_primary";
+        var method = Client.GetMethod(snapshot ? "ObserveSnapshotAsync" : "ObserveInitialStateWindowAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+        const string nonce = "observation-nonce";
+        var exchange = (Task<JsonObject>)method.Invoke(client,
+            [nonce, new JsonObject { ["operation"] = operation }, expectedHelper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var header = new byte[sizeof(int)];
+        await server.ReadExactlyAsync(header, deadline.Token);
+        var length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        Assert.InRange(length, 1, 8192);
+        var request = new byte[length];
+        await server.ReadExactlyAsync(request, deadline.Token);
+        var frame = JsonNode.Parse(request)!.AsObject();
+        Assert.Equal(operation, (string?)frame["request"]?["operation"]);
+        var response = new JsonObject { ["kind"] = kind, ["window"] = Window(7) };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId = (string?)frame["correlationId"], response });
+        BinaryPrimitives.WriteInt32LittleEndian(header, bytes.Length);
+        await server.WriteAsync(header, deadline.Token);
+        await server.WriteAsync(bytes, deadline.Token);
+        await server.FlushAsync(deadline.Token);
+        Assert.True(JsonNode.DeepEquals(response, await exchange.WaitAsync(deadline.Token)));
+    }
+
+    [WindowsPipeTheory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task PipePeerMustBeTheLaunchedProcess(bool sameProcess)

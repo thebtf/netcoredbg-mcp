@@ -6,7 +6,7 @@ namespace NetCoreDbg.Mcp.Stateless.NativeScene;
 internal sealed partial class NativeSceneSessionBinding
 {
     private Task<JsonObject> ObserveLegacyDiscoveryCoreAsync(string tool, JsonObject arguments,
-        JsonObject? selectedWindow, InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken)
+        JsonObject? selectedWindow, InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken, bool snapshot)
     {
         var helper = OperatingSystem.IsWindows() && _bridgePath is null ? NativeUiFallbackHelper.ResolveLaunch() : null;
         return ObserveBoundAsync(isSessionCurrent, cancellationToken, (bridge, target, hwnd, current) =>
@@ -21,7 +21,7 @@ internal sealed partial class NativeSceneSessionBinding
                     !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(System.Globalization.CultureInfo.InvariantCulture)) return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED"));
                 root = initial.Window;
             }
-            return _uiInvoke.ObserveLegacyAsync(bridge, target, hwnd, tool, arguments, root, current, cancellationToken, helper);
+            return _uiInvoke.ObserveLegacyAsync(bridge, target, hwnd, tool, arguments, root, current, cancellationToken, helper, snapshot);
         }, allowUnconfiguredBridge: helper.HasValue);
     }
 }

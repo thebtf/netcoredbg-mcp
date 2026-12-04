@@ -119,6 +119,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private string? _legacyProcessName;
     private Dictionary<int, (string? Name, double ObservedAt)>? _legacyProcessObservations;
     private bool _legacyProcessObservationsIncomplete;
+    private bool _legacyProcessEventSeen;
     private double? _legacyLastStopAt;
     private double? _legacyLastResumeAt;
     private long _activityContinued, _activityStopped, _activityStepStops, _activityOutput;
@@ -176,6 +177,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private int _requestedBreakpointCount;
     private bool _breakpointUpdatesClosed;
     private bool _initializeResponseObserved;
+    private volatile string _startupPhase = NativeStartupDiagnostic.PhaseProcessStartup;
     private bool CapabilitiesObserved { get; set; }
     private readonly TaskCompletionSource<bool>? _initializeResponseContinuationReached;
     private readonly Task? _initializeResponseContinuationRelease;
@@ -704,6 +706,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
         catch (Exception startupFailure)
         {
+            if (!startupFailure.Data.Contains(NativeStartupDiagnostic.PhaseKey))
+                startupFailure.Data[NativeStartupDiagnostic.PhaseKey] = session?._startupPhase ?? NativeStartupDiagnostic.PhaseProcessStartup;
             try
             {
                 if (session is not null)
@@ -774,6 +778,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
         catch (Exception startupFailure)
         {
+            if (!startupFailure.Data.Contains(NativeStartupDiagnostic.PhaseKey))
+            {
+                startupFailure.Data[NativeStartupDiagnostic.PhaseKey] = session is null
+                    ? NativeStartupDiagnostic.PhaseProcessStartup
+                    : session._startupPhase;
+            }
             try
             {
                 if (session is not null)
@@ -2216,6 +2226,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private async Task InitializeProtocolAsync(TimeSpan initializeTimeout, CancellationToken cancellationToken)
     {
+        _startupPhase = NativeStartupDiagnostic.PhaseInitializeRequest;
         _ = await SendRequestAsync("initialize", new
         {
             clientID = "netcoredbg-mcp-stateless",
@@ -2230,6 +2241,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             supportsInvalidatedEvent = true,
             supportsProgressReporting = true,
         }, initializeTimeout, cancellationToken).ConfigureAwait(false);
+        _startupPhase = NativeStartupDiagnostic.PhaseInitializedEvent;
         await _initialized.Task.WaitAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
     }
 
@@ -2244,20 +2256,23 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         await InitializeProtocolAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
         if (_encHookPresent)
         {
+            _startupPhase = NativeStartupDiagnostic.PhaseSetHotReload;
             _ = await SendRequestAsync("setHotReload", new { enable = true }, _requestTimeout, cancellationToken).ConfigureAwait(false);
             _encEnabled = true;
         }
+        _startupPhase = NativeStartupDiagnostic.PhaseSetBreakpoints;
         await ConfigureBreakpointsAsync(breakpoints, cancellationToken).ConfigureAwait(false);
         if (functionBreakpoints is not null)
         {
+            _startupPhase = NativeStartupDiagnostic.PhaseSetFunctionBreakpoints;
             DapBreakpointUpdateResult result;
             try
             {
                 result = await ReplaceFunctionBreakpointsAsync(functionBreakpoints, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception cause) when (!cancellationToken.IsCancellationRequested)
             {
-                throw new DapBreakpointsException(isRefused: false);
+                throw new DapBreakpointsException(isRefused: false, cause);
             }
             if (result.Outcome is not (DapBreakpointUpdateOutcome.Added or DapBreakpointUpdateOutcome.Unsupported or DapBreakpointUpdateOutcome.Refused))
                 throw new DapBreakpointsException(isRefused: false);
@@ -2280,6 +2295,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             lock (_nativeSceneTargetIdentityGate)
                 _nativeSceneLaunchPending = _nativeSceneCaptureAuthorityInvalidated == 0 && HasNativeLaunchHistory();
         }
+        _startupPhase = NativeStartupDiagnostic.PhaseLaunchRequest;
         var launch = await BeginRequestAsync(
             "launch",
             launchArguments,
@@ -2289,18 +2305,33 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             if (_supportsConfigurationDone)
             {
-                _ = await SendRequestAsync(
-                    "configurationDone",
-                    arguments: null,
-                    _requestTimeout,
-                    cancellationToken).ConfigureAwait(false);
+                _startupPhase = NativeStartupDiagnostic.PhaseConfigurationDone;
+                bool? LaunchReply() => launch.Completion.Task is { IsCompletedSuccessfully: true } reply ? reply.Result.Success : null;
+                var launchBefore = LaunchReply();
+                var sent = Stopwatch.GetTimestamp();
+                try
+                {
+                    _ = await SendRequestAsync("configurationDone", arguments: null,
+                        _requestTimeout, cancellationToken).ConfigureAwait(false);
+                }
+                catch (InvalidDataException refused)
+                {
+                    var roundTrip = Stopwatch.GetElapsedTime(sent);
+                    bool? processEvent;
+                    lock (_stateGate) processEvent = _resourceEventObserver is null ? null : _legacyProcessEventSeen;
+                    NativeStartupDiagnostic.RecordConfigurationWindow(refused, roundTrip, processEvent, launchBefore, LaunchReply());
+                    throw;
+                }
             }
 
+            _startupPhase = NativeStartupDiagnostic.PhaseLaunchResponse;
             var response = await WaitForResponseAsync(launch, _requestTimeout, cancellationToken).ConfigureAwait(false);
             if (!response.Success)
             {
-                throw new DapLaunchRefusedException();
+                throw NativeStartupDiagnostic.LaunchRefusal(response.StockErrorCode);
             }
+
+            _startupPhase = NativeStartupDiagnostic.PhaseStarted;
         }
         finally
         {
@@ -2400,9 +2431,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             throw;
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception cause) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new DapBreakpointsException(isRefused: false);
+            // The mechanism (timeout, dead channel, malformed result) decides the reported
+            // category, so the original failure travels with the wrapper instead of being
+            // replaced by a bare protocol-shape verdict.
+            throw new DapBreakpointsException(isRefused: false, cause);
         }
     }
 
@@ -3080,7 +3114,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             var response = await WaitForResponseAsync(request, timeout, cancellationToken).ConfigureAwait(false);
             if (!response.Success)
             {
-                throw new InvalidDataException($"DAP request '{command}' failed or returned an invalid success flag.");
+                // A well-formed response with success false is an ordinary refusal; a missing or
+                // non-boolean flag never reaches here because response dispatch fails it first.
+                throw NativeStartupDiagnostic.Refusal(command, response.StockErrorCode);
             }
 
             if (string.Equals(command, "initialize", StringComparison.Ordinal)
@@ -3612,7 +3648,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             || (success.ValueKind != JsonValueKind.True && success.ValueKind != JsonValueKind.False))
         {
             FailRequest(request, new InvalidDataException(
-                $"DAP request '{request.Command}' failed or returned an invalid success flag."));
+                $"DAP request '{request.Command}' response has no boolean success flag."));
             return;
         }
 
@@ -3875,7 +3911,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 }
             }
             request.Completion.TrySetResult(new DapResponse(body, success.ValueKind == JsonValueKind.True,
-                targetCurrent, responseContext, serializedContent));
+                targetCurrent, responseContext, serializedContent,
+                success.ValueKind == JsonValueKind.False ? NativeStartupDiagnostic.StockRefusalCode(request.Command, message) : null));
         }
     }
 
@@ -3894,6 +3931,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     lock (_stateGate)
                     {
+                        _legacyProcessEventSeen = true;
                         _legacyProcessId = TryGetInt32(body, "systemProcessId");
                         var name = TryGetString(body, "name");
                         _legacyProcessName = name is not null && Encoding.UTF8.GetByteCount(name) <= 4096 ? name : null;
@@ -5717,6 +5755,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         private const uint ExtendedStartupInfoPresent = 0x00080000;
         private const uint HandleFlagInherit = 0x00000001;
         private const uint JobObjectExtendedLimitInformationClass = 9;
+        private const uint JobObjectLimitJobMemory = 0x00000200;
         private const uint JobObjectLimitKillOnJobClose = 0x00002000;
         private const uint StartfUseStdHandles = 0x00000100;
 
@@ -5739,13 +5778,17 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments) =>
             StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory: null);
 
+        internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments, uint jobMemoryLimit) =>
+            StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory: null,
+                jobMemoryLimit: jobMemoryLimit);
+
         internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments, string workingDirectory) =>
             StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory);
 
         private static WindowsProcessTreeLaunch StartCore(
             string executablePath, IReadOnlyList<string> arguments, bool atomicJobAssignment, WindowsChildEnvironmentBlock? environment, string? workingDirectory,
             Action<object>? jobObservationForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
-            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null)
+            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null, uint jobMemoryLimit = 0)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
             ArgumentNullException.ThrowIfNull(arguments);
@@ -5774,7 +5817,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 CreatePipe(out standardOutput, out childOutput, parentReads: true);
                 CreatePipe(out standardError, out childError, parentReads: true);
 
-                job = CreateKillOnCloseJob();
+                job = CreateKillOnCloseJob(jobMemoryLimit);
                 var commandLine = new StringBuilder(QuoteCommandLineArgument(executablePath));
                 for (var index = 0; index < arguments.Count; index++)
                     commandLine.Append(' ').Append(QuoteCommandLineArgument(arguments[index]));
@@ -5871,7 +5914,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 process?.Dispose();
                 job?.Dispose();
                 if (cleanupFailure is not null)
-                    throw new AggregateException("Process launch failed and owned job cleanup could not be confirmed.", failure, cleanupFailure);
+                    throw new FailedLaunchJobCleanupException(failure, cleanupFailure);
                 throw;
             }
             finally
@@ -5961,6 +6004,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 process.Dispose();
                 job.Dispose();
             }
+        }
+
+        // The ordinary atomic path retains no owner to retry: its job is closed with
+        // kill-on-close after the drain failed. The type still has to be distinct from an
+        // ordinary launch failure so the caller cannot report a cleanup that was never
+        // confirmed as if nothing had run.
+        internal sealed class FailedLaunchJobCleanupException(Exception startupFailure, Exception cleanupFailure)
+            : AggregateException("Process launch failed and owned job cleanup could not be confirmed.", startupFailure, cleanupFailure)
+        {
+            internal Exception CleanupFailure { get; } = cleanupFailure;
         }
 
         internal sealed class FailedLaunchCleanupException(Exception startupFailure, Exception cleanupFailure, FailedLaunchOwner owner, Exception? disposalFailure)
@@ -6097,7 +6150,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
         }
 
-        private static SafeKernelHandle CreateKillOnCloseJob()
+        private static SafeKernelHandle CreateKillOnCloseJob(uint memoryLimit)
         {
             var job = new SafeKernelHandle(CreateJobObject(IntPtr.Zero, null));
             if (job.IsInvalid)
@@ -6111,8 +6164,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 BasicLimitInformation = new JobObjectBasicLimitInformation
                 {
-                    LimitFlags = JobObjectLimitKillOnJobClose,
+                    LimitFlags = JobObjectLimitKillOnJobClose | (memoryLimit == 0 ? 0 : JobObjectLimitJobMemory),
                 },
+                JobMemoryLimit = new UIntPtr(memoryLimit),
             };
             if (!SetInformationJobObject(
                     job.DangerousGetHandle(),
@@ -6956,7 +7010,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         bool SupportsPaging,
         string? InspectionContextId = null);
 
-    private sealed record DapResponse(JsonElement Body, bool Success, bool TargetCurrent = true, string? InspectionContextId = null, string? SerializedContent = null);
+    private sealed record DapResponse(JsonElement Body, bool Success, bool TargetCurrent = true, string? InspectionContextId = null, string? SerializedContent = null, uint? StockErrorCode = null);
 
     private sealed record DapSetBreakpointsArguments(
         [property: JsonPropertyName("source")] DapBreakpointSource Source,
@@ -7057,8 +7111,8 @@ internal readonly record struct DapInitialBreakpoint(
 
 internal sealed record LegacyBreakpointObservation(string File, int Line, long Incarnation, bool Verified, int? DapLine, int? Id, long HitCount, bool Removed);
 
-internal sealed class DapBreakpointsException(bool isRefused) : Exception(
-    isRefused ? "DAP refused source breakpoint configuration." : "DAP source breakpoint configuration failed.")
+internal sealed class DapBreakpointsException(bool isRefused, Exception? cause = null) : Exception(
+    isRefused ? "DAP refused source breakpoint configuration." : "DAP source breakpoint configuration failed.", cause)
 {
     internal bool IsRefused { get; } = isRefused;
 }

@@ -35,13 +35,11 @@ public static class Program
                 return;
             }
 
-            if (args.Length > 0 && (string.Equals(args[0], "--native-ui-invoke-pipe", StringComparison.Ordinal) ||
-                string.Equals(args[0], "--native-ui-observe-pipe", StringComparison.Ordinal)))
+            if (args.Length > 0 && args[0] is "--native-ui-invoke-pipe" or "--native-ui-observe-pipe")
             {
                 if (TryParseNativeScenePipeArguments(args, out var pipeName, out var nonce, out var processId))
                 {
-                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId,
-                        observationOnly: string.Equals(args[0], "--native-ui-observe-pipe", StringComparison.Ordinal));
+                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId, observationOnly: args[0] == "--native-ui-observe-pipe");
                 }
 
                 return;
@@ -166,20 +164,16 @@ public static class Program
             var correlationId = envelope["correlationId"]!.GetValue<string>();
             if (observationOnly)
             {
+                var legacy = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request);
+                var snapshot = pipeName.StartsWith(DiscoveryResponseJson.SnapshotPipePrefix, StringComparison.Ordinal);
+                if (snapshot && (!legacy || request["tool"]?.GetValue<string>() != "ui_query"))
+                    return;
                 var observation = (string?)request["operation"] == "bind_window_state_primary"
                     ? NativeWindowStateCommand.ObservePrimary(request, processId, JsonRpcHandler.Automation)
-                    : NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request)
-                    ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation)
+                    : legacy
+                    ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation, snapshot)
                     : NativeUiWindowTreeCommand.Observe(request, processId, JsonRpcHandler.Automation);
-                var observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
-                if (observationPayload.Length > 262_144)
-                    observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new
-                    {
-                        nonce,
-                        correlationId,
-                        response = new { status = "refused", code = "UI_DISCOVERY_LIMIT_EXCEEDED" },
-                    });
-                await WriteFrameAsync(pipe, observationPayload);
+                await WriteFrameAsync(pipe, DiscoveryResponseJson.SerializeObservation(nonce, correlationId, observation, snapshot));
                 return; // A read-only exchange never accepts a second frame or enters the action commit.
             }
 

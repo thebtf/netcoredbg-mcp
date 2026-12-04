@@ -40,6 +40,7 @@ internal sealed class DiscoveryScene
     private const string EmptyGridAutomationId = "DiscoveryEmptyGrid";
 
     private DiscoveryPostResult? _post;
+    private SnapshotScene? _snapshotScene;
     private readonly FocusSceneState? _focus;
 
     private long _sequence;
@@ -132,6 +133,15 @@ internal sealed class DiscoveryScene
             // whose row is selected when the scene is built and one that never is.
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+        }
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
+        {
+            _snapshotScene = new SnapshotScene(
+                Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOT_LARGE"));
+            content.Children.Add(_snapshotScene.Root);
+            // Keep the large field outside the monitor group so its default rows stay unchanged.
+            if (_snapshotScene.Large is { } large)
+                content.Children.Add(large);
         }
 
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_IDLESS") == "1")
@@ -396,6 +406,12 @@ internal sealed class DiscoveryScene
                 return true;
             case DiscoveryContract.PatternSample:
                 return _patterns is not null || Refuse("pattern controls are not enabled");
+            case DiscoveryContract.SnapshotSample:
+                return _snapshotScene is not null || Refuse("snapshot scene not enabled");
+            case DiscoveryContract.SnapshotChange:
+                return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
+            case DiscoveryContract.SnapshotRestore:
+                return _snapshotScene?.Restore() == true || Refuse("the snapshot scene is already at its start");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.FocusControlA:
@@ -616,6 +632,8 @@ internal sealed class DiscoveryScene
             _focus?.Snapshot());
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
         if (_otherPatterns?.Root.IsLoaded == true) observation["otherPatternControls"] = _otherPatterns.Observe();
+        if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
+        if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
         if (_namedButton is { IsLoaded: true } button && System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(button) is { } peer)
             observation["namedButton"] = new System.Text.Json.Nodes.JsonObject
             {

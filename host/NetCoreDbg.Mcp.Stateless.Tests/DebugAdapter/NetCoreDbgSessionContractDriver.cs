@@ -1408,10 +1408,10 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
                 "BuildHost",
                 BindingFlags.Static | BindingFlags.NonPublic,
                 binder: null,
-                types: [registryType],
+                types: [registryType, typeof(Microsoft.Extensions.Logging.ILoggerProvider)],
                 modifiers: null);
             Assert.NotNull(buildHost);
-            host = Assert.IsAssignableFrom<IHost>(buildHost!.Invoke(null, [registry]));
+            host = Assert.IsAssignableFrom<IHost>(buildHost!.Invoke(null, [registry, null]));
             await host.StartAsync(cancellationToken).ConfigureAwait(false);
 
             var getThreadsAsync = registryType.GetMethod(

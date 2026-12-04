@@ -52,7 +52,8 @@ internal static class NativeSetup
             {
                 var homeDirectory = LegacyDebuggerDiscovery.GetHomeDirectory();
                 var asset = CurrentAsset();
-                if (string.IsNullOrWhiteSpace(homeDirectory) || asset is null)
+                if (string.IsNullOrWhiteSpace(homeDirectory) || asset is null
+                    || !NativeDebuggerInstaller.Pinned.ContainsKey(asset))
                     return await ErrorAsync("No managed home or supported debugger release is available for this platform.").ConfigureAwait(false);
                 var managedRoot = Path.Combine(Path.GetFullPath(homeDirectory), ".netcoredbg-mcp");
                 Directory.CreateDirectory(managedRoot);
@@ -61,7 +62,6 @@ internal static class NativeSetup
                 try
                 {
                     debugger = await NativeDebuggerInstaller.InstallAsync(client,
-                        new Uri("https://api.github.com/repos/Samsung/netcoredbg/releases/latest"),
                         Path.Combine(managedRoot, "netcoredbg"), asset, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (NativeDebuggerInstalledCleanupException exception)
@@ -137,17 +137,24 @@ internal static class NativeSetup
         or HttpRequestException or JsonException or OperationCanceledException or AggregateException
         or EntryPointNotFoundException or DllNotFoundException;
 
-    internal static string? CurrentAsset()
+    internal static string? CurrentAsset() => AssetFor(OperatingSystem.IsWindows(), OperatingSystem.IsLinux(),
+        OperatingSystem.IsMacOS(), RuntimeInformation.ProcessArchitecture);
+
+    internal static string? AssetFor(bool windows, bool linux, bool macos, Architecture architecture)
     {
-        var architecture = RuntimeInformation.ProcessArchitecture;
-        if (OperatingSystem.IsWindows()) return architecture == Architecture.X64 ? "win64" : null;
-        if (OperatingSystem.IsLinux()) return architecture switch
+        if (windows) return architecture == Architecture.X64 ? "win64" : null;
+        if (linux) return architecture switch
         {
             Architecture.X64 => "linux-amd64",
             Architecture.Arm64 => "linux-arm64",
             _ => null,
         };
-        if (OperatingSystem.IsMacOS()) return architecture == Architecture.Arm64 ? "osx-arm64" : null;
+        if (macos) return architecture switch
+        {
+            Architecture.Arm64 => "osx-arm64",
+            Architecture.X64 => "osx-amd64",
+            _ => null,
+        };
         return null;
     }
 

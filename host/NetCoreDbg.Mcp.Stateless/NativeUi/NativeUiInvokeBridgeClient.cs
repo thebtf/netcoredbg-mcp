@@ -1,11 +1,12 @@
 using System.Buffers.Binary;
-using System.IO.Pipes;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
@@ -215,7 +216,11 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal Task<JsonObject> ObserveInitialStateWindowAsync(string nonce, JsonObject request, Process helper, CancellationToken token) =>
         ObserveCoreAsync(nonce, request, helper, token);
 
-    private async Task<JsonObject> ObserveCoreAsync(string authorizationNonce, JsonObject request, Process? helper, CancellationToken cancellationToken)
+    internal Task<JsonObject> ObserveSnapshotAsync(string nonce, JsonObject request, Process helper, CancellationToken token) =>
+        ObserveCoreAsync(nonce, request, helper, token, snapshot: true);
+
+    private async Task<JsonObject> ObserveCoreAsync(string authorizationNonce, JsonObject request, Process? helper,
+        CancellationToken cancellationToken, bool snapshot = false)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
@@ -223,23 +228,16 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         {
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
             var primary = (string?)request["operation"] == "bind_window_state_primary";
-            if (primary != (helper is not null)) return InvalidObservation(null);
+            if ((primary && snapshot) || (primary || snapshot) != (helper is not null))
+                return InvalidObservation(null);
             await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
             if (helper is not null && !ConnectedTo(helper)) return InvalidObservation(null);
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
-            var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken,
-                primary ? MaximumFrameBytes : NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
-            if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
-            {
-                var code = NativeUiDiscoveryContract.Text(response, "code");
-                FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(code);
-                return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
-                    "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
-            }
-            var expectedKind = primary ? "window_state_primary" : NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
-                ? "legacy_discovery" : "ui_window_tree";
-            if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
-            return InvalidObservation(null);
+            var maximum = snapshot ? DiscoveryResponseJson.MaximumSnapshotFrameBytes
+                : primary ? MaximumFrameBytes : NativeUiDiscoveryContract.MaximumHelperBytes;
+            var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken, maximum)
+                .ConfigureAwait(false);
+            return ObservationResult(request, response, primary);
         }
         catch (OperationCanceledException) { throw; }
         catch (NativeUiDiscoveryLimitException)
@@ -255,6 +253,21 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
         }
         finally { ClosePipe(); }
+    }
+
+    private static JsonObject ObservationResult(JsonObject request, JsonObject response, bool primary = false)
+    {
+        if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
+        {
+            var code = NativeUiDiscoveryContract.Text(response, "code");
+            FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(code);
+            return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
+                "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
+        }
+        var expectedKind = primary ? "window_state_primary" : NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
+            ? "legacy_discovery" : "ui_window_tree";
+        if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
+        return InvalidObservation(null);
     }
 
     public ValueTask DisposeAsync()

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -22,6 +23,7 @@ internal sealed class NativeSceneProbeChannel : IAsyncDisposable
     internal const string NonceEnvironmentName = "NETCOREDBG_MCP_NATIVE_SCENE_PROBE_NONCE";
 
     private readonly NamedPipeServerStream _pipe;
+    private readonly string? _socketDirectory;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _lifecycleGate = new();
     private readonly CancellationTokenSource _stopping = new();
@@ -33,16 +35,36 @@ internal sealed class NativeSceneProbeChannel : IAsyncDisposable
 
     internal NativeSceneProbeChannel()
     {
-        PipeName = "native-scene-probe-" + CreateToken();
+        var name = "native-scene-probe-" + CreateToken();
         Nonce = CreateToken();
-        _pipe = new NamedPipeServerStream(
-            PipeName,
-            PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
-            PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous);
+        // A relative Unix pipe is prefixed with TMPDIR/CoreFxPipe_, which can already
+        // exceed sockaddr_un in an ordinary private installation or sandbox.
+        _socketDirectory = OperatingSystem.IsWindows() ? null : CreateSocketDirectory();
+        PipeName = _socketDirectory is null ? name : Path.Combine(_socketDirectory, name);
+        try
+        {
+            _pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        }
+        catch
+        {
+            if (_socketDirectory is not null) Directory.Delete(_socketDirectory);
+            throw;
+        }
         _connectionTask = WaitForConnectionAsync();
     }
+
+    private static string CreateSocketDirectory()
+    {
+        // mkdtemp creates the directory exclusively with mode 0700 on Linux and macOS.
+        var template = "/tmp/ncd-scene-XXXXXX\0"u8.ToArray();
+        if (MakeTempDirectory(template) == IntPtr.Zero)
+            throw new IOException("Could not create a private Unix probe endpoint directory.",
+                new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+        return Encoding.ASCII.GetString(template, 0, template.Length - 1);
+    }
+
+    [DllImport("libc", EntryPoint = "mkdtemp", SetLastError = true)]
+    private static extern IntPtr MakeTempDirectory([In, Out] byte[] template);
 
     internal string PipeName { get; }
 
@@ -217,16 +239,19 @@ internal sealed class NativeSceneProbeChannel : IAsyncDisposable
 
     private async Task DisposeResourcesAsync()
     {
-        await _connectionTask.ConfigureAwait(false);
-        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            await _connectionTask.ConfigureAwait(false);
+            await _gate.WaitAsync().ConfigureAwait(false);
             _stopping.Dispose();
+            _gate.Release();
+            _gate.Dispose();
         }
         finally
         {
-            _gate.Release();
-            _gate.Dispose();
+            // The BCL unlinks its own socket when its server is disposed. Never remove
+            // other entries or conceal a directory that could not be removed.
+            if (_socketDirectory is not null) Directory.Delete(_socketDirectory);
         }
     }
 
