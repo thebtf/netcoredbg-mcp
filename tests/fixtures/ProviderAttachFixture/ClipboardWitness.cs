@@ -24,8 +24,12 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
             Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") != "thebtf/netcoredbg-mcp" || !ulong.TryParse(run, out _) || !uint.TryParse(attempt, out _) ||
             temp is null || !Path.GetFullPath(root).StartsWith(Path.Combine(Path.GetFullPath(temp), $"native-replacement-{run}-{attempt}") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Clipboard witness requires its own disposable hosted run.");
+        var station = Environment.GetEnvironmentVariable("PROVIDER_CLIPBOARD_STATION");
+        if (station is null || !System.Text.RegularExpressions.Regex.IsMatch(station, @"\AService-0x[0-9a-f]+-[0-9a-f]+\$\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
+            !IsCurrentStation(station))
+            throw new InvalidOperationException("A verified private clipboard station is required.");
         if (!OpenClipboard(IntPtr.Zero)) throw new InvalidOperationException("Initial clipboard is busy.");
-        try { if (CountClipboardFormats() != 0) throw new InvalidOperationException("Initial clipboard is not empty."); }
+        try { if (!EmptyFormats()) throw new InvalidOperationException("Initial clipboard is not empty."); }
         finally { CloseClipboard(); }
         return new ClipboardWitness(root, $"provider-seed-{run}-{attempt}", $"測試 😀 e\u0301 {run}-{attempt}");
     }
@@ -53,7 +57,7 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
         {
             if (!_owned)
             {
-                if (CountClipboardFormats() != 0) throw new InvalidOperationException("Existing clipboard not owned by fixture.");
+                if (!EmptyFormats()) throw new InvalidOperationException("Existing clipboard not owned by fixture.");
                 if (!Wants("clipboard.seed")) return "initial-empty";
                 Seed();
                 _owned = true;
@@ -87,7 +91,8 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
     // sentinel and its terminator, all under the same OpenClipboard admission as any clear.
     private string Identify()
     {
-        if (CountClipboardFormats() == 0) return "no-text";
+        if (EmptyFormats()) return "no-text";
+        if (!HasOnlyTextFormats()) throw new InvalidOperationException("Unexpected clipboard format; not inspected or cleared.");
         var handle = GetClipboardData(UnicodeText);
         if (handle == IntPtr.Zero) throw new InvalidOperationException("Unexpected clipboard format; not cleared.");
         var size = GlobalSize(handle);
@@ -109,7 +114,7 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
 
     private void ClearOwned()
     {
-        if (!EmptyClipboard() || CountClipboardFormats() != 0) throw new InvalidOperationException("Clipboard cleanup unconfirmed.");
+        if (!EmptyClipboard() || !EmptyFormats()) throw new InvalidOperationException("Clipboard cleanup unconfirmed.");
         _cleared = true;
     }
 
@@ -124,7 +129,44 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
 
     [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool CloseClipboard();
-    [DllImport("user32.dll")] private static extern int CountClipboardFormats();
+    private static bool IsCurrentStation(string expected)
+    {
+        var handle = GetProcessWindowStation();
+        var name = new System.Text.StringBuilder(256);
+        var groups = System.Security.Principal.WindowsIdentity.GetCurrent();
+        using (groups)
+        {
+            var batch = groups.Groups?.Any(sid => sid.Value == "S-1-5-3") == true;
+            var interactive = groups.Groups?.Any(sid => sid.Value == "S-1-5-4") == true;
+            return batch && !interactive && handle != IntPtr.Zero && GetUserObjectInformationW(handle, 2, name, name.Capacity * 2, out _) &&
+                name.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern bool GetUserObjectInformationW(IntPtr handle, int info, System.Text.StringBuilder name, int size, out int needed);
+
+    private static uint NextFormat(uint format)
+    {
+        var next = EnumClipboardFormats(format);
+        if (next == 0 && Marshal.GetLastPInvokeError() != 0) throw new InvalidOperationException("Cannot establish clipboard formats.");
+        return next;
+    }
+
+    private static bool EmptyFormats() => NextFormat(0) == 0;
+
+    private static bool HasOnlyTextFormats()
+    {
+        bool unicode = false;
+        for (uint format = NextFormat(0); format != 0; format = NextFormat(format))
+        {
+            if (format is not (1 or 7 or UnicodeText or 16)) return false; // text, OEM text, Unicode text, locale
+            unicode |= format == UnicodeText;
+        }
+        return unicode;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint EnumClipboardFormats(uint format);
     [DllImport("user32.dll")] private static extern bool EmptyClipboard();
     [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint format);
     [DllImport("user32.dll")] private static extern IntPtr SetClipboardData(uint format, IntPtr memory);

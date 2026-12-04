@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -63,13 +64,17 @@ def observation(fallback):
     return read_fields
 
 
-def main():
+def main(*, clipboard=False):
     sha = os.environ["GITHUB_SHA"]
     require_runner(sha)
     scratch = Path(os.environ["PARITY_SCRATCH"]).resolve(strict=True)
     require(scratch == Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / f"native-replacement-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}", "unexpected scratch")
     output = scratch / "provider-fields"
-    output.mkdir()
+    if clipboard:
+        isolation = json.loads((output / "isolation.json").read_text(encoding="utf-8-sig"))
+        require(isolation.get("batch") is True and isolation.get("distinctLogon") is True and isolation.get("station") == os.environ["PROVIDER_CLIPBOARD_STATION"], "private station evidence required")
+    else:
+        output.mkdir()
     package, debugger, wheel = (Path(os.environ[key]).resolve(strict=True) for key in ("PARITY_PACKAGE", "PARITY_DEBUGGER", "PROVIDER_REFERENCE_WHEEL"))
     fixture = scratch / "ProviderAttachFixture" / "ProviderAttachFixture.dll"
     reference_bridge = scratch / "maintained-bridge" / "FlaUIBridge.exe"
@@ -113,7 +118,11 @@ def main():
                             provider_transition(first, before, first["target"])
                             record({"beforeStop": before})
                             return before
-                        answer = asyncio.run(run_cell(f"{side}-{profile}", lifecycle, command, env, debugger, bridge, fixture, work, output, read_fields=witness_close if close_only else observation(fallback), expect_ui_helper=not close_only))
+                        driver = witness_close if close_only else observation(fallback)
+                        if clipboard:
+                            from .native_provider_clipboard import observation as clipboard_observation
+                            driver = clipboard_observation(fallback)
+                        answer = asyncio.run(run_cell(f"{side}-{profile}", lifecycle, command, env, debugger, bridge, fixture, work, output, read_fields=driver, expect_ui_helper=not close_only, clipboard=clipboard))
                     except UnsafeToContinue:
                         raise
                     except Exception as error:
@@ -124,9 +133,10 @@ def main():
                     if close_only:
                         print(f"PROVIDER_REFERENCE_CLOSE {label}: target observed alive after stop and SDK close", flush=True)
                         continue
-                    require(len(answer) == 6, f"missing read cases in {label}")
+                    count = (4 if fallback else 8) if clipboard else 6
+                    require(len(answer) == count, f"missing installed cases in {label}")
                     pairs.setdefault(f"{profile}-{lifecycle}", {})[side] = answer
-                    print(f"PROVIDER_READ {label}: 6 cases with independent field and selection observations", flush=True)
+                    print(f"{'PROVIDER_CLIPBOARD' if clipboard else 'PROVIDER_READ'} {label}: {count} cases with independent observations", flush=True)
         finally:
             if fallback:
                 parked.rename(native_bridge)

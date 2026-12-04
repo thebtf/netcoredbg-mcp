@@ -88,21 +88,29 @@ def check_stop(stopped, *, launched, published):
         require("detach" in reason and "unconfirmed" in reason, f"unknown attach stop: {stopped}")
 
 
-async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published):
+async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published, clipboard):
     async def call(name, args):
         record({"method": "tools/call", "name": name, "arguments": args})
         async with asyncio.timeout(45):
             response = await session.call_tool(name, args)
-        record({"name": name, "result": response.model_dump(mode="json", by_alias=True, exclude_none=True)})
-        require(response.isError is not True, f"{name} protocol refusal: {response.content!r}")
+        if not clipboard: record({"name": name, "result": response.model_dump(mode="json", by_alias=True, exclude_none=True)})
+        require(response.isError is not True, f"{name} protocol refusal")
         body = response.structuredContent
         if body is None:
             body = json.loads(response.content[0].text)
-        return body.get("result", body)
+        body = body.get("result", body)
+        if clipboard:
+            if name == "ui_clipboard_read" and "text" in body.get("data", {}):
+                key = f"{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
+                require(body["data"]["text"] in ("", f"provider-seed-{key}", f"測試 😀 e\u0301 {key}"), "unexpected clipboard text; not recorded")
+            if name.startswith("ui_clipboard"):
+                require("error" not in body or body["error"] == "FlaUI bridge required for Clipboard (STA threading)", "unexpected clipboard error; details not persisted")
+                record({"name": name, "data": body.get("data"), "error": body.get("error")})
+        return body
 
     if launched:
         started = await call("start_debug", {"program": str(fixture), "cwd": str(fixture.parent), "pre_build": False,
-            "stop_at_entry": False, "env": {k: env[k] for k in ("PROVIDER_ATTACH_ORACLE_DIR", "PROVIDER_TEXT_FIELD_PROOF")}})
+            "stop_at_entry": False, "env": {k: env[k] for k in ("PROVIDER_ATTACH_ORACLE_DIR", "PROVIDER_TEXT_FIELD_PROOF", *CLIPBOARD_ENV) if k in env}})
     else:
         started = await call("attach_debug", {"process_id": attached.pid})
     require(started.get("data", {}).get("success") is True, f"could not start: {started}")
@@ -152,12 +160,18 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
         await asyncio.to_thread(target.wait, 10)
 
 
-async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True):
+CLIPBOARD_ENV = ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "PROVIDER_CLIPBOARD_STATION")
+
+
+async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True, clipboard=False):
     label = f"{side}-{lifecycle}"
     oracle = root / label
     oracle.mkdir()
     facts, inventory = {}, {}
     child_env = {**env, "PROVIDER_ATTACH_ORACLE_DIR": str(oracle), "PROVIDER_TEXT_FIELD_PROOF": "read" if read_fields else "1"}
+    if clipboard:
+        require(read_fields is not None, "clipboard proof must not run provider replacement")
+        child_env.update({k: os.environ[k] for k in CLIPBOARD_ENV}, PROVIDER_TEXT_FIELD_PROOF="clipboard")
     server = StdioServerParameters(command=str(command[0]), args=list(map(str, command[1:])), cwd=fixture.parent, env=env)
     launched = lifecycle == "launch"
     async with attached_target(fixture, oracle, child_env, launched) as attached:
@@ -195,20 +209,21 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                     if read_fields is not None:
                         from .installed_python_reference import REFERENCE
                         frozen = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]["tools"]["ui_text"]["inputSchema"]
-                        if side.split("-", 1)[0] == "native":
+                        if not clipboard and side.split("-", 1)[0] == "native":
                             frozen["properties"]["replacement_mode"] = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Replacement Mode"}
+                        wanted = {"ui_text": frozen} if not clipboard else {n: c["inputSchema"] for n, c in json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]["tools"].items() if n in ("ui_clipboard_read", "ui_clipboard_write")}
                         cursor, matches, cursors = None, [], set()
                         while True:
                             page = await client.list_tools(cursor=cursor)
-                            matches.extend(tool.inputSchema for tool in page.tools if tool.name == "ui_text")
+                            matches.extend((tool.name, tool.inputSchema) for tool in page.tools if tool.name in wanted)
                             cursor = page.nextCursor
                             if not cursor:
                                 break
                             require(cursor not in cursors, "repeated tool catalog cursor")
                             cursors.add(cursor)
-                        record({"ui_text_schemas": matches})
-                        require(matches == [frozen], "missing or incompatible advertised ui_text schema")
-                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, side.split("-", 1)[0] == "published")
+                        record({"schemas": matches})
+                        require(len(matches) == len(wanted) and dict(matches) == wanted, "missing or incompatible advertised tool schema")
+                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, side.split("-", 1)[0] == "published", clipboard)
                 if attached:
                     (oracle / "post-close.marker").touch()
                     after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])

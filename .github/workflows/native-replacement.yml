@@ -35,6 +35,8 @@ on:
             provider-fields,
             provider-reads,
             provider-read-close,
+            provider-clipboard,
+            clipboard-preflight,
           ]
         default: qualification
         required: true
@@ -315,6 +317,29 @@ jobs:
           print(f"Removed {owned}")
           PY
 
+  clipboard-preflight:
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read existing batch entitlement without changing policy or opening the clipboard
+        shell: pwsh
+        run: |
+          $env:PARITY_MODE = 'provider-clipboard'
+          $env:PARITY_SCRATCH = Join-Path $env:RUNNER_TEMP "native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $env:PARITY_SCRATCH | Out-Null
+          & ./tests/Invoke-IsolatedClipboardProof.ps1 -Preflight
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: clipboard-admission-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/provider-fields/admission.json
+          if-no-files-found: warn
+
   bootstrap-preflight:
     name: Bootstrap preflight / windows-x64
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight'
@@ -338,7 +363,7 @@ jobs:
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-033' || inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.scope != 'clipboard-preflight' && (inputs.card == 'NCD-033' || inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
@@ -353,7 +378,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (($env:PARITY_CARD -eq 'NCD-033') -ne ($env:PARITY_MODE -in @('provider-fields','provider-reads','provider-read-close'))) {
+          if (($env:PARITY_CARD -eq 'NCD-033') -ne ($env:PARITY_MODE -in @('provider-fields','provider-reads','provider-read-close','provider-clipboard'))) {
             throw 'Provider fields are only a dedicated NCD-033 diagnostic.'
           }
           if (($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) -or
@@ -525,10 +550,10 @@ jobs:
           }
 
       - name: Exercise the selected provider contract through two installed stdio peers
-        if: env.PARITY_MODE == 'provider-fields' || startsWith(env.PARITY_MODE, 'provider-read')
+        if: startsWith(env.PARITY_MODE, 'provider-')
         shell: pwsh
         env:
-          PROVIDER_REFERENCE_SHA: ${{ startsWith(env.PARITY_MODE, 'provider-read') && '0532ba3b77daf7b1604d86d54c91b7a05a0d7e50' || '67d1a515a6c2cee5b89f1798de95542d86b7558c' }}
+          PROVIDER_REFERENCE_SHA: ${{ env.PARITY_MODE != 'provider-fields' && '0532ba3b77daf7b1604d86d54c91b7a05a0d7e50' || '67d1a515a6c2cee5b89f1798de95542d86b7558c' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -541,7 +566,7 @@ jobs:
           dotnet publish (Join-Path $ref 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'maintained-bridge')
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
           $wheels = Join-Path $scratch 'maintained-wheel'
-          if ($env:PARITY_MODE -like 'provider-read*') {
+          if ($env:PARITY_MODE -ne 'provider-fields') {
             New-Item -ItemType Directory -Path $wheels | Out-Null
             python -m pip download --no-deps --only-binary=:all: netcoredbg-mcp==0.23.17 -d $wheels
           } else { uv build --wheel --directory $ref --out-dir $wheels }
@@ -556,13 +581,15 @@ jobs:
           uv pip install --python $python --require-hashes -r $requirements
           uv pip install --python $python --no-deps $env:PROVIDER_REFERENCE_WHEEL
           uv pip check --python $python
-          if ($env:PARITY_MODE -like 'provider-read*') {
+          if ($env:PARITY_MODE -eq 'provider-clipboard') {
+            & ./tests/Invoke-IsolatedClipboardProof.ps1
+          } elseif ($env:PARITY_MODE -like 'provider-read*') {
             if ($env:PARITY_MODE -eq 'provider-reads') { dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire }
             & $python -m tests.native_provider_reads
           } else { & $python -m tests.native_provider_fields }
 
       - name: Retain installed field observations, including failed cases
-        if: always() && (env.PARITY_MODE == 'provider-fields' || startsWith(env.PARITY_MODE, 'provider-read'))
+        if: always() && startsWith(env.PARITY_MODE, 'provider-')
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.PARITY_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
