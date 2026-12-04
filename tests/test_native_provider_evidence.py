@@ -49,6 +49,19 @@ def test_an_identical_request_from_another_stage_cannot_replace_the_original(gap
             bind_stage_rows(rows, originals, marks, bound)
 
 
+def test_two_occurrences_inside_one_stage_cannot_share_a_named_selector_sample():
+    first, missing = exchange(10), exchange(12)
+    for pair, args in ((first, {"property": "Name", "automation_id": "ScopedMarker"}),
+                       (missing, {"property": "Name", "automation_id": "NotThere"})):
+        pair["request"]["params"] = {"name": "ui_property", "arguments": {"action": "read", **args}}
+    marks = [bracket("selectors/before-selector-reads", 1, 10), bracket("selectors/after-selector-reads", 2, 13)]
+    bound = {"pid": 49, "windows": {"main": {"hwnd": "2210"}}}
+    fixture = [{"label": "selectors/ui_property/unscoped-name", "nextRequest": 11, "observation": {}}]
+    with pytest.raises(ValueError, match="does not match the concrete receiver sample"):
+        bind_stage_rows({"selectors/tool:ui_property/unscoped-name": {"calls": [missing]}}, {10: first, 12: missing},
+                        marks, bound, fixture_journal=fixture)
+
+
 @pytest.mark.parametrize("gap", [None, "reopened", "outside"])
 def test_only_one_bound_launch_and_stop_can_supply_a_provider_observation(gap):
     start = exchange(5)

@@ -519,9 +519,10 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
     async def record(tool, args, validate, key, error=None, *, text_miss=False):
         answer = await call(wire, tool, args)
         sample = await controls.snapshot(main, wire.next_id, label=f"{prefix}{tool}/{key}" if assembled else None)
-        observed_timeout = (assembled and fallback and recorder.side == "reference"
-                            and recorder.framework in ("winforms", "avalonia")
-                            and key == "conflicting-name" and answer.error == "timed out")
+        observed_timeout = (assembled and fallback and recorder.side == "reference" and (
+            (key == "conflicting-name" and answer.error == "timed out") or
+            (key == "name" and recorder.framework == "avalonia" and answer.error == "Get element info timed out after 5 seconds")
+        ))
         if observed_timeout:
             evidence = {"status": "TIMEOUT", "reason": answer.error}
         else:
@@ -554,7 +555,9 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         sibling_index = initial["selected"][0]
         sibling_id = f"PatternItem{sibling_index}"
         sibling_name = f"Pattern item {sibling_index}"
-        xpath = f"//*[@AutomationId='{sibling_id}']"
+        sibling_selector = {"name": sibling_name} if recorder.framework == "winforms" else {"automation_id": sibling_id}
+        xpath = (f"//*[@Name='{sibling_name}']" if recorder.framework == "winforms"
+                 else f"//*[@AutomationId='{sibling_id}']")
         prop = "ui_property"
 
         def value(key, expected):
@@ -577,7 +580,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
                         f"blocked response did not describe the original selector: {data}")
             return data
 
-        await record(prop, {"action": "read", "property": "Name", "automation_id": sibling_id, "root_id": ROOT_ID},
+        await record(prop, {"action": "read", "property": "Name", **sibling_selector, "root_id": ROOT_ID},
                      value("Name", sibling_name), "conflict-control")
         await record(prop, {"action": "read", "property": "Name", **by_id}, conjunction_miss, "conflicting-id-and-name")
         await record(prop, {"action": "read", "property": "Text", **by_id}, value("Text", expected_text), "text-id-first")

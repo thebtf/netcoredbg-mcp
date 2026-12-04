@@ -256,8 +256,11 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                   for key, row in observed.rows.items() if not key.startswith("candidate-safety/") }
                         save(output / f"{label}-provider-stages.json", stages)
                         tri = stages["edges/tool:ui_toggle"]["facts"]["cases"]
+                        range_cases = stages["edges/tool:ui_set_value"]["facts"]["cases"]
                         if any(case.get("cycleObserved") is False for case in tri):
                             errors[label] = "the hosted provider did not establish the three-state cycle"
+                        elif any(case.get("patternObserved") is False for case in range_cases):
+                            errors[label] = "the progress receiver did not establish a read-only range pattern"
                         safety = {}
                         if side == "candidate":
                             keys = ["foreign-invoke", "wrong-root-invoke"]
@@ -279,7 +282,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         originals = original_tool_pairs(frames)
                         with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
                             origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
-                                                      state(original_fixture, required=("main",)))
+                                                      state(original_fixture, required=("main",)),
+                                                      fixture_journal=fixture_samples)
                         lifetime_frames = require_single_lifetime(originals, origins)
                         save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
                     if lifetime is not None:

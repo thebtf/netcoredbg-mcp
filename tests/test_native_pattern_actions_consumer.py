@@ -187,22 +187,28 @@ def test_selected_row_refuses_false_empty_on_either_backend(fallback):
         selected_row_evidence(reply, [2], fallback, "avalonia")
 
 
-def test_direct_invoke_requires_the_unique_owned_pattern_before_any_dispatch():
-    from .native_pattern_actions_consumer import require_invoke_witness
+def test_released_invoke_uses_only_the_proved_selectors_on_the_exact_bound_window():
+    from .native_pattern_actions_consumer import can_invoke_released_button, require_invoke_window
 
     bound = {"pid": 47, "started": "1200", "windows": {"main": {"hwnd": "6500"}}}
     target = {"automationId": "PatternInvoke", "name": "Pattern action", "type": "ControlType.Button",
               "enabled": True, "hasPattern": True}
-    button = {"roots": 1, "ids": 1, "names": 1, "receiver": target}
+    button = {"roots": 1, "ids": 1, "names": 1, "scoped": 1, "receiver": target}
     proof = {"pid": 47, "started": "1200", "hwnd": "6500", "button": button}
-    require_invoke_witness(proof, bound)
+    require_invoke_window(proof, bound)
     for wrong in ({**proof, "started": "1201"}, {**proof, "hwnd": "6510"}, {**proof, "pid": 48}):
         with pytest.raises(ObservationError, match="does not concern the owned window"):
-            require_invoke_witness(wrong, bound)
-    for wrong in ({**button, "names": 2}, {**button, "roots": 0}, {**button, "receiver": None},
+            require_invoke_window(wrong, bound)
+    by_id = {"automation_id": "PatternInvoke"}
+    by_name = {"name": "Pattern action"}
+    scoped = {**by_name, "root_id": "PatternGroup"}
+    collision = {**proof, "button": {**button, "names": 2}}
+    assert can_invoke_released_button(collision, by_id)
+    assert not can_invoke_released_button(collision, by_name)
+    assert can_invoke_released_button(proof, scoped)
+    for wrong in ({**button, "roots": 0}, {**button, "scoped": 0}, {**button, "receiver": None},
                   {**button, "receiver": {**target, "hasPattern": False}}):
-        with pytest.raises(ObservationError, match="refusing to risk a physical fallback"):
-            require_invoke_witness({**proof, "button": wrong}, bound)
+        assert not can_invoke_released_button({**proof, "button": wrong}, scoped)
 
 
 def test_scope_refusal_must_identify_the_missing_target_not_an_unavailable_helper():
@@ -238,6 +244,43 @@ def test_unbridged_selection_preserves_preexisting_selection_and_reports_the_act
                                      (True, error, BASE), (True, error, {**seeded, "selectionChangedCount": 1})):
         with pytest.raises(ObservationError):
             selection_refusal(fallback, side, message, seeded, state)
+
+
+def test_selection_returns_the_final_receiver_for_the_next_stage(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from . import native_pattern_actions_consumer as patterns
+
+    from .native_window_discovery_consumer import Call
+
+    receiver = {**BASE, "selected": [2], "selectionChangedCount": 3}
+
+    def respond(tool, arguments, data):
+        return Call(tool, arguments, {}, {"result": {"structuredContent": {"data": data}}})
+
+    async def next_call(_wire, name, args):
+        nonlocal receiver
+        if name == "ui_get_selected_item":
+            index = receiver["selected"][0]
+            return respond(name, args, {"index": index, "name": f"Pattern item {index}",
+                "automationId": f"PatternItem{index}", "controlType": "ListItem", "selected": True,
+                "selected_count": len(receiver["selected"]), "method": "SelectionPattern"})
+        index, = args["indices"]
+        mode = args.get("mode", "replace")
+        expected = sorted(set(receiver["selected"]) | {index}) if mode == "add" else [index]
+        receiver = {**receiver, "selected": expected, "selectionChangedCount": receiver["selectionChangedCount"] + 1}
+        return respond(name, args, {"selected": 1, "selected_count": 1, "indices": [index], "mode": mode,
+                                                "automationId": patterns.LIST, "method": "SelectionItemPattern"})
+
+    async def sample(_bound, _next_request):
+        return receiver
+
+    monkeypatch.setattr(patterns, "call", next_call)
+    bags = lambda: {"ui_get_selected_item": [], "ui_select_items": []}
+    final = asyncio.run(patterns.observe_selection(SimpleNamespace(next_id=7), SimpleNamespace(sample=sample), {},
+                                                   receiver, bags(), bags(), False, "candidate", lambda *_, **_options: None, "wpf"))
+    assert final["selected"] == [1] and final["selectionChangedCount"] == 6
 
 
 def test_select_add_requires_full_membership_not_just_the_requested_index():

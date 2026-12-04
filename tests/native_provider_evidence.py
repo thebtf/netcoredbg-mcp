@@ -69,7 +69,7 @@ def require_single_lifetime(originals, origins):
     return controls
 
 
-def bind_stage_rows(rows, originals, decoy_journal, bound):
+def bind_stage_rows(rows, originals, decoy_journal, bound, *, fixture_journal=()):
     """Use each wire occurrence only in the stage it actually reached."""
     marks = {}
     for mark in decoy_journal:
@@ -87,6 +87,13 @@ def bind_stage_rows(rows, originals, decoy_journal, bound):
         require_fresh_pair((first["seq"], first), (last["seq"], last), bound)
         return start, end
 
+    received = {}
+    for mark in fixture_journal:
+        name = mark["label"]
+        if name.startswith(("selectors/", "selector-precedence/")):
+            require(name not in received, f"duplicate concrete selector sample: {name}")
+            received[name] = mark
+
     brackets = {}
     origins = {}
     require(rows, "no staged observations")
@@ -103,6 +110,14 @@ def bind_stage_rows(rows, originals, decoy_journal, bound):
                     f"{key}: request or reply is not the original occurrence from its stage")
             ids.append(ident)
         require(ids, f"{key}: missing installed call")
+        group, _, tail = key.partition("/tool:")
+        if group in ("selectors", "selector-precedence") and "/" in tail:
+            mark = received.get(group + "/" + tail)
+            require(len(ids) == 1 and mark is not None and mark["nextRequest"] == ids[0] + 1,
+                    f"{key}: request does not match the concrete receiver sample")
+            witness = state(mark["observation"], required=("main",))
+            require(all(witness[field] == bound[field] for field in ("pid", "started", "windows", "input")),
+                    f"{key}: wrong receiver for the selector case")
         origins[key] = {"requestIds": ids, "firstRequest": start, "nextStageRequest": end}
     return origins
 
@@ -153,7 +168,7 @@ def review_capture(output, source):
                     originals = original_tool_pairs(wire)
                     with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
                         origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
-                                                  state(fixture, required=("main",)))
+                                                  state(fixture, required=("main",)), fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
                     require(load(proof) == {"lifetime": lifetime, "stages": origins},
                             "saved stage identities differ from the original exchanges")

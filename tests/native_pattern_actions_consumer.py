@@ -192,6 +192,7 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         note("ui_select_items", reply, {"error": reply.error, "selected": after["selected"]})
         before = after
 
+    read_only_proven = False
     if not fallback:
         for value in ((-1, 0, 10, 10) if not repair or recorder.framework == "avalonia" else ()):
             reply, after = await checked("ui_set_value", {"automation_id": RANGE, "value": value})
@@ -201,15 +202,19 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
             note("ui_set_value", reply, {"reply": reply.body, "value": after["value"]})
             before = after
         progress, after = await checked("ui_find_element", {"automation_id": "PatternReadOnlyRange"})
-        require(not progress.error and progress.body.get("controlType") == "ProgressBar" and
-                "RangeValue" in (progress.body.get("patterns") or []) and after == before,
-                "the progress bar lacks RangeValuePattern; it cannot prove a read-only range")
-    reply, after = await checked("ui_set_value", {"automation_id": "PatternReadOnlyRange", "value": 6})
-    require(bool(reply.error) and after == before, "read-only/control-profile refusal missing, or receiver changed")
-    if repair and not fallback and recorder.framework in ("wpf", "winforms"):
-        require(reply.error == "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object.",
-                "a known read-only refusal was mislabeled as an uncertain write")
-    note("ui_set_value", reply, {"error": reply.error, "value": after["edges"]["readOnlyValue"]})
+        require(after == before, "range capability read changed the receiver")
+        read_only_proven = not progress.error and progress.body.get("controlType") == "ProgressBar" and (
+            "RangeValue" in (progress.body.get("patterns") or []))
+        if not read_only_proven:
+            require(assembled and recorder.framework == "avalonia", "no independent read-only range capability")
+            note("ui_set_value", progress, {"patternObserved": False, "providerFound": progress.body.get("found")})
+    if fallback or read_only_proven:
+        reply, after = await checked("ui_set_value", {"automation_id": "PatternReadOnlyRange", "value": 6})
+        require(bool(reply.error) and after == before, "read-only/control-profile refusal missing, or receiver changed")
+        if repair and not fallback and recorder.framework in ("wpf", "winforms"):
+            require(reply.error == "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object.",
+                    "a known read-only refusal was mislabeled as an uncertain write")
+        note("ui_set_value", reply, {"error": reply.error, "value": after["edges"]["readOnlyValue"]})
     if assembled:
         for tool in ("ui_expand", "ui_collapse"):
             reply, observed = await checked(tool, {"automation_id": "PatternInvoke"})
@@ -651,6 +656,7 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         facts["ui_select_items"].append({"reply": reply, "receiver": current["selected"]})
         await read_selection(current)
         previous = current
+    return previous
 
 
 def require_invoke_reply(body, fallback):
@@ -700,6 +706,13 @@ async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, tok
             and (assembled or before["invokeCount"] == 0), "the fixture recorded unexpected input or activation")
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-invoke-reply-loss", witness[1], next_request=wire.next_id)
+    calls = []
+    if assembled:
+        rebound = await call(wire, "ui_switch_window", {"name": "Discovery Main"})
+        require(not rebound.error and rebound.body.get("switched") is True
+                and await oracle.sample(bound, wire.next_id) == before,
+                "could not retire the previous find without replacing the bound window")
+        calls.append(rebound)
     effect_path = directory / "invoke-effect-1.json"
     returned_path = directory / "invoke-return-1.json"
     release_path = directory / "invoke-release"
@@ -733,7 +746,8 @@ async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, tok
     key = "candidate-safety/held-invoke" if assembled else "tool:ui_invoke"
     recorder.record(key, "real button activation before the caller cancelled" if cancel
                     else "real button activation before the owned helper reply deadline",
-                    {"effect": effect, "afterClientReply": returned, "activations": after["invokeCount"] - before["invokeCount"]}, [answer])
+                    {"effect": effect, "afterClientReply": returned, "activations": after["invokeCount"] - before["invokeCount"]},
+                    [*calls, answer])
 
 
 async def observe_wpf_pattern_gaps(wire, recorder, directory, bound, decoy, *, fallback, check_envelope):
@@ -779,15 +793,22 @@ async def observe_wpf_pattern_gaps(wire, recorder, directory, bound, decoy, *, f
                         {"cases": facts[tool]}, replies)
 
 
-def require_invoke_witness(report, bound):
+def require_invoke_window(report, bound):
     require(report.get("pid") == bound["pid"] and report.get("started") == bound["started"]
             and report.get("hwnd") == bound["windows"]["main"]["hwnd"],
             "pattern witness does not concern the owned window")
+
+
+def can_invoke_released_button(report, selector):
     button = report.get("button", {})
-    require(all(type(button.get(key)) is int and button[key] == 1 for key in ("ids", "names", "roots")) and
+    fields = ["ids"]
+    if "name" in selector:
+        fields.append("names")
+    if "root_id" in selector:
+        fields.extend(("roots", "scoped"))
+    return (all(type(button.get(key)) is int and button[key] == 1 for key in fields) and
             button.get("receiver") == {"automationId": "PatternInvoke", "name": "Pattern action",
-                                      "type": "ControlType.Button", "enabled": True, "hasPattern": True},
-            "button identity or InvokePattern unconfirmed; refusing to risk a physical fallback")
+                                      "type": "ControlType.Button", "enabled": True, "hasPattern": True})
 
 
 async def inspect_owned_patterns(bound):
@@ -824,12 +845,16 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         if assembled:
             owned_patterns = await inspect_owned_patterns(bound)
             witness_log(directory, "owned-provider-patterns", owned_patterns, next_request=wire.next_id)
-            require_invoke_witness(owned_patterns, bound)
+            require_invoke_window(owned_patterns, bound)
         if invoke_only or assembled:
             cases += [{"name": "Pattern action"},
                       {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
                       {"xpath": "//*[@AutomationId='PatternInvoke']"}]
         for args in cases:
+            if (assembled and recorder.side == "reference" and not (fallback and "xpath" in args)
+                    and not can_invoke_released_button(owned_patterns, args)):
+                facts["ui_invoke"].append({"selector": args, "dispatched": False, "reason": "InvokePattern target unconfirmed"})
+                continue
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
             xpath_refusal = fallback and "xpath" in args
@@ -847,8 +872,8 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, expand_only=controls_only)
         previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, recorder.framework)
     if not invoke_only and not controls_only:
-        await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope,
-                                recorder.framework, assembled=assembled)
+        previous = await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side,
+                                           check_envelope, recorder.framework, assembled=assembled)
     if recorder.side == "candidate" and (invoke_only or (assembled and recorder.framework != "wpf")):
         marker = {"automation_id": "PatternInvoke"}
         found = await call(wire, "ui_find_element", marker)
@@ -896,8 +921,9 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
     for tool in tools:
-        recorder.record("tool:" + tool, f"{tool}: compared the public reply with independent {recorder.framework} state",
-                        {"observations": facts[tool]}, calls[tool])
+        if calls[tool]:
+            recorder.record("tool:" + tool, f"{tool}: compared the public reply with independent {recorder.framework} state",
+                            {"observations": facts[tool]}, calls[tool])
     return owned_patterns
 
 

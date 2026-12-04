@@ -67,7 +67,7 @@ internal sealed class PatternScene
             _list.SelectedIndex = 2;
 
         var panel = new StackPanel();
-        var button = new Button { Content = "Pattern action" };
+        var button = new Button { Content = "Run the original receiver" };
         AutomationProperties.SetAutomationId(button, "PatternInvoke");
         AutomationProperties.SetName(button, "Pattern action");
         button.Click += (_, _) => _events.Invoked();
