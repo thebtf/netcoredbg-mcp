@@ -64,6 +64,7 @@ internal static class Program
                     sequence = next,
                     pid = Environment.ProcessId,
                     startedUnixMs = birth,
+                    debuggerAttached = Debugger.IsAttached,
                 }));
                 File.Move(path + ".tmp", path);
                 next++;

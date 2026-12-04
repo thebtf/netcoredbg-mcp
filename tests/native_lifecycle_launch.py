@@ -1850,6 +1850,19 @@ def validate_attach_sample(record: dict[str, Any], sequence: int, incarnation: t
             "Attach witness process birth disagrees with the independent operating system identity")
 
 
+def managed_attachment_transition(before: dict, attached: dict, after_stop: dict, incarnation: tuple[int, float]) -> str:
+    states = []
+    for number, sample in enumerate((before, attached, after_stop), start=1):
+        validate_attach_sample(sample, number, incarnation)
+        state = sample.get("debuggerAttached")
+        require(type(state) is bool, "The owned process did not report its managed debugger state")
+        states.append(state)
+    require(states[0] is False, "The independently launched fixture was already being debugged")
+    if not states[1]:
+        return "attach-not-observed"
+    return "still-attached" if states[2] else "observed-detached"
+
+
 def require_unconfirmed_attach_stop(reply: tuple[bool, dict[str, Any]]) -> None:
     _, body = reply
     error = refusal_of(*reply)
@@ -1913,9 +1926,17 @@ async def attach_sibling(
                 "The peer does not own exactly one stock adapter separate from the fixture")
         result["adapter"] = adapters[0]
         result["route"] = "attached"
-        stopped = await peer.call("stop_debug", {})
-        result["stopReply"] = stopped[1]
-        result["afterPassiveStop"] = await sample_sibling(directory, 2, incarnation)
+        track_managed_state = inputs.platform == "windows-x64"
+        try:
+            if track_managed_state:
+                result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
+        finally:
+            stopped = await peer.call("stop_debug", {})
+            result["stopReply"] = stopped[1]
+        result["afterPassiveStop"] = await sample_sibling(directory, 3 if track_managed_state else 2, incarnation)
+        if track_managed_state:
+            result["managedTransition"] = managed_attachment_transition(
+                result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation)
         if inputs.peer == "native":
             require_unconfirmed_attach_stop(stopped)
     finally:

@@ -46,6 +46,31 @@ def test_attachment_sample_must_follow_the_request_on_the_same_process_lifetime(
             observer.validate_attach_sample({**row, **wrong}, 2, incarnation)
 
 
+@pytest.mark.parametrize("observed, expected", [
+    ((False, True, False), "observed-detached"),
+    ((False, True, True), "still-attached"),
+    ((False, False, False), "attach-not-observed"),
+])
+def test_continued_liveness_is_not_managed_detach_evidence(observed, expected):
+    incarnation = (47, 1_700_000_000.345)
+    samples = [{"sequence": index, "pid": incarnation[0], "startedUnixMs": 1_700_000_000_345,
+                "debuggerAttached": state} for index, state in enumerate(observed, start=1)]
+    assert observer.managed_attachment_transition(*samples, incarnation) == expected
+
+
+def test_managed_detach_requires_three_fresh_samples_from_the_original_fixture():
+    incarnation = (47, 1_700_000_000.345)
+    facts = {"pid": incarnation[0], "startedUnixMs": 1_700_000_000_345}
+    before = {**facts, "sequence": 1, "debuggerAttached": False}
+    attached = {**facts, "sequence": 2, "debuggerAttached": True}
+    after = {**facts, "sequence": 3, "debuggerAttached": False}
+    for replacement in ({"sequence": 2}, {"pid": 48}, {"debuggerAttached": 0}, {"debuggerAttached": None}):
+        with pytest.raises(ValueError):
+            observer.managed_attachment_transition(before, attached, {**after, **replacement}, incarnation)
+    with pytest.raises(ValueError, match="already being debugged"):
+        observer.managed_attachment_transition({**before, "debuggerAttached": True}, attached, after, incarnation)
+
+
 def test_linux_attach_refusal_attests_the_original_fixture_is_still_responding(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
