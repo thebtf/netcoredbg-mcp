@@ -1,7 +1,7 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || 'Native launch diagnostic / NCD-037') ||
+  ${{ inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -61,7 +61,7 @@ on:
       lifecycle_journey:
         description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
-        options: [full, observations, attach, owner-tools]
+        options: [full, observations, attach, owner-tools, stop-overlap]
         default: full
       lifecycle_platform:
         description: Limit a lifecycle diagnostic to the affected system

@@ -58,6 +58,36 @@ def test_attached_stop_may_retain_an_owner_but_never_confirm_clr_detach(error):
             observer.require_unconfirmed_attach_stop((False, {**result, **wrong}))
 
 
+def stop_frame(**fields):
+    return {"jsonrpc": "2.0", "id": 9, **fields}
+
+
+def stop_result(**body):
+    return stop_frame(result={"isError": False, "content": [{"type": "text", "text": json.dumps(body)}]})
+
+
+@pytest.mark.parametrize(("frames", "expected"), [
+    ([], "eof-without-reply"),
+    ([stop_frame(error={"code": 0, "message": "Request cancelled"})], "cancelled"),
+    ([stop_frame(error={"code": -32000, "message": "Adapter died"})], "rpc-error"),
+    ([stop_result(error="Cleanup unconfirmed", state="unknown")], "tool-refusal"),
+    ([stop_result(success=True, state="idle")], "success"),
+])
+def test_stop_terminal_reply_does_not_infer_completion_from_eof_or_failure(frames, expected):
+    assert observer.stop_overlap_reply(frames, 9)["kind"] == expected
+
+
+@pytest.mark.parametrize("frames", [
+    [stop_frame(id=8, error={"code": -32800, "message": "Request cancelled"})],
+    [stop_result(success=True, state="running")],
+    [stop_result(success=True, error="Cleanup unconfirmed", state="idle")],
+    [stop_result(success=True, state="idle"), stop_result(success=True, state="idle")],
+])
+def test_stop_terminal_reply_refuses_wrong_or_contradictory_evidence(frames):
+    with pytest.raises(ValueError):
+        observer.stop_overlap_reply(frames, 9)
+
+
 # ------------------------------------------------------------------ admission
 
 

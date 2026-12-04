@@ -33,6 +33,7 @@ from typing import Any
 
 from . import native_installed_pair as pair
 from . import native_lifecycle_observations as observations_module
+from .native_lifecycle_launch import JOURNEYS
 from .installed_python_reference import (
     DIGEST,
     RELEASE,
@@ -53,6 +54,7 @@ SLICE = (
     "again after its existing stop, through each installed peer"
 )
 OBSERVER = "tests.native_lifecycle_launch"
+CONTROLLED_ADAPTER = "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/ControlledDapAdapter.csproj"
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "tests/fixtures/NativePauseApp"
 FIXTURE_SOURCES = ("Program.cs", "NativePauseApp.csproj")
@@ -476,6 +478,7 @@ def observe_side(
         "stopped": None,
     }
     attached = None
+    overlap = None
     if observation.is_file():
         try:
             parsed = json.loads(observation.read_text(encoding="utf-8"))
@@ -485,7 +488,9 @@ def observe_side(
         if parsed is not None:
             proven = restart_evidence(parsed)
             observations = observation_evidence(parsed)
-            attached = parsed.get("attach", (parsed.get("stages") or {}).get("attach"))
+            stages = parsed.get("stages") or {}
+            attached = parsed.get("attach", stages.get("attach"))
+            overlap = parsed.get("stopOverlap", stages.get("stopOverlap"))
     return {
         "label": label,
         "peer": plan["peer"],
@@ -504,6 +509,7 @@ def observe_side(
         "restarts": proven,
         "observations": observations,
         "attach": attached,
+        "stopOverlap": overlap,
         "evidence": evidence,
         "streams": {
             "stdout": pair.tail_text(stdout),
@@ -557,10 +563,23 @@ def build_fixture(checkout: Path, work: Path) -> tuple[Path, dict[str, str]]:
     return program, sources
 
 
+def build_controlled_adapter(checkout: Path, work: Path, platform: str) -> Path:
+    output = work / "controlled-adapter"
+    pair.command(["dotnet", "publish", str(checkout / CONTROLLED_ADAPTER), "-c", "Release",
+                  "--self-contained", "false", "--output", str(output),
+                  "--artifacts-path", str(work / "controlled-build"), "--disable-build-servers", "-nologo"],
+                 work, BUILD_TIMEOUT)
+    executable = output / ("ControlledDapAdapter.exe" if platform == "windows-x64" else "ControlledDapAdapter")
+    require(executable.is_file(), f"The controlled adapter produced no apphost: {executable}")
+    return executable
+
+
 # ── summaries: a diagnostic with no receipt ──────────────────────────────
 
 
 def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == "stop-overlap":
+        return "controlled owned stop, explicit cancellation and writer EOF before disconnect release"
     if hashes.get("journey") == "owner-tools":
         return "idle scoped debugger hygiene, process observations and owned termination"
     if hashes.get("journey") == "attach":
@@ -605,6 +624,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "refusedRestarts": (record.get("restarts") or {}).get("refusedRestarts", []),
                 "observations": observation_coverage(record.get("observations")),
                 "attach": record.get("attach"),
+                **({"stopOverlap": record.get("stopOverlap")} if hashes.get("journey") == "stop-overlap" else {}),
             }
             for label, record in records.items()
         },
@@ -659,7 +679,9 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         "limits": (["Attach and passive stop observations only. Linux outcomes remain separate by peer. No CLR detach confirmation or product receipt."]
                    if hashes.get("journey") == "attach" else
                    ["Only scoped idle hygiene, read-only process status and termination of one owned console; no product receipt."]
-                   if hashes.get("journey") == "owner-tools" else list(LIMITS)),
+                   if hashes.get("journey") == "owner-tools" else
+                   ["Uses the controlled adapter and its real descendant, not Samsung. Stop reply and observed custody are graded separately. No product receipt."]
+                   if hashes.get("journey") == "stop-overlap" else list(LIMITS)),
     }
 
 
@@ -754,12 +776,14 @@ def run_owned(
             ).strip(),
         )
         require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
-        adapter = pair.stock_adapter(args.platform, work)
-        hashes.update(
-            stockRelease=pair.STOCK_RELEASE,
-            stockAdapter=adapter.name,
-            stockAdapterSha256=pair.sha256(adapter),
-        )
+        if args.journey == "stop-overlap":
+            adapter = build_controlled_adapter(checkout, work, args.platform)
+            hashes.update(controlledAdapter=adapter.name, controlledAdapterSha256=pair.sha256(adapter),
+                          controlledAdapterAssemblySha256=pair.sha256(adapter.with_suffix(".dll")))
+        else:
+            adapter = pair.stock_adapter(args.platform, work)
+            hashes.update(stockRelease=pair.STOCK_RELEASE, stockAdapter=adapter.name,
+                          stockAdapterSha256=pair.sha256(adapter))
         program, sources = build_fixture(checkout, work / "fixture")
         hashes.update(
             fixtureSources=sources,
@@ -794,7 +818,7 @@ def run_owned(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--journey", choices=("full", "observations", "attach", "owner-tools"), default="full")
+    parser.add_argument("--journey", choices=JOURNEYS, default="full")
     parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
@@ -812,7 +836,8 @@ def main() -> int:
                 "packageSha256": summary["hashes"]["packageSha256"],
                 "hostSha256": summary["hashes"]["hostSha256"],
                 "wheelSha256": summary["hashes"]["wheelSha256"],
-                "stockAdapterSha256": summary["hashes"]["stockAdapterSha256"],
+                **{key: summary["hashes"][key] for key in ("stockAdapterSha256", "controlledAdapterSha256",
+                                                             "controlledAdapterAssemblySha256") if key in summary["hashes"]},
                 "complete": summary["complete"],
                 "productStatus": summary["productStatus"],
                 "receipt": summary["receipt"],

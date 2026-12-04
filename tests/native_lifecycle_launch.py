@@ -101,6 +101,7 @@ SECRET_VALUES = (PROFILE_VALUE_A, PROFILE_VALUE_C, TOOL_VALUE_B, TOOL_VALUE_C, C
 ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
+JOURNEYS = ("full", "observations", "attach", "owner-tools", "stop-overlap")
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
 # States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
@@ -481,9 +482,9 @@ class Peer:
 
     async def send(self, **fields: Any) -> None:
         line = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=True) + "\n"
-        self.frames.append({"direction": "sent", **json.loads(line)})
         self.stdin.write(line.encode("utf-8"))
         await self.stdin.drain()
+        self.frames.append({"direction": "sent", **json.loads(line)})
 
     async def receive(self, timeout: float = CALL_TIMEOUT) -> dict[str, Any]:
         line = await asyncio.wait_for(self.stdout.readline(), timeout)
@@ -538,15 +539,18 @@ class Peer:
             if isinstance(tool, dict) and isinstance(name := tool.get("name"), str)
         ]
 
-    async def call(
-        self, name: str, arguments: dict[str, Any], timeout: float = CALL_TIMEOUT
-    ) -> tuple[bool, dict[str, Any]]:
+    async def begin_tool(self, name: str, arguments: dict[str, Any]) -> int:
         request_id = self.next_id
         self.next_id += 1
         await self.send(
             id=request_id, method="tools/call", params={"name": name, "arguments": arguments}
         )
-        reply = await self.await_response(request_id, timeout)
+        return request_id
+
+    async def call(
+        self, name: str, arguments: dict[str, Any], timeout: float = CALL_TIMEOUT
+    ) -> tuple[bool, dict[str, Any]]:
+        reply = await self.await_response(await self.begin_tool(name, arguments), timeout)
         require("result" in reply, f"{name} failed at protocol level: {reply.get('error')}")
         return payload(reply["result"])
 
@@ -1856,6 +1860,19 @@ def require_unconfirmed_attach_stop(reply: tuple[bool, dict[str, Any]]) -> None:
         "The native passive stop must not claim confirmed CLR detach")
 
 
+async def sample_sibling(directory: Path, number: int, incarnation: tuple[int, float]) -> dict:
+    (directory / f"sample-{number}.request").touch(exist_ok=False)
+    path = directory / f"sample-{number}.json"
+    async with asyncio.timeout(12):
+        while not path.is_file():
+            require(live(*incarnation) is not None, "The independently owned fixture exited during observation")
+            await asyncio.sleep(.05)
+    reading = json.loads(path.read_bytes())
+    validate_attach_sample(reading, number, incarnation)
+    require(live(*incarnation) is not None, "The fixture exited before sample verification")
+    return reading
+
+
 async def attach_sibling(
     inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any],
 ) -> None:
@@ -1874,19 +1891,7 @@ async def attach_sibling(
                 live(*incarnation) is not None, "Refusing attach to a PID not bound to the fixture we spawned")
         result["target"] = {"pid": incarnation[0], "birth": incarnation[1], "parent": os.getpid()}
 
-        async def sample(number):
-            (directory / f"sample-{number}.request").touch(exist_ok=False)
-            path = directory / f"sample-{number}.json"
-            async with asyncio.timeout(12):
-                while not path.is_file():
-                    require(live(*incarnation) is not None, "The independently owned fixture exited during observation")
-                    await asyncio.sleep(.05)
-                reading = json.loads(path.read_bytes())
-                validate_attach_sample(reading, number, incarnation)
-                require(live(*incarnation) is not None, "The fixture exited before sample verification")
-                return reading
-
-        result["before"] = await sample(1)
+        result["before"] = await sample_sibling(directory, 1, incarnation)
         attached = await peer.call("attach_debug", {"process_id": target.pid})
         result["attachReply"] = attached[1]
         refusal = refusal_of(*attached)
@@ -1910,7 +1915,7 @@ async def attach_sibling(
         result["route"] = "attached"
         stopped = await peer.call("stop_debug", {})
         result["stopReply"] = stopped[1]
-        result["afterPassiveStop"] = await sample(2)
+        result["afterPassiveStop"] = await sample_sibling(directory, 2, incarnation)
         if inputs.peer == "native":
             require_unconfirmed_attach_stop(stopped)
     finally:
@@ -1926,6 +1931,174 @@ async def attach_sibling(
                 pass
             code = await asyncio.wait_for(target.wait(), 10)
         result["targetExit"] = {"code": code, "forcedByObserver": forced}
+
+
+def stop_overlap_reply(frames: list[dict], request_id: int) -> dict:
+    replies = []
+    for frame in frames:
+        require(isinstance(frame, dict) and frame.get("jsonrpc") == "2.0", "Non-protocol stdout after stop")
+        if "id" not in frame:
+            require(isinstance(frame.get("method"), str) and "result" not in frame and "error" not in frame,
+                    "Malformed notification after the stop request")
+            continue
+        require(type(frame["id"]) is int and frame["id"] == request_id and "method" not in frame,
+                "A reply after stdin EOF does not answer this stop request")
+        require(("result" in frame) != ("error" in frame), "The stop reply has no unique outcome")
+        replies.append(frame)
+    require(len(replies) <= 1, "The stop request has duplicate replies")
+    if not replies:
+        return {"kind": "eof-without-reply", "reply": None}
+    reply = replies[0]
+    if "error" in reply:
+        error = reply["error"]
+        require(isinstance(error, dict) and type(error.get("code")) is int and isinstance(error.get("message"), str),
+                "Malformed stop RPC error")
+        kind = ("cancelled" if error["code"] == -32800 or error["message"].casefold() == "request cancelled"
+                else "rpc-error")
+    else:
+        require(isinstance(reply["result"], dict), "Malformed stop tool result")
+        error, body = payload(reply["result"])
+        refusal = refusal_of(error, body)
+        if refusal is not None:
+            require(data_of(body).get("success") is not True, "Stop refusal also claims success")
+            kind = "cancelled" if refusal.casefold() == "request cancelled" else "tool-refusal"
+        else:
+            require(data_of(body).get("success") is True and state_event(body) in TERMINAL_STATES,
+                    "Stop result does not report a terminal success")
+            kind = "success"
+    return {"kind": kind, "reply": reply}
+
+
+def adapter_transcript(path: Path) -> list[dict]:
+    try:
+        complete, _, _ = path.read_bytes().rpartition(b"\n")
+    except FileNotFoundError:
+        return []
+    return [json.loads(row) for row in complete.splitlines()]
+
+
+def only_entry(rows: list[dict], kind: str, command: str | None = None) -> dict:
+    selected = [row for row in rows if row.get("kind") == kind and
+                (command is None or row.get("command") == command)]
+    require(len(selected) == 1, f"Expected one controlled adapter record for {kind}/{command}")
+    return selected[0]
+
+
+def controlled_identity(row: dict, owned: Owned, parent: tuple[int, float] | None = None) -> tuple[int, float]:
+    pid, ticks = row.get("processId"), row.get("processStartTimeUtcTicks")
+    require(type(pid) is int and type(ticks) is int, "Controlled process transcript has no PID or birth")
+    known = need(owned.known.get(pid), "Controlled process was not observed in the spawned peer tree")
+    actual = (pid, known["birth"])
+    birth_ms = (ticks - 621355968000000000) / 10_000
+    require(abs(birth_ms - actual[1] * 1000) <= BIRTH_TOLERANCE_MS and owned.ancestry(actual),
+            "Controlled process transcript does not match the live owned identity")
+    require(same_path(known["image"], owned.debugger), "Controlled process image differs from the admitted fixture")
+    if parent is not None:
+        process = need(live(*actual), "Controlled child exited before admission")
+        require(known["parent"] == parent and process.ppid() == parent[0],
+                "Controlled child is not a direct descendant of this adapter")
+    return actual
+
+
+async def drain_stop_frames(peer: Peer, request_id: int, child: tuple[int, float]) -> bool:
+    replied_while_child_live = False
+    while line := await peer.stdout.readline():
+        require(line.endswith(b"\n"), "Partial stop reply on stdout")
+        message = json.loads(line)
+        require(isinstance(message, dict), "MCP stdout must carry a message object")
+        peer.frames.append({"direction": "received", **message})
+        if message.get("id") == request_id:
+            replied_while_child_live |= live(*child) is not None
+    return replied_while_child_live
+
+
+async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict) -> None:
+    transcript = inputs.output / "controlled-dap.jsonl"
+    release = inputs.root / "graceful-release"
+    proof: dict = {}
+    stages["stopOverlap"] = proof
+    is_error, started = await peer.call("start_debug", {"program": str(program), "cwd": str(cwd), "pre_build": False})
+    proof["start"] = started
+    require(refusal_of(is_error, started) is None and data_of(started).get("success") is True,
+            "The installed peer did not start a controlled owner")
+    rows = adapter_transcript(transcript)
+    require(only_entry(rows, "startup").get("simpleControlledTree") is True, "Unexpected controlled adapter profile")
+    owned.sample()
+    adapter = controlled_identity(only_entry(rows, "startup"), owned)
+    child = controlled_identity(only_entry(rows, "descendant"), owned, adapter)
+    require(child != adapter and child != owned.anchor and adapter != owned.anchor,
+            "The owned process witnesses must be distinct")
+    proof["adapter"], proof["child"] = adapter, child
+
+    dotnet = Path(need(shutil.which("dotnet"), "No SDK for the private decoy")).resolve(strict=True)
+    directory = inputs.root / "overlap-decoy"
+    directory.mkdir()
+    env = child_environment(inputs.root, dotnet, inputs.debugger, dotnet)
+    env["NCD037_ATTACH_ORACLE_DIR"] = str(directory)
+    decoy = await spawn(dotnet, [str(program)], cwd, env)
+    decoy_id = None
+    reader = None
+    try:
+        process = need(live_pid_any(decoy.pid), "The detached decoy is not live")
+        decoy_id = identity(process)
+        require(process.ppid() == os.getpid() and owned.names_program(process, process.cmdline())
+                and live(*decoy_id) is not None and not owned.ancestry(decoy_id), "Decoy is not an independent fixture")
+        proof["decoyBefore"] = await sample_sibling(directory, 1, decoy_id)
+        require(not release.exists(), "Disconnect is already released")
+        stop_id = await peer.begin_tool("stop_debug", {})
+        frame_start = len(peer.frames)
+        reader = asyncio.create_task(drain_stop_frames(peer, stop_id, child))
+        async with asyncio.timeout(12):
+            while not any(row.get("kind") == "request" and row.get("command") == "disconnect"
+                          for row in adapter_transcript(transcript)):
+                require(live(*adapter) is not None, "Adapter exited before receiving the stop request")
+                await asyncio.sleep(.01)
+        disconnect = only_entry(adapter_transcript(transcript), "request", "disconnect")
+        args = json.loads(disconnect["arguments"])
+        require(args.get("restart", False) is False and args.get("terminateDebuggee") is True,
+                "Stop must ask the adapter to terminate its launched target")
+        proof["disconnectSequence"] = disconnect["sequence"]
+        await peer.send(method="notifications/cancelled", params={"requestId": stop_id})
+        peer.stdin.close()
+        await peer.stdin.wait_closed()
+        proof["writerClosedBeforeRelease"] = True
+        held = adapter_transcript(transcript)
+        require(live(*owned.anchor) is not None and live(*adapter) is not None and live(*child) is not None
+                and not any(row.get("kind") == "disconnect-response" for row in held),
+                "A held process exited or replied before its release")
+        release.touch(exist_ok=False)
+        async with asyncio.timeout(EXIT_TIMEOUT):
+            replied_while_child_live = await reader
+            require(await peer.process.wait() == 0, "Peer did not exit naturally with code zero after EOF")
+        proof["stop"] = stop_overlap_reply(
+            [row for row in peer.frames[frame_start:] if row["direction"] == "received"], stop_id
+        )
+        require(proof["stop"]["kind"] != "success" or not replied_while_child_live,
+                "The peer claimed stop succeeded while the exact owned target was still live")
+        rows = adapter_transcript(transcript)
+        require(only_entry(rows, "request", "disconnect") == disconnect and
+                only_entry(rows, "disconnect-response").get("sequence") == disconnect["sequence"],
+                "The fixture did not acknowledge the one held disconnect")
+        require(not await owned.settled() and live(*adapter) is None and live(*child) is None,
+                "The exact owned process tree survived EOF")
+        proof["ownedTerminated"] = True
+        proof["decoyAfter"] = await sample_sibling(directory, 2, decoy_id)
+    finally:
+        if reader is not None:
+            if not reader.done():
+                reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        (directory / "finish").touch()
+        try:
+            proof["decoyExit"] = {"exitCode": await asyncio.wait_for(decoy.wait(), 10), "forced": False}
+        except asyncio.TimeoutError:
+            if decoy_id is not None and live(*decoy_id) is not None:
+                try:
+                    decoy.kill()
+                except ProcessLookupError:
+                    pass
+            proof["decoyExit"] = {"exitCode": await asyncio.wait_for(decoy.wait(), 10), "forced": True}
+    require(proof["decoyExit"] == {"exitCode": 0, "forced": False}, "The decoy did not exit by its own request")
 
 
 async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any]) -> None:
@@ -1992,6 +2165,10 @@ async def journey(
     stages: dict[str, Any],
 ) -> dict[str, Any]:
     initialized = await peer.initialize()
+    if inputs.journey == "stop-overlap":
+        await stop_overlap(inputs, peer, owned, program, cwd, stages)
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), "stopOverlap": stages["stopOverlap"], "stops": []}
     tools = await peer.catalog()
     if inputs.journey == "owner-tools":
         await observe_owner_tools(peer, owned, program, cwd, stages)
@@ -2131,6 +2308,10 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     env = child_environment(
         inputs.root, inputs.entry, inputs.debugger, Path(dotnet) if dotnet else None
     )
+    if inputs.journey == "stop-overlap":
+        env.update(CONTROLLED_DAP_OPTIONS="--spawn-descendant;--block-graceful-shutdown;--lifecycle-mode=all-stop",
+                   CONTROLLED_DAP_TRANSCRIPT=str(inputs.output / "controlled-dap.jsonl"),
+                   CONTROLLED_DAP_GRACEFUL_RELEASE=str(inputs.root / "graceful-release"))
     frames: list[dict[str, Any]] = []
     peer_arguments = inputs.arguments + ["--project", str(project)]
     process = await spawn(inputs.entry, peer_arguments, project, env)
@@ -2209,7 +2390,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entry", required=True, type=Path)
     parser.add_argument("--debugger", required=True, type=Path)
     parser.add_argument("--program", required=True, type=Path)
-    parser.add_argument("--journey", choices=("full", "observations", "attach", "owner-tools"), default="full")
+    parser.add_argument("--journey", choices=JOURNEYS, default="full")
     parser.add_argument("--sha", required=True)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
