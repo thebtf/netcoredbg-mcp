@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
+  ${{ inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
+      inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
@@ -17,7 +18,7 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-029]
+        options: [NCD-027, NCD-028, NCD-008, NCD-029, NCD-032]
         default: NCD-027
         required: true
       scope:
@@ -309,6 +310,24 @@ jobs:
           shutil.rmtree(owned)
           print(f"Removed {owned}")
           PY
+
+  theme-recovery:
+    name: Theme recovery / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Exercise theme transactions with no desktop or registry access
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~ThemeRecoveryTests'
 
   bootstrap-preflight:
     name: Bootstrap preflight / windows-x64
