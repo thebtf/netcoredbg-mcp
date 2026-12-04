@@ -572,10 +572,16 @@ internal static partial class Program
             var seconds = waiting && args.TryGetValue("timeout", out var timeout) ? Math.Clamp(timeout.GetDouble(), 0.5, 30) : 5;
             arguments.Remove("timeout");
             var start = Stopwatch.GetTimestamp();
-            string? lastError;
+            var budget = TimeSpan.FromSeconds(seconds);
+            var lastError = string.Empty;
             do
             {
-                if (waiting) await scope.WindowSample.WaitAsync(token).ConfigureAwait(false);
+                if (waiting)
+                {
+                    var queueBudget = budget - Stopwatch.GetElapsedTime(start);
+                    if (queueBudget <= TimeSpan.Zero ||
+                        !await scope.WindowSample.WaitAsync(queueBudget, token).ConfigureAwait(false)) break;
+                }
                 try
                 {
                     if (!current()) return LegacyError("The selected window is no longer observable.", state);
@@ -583,6 +589,7 @@ internal static partial class Program
                     // An implicit focus observation must neither inherit a discovery selection nor create one.
                     var implicitFocus = name is "ui_focus" or "ui_get_focused_element" && !scope.WindowExplicitlySelected;
                     var elapsed = Stopwatch.GetElapsedTime(start);
+                    if (waiting && elapsed >= budget) break;
                     var result = await binding.ObserveLegacyDiscoveryAsync(waiting ? "ui_find_element" : name, arguments,
                         implicitFocus ? null : scope.Window, scope.InitialStateWindow, current, token).ConfigureAwait(false);
                     if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
@@ -608,10 +615,10 @@ internal static partial class Program
                     if (result["errorType"]?.GetValue<string>() == "element_not_found") lastError = string.Empty;
                 }
                 finally { if (waiting) scope.WindowSample.Release(); }
-                var remaining = TimeSpan.FromSeconds(seconds) - Stopwatch.GetElapsedTime(start);
+                var remaining = budget - Stopwatch.GetElapsedTime(start);
                 if (remaining <= TimeSpan.Zero) break;
                 await Task.Delay(remaining.TotalMilliseconds <= 500 ? remaining : TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
-            } while (Stopwatch.GetElapsedTime(start).TotalSeconds < seconds);
+            } while (Stopwatch.GetElapsedTime(start) < budget);
             return LegacyError($"Element not found within {seconds.ToString("0.0################", CultureInfo.InvariantCulture)}s. Last error: {lastError}", state);
         }
 
