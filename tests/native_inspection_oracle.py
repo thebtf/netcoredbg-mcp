@@ -37,6 +37,17 @@ def matches_execution_location(reply: dict, frame: dict) -> bool:
             and location["file"] == source)
 
 
+def matches_source_window(window, source_lines: list[str], line: int) -> bool:
+    if not isinstance(window, list) or not 1 <= line <= len(source_lines):
+        return False
+    first, last = max(1, line - 5), min(len(source_lines), line + 5)
+    if len(window) != last - first + 1:
+        return False
+    return all(isinstance(row, dict) and type(row.get("line")) is int and row["line"] == number
+               and row.get("text") == source_lines[number - 1] and row.get("current") is (number == line)
+               for number, row in enumerate(window, start=first))
+
+
 def marker_lines(source: Path) -> dict[str, int]:
     lines = source.read_text(encoding="utf-8-sig").splitlines()
     result = {}

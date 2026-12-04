@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using NetCoreDbg.Mcp.CodeSearch.Core;
 using NetCoreDbg.Mcp.Host;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
@@ -3045,7 +3046,7 @@ internal static partial class Program
                 var result = name switch
                 {
                     GetThreads => await GetThreadsAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetCallStack => await GetCallStackAsync(request, cancellationToken).ConfigureAwait(false),
+                    GetCallStack => await GetCallStackAsync(request, cancellationToken, includeLegacySource: true).ConfigureAwait(false),
                     StepOver => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Over, cancellationToken, legacyStop).ConfigureAwait(false),
                     StepInto => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Into, cancellationToken, legacyStop).ConfigureAwait(false),
                     StepOut => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Out, cancellationToken, legacyStop).ConfigureAwait(false),
@@ -3207,7 +3208,9 @@ internal static partial class Program
                         _legacyCurrentFrameId = frames[0].GetProperty("id").GetInt32();
                         _legacyResources.SignalSession(sessionId, "state");
                     }
-                    return LegacyResponse(new { frames }, observedState);
+                    return content.TryGetProperty("source_context", out var sourceContext)
+                        ? LegacyResponse(new { frames, source_context = sourceContext }, observedState)
+                        : LegacyResponse(new { frames }, observedState);
                 }
                 if (name == GetScopes && kind == "scopes_success")
                     return LegacyResponse(content.GetProperty("scopes").EnumerateArray().Select(static scope => new
@@ -5418,7 +5421,15 @@ internal static partial class Program
             int? exit_code, string message, string[] next_actions,
             [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LegacyExecutionLocation? location);
 
-        private sealed record LegacyExecutionLocation(string? file, long line, string function);
+        private sealed record LegacyExecutionLocation(string? file, long line, string function,
+            IReadOnlyList<FrameSourceLine>? source_context);
+
+        private static IReadOnlyList<FrameSourceLine>? ReadLegacyFrameSource(PinnedFrameSourceRoot? root, DapStackFrame frame,
+            CancellationToken deadline, CancellationToken caller)
+        {
+            try { return root?.TryRead(frame.Source, frame.Line, deadline); }
+            catch (OperationCanceledException) when (!caller.IsCancellationRequested) { return null; }
+        }
 
         private sealed class LegacyExecutionObservation
         {
@@ -5426,7 +5437,7 @@ internal static partial class Program
             public DapExecutionStop Stop { get; private set; }
             public LegacyExecutionLocation? Location { get; private set; }
 
-            public async Task ReadAsync(NetCoreDbgSession session, DapExecutionStop stop,
+            public async Task ReadAsync(NetCoreDbgSession session, DapExecutionStop stop, PinnedFrameSourceRoot? root,
                 CancellationToken operationToken, CancellationToken callerToken)
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
@@ -5438,7 +5449,8 @@ internal static partial class Program
                     {
                         Session = session;
                         Stop = stop;
-                        Location = new LegacyExecutionLocation(frame.Source, frame.Line, frame.Name);
+                        Location = new LegacyExecutionLocation(frame.Source, frame.Line, frame.Name,
+                            ReadLegacyFrameSource(root, frame, deadline.Token, callerToken));
                     }
                 }
                 catch (OperationCanceledException) when (!callerToken.IsCancellationRequested) { }
@@ -5751,6 +5763,7 @@ internal static partial class Program
             }
 
             NetCoreDbgSession? session = null;
+            PinnedFrameSourceRoot? frameSource = null;
             NativeShimStage? shimStage = null;
             NativeSceneSessionBinding? binding = null;
             SessionSlot? registeredSlot = null;
@@ -5767,6 +5780,7 @@ internal static partial class Program
                     if (projectRoot is null)
                         return Error("start_debug_project_unavailable", "START_DEBUG_PROJECT_UNAVAILABLE");
                 }
+                if (LegacyCompat) frameSource = PinnedFrameSourceRoot.TryOpen(projectRoot);
                 DapLaunchProfileResult profile;
                 if (resolvedLaunch is not null) profile = resolvedLaunch.Profile;
                 else
@@ -5936,12 +5950,14 @@ internal static partial class Program
                 _beforePublishForTest?.Invoke(session);
                 binding.AttachSession(session);
                 var output = new OutputLifetime(session.OutputBuffer, LegacyCompat ? session : null);
+                var ownedFrameSource = frameSource;
                 SessionSlot? slot = null;
                 slot = new SessionSlot(
                     StopTimeout,
                     session.StopForOwnerAsync,
-                    () => DisposeSlotResourcesAsync(session, binding),
-                    () => RemoveSlot(token, session, binding, slot!, output));
+                    () => DisposeSlotResourcesAsync(session, binding, ownedFrameSource),
+                    () => RemoveSlot(token, session, binding, slot!, output))
+                { FrameSource = ownedFrameSource };
                 lock (_lifetimeGate)
                 {
                     if (_shutdownRequested)
@@ -5964,6 +5980,7 @@ internal static partial class Program
                     _ownedSlots.Add(token, (slot, output, session));
                     registeredSlot = slot;
                     registeredToken = token;
+                    frameSource = null;
                     session.RetirementRequested += retiringSession => OnRetirementRequested(token, retiringSession);
                 }
 
@@ -6105,6 +6122,7 @@ internal static partial class Program
             {
                 try
                 {
+                    frameSource?.Dispose();
                     SettleRemainingShimStage();
                     startupCancellation?.Dispose();
                 }
@@ -6457,7 +6475,8 @@ internal static partial class Program
         }
         private async ValueTask<CallToolResult> GetCallStackAsync(
             CallToolRequestParams request,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool includeLegacySource = false)
         {
             if (!TryReadCallStackArguments(request.Arguments, out var arguments))
             {
@@ -6498,11 +6517,19 @@ internal static partial class Program
                     return Error("dap_stack_trace_refused", "DAP_STACK_TRACE_REFUSED");
                 }
 
-                var serialized = JsonSerializer.Serialize(new CallStackSuccessContent(
-                    "call_stack_success",
-                    callStack.Frames,
-                    callStack.TotalFrames,
-                    callStack.InspectionContextId));
+                IReadOnlyList<FrameSourceLine>? sourceContext = null;
+                if (includeLegacySource && slot.FrameSource is { } sourceRoot && callStack.Frames.Count != 0
+                    && callStack.Frames[0] is { Source.Length: > 0, Line: > 0 } top)
+                {
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(2));
+                    sourceContext = ReadLegacyFrameSource(sourceRoot, top, deadline.Token, cancellationToken);
+                }
+                var result = new CallStackSuccessContent("call_stack_success", callStack.Frames, callStack.TotalFrames,
+                    callStack.InspectionContextId, sourceContext);
+                var serialized = JsonSerializer.Serialize(result);
+                if (sourceContext is not null && Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedCallStackBytes)
+                    serialized = JsonSerializer.Serialize(result with { source_context = null });
                 if (Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedCallStackBytes)
                 {
                     closeAfterLease = true;
@@ -7344,7 +7371,7 @@ internal static partial class Program
                 if (stepOver.Outcome == DapStepOverOutcome.Succeeded)
                 {
                     if (legacyStop is not null && stepOver.Stop is { } stopped)
-                        await legacyStop.ReadAsync(session, stopped, operation.Token, callerCancellation.Token).ConfigureAwait(false);
+                        await legacyStop.ReadAsync(session, stopped, slot.FrameSource, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                     return Result(new StepOverSuccessContent(kind switch
                     {
                         DapStepKind.Into => "step_into_success",
@@ -7447,7 +7474,7 @@ internal static partial class Program
                 var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token).ConfigureAwait(false);
                 closeAfterLease = continued.RequiresDrain;
                 if (legacyStop is not null && continued.Stop is { } stopped)
-                    await legacyStop.ReadAsync(session, stopped, operation.Token, callerCancellation.Token).ConfigureAwait(false);
+                    await legacyStop.ReadAsync(session, stopped, slot.FrameSource, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                 return continued.Outcome switch
                 {
                     DapContinueOutcome.Refused => Error("dap_continue_refused", "DAP_CONTINUE_REFUSED"),
@@ -8452,10 +8479,12 @@ internal static partial class Program
 
         private async ValueTask DisposeSlotResourcesAsync(
             NetCoreDbgSession session,
-            NativeSceneSessionBinding binding)
+            NativeSceneSessionBinding binding,
+            PinnedFrameSourceRoot? frameSource = null)
         {
             try
             {
+                frameSource?.Dispose();
                 await binding.DisposeAsync().ConfigureAwait(false);
             }
             finally
@@ -8596,6 +8625,7 @@ internal static partial class Program
 
             internal bool IsClosing { get { lock (_gate) return _closed; } }
             internal bool IsAttached => _attachDrain is not null;
+            internal PinnedFrameSourceRoot? FrameSource { get; init; }
 
             internal SessionLease? TryAcquire()
             {
@@ -9763,7 +9793,8 @@ internal static partial class Program
             string kind,
             IReadOnlyList<DapStackFrame> frames,
             [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] uint? totalFrames,
-            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? inspectionContextId = null);
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? inspectionContextId = null,
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<FrameSourceLine>? source_context = null);
         private sealed record StepOverSuccessContent(string kind, int threadId);
         private sealed record StepOverTerminalContent(
             string kind,

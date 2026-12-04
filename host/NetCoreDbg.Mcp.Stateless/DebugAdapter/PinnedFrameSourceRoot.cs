@@ -1,0 +1,144 @@
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using NetCoreDbg.Mcp.CodeSearch.Core;
+
+namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
+
+internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle directory, uint darwinDevice = 0) : IDisposable
+{
+    private const int MaximumSourceBytes = 1024 * 1024;
+
+    internal static PinnedFrameSourceRoot? TryOpen(string path)
+    {
+        try
+        {
+            if (!Path.IsPathFullyQualified(path)) return null;
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            var volume = Path.GetPathRoot(full)!;
+            if (volume.Length == full.Length || !OrdinaryComponents(full.AsSpan(volume.Length))) return null;
+            var prefix = full + Path.DirectorySeparatorChar;
+            if (OperatingSystem.IsWindows())
+                return new PinnedFrameSourceRoot(prefix, NativeShimStage.OpenScopedSourceDirectory(full));
+            if (LinuxRegularJsonFile.Supported)
+                return new PinnedFrameSourceRoot(prefix, LinuxRegularJsonFile.OpenScopedDirectory(full));
+            // Old Darwin kernels may ignore unrecognized open flags. Do not use a weaker fall-through.
+            if (!OperatingSystem.IsMacOSVersionAtLeast(15, 5)) return null;
+            var root = OpenDarwin(DarwinCurrentDirectory, full, DarwinDirectory);
+            try
+            {
+                var metadata = DarwinMetadata(root, directory: true);
+                return new PinnedFrameSourceRoot(prefix, root, metadata.Device);
+            }
+            catch { root.Dispose(); throw; }
+        }
+        catch (Exception exception) when (Unavailable(exception)) { return null; }
+    }
+
+    internal IReadOnlyList<FrameSourceLine>? TryRead(string? path, long line, CancellationToken token)
+    {
+        if (path is null || line is < 1 or > MaximumSourceBytes) return null;
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            if (!Path.IsPathFullyQualified(path) || Path.GetPathRoot(path) is not { } volume
+                || !OrdinaryComponents(path.AsSpan(volume.Length))) return null;
+            var full = Path.GetFullPath(path);
+            if (!full.StartsWith(prefix, StringComparison.Ordinal) || !IsSourceExtension(Path.GetExtension(full.AsSpan()))) return null;
+            var relative = full[prefix.Length..];
+            using var source = OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedSourceFile(directory, relative)
+                : OperatingSystem.IsLinux() ? LinuxRegularJsonFile.OpenScopedSource(directory, relative, MaximumSourceBytes)
+                : OpenDarwinSource(relative);
+            return FrameSourceWindow.Read(source, line, token);
+        }
+        catch (Exception exception) when (Unavailable(exception)) { return null; }
+    }
+
+    public void Dispose() => directory.Dispose();
+
+    private static bool IsSourceExtension(ReadOnlySpan<char> extension) =>
+        extension.Equals(".cs", StringComparison.OrdinalIgnoreCase) || extension.Equals(".fs", StringComparison.OrdinalIgnoreCase)
+        || extension.Equals(".fsx", StringComparison.OrdinalIgnoreCase) || extension.Equals(".vb", StringComparison.OrdinalIgnoreCase)
+        || extension.Equals(".razor", StringComparison.OrdinalIgnoreCase) || extension.Equals(".cshtml", StringComparison.OrdinalIgnoreCase);
+
+    private static bool OrdinaryComponents(ReadOnlySpan<char> relative)
+    {
+        var windows = OperatingSystem.IsWindows();
+        while (!relative.IsEmpty)
+        {
+            var end = windows ? relative.IndexOfAny('\\', '/') : relative.IndexOf('/');
+            var component = end < 0 ? relative : relative[..end];
+            if (component.IsEmpty || component is "." or ".." || component.Contains('\0')
+                || (windows && (component[^1] is ' ' or '.' || component.Contains(':')))) return false;
+            if (end < 0) return true;
+            relative = relative[(end + 1)..];
+        }
+        return false;
+    }
+
+    private static bool Unavailable(Exception exception) =>
+        exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or EntryPointNotFoundException;
+
+    private FileStream OpenDarwinSource(string relative)
+    {
+        var retain = false;
+        SafeFileHandle source;
+        try
+        {
+            directory.DangerousAddRef(ref retain);
+            source = OpenDarwin(directory.DangerousGetHandle().ToInt32(), relative, DarwinBeneath);
+        }
+        finally { if (retain) directory.DangerousRelease(); }
+        try
+        {
+            var metadata = DarwinMetadata(source, directory: false);
+            if (metadata.Device != darwinDevice || metadata.Links != 1)
+                throw new IOException("Workspace source is not an admitted regular file.");
+            return new FileStream(source, FileAccess.Read, 8192, isAsync: false);
+        }
+        catch { source.Dispose(); throw; }
+    }
+
+    private const int DarwinCurrentDirectory = -2; // AT_FDCWD
+    private const int DarwinDirectory = 0x00100000; // O_DIRECTORY
+    private const int DarwinBeneath = 0x00001000; // O_RESOLVE_BENEATH
+    private const int DarwinOpenFlags = 0x01000000 | 0x20000000 | 0x00020000 | 0x4; // CLOEXEC, NOFOLLOW_ANY, NOCTTY, NONBLOCK
+
+    private static SafeFileHandle OpenDarwin(int relativeTo, string path, int flags)
+    {
+        var fd = DarwinOpenAt(relativeTo, path, DarwinOpenFlags | flags);
+        if (fd < 0) throw new IOException("Could not open the scoped workspace path.");
+        return new SafeFileHandle(fd, ownsHandle: true);
+    }
+
+    private static DarwinMetadataResult DarwinMetadata(SafeFileHandle fd, bool directory)
+    {
+        var request = new DarwinAttributeList
+        {
+            BitmapCount = 5,
+            Common = 0x2 | 0x8, // ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE
+            File = directory ? 0u : 0x1u, // ATTR_FILE_LINKCOUNT
+        };
+        var expectedSize = directory ? 12u : 16u;
+        if (DarwinGetAttributes(fd, in request, out var metadata, 16, 0x200 /* FSOPT_RETURN_REALDEV */) != 0
+            || metadata.Length != expectedSize || metadata.Type != (directory ? 2u : 1u)) // VDIR / VREG
+            throw new IOException("Could not verify the scoped workspace object.");
+        return metadata;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DarwinAttributeList
+    {
+        internal ushort BitmapCount, Reserved;
+        internal uint Common, Volume, Directory, File, Fork;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DarwinMetadataResult { internal uint Length, Device, Type, Links; }
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int DarwinOpenAt(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("libc", EntryPoint = "fgetattrlist", SetLastError = true)]
+    private static extern int DarwinGetAttributes(SafeFileHandle file, in DarwinAttributeList list,
+        out DarwinMetadataResult result, nuint size, nuint options);
+}

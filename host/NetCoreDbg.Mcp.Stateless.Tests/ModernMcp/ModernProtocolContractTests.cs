@@ -1758,7 +1758,13 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("breakpoint", continued["reason"]?.GetValue<string>());
         Assert.Equal(2, continued["thread_id"]?.GetValue<int>());
         Assert.False(continued["timed_out"]?.GetValue<bool>() ?? true);
-        Assert.True(JsonNode.DeepEquals(new JsonObject { ["file"] = "C:/markers/Continue.cs", ["line"] = 2, ["function"] = "frame" },
+        Assert.True(JsonNode.DeepEquals(new JsonObject
+        {
+            ["file"] = "C:/markers/Continue.cs",
+            ["line"] = 2,
+            ["function"] = "frame",
+            ["source_context"] = null
+        },
             continued["location"]));
         var stack = Assert.Single(await driver.ReadNativeActionsAsync(), static action => action.Command == "stackTrace");
         var requested = JsonNode.Parse(stack.Detail!)?["arguments"];
@@ -1815,6 +1821,7 @@ public sealed class ModernProtocolContractTests
                     ["file"] = stackMode == "success" ? null : "C:/markers/Inspected.cs",
                     ["line"] = stackMode == "success" ? 0 : 42,
                     ["function"] = stackMode == "success" ? "frame" : "Inspection.StepMarker",
+                    ["source_context"] = null,
                 }, stepped["location"]));
             else
                 Assert.False(stepped.ContainsKey("location"));
@@ -1823,6 +1830,69 @@ public sealed class ModernProtocolContractTests
             Assert.Single(actions, static action => action.Command == "stackTrace");
         }
         finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
+    }
+
+    [Theory]
+    [InlineData(".cs", true)]
+    [InlineData(".txt", false)]
+    public async Task LegacyCompat_FrameSource_UsesTheLaunchedWorkspace(string extension, bool admitted)
+    {
+        var root = Path.Combine(RepositoryLayout.Root, ".work", $"frame-source-{Guid.NewGuid():N}");
+        var nested = Directory.CreateDirectory(Path.Combine(root, "nested"));
+        try
+        {
+            var file = Path.Combine(nested.FullName, "Marker" + extension);
+            string[] lines = ["// header", "  // current", "// next", "// four", "// five", "// six", "// seven", "// excluded"];
+            await File.WriteAllTextAsync(file, string.Join("\r\n", lines));
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+                FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
+                AdditionalEnvironment: new Dictionary<string, string?>
+                {
+                    ["NETCOREDBG_PROJECT_ROOT"] = root,
+                    ["MCP_PROJECT_ROOT"] = null,
+                    ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = file,
+                }), startupTimeout: TimeSpan.FromSeconds(10));
+            var owner = new JsonObject { ["muxSessionId"] = "frame-source" };
+            var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true,
+            }, owner);
+            Assert.True(started["data"]?["success"]?.GetValue<bool>());
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+                _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+                var stack = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
+                var step = await LegacyConsoleCallAsync(driver, "step_over", new JsonObject(), owner);
+                var data = Assert.IsType<JsonObject>(stack["data"]);
+                var location = Assert.IsType<JsonObject>(step["location"]);
+                Assert.Equal(file, location["file"]?.GetValue<string>());
+                Assert.Equal(2, location["line"]?.GetValue<int>());
+                if (admitted)
+                {
+                    var expected = new JsonArray(lines.Take(7).Select((text, offset) => (JsonNode)new JsonObject
+                    {
+                        ["line"] = offset + 1,
+                        ["text"] = text,
+                        ["current"] = offset == 1,
+                    }).ToArray());
+                    Assert.True(JsonNode.DeepEquals(expected, data["source_context"]));
+                    Assert.True(JsonNode.DeepEquals(expected, location["source_context"]));
+                }
+                else
+                {
+                    Assert.False(data.ContainsKey("source_context"));
+                    Assert.True(location.ContainsKey("source_context"));
+                    Assert.Null(location["source_context"]);
+                }
+            }
+            finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(root); }
     }
 
     [Fact]

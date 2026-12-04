@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from .native_inspection_oracle import matches_execution_location, read_journal
+from .native_inspection_oracle import matches_execution_location, matches_source_window, read_journal
 from .native_inspection_runner import InspectionWire, Journal, inspect
 
 NONCE = "f1e2d3c4b5a64789a0b1c2d3e4f50617"
@@ -28,6 +28,18 @@ def test_execution_location_requires_current_frame_coordinates(frame):
     for key, wrong in [("line", frame["line"] + 1), ("file", "Different.cs"), ("function", "Stale.Stop"), ("line", False)]:
         assert not matches_execution_location({**reply, "location": {**location, key: wrong}}, frame)
     assert not matches_execution_location({**reply, "location": {"line": frame["line"], "function": frame["name"]}}, frame)
+
+
+def test_source_window_rejects_replayed_text_or_current_line():
+    source = ["// header", "  // current", "// next"]
+    window = [{"line": 1, "text": "// header", "current": False},
+              {"line": 2, "text": "  // current", "current": True},
+              {"line": 3, "text": "// next", "current": False}]
+    assert matches_source_window(window, source, 2)
+    assert not matches_source_window(window, source, 1)
+    assert not matches_source_window(window[:2], source, 2)
+    assert not matches_source_window([window[0], {**window[1], "text": "// current"}, window[2]], source, 2)
+    assert not matches_source_window([window[0], {**window[1], "current": 1}, window[2]], source, 2)
 
 
 def sample(n, worker, phase, value=None):

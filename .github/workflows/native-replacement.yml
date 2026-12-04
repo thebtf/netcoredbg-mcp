@@ -90,12 +90,12 @@ jobs:
   console-inspection:
     name: NCD-038 diagnostic / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038'
-    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.scope == 'qualification' || inputs.scope == 'inspection-movement' || inputs.scope == 'inspection-source') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'inspection-source' && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (inputs.scope == 'qualification' || inputs.scope == 'inspection-movement') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
     steps:
       - name: Reject an unrelated inspection scope
         if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement' && inputs.scope != 'inspection-source'
@@ -122,9 +122,9 @@ jobs:
       - name: Observe movement coordinates, stale stops and supported adapter capabilities without a desktop
         if: inputs.scope == 'inspection-movement'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LegacyCompat_StepIntoOut_UsesCurrentThread|FullyQualifiedName~LegacyCompat_StepTargets_RequireOwner|FullyQualifiedName~LegacyCompat_InventoryAndTargets_UnsupportedOrRefused|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitions|FullyQualifiedName~LegacyCompat_MemoryInspection_MapsRequestsAndPythonFields|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~StepPair_AllStopWithoutStackCapabilitySendsExactlyOneTypedRequest'
-      - name: Check bounded source excerpts without a debugger or target
+      - name: Observe workspace source excerpts over MCP with a controlled console adapter
         if: inputs.scope == 'inspection-source'
-        run: dotnet test host/NetCoreDbg.Mcp.CodeSearch.Core.Tests/NetCoreDbg.Mcp.CodeSearch.Core.Tests.csproj --filter 'FullyQualifiedName~FrameSourceWindowTests'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_FrameSource_|FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LinuxRegularJsonFileTests.ReadsOwnedRegularFileThroughHeldDescriptor|FullyQualifiedName~NativeShimStageTests.PrepareAndCleanup_SupportsLongOwnedStagePaths'
       - uses: actions/setup-python@v6
         if: inputs.scope == 'qualification'
         with:

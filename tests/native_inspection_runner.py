@@ -14,7 +14,7 @@ from uuid import uuid4
 import psutil
 
 from .installed_reference_consumer import PROTOCOL, Wire
-from .native_inspection_oracle import marker_lines, matches_execution_location, read_journal
+from .native_inspection_oracle import marker_lines, matches_execution_location, matches_source_window, read_journal
 from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
@@ -177,13 +177,31 @@ async def start_and_observe_entry(wire, journal, source, program):
 async def inspect(wire, journal, source, program, lines):
     mismatches = []
 
-    def compare_location(label, reply, frame):
-        if not matches_execution_location(reply, frame):
-            mismatches.append(label)
-
     await start_and_observe_entry(wire, journal, source, program)
     for tag in ("A_CALL", "B_BEGIN", "B_AFTER_FILTERED", "B_BEFORE_FATAL"):
         data(await wire.tool(f"breakpoint-{tag}", "add_breakpoint", file=str(source), line=lines[tag]))
+    with source.open(encoding="utf-8", errors="replace") as fixture:
+        source_lines = [line.rstrip("\r\n") for line in fixture]
+    actual_source = source.resolve()
+
+    def compare_location(label, reply, frame):
+        if not matches_execution_location(reply, frame):
+            mismatches.append(label)
+            return
+        location = reply["location"]
+        file, line = location["file"], location["line"]
+        if isinstance(file, str) and Path(file).resolve() == actual_source and line > 0:
+            if not matches_source_window(location.get("source_context"), source_lines, line):
+                mismatches.append(label + ":source_context")
+        elif not file and ("source_context" not in location or location["source_context"] is not None):
+            mismatches.append(label + ":source_context")
+
+    async def fixture_stack(label, expected_line, method, **arguments):
+        reply = await wire.tool(label, "get_call_stack", **arguments)
+        top = top_fixture_frame(reply, expected_line, source, method)
+        if not matches_source_window(reply["data"].get("source_context"), source_lines, top["line"]):
+            mismatches.append(label + ":source_context")
+        return top
 
     pending = await wire.request_tool("continue-to-a", "continue_execution")
     ready = await journal.wait("a-ready", "b-ready")
@@ -193,8 +211,7 @@ async def inspect(wire, journal, source, program, lines):
     thread_a = first.get("thread_id")
     require(first.get("state") == "stopped" and first.get("reason") == "breakpoint"
             and type(thread_a) is int and thread_a > 0, "A's breakpoint did not identify a live thread")
-    entry_frame = top_fixture_frame(await wire.tool("default-stack", "get_call_stack"),
-                                    lambda line: line == lines["A_CALL"], source, lambda name: "WorkerA" in name)
+    entry_frame = await fixture_stack("default-stack", lambda line: line == lines["A_CALL"], lambda name: "WorkerA" in name)
     compare_location("continue-to-a", first, entry_frame)
     threads = data(await wire.tool("live-threads", "get_threads"), state="stopped")
     require(isinstance(threads, list) and any(t["id"] == thread_a for t in threads), "Breakpoint thread absent from live inventory")
@@ -216,8 +233,8 @@ async def inspect(wire, journal, source, program, lines):
     await wire.tool("stop-context-explicit", "get_stop_context", include_variables=False, include_output_tail=0)
     await wire.tool("targets-default", "get_step_in_targets")
     # Acquire A's frame again after reading other threads; native inspection references are scoped.
-    a = top_fixture_frame(await wire.tool("bound-a-stack", "get_call_stack", thread_id=thread_a, levels=1),
-                          lambda line: line == lines["A_CALL"], source, lambda name: "WorkerA" in name)
+    a = await fixture_stack("bound-a-stack", lambda line: line == lines["A_CALL"], lambda name: "WorkerA" in name,
+                            thread_id=thread_a, levels=1)
     await wire.tool("targets-explicit", "get_step_in_targets", frame_id=a["id"])
     location = a.get("locationReference")
     if type(location) is int and location > 0:
@@ -230,9 +247,8 @@ async def inspect(wire, journal, source, program, lines):
     await wire.tool("old-a-frame", "get_step_in_targets", frame_id=a["id"])
     if type(location) is int and location > 0:
         await wire.tool("old-location", "get_locations", location_reference=location)
-    inner = top_fixture_frame(await wire.tool("step-in-stack", "get_call_stack", thread_id=thread_a, levels=2),
-                              lambda line: lines["INNER_VALUE"] - 1 <= line <= lines["INNER_EFFECT"],
-                              source, lambda name: "Inner" in name)
+    inner = await fixture_stack("step-in-stack", lambda line: lines["INNER_VALUE"] - 1 <= line <= lines["INNER_EFFECT"],
+                                lambda name: "Inner" in name, thread_id=thread_a, levels=2)
     compare_location("step-into-a", into, inner)
     over = await wire.tool("step-over-inner", "step_over", thread_id=thread_a)
     require(over.get("state") == "stopped" and "error" not in over, f"Step over did not stop: {over}")
@@ -307,7 +323,7 @@ async def inspect(wire, journal, source, program, lines):
         while journal.alive():
             await asyncio.sleep(.035)
     await wire.tool("stop-owner", "stop_debug")
-    require(not mismatches, f"Movement locations disagree with the independently observed stopped stack: {mismatches}")
+    require(not mismatches, f"Stopped coordinates or excerpts disagree with the fixture: {mismatches}")
 
 
 async def observe(side, entry, adapter, environment, cwd, out, program, source, lines):
