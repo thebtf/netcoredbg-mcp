@@ -235,11 +235,13 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         configured_bridge=profile == "configured-prior",
                     ))
                     if provider_idle:
-                        from .native_provider_coverage import replay_selected_xpath
+                        from .native_provider_coverage import indexed_calls, replay_selected_xpath
 
+                        frames = load(output / f"{label}-wire.json")
+                        _, unanswered = indexed_calls(frames, tools, released_wire=True)
+                        require(not unanswered, f"{label}: unanswered provider calls {unanswered}")
                         with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as samples:
-                            replay = replay_selected_xpath(load(output / f"{label}-wire.json"),
-                                                          map(json.loads, samples), framework, side, profile)
+                            replay = replay_selected_xpath(frames, map(json.loads, samples), framework, side, profile)
                         for key, row in replay.items():
                             captured = observed.rows[key]
                             require(row["facts"] == captured["facts"] and row["calls"] == captured["raw"],

@@ -17,7 +17,7 @@ def definitions():
     return {tool: set(catalog[tool]["inputSchema"]["properties"]) for tool in TOOLS}
 
 
-def indexed_calls(frames, tools):
+def indexed_calls(frames, tools, *, released_wire=False):
     requests, responses = {}, {}
     for frame in frames:
         msg = json.loads(frame["text"])
@@ -35,6 +35,11 @@ def indexed_calls(frames, tools):
             requests[i] = (params["name"], encoded(args))
         elif direction == "received" and i in requests:
             require(i not in responses and ("result" in msg) != ("error" in msg), f"invalid or duplicate reply {i}")
+            if released_wire and "result" in msg:
+                result = msg["result"]
+                require(isinstance(result, dict) and set(result) == {"content", "isError"}
+                        and type(result["isError"]) is bool and isinstance(result["content"], list),
+                        f"{requests[i][0]} request {i}: expected released text-only wire envelope")
             responses[i] = msg
     inventory = defaultdict(list)
     for i, key in requests.items():

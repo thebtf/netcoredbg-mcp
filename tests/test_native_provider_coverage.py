@@ -41,6 +41,18 @@ def test_a_different_card_or_duplicated_frame_cannot_supply_an_observation(tmp_p
             indexed_calls([*frames, duplicate], {"ui_property"})
 
 
+def test_released_window_requests_refuse_new_sdk_metadata_even_with_the_same_tool_body():
+    frames = exchange(5, {"property": "Name"})
+    inventory, unanswered = indexed_calls(frames, {"ui_property"}, released_wire=True)
+    assert list(inventory.values()) == [[5]] and unanswered == []
+    for key, value in (("resultType", "complete"), ("structuredContent", {"state": "running"})):
+        changed = json.loads(frames[1]["text"])
+        changed["result"][key] = value
+        with pytest.raises(ValueError, match="expected released text-only wire envelope"):
+            indexed_calls([frames[0], {**frames[1], "text": json.dumps(changed)}],
+                          {"ui_property"}, released_wire=True)
+
+
 def test_missing_required_wire_distinguishes_validation_from_an_application_refusal():
     from .native_provider_argument_probe import cases, observations
 

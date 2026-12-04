@@ -613,7 +613,7 @@ jobs:
       - name: Check transport outcomes and public contracts without a desktop or debugger
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~ActionPipe_|FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~LegacyRecoveryHintTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests|FullyQualifiedName~LegacyDiscoveryContractTests|FullyQualifiedName~NativeUiFallbackContractTests|FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget'
+          --filter 'FullyQualifiedName~LegacyResultEncodingTests|FullyQualifiedName~ActionPipe_|FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~LegacyRecoveryHintTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests|FullyQualifiedName~LegacyDiscoveryContractTests|FullyQualifiedName~NativeUiFallbackContractTests|FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget'
 
   expanded-root:
     name: NCD-030 / WinForms expanded root inspection
