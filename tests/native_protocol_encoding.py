@@ -82,6 +82,16 @@ RETAINED_READS = frozenset(('get_debug_state', 'get_output_tail', 'get_modules',
                             'list_snapshots', 'diff_snapshots', 'get_build_diagnostics', 'search_output', 'output_assert_since'))
 
 
+def effective_annotations(raw):
+    """MCP 2025-11-25 ToolAnnotations: effect hints apply only to non-read-only tools."""
+    result = {'readOnlyHint': False, 'openWorldHint': True, 'destructiveHint': True, 'idempotentHint': False}
+    if raw:
+        result.update(raw)
+    if result['readOnlyHint']:
+        del result['destructiveHint'], result['idempotentHint']
+    return result
+
+
 def listed_annotations(messages, modern):
     meta = {'_meta': META} if modern else {}
     expected = meta
@@ -173,4 +183,6 @@ def compare(peers):
     return {'schemaDifferences': schema_delta, 'encodingDifferences': differences, 'calls': rows,
             'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected),
             'annotationDifferences': hint_delta,
+            'effectiveAnnotationDifferences': [name for name, pair in hint_delta.items()
+                                               if effective_annotations(pair['reference']) != effective_annotations(pair['candidate'])],
             'retainedReadDifferences': sorted((RETAINED_READS - native.keys()) | (RETAINED_READS & hint_delta.keys()))}

@@ -153,6 +153,16 @@ def test_list_replay_follows_the_returned_cursor_and_preserves_absent_hints():
         replay(frames)
 
 
+def test_effective_annotations_do_not_hide_safety_or_display_changes():
+    from tests.native_protocol_encoding import effective_annotations as effective
+    assert effective(None) == effective({'openWorldHint': True, 'destructiveHint': True,
+                                        'readOnlyHint': False, 'idempotentHint': False})
+    assert effective({'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True}) == effective({'readOnlyHint': True})
+    for field, value in [('openWorldHint', False), ('destructiveHint', False), ('readOnlyHint', True),
+                         ('idempotentHint', True), ('title', 'Client label')]:
+        assert effective(None) != effective({field: value})
+
+
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"
