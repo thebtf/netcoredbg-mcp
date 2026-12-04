@@ -38,6 +38,7 @@ on:
             winforms-avalonia,
             invoke,
             invoke-pins,
+            expanded-root,
           ]
       mode:
         type: choice
