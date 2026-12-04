@@ -91,6 +91,17 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
     }
 
+    internal Task<JsonObject> ThemeAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, string mode,
+        JsonObject original, Func<bool> authorize, CancellationToken token)
+    {
+        var request = TargetRequest("prepare_window_state", target, hwnd);
+        request["tool"] = "ui_send_system_event";
+        request["windowTitle"] = null;
+        request["selectedWindow"] = original.DeepClone();
+        request["mode"] = mode;
+        return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
+    }
+
     internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
         Func<bool> current, CancellationToken token)
     {

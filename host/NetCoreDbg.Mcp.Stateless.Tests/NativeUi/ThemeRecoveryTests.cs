@@ -1,5 +1,8 @@
 using System.Reflection;
+using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 using Xunit;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
@@ -16,6 +19,24 @@ public sealed class ThemeRecoveryTests
         return Assembly.LoadFrom(path).GetType("FlaUIBridge.Commands.SystemEventCommands", throwOnError: true)!
             .GetMethod("ApplyTheme", BindingFlags.NonPublic | BindingFlags.Static)!;
     });
+
+    [Theory]
+    [InlineData("other", "unsupported", "Unsupported event. Supported events: theme_change")]
+    [InlineData(" THEME_CHANGE ", "unsupported", "Unsupported mode. Supported modes: toggle, light, dark")]
+    [InlineData("theme_change", null, "No debug session is active. Start debugging first.")]
+    [InlineData(" Theme_Change ", " DaRk ", "No debug session is active. Start debugging first.")]
+    public async Task LegacyTheme_ValidatesBeforeRefusingIdle(string name, string? mode, string expected)
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var args = new JsonObject { ["event"] = name };
+        if (mode is not null) args["mode"] = mode;
+        var response = await driver.CallToolRawAsync("ui_send_system_event", args, new JsonObject(), new RequestId("theme-idle"));
+        var payload = ModernMcpProcessDriver.LegacyPayload(ModernMcpProcessDriver.RequireResult(response));
+        Assert.Equal(expected, (string?)payload?["error"]);
+        Assert.Equal("idle", (string?)payload?["state"]);
+        Assert.False(payload!.ContainsKey("data"));
+    }
 
     [Theory]
     [InlineData("write")]

@@ -51,6 +51,11 @@ public static class SystemEventCommands
                 $"Unsupported mode '{requestedMode}'. Supported modes: light, dark, toggle");
         }
 
+        return SendThemeChange(requestedMode);
+    }
+
+    internal static JsonObject SendThemeChange(string requestedMode)
+    {
         using var existingKey = Registry.CurrentUser.OpenSubKey(PersonalizeRegistryPath, writable: false);
         var keyCreated = existingKey is null;
         using var key = Registry.CurrentUser.CreateSubKey(PersonalizeRegistryPath, writable: true)

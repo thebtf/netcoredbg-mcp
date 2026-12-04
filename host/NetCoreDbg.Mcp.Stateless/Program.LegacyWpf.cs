@@ -60,10 +60,23 @@ internal static partial class Program
             return g.Second <= 0 ? WindowStateReply(state, null, $"height must be positive, got {g.Second}") : null;
         }
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front";
+        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_send_system_event";
+
+        private static string ThemeMode(Dictionary<string, JsonElement> args) =>
+            args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
+
+        private static CallToolResult? ThemeInputError(Dictionary<string, JsonElement> args, string state)
+        {
+            if (args["event"].GetString()!.Trim().ToLowerInvariant() != "theme_change")
+                return WindowStateReply(state, null, "Unsupported event. Supported events: theme_change");
+            return ThemeMode(args) is "toggle" or "light" or "dark" ? null :
+                WindowStateReply(state, null, "Unsupported mode. Supported modes: toggle, light, dark");
+        }
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (name == "ui_send_system_event")
+                return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
             if (name == "ui_bring_to_front") return args.Count == 0;
             if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
                 p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
@@ -232,6 +245,14 @@ internal static partial class Program
                 _slots.ContainsKey(scope.SessionId) && !cancellation.IsCancellationRequested;
             try
             {
+                if (name == "ui_send_system_event")
+                {
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.ChangeThemeAsync(ThemeMode(args), scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                    return (string?)reply["status"] == "complete" && reply["data"] is JsonObject data
+                        ? WindowStateReply(state, data)
+                        : WindowStateReply(state, null, (string?)reply["message"] ?? "Theme change could not be confirmed; do not automatically retry.");
+                }
                 if (name == "ui_bring_to_front")
                 {
                     var reply = await binding.RequestForegroundAsync(Current, cancellation.Token).ConfigureAwait(false);

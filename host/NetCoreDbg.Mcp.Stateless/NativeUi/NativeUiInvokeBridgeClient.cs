@@ -88,6 +88,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
         Func<JsonObject, bool> authorizeWindow, Process helper, CancellationToken token)
     {
+        var theme = (string?)request["tool"] == "ui_send_system_event";
         var windowPreparationApproved = false;
         JsonObject Failed(string message) => new()
         {
@@ -160,6 +161,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
+        if (theme && commitStarted) return Failed("Theme change could not be confirmed; do not automatically retry.");
         return Failed(commitStarted ? "Window state change could not be confirmed; do not automatically retry."
             : "The window state provider was unavailable before dispatch.");
     }
@@ -167,6 +169,14 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal static bool IsCommittedWindowReply(JsonObject request, JsonObject prepared, JsonObject body)
     {
         var tool = (string?)request["tool"];
+        if (tool == "ui_send_system_event")
+        {
+            var from = (string?)body["from"];
+            var to = (string?)body["to"];
+            var mode = (string?)request["mode"];
+            return body.Count == 3 && (string?)body["event"] == "theme_change" &&
+                from is ("light" or "dark") && to is ("light" or "dark") && (mode == "toggle" ? from != to : mode == to);
+        }
         if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
         if (tool == "ui_set_focus")
         {
