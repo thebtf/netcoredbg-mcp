@@ -123,6 +123,56 @@ def test_legacy_recovery_uses_a_new_callback_and_observes_eof_boundary(tmp_path,
         assert result["unansweredOnClose"] == {"clientRequest": 5, "rootsRequest": 34}
 
 
+def roots_fallback_frames(root):
+    from tests.native_protocol_negotiation import LEGACY_ROOTS_INIT, PROTOCOL, ROOT_FALLBACK_CASES, fallback_lookup
+
+    frames = exchange(1, "initialize", LEGACY_ROOTS_INIT, result={"protocolVersion": PROTOCOL})
+    frames.append({"direction": "sent", "text": '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'})
+    for number, (case, file, line) in enumerate(ROOT_FALLBACK_CASES, 2):
+        callback = f"roots-{number}"
+        frames += [wire_frame("sent", number, method="tools/call", params=fallback_lookup(file)),
+                   wire_frame("received", callback, method="roots/list")]
+        if case == "empty":
+            frames.append(wire_frame("sent", callback, result={"roots": []}))
+        body = {"data": {"project_root": str(root), "lines": [{"text": line}]}}
+        frames.append(wire_frame("received", number, result={"isError": False,
+                      "content": [{"type": "text", "text": json.dumps(body)}]}))
+    return frames
+
+
+def test_fallback_requires_real_source_from_the_startup_cwd(tmp_path):
+    from tests.native_protocol_negotiation import roots_fallback_summary
+
+    frames = roots_fallback_frames(tmp_path)
+    assert all(row["observedStartupCwd"] for row in roots_fallback_summary(frames, tmp_path).values())
+    def move_result(reply):
+        block = reply["result"]["content"][0]
+        body = json.loads(block["text"])
+        body["data"]["project_root"] = str(tmp_path / "different-project")
+        block["text"] = json.dumps(body)
+    change(frames, -1, move_result)
+    observed = roots_fallback_summary(frames, tmp_path)
+    assert observed["empty"]["observedStartupCwd"] and not observed["silent"]["observedStartupCwd"]
+
+
+def test_fallback_rejects_an_empty_result_sent_to_a_stale_callback(tmp_path):
+    from tests.native_protocol_negotiation import roots_fallback_summary
+
+    frames = roots_fallback_frames(tmp_path)
+    change(frames, 5, lambda row: row.update(id="old-roots"))
+    with pytest.raises(ValueError, match="exact callback"):
+        roots_fallback_summary(frames, tmp_path)
+
+
+def test_fallback_refuses_to_call_a_replied_callback_silent(tmp_path):
+    from tests.native_protocol_negotiation import roots_fallback_summary
+
+    frames = roots_fallback_frames(tmp_path)
+    frames.insert(-1, wire_frame("sent", "roots-3", result={"roots": []}))
+    with pytest.raises(ValueError, match="correlated root fallback frames"):
+        roots_fallback_summary(frames, tmp_path)
+
+
 def test_encoding_uses_the_wire_channel_not_an_application_error_key():
     from tests.native_protocol_encoding import outcome
     req = {"id": 10, "jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_source_context"}}

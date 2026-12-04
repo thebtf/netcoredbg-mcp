@@ -5,6 +5,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'encoding' && 'MCP encoding without a target / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'breakpoints' && 'MCP live breakpoint resource / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
@@ -41,9 +42,10 @@ on:
         default: qualification
         required: true
       mcp_journey:
-        description: Combined, isolated mux, headless encoding, or live console breakpoint resource
+        description: Combined, isolated mux, headless encoding or roots, or live breakpoint resource
         type: choice
-        options: [full, mux, encoding, breakpoints, mux-admission]
+        options:
+          [full, mux, encoding, breakpoints, roots-fallback, mux-admission]
         default: full
       mcp_platform:
         description: Run both systems or only the affected MCP consumer

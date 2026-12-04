@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ntpath
 import os
 import subprocess
 from pathlib import Path
@@ -11,6 +12,13 @@ from .installed_reference_consumer import PROTOCOL, require
 from .native_protocol_subscriptions import NotificationWire
 
 MODERN = "2026-07-28"
+ROOT_FALLBACK_CASES = (
+    ("empty", "EmptyRoots.cs", "public class EmptyRootsStartupMarker {}"),
+    ("silent", "SilentRoots.cs", "public class SilentRootsStartupMarker {}"),
+)
+LEGACY_ROOTS_INIT = {"protocolVersion": PROTOCOL,
+                     "clientInfo": {"name": "installed-negotiation", "version": "1"},
+                     "capabilities": {"roots": {}}}
 META = {
     "io.modelcontextprotocol/protocolVersion": MODERN,
     "io.modelcontextprotocol/clientInfo": {"name": "installed-negotiation", "version": "1"},
@@ -135,9 +143,7 @@ async def observe_modern(wire, markers):
 
 async def legacy(wire, markers):
     """Cancel one lookup in roots/list, recover with the owned root, then close during a later callback."""
-    init = await wire.request("initialize", {"protocolVersion": PROTOCOL,
-                              "clientInfo": {"name": "installed-negotiation", "version": "1"},
-                              "capabilities": {"roots": {}}})
+    init = await wire.request("initialize", LEGACY_ROOTS_INIT)
     require(init.get("protocolVersion") == PROTOCOL, "release-era version was not negotiated")
     await wire.send(method="notifications/initialized", params={})
     lookup = {"name": "get_source_context", "arguments": {"file": "Marker.cs", "line": 1, "radius": 0}}
@@ -195,7 +201,87 @@ async def legacy(wire, markers):
             "unansweredOnClose": {"clientRequest": seq, "rootsRequest": key}}
 
 
-async def capture(peer, arguments, workspace, env, *, encoding_fixture=None):
+def fallback_lookup(file):
+    return {"name": "get_source_context", "arguments": {"file": file, "line": 1, "radius": 0}}
+
+
+def roots_fallback_summary(frames, startup_cwd):
+    from .native_protocol_encoding import outcome
+
+    exchanges = []
+    for row in frames:
+        direction, msg = row["direction"], json.loads(row["text"])
+        require(direction in ("sent", "received") and msg.get("jsonrpc") == "2.0", "invalid root fallback frame")
+        if direction == "received" and "id" not in msg and isinstance(msg.get("method"), str):
+            continue
+        exchanges.append((direction, msg))
+    require(len(exchanges) == 10, "unexpected number of correlated root fallback frames")
+    (start_dir, init), (init_reply_dir, init_reply), (ready_dir, ready), *reads = exchanges
+    require(start_dir == "sent" and init.get("method") == "initialize"
+            and init.get("params") == LEGACY_ROOTS_INIT and type(init.get("id")) is int
+            and init_reply_dir == "received" and type(init_reply.get("id")) is int and init_reply["id"] == init["id"]
+            and init_reply.get("result", {}).get("protocolVersion") == PROTOCOL
+            and ready_dir == "sent" and ready.get("method") == "notifications/initialized" and "id" not in ready,
+            "legacy roots capability was not negotiated on the observed connection")
+    result = {}
+    cursor = 0
+    seen_calls = {init["id"]}
+    seen_callbacks = set()
+    normalize = ntpath.normcase if ntpath.splitdrive(str(startup_cwd))[0] else lambda path: path
+    for case, file, line in ROOT_FALLBACK_CASES:
+        call_dir, call = reads[cursor]
+        cb_dir, callback = reads[cursor + 1]
+        cursor += 2
+        require(call_dir == "sent" and call.get("method") == "tools/call" and call.get("params") == fallback_lookup(file)
+                and type(call.get("id")) is int and call["id"] not in seen_calls,
+                "expected one distinct source request from the owned CWD")
+        key = callback.get("id")
+        require(cb_dir == "received" and callback.get("method") == "roots/list"
+                and type(key) in (str, int) and key not in seen_callbacks, "missing or reused roots callback")
+        seen_callbacks.add(key)
+        seen_calls.add(call["id"])
+        if case == "empty":
+            reply_dir, reply = reads[cursor]
+            cursor += 1
+            require(reply_dir == "sent" and reply == {"jsonrpc": "2.0", "id": key, "result": {"roots": []}},
+                    "empty roots did not answer the exact callback")
+        output_dir, reply = reads[cursor]
+        cursor += 1
+        require(output_dir == "received" and "method" not in reply, "the source read did not return a terminal reply")
+        decoded = outcome({"request": call, "response": reply})
+        body = decoded.get("decoded")
+        data = body.get("data") if isinstance(body, dict) else None
+        root = data.get("project_root") if isinstance(data, dict) else None
+        lines = data.get("lines") if isinstance(data, dict) else None
+        observed = (decoded["channel"] == "tool-result" and isinstance(body, dict) and "error" not in body
+                    and isinstance(root, str) and normalize(root) == normalize(str(startup_cwd))
+                    and isinstance(lines, list) and len(lines) == 1 and isinstance(lines[0], dict)
+                    and lines[0].get("text") == line)
+        result[case] = {"request": call["id"], "callback": key, "path": root, "channel": decoded["channel"],
+                        "line": lines[0].get("text") if isinstance(lines, list) and len(lines) == 1 and isinstance(lines[0], dict) else None,
+                        "observedStartupCwd": observed}
+    return result
+
+
+async def observe_roots_fallback(wire, workspace):
+    init = await wire.request("initialize", LEGACY_ROOTS_INIT)
+    require(init.get("protocolVersion") == PROTOCOL, "release-era version was not negotiated")
+    await wire.send(method="notifications/initialized", params={})
+    for case, file, _ in ROOT_FALLBACK_CASES:
+        seq = await wire.begin("tools/call", fallback_lookup(file))
+        while True:
+            callback = await wire.receive()
+            if "id" in callback or "method" not in callback:
+                break
+        require(callback.get("method") == "roots/list" and type(callback.get("id")) in (str, int),
+                f"{case}: expected the server to ask this client for roots")
+        if case == "empty":
+            await wire.send(id=callback["id"], result={"roots": []})
+        await wire.response(seq)
+    return roots_fallback_summary(wire.frames, workspace)
+
+
+async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roots_only=False):
     """Exercise independent first-wire clients only on the disposable project runner."""
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "hosted project runner required")
@@ -212,7 +298,12 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None):
             "only the two installed MCP registration entries may be observed")
     workspace.mkdir(parents=True)
     markers = []
-    if encoding_fixture is None:
+    if roots_only:
+        require(encoding_fixture is None, "root fallback must not pin the project explicitly")
+        for _, name, marker in ROOT_FALLBACK_CASES:
+            (workspace / name).write_bytes((marker + "\n").encode("utf-8"))
+        dialects = (("legacy", lambda wire, _: observe_roots_fallback(wire, workspace)),)
+    elif encoding_fixture is None:
         for name in ("First", "Second"):
             root = workspace / name
             root.mkdir()
@@ -235,6 +326,8 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None):
                 limit=4 * 1024 * 1024, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             wire = NotificationWire(proc)
             result: dict = {"frames": wire.frames}
+            if roots_only:
+                result["startupCwd"] = str(workspace)
             try:
                 async with asyncio.timeout(60):
                     result["observation"] = await observe(wire, markers)
@@ -264,4 +357,7 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None):
                     result["closeTimedOut"] = True
                 result["forced"] = forced
             outcomes[dialect] = result
+    if roots_only:
+        require(all((workspace / file).read_bytes() == (marker + "\n").encode("utf-8")
+                    for _, file, marker in ROOT_FALLBACK_CASES), "read-only CWD markers were modified")
     return outcomes

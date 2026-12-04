@@ -483,11 +483,13 @@ def run_owned(args, checkout, scratch, output):
     require(python.is_file(), "the reference environment has no interpreter")
     require(reference.is_file(), "the reference install produced no released server")
 
-    adapter = pair.stock_adapter(args.platform, work)
+    roots_only = args.journey == "roots-fallback"
+    adapter = work / "not-provisioned-debugger" if roots_only else pair.stock_adapter(args.platform, work)
     fixture = work / "fixture"
-    fixture.mkdir()
-    (fixture / "Marker.cs").write_bytes(FIXTURE)
-    (work / "logs").mkdir()
+    if not roots_only:
+        fixture.mkdir()
+        (fixture / "Marker.cs").write_bytes(FIXTURE)
+        (work / "logs").mkdir()
     full = args.journey == "full"
     breakpoints_only = args.journey == "breakpoints"
     active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES} if full or breakpoints_only else {}
@@ -502,7 +504,7 @@ def run_owned(args, checkout, scratch, output):
         "hostName": host,
         "rid": pair.RIDS[args.platform],
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
-        "stockAdapterSha256": pair.sha256(adapter),
+        "stockAdapterSha256": None if roots_only else pair.sha256(adapter),
         "activeFixtures": {side: row["sources"] for side, row in active.items()},
         "activeBreakpointLine": active["reference"]["breakpointLine"] if active else None,
     }
@@ -513,17 +515,24 @@ def run_owned(args, checkout, scratch, output):
         "candidate": (executable, ["--legacy-compat"], work / "run" / "candidate"),
     }
     try:
-        if args.journey == "encoding":
+        if roots_only or args.journey == "encoding":
             records = {}
             for side, (peer, argv, workspace) in sides.items():
                 env = pair.environment(workspace, peer, adapter)
                 if side == "candidate":
                     pair.require_no_python(env)
-                records[side] = asyncio.run(negotiation.capture(peer, argv, workspace, env, encoding_fixture=fixture))
-                pair.save(output / "raw" / f"{side}-encoding.json", records[side])
-            measured = encoding.compare(records)
-            require((fixture / "Marker.cs").read_bytes() == FIXTURE, "read-only source marker changed")
-            result = {**args.stamp, "slice": "encoding", "hashes": hashes, "encoding": measured,
+                records[side] = asyncio.run(negotiation.capture(
+                    peer, argv, workspace, env, encoding_fixture=None if roots_only else fixture,
+                    roots_only=roots_only))
+                pair.save(output / "raw" / f"{side}-{args.journey}.json", records[side])
+            if roots_only:
+                require(not adapter.exists(), "headless roots observation provisioned an unexpected debugger")
+                measured = {"rootsFallback": {side: fallback_observation(record["legacy"])
+                                             for side, record in records.items()}}
+            else:
+                measured = {"encoding": encoding.compare(records)}
+                require((fixture / "Marker.cs").read_bytes() == FIXTURE, "read-only source marker changed")
+            result = {**args.stamp, "slice": args.journey, "hashes": hashes, **measured,
                       "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", result)
             return result
@@ -646,6 +655,16 @@ def capture_mux(platform, sides, adapter, work, output):
     return {"staged": plan["staged"], "sides": results}
 
 
+def fallback_observation(record: dict) -> dict:
+    reads = record.get("observation") or {}
+    close = record.get("afterClose") or {}
+    return {"reads": reads, "error": record.get("observationError"),
+            "cleanEof": close.get("stdoutEof") is True and close.get("exitCode") == 0
+                        and close.get("bytes") == 0 and record.get("forced") is False,
+            "usedStartupCwd": set(reads) == {case for case, _, _ in negotiation.ROOT_FALLBACK_CASES}
+                              and all(row.get("observedStartupCwd") is True for row in reads.values())}
+
+
 def breakpoint_observation(side: dict) -> dict:
     record = side["active"]
     row = record.get("breakpoints") or {}
@@ -764,7 +783,7 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
-    parser.add_argument("--journey", choices=("full", "mux", "encoding", "breakpoints"), default="full")
+    parser.add_argument("--journey", choices=("full", "mux", "encoding", "breakpoints", "roots-fallback"), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
@@ -788,10 +807,16 @@ def main() -> None:
         attempt=args.attempt,
         owned_children={"full": OWNED_CHILDREN, "mux": len(SIDES) * sum(mux.OWNED_PER_SIDE.values()),
                         "encoding": len(SIDES) * NEGOTIATION_DIALECTS,
-                        "breakpoints": len(SIDES) * CAPTURE_PROCESSES}[args.journey],
+                        "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
+                        "roots-fallback": len(SIDES) * CAPTURE_PROCESSES}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)
+    if args.journey == "roots-fallback":
+        print("NCD-043 ROOTS FALLBACK " + json.dumps(summary["rootsFallback"], separators=(",", ":")))
+        require(all(side["startupCwd"] and side["cleanEof"] for side in summary["rootsFallback"].values()),
+                "the installed peers did not read both startup-CWD markers and close naturally")
+        return
     if args.journey == "breakpoints":
         print("NCD-043 LIVE BREAKPOINTS " + json.dumps(summary["breakpoints"], separators=(",", ":")))
         require_matching_breakpoint_updates(summary["breakpoints"])

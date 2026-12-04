@@ -41,6 +41,24 @@ def side(exchanges=None, frames=None):
     }
 
 
+@pytest.mark.parametrize("gap", ["missing-read", "trailing-output", "forced-exit"])
+def test_fallback_does_not_mask_a_missing_read_or_unclean_eof(gap):
+    record = {
+        "observation": {"empty": {"observedStartupCwd": True}, "silent": {"observedStartupCwd": True}},
+        "afterClose": {"stdoutEof": True, "exitCode": 0, "bytes": 0},
+        "forced": False,
+    }
+    if gap == "missing-read":
+        del record["observation"]["silent"]
+    elif gap == "trailing-output":
+        record["afterClose"]["bytes"] = 1
+    else:
+        record["forced"] = True
+    summary = runner.fallback_observation(record)
+    assert summary["usedStartupCwd"] is (gap != "missing-read")
+    assert summary["cleanEof"] is (gap == "missing-read")
+
+
 def test_frames_that_carry_the_stored_exchanges_are_accepted():
     summary = runner.verify_frames(side(), "candidate")
     assert summary["requests"] == 2 and summary["replies"] == 2
