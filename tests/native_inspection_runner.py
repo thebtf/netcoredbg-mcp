@@ -427,18 +427,17 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
         journal.rows(closed=True)
 
 
-async def capture_controlled(platform):
+async def capture_controlled(root, inputs, evidence):
     from .native_inspection_adapter import ControlledInspection, publish_adapter
 
-    root, inputs = prepare(platform, FIXTURE)
-    evidence = root / "evidence"
+    platform = inputs["platform"]
     native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
     program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
     adapter = publish_adapter(root, inputs)
     save(evidence / "identity.json", {**inputs, "controlledAdapterSha256": sha256(adapter), "diagnostic": True})
     failures = []
     for side, entry in (("candidate", native), ("reference", wheel)):
-        directory = root / side
+        directory = root / ("controlled-" + side)
         directory.mkdir()
         fixture = ControlledInspection(adapter, directory)
         environment = private_env(directory, platform, sdk, entry, side == "candidate")
@@ -451,14 +450,14 @@ async def capture_controlled(platform):
     require(not failures, "; ".join(failures))
 
 
-async def capture(platform):
-    root, inputs = prepare(platform, FIXTURE)
-    evidence = root / "evidence"
+async def capture_stock(root, inputs, evidence):
+    platform = inputs["platform"]
     native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
     source = project.with_name("Program.cs")
     program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
     pdb = program.with_suffix(".pdb")
     lines = marker_lines(source)
+    shutil.copyfile(source, evidence / "fixture-source.cs")
     setup_dir = root / "stock-setup"
     setup_dir.mkdir()
     env = private_env(setup_dir, platform, sdk, native, True)
@@ -486,9 +485,28 @@ async def capture(platform):
     require(not failures, "; ".join(failures))
 
 
+async def capture(platform, *, controlled_only=False):
+    root, inputs = prepare(platform, FIXTURE)
+    evidence = root / "evidence"
+    if controlled_only:
+        await capture_controlled(root, inputs, evidence)
+        return
+
+    failures = []
+    for tag, observe_pair in (("stock", capture_stock), ("controlled", capture_controlled)):
+        output = evidence / tag
+        output.mkdir()
+        try:
+            await observe_pair(root, inputs, output)
+        except (ValueError, KeyError, OSError) as exc:
+            failures.append({"trial": tag, "error": f"{type(exc).__name__}: {exc}"})
+    save(evidence / "summary.json", {"diagnostic": True, "card": "NCD-038", "failures": failures, "receipt": None})
+    require(not failures, f"Installed inspection did not pass: {failures}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
     parser.add_argument("--controlled-only", action="store_true")
     args = parser.parse_args()
-    asyncio.run((capture_controlled if args.controlled_only else capture)(args.platform))
+    asyncio.run(capture(args.platform, controlled_only=args.controlled_only))
