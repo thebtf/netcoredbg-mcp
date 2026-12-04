@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
+  ${{ inputs.card == 'NCD-031' && 'Pointer fixture contract / NCD-031' ||
+      inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
@@ -17,7 +18,7 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-029]
+        options: [NCD-027, NCD-028, NCD-008, NCD-029, NCD-031]
         default: NCD-027
         required: true
       scope:
@@ -63,6 +64,31 @@ permissions:
   contents: read
 
 jobs:
+  pointer-witness:
+    name: Pointer fixture contract / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-031' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Read two known messages at the owned window, without moving the desktop pointer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $fixture = Join-Path $env:RUNNER_TEMP pointer-fixture
+          dotnet build tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixture
+          python -m tests.native_pointer_witness_check (Join-Path $fixture ProviderAttachFixture.exe)
+
   # An ordinary push only builds and checks. The exact receipt title, the exact job
   # names and the evidence archive exist only in a deliberate qualification, so a
   # green build run can never be mistaken for an installed proof of NCD-008.
