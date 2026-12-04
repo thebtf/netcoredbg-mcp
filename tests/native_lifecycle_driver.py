@@ -561,6 +561,8 @@ def build_fixture(checkout: Path, work: Path) -> tuple[Path, dict[str, str]]:
 
 
 def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == "owner-tools":
+        return "idle scoped debugger hygiene, process observations and owned termination"
     if hashes.get("journey") == "attach":
         return "separately owned running console, public attach and passive stop"
     if hashes.get("journey") == "observations":
@@ -655,7 +657,9 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         "hashes": hashes,
         "protocol": "implicit route (2025-11-25); native host started with --legacy-compat",
         "limits": (["Attach and passive stop observations only. Linux outcomes remain separate by peer. No CLR detach confirmation or product receipt."]
-                   if hashes.get("journey") == "attach" else list(LIMITS)),
+                   if hashes.get("journey") == "attach" else
+                   ["Only scoped idle hygiene, read-only process status and termination of one owned console; no product receipt."]
+                   if hashes.get("journey") == "owner-tools" else list(LIMITS)),
     }
 
 
@@ -790,7 +794,7 @@ def run_owned(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--journey", choices=("full", "observations", "attach"), default="full")
+    parser.add_argument("--journey", choices=("full", "observations", "attach", "owner-tools"), default="full")
     parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)

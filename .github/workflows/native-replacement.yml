@@ -61,7 +61,7 @@ on:
       lifecycle_journey:
         description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
-        options: [full, observations, attach]
+        options: [full, observations, attach, owner-tools]
         default: full
       lifecycle_platform:
         description: Limit a lifecycle diagnostic to the affected system

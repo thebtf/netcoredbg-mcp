@@ -1928,6 +1928,57 @@ async def attach_sibling(
         result["targetExit"] = {"code": code, "forcedByObserver": forced}
 
 
+async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any]) -> None:
+    report: dict[str, Any] = stages.setdefault("ownerTools", {})
+
+    async def read(tool, arguments):
+        reply = await peer.call(tool, arguments)
+        require(refusal_of(*reply) is None, f"{tool} refused the owned fixture: {reply[1]}")
+        return data_of(reply[1])
+
+    target = cwd / PROJECT_SOURCE
+    sibling = cwd / "Sibling.cs"
+    sibling.write_text("internal sealed class Sibling { }\n", encoding="utf-8")
+    for path in (target, sibling):
+        added = await read("add_breakpoint", {"file": str(path), "line": 1})
+        require(added.get("line") == 1, "Expected a queued breakpoint on the fixture file")
+
+    async def sources():
+        points = await read("list_breakpoints", {})
+        return [[item["line"] for file, entries in points.items() if isinstance(entries, list)
+                 and same_path(file, path) for item in entries] for path in (target, sibling)]
+
+    require(await sources() == [[1], [1]], "Both independent files must have a breakpoint before hygiene")
+    scope = {"file": str(target), "clear_breakpoints": False, "clear_trace_log": False, "clear_exception_filters": False}
+    disabled = await read("debug_hygiene_preflight", scope)
+    report["hygieneDisabled"] = disabled
+    require(disabled.get("status") == "FAIL" and await sources() == [[1], [1]],
+            "Disabled cleanup must preserve the breakpoints and report the remaining target")
+    cleaned = await read("debug_hygiene_preflight", {"file": str(target)})
+    report["hygieneScoped"] = cleaned
+    require(cleaned.get("status") == "PASS" and cleaned.get("cleared", {}).get("breakpoints") == 1 and
+            await sources() == [[], [1]], "Scoped hygiene must remove one breakpoint without touching its sibling")
+    reset = await read("debug_hygiene_preflight", {"file": str(sibling)})
+    require(reset.get("status") == "PASS" and await sources() == [[], []], "The fixture did not clear its last instrumentation")
+    owned.sample()
+    require(not any(row["role"] in ("adapter", "fixture") for row in owned.known.values()),
+            "The idle hygiene path unexpectedly spawned an adapter or a debuggee")
+
+    first = await launch_and_observe(peer, owned, program, cwd, f"{secrets.token_hex(6)}-terminate")
+    stages["launches"].append(first)
+    status = await read("cleanup_processes", {"force": False})
+    report["nonmutatingCleanup"] = status
+    state = await state_body(peer)
+    require(status.get("action") == "status" and status.get("terminated", 0) == 0 and
+            state_event(state) == "running" and data_of(state).get("debuggeePid") == first["pid"] and
+            live(first["pid"], first["birth"]) is not None, "Read-only cleanup affected the owned fixture")
+    result = await peer.call("terminate_debug", {})
+    report["terminateReply"] = result[1]
+    require(refusal_of(*result) is None and data_of(result[1]).get("state") in ("idle", "terminated") and
+            await owned.gone(first["label"]), "Terminate did not prove the exit of the exact owned target")
+    report["terminatedIdentity"] = {key: first[key] for key in ("pid", "birth")}
+
+
 async def journey(
     inputs: Inputs,
     peer: Peer,
@@ -1939,6 +1990,10 @@ async def journey(
 ) -> dict[str, Any]:
     initialized = await peer.initialize()
     tools = await peer.catalog()
+    if inputs.journey == "owner-tools":
+        await observe_owner_tools(peer, owned, program, cwd, stages)
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), "ownerTools": stages["ownerTools"], "stops": []}
     if inputs.journey == "attach":
         require({"attach_debug", "stop_debug"} <= set(tools), "The installed peer lacks attach or stop")
         await attach_sibling(inputs, peer, owned, program, cwd, stages)
@@ -2151,7 +2206,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entry", required=True, type=Path)
     parser.add_argument("--debugger", required=True, type=Path)
     parser.add_argument("--program", required=True, type=Path)
-    parser.add_argument("--journey", choices=("full", "observations", "attach"), default="full")
+    parser.add_argument("--journey", choices=("full", "observations", "attach", "owner-tools"), default="full")
     parser.add_argument("--sha", required=True)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
