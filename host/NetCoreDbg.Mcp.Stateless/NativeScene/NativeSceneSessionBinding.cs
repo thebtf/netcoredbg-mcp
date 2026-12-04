@@ -132,6 +132,87 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             cancellationToken, expectedTarget, observed);
     }
 
+    internal sealed record InitialStateRoot(NativeSceneTargetIdentity Target, JsonObject Window, bool Packaged);
+
+    internal async Task<InitialStateRoot?> BindInitialStateRootAsync(Func<bool> current, CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows() || _session is not { } session || !current() || !session.TryGetNativeUiInvokeTargetIdentity(out var target)) return null;
+        var fallback = _bridgePath is null ? NativeUiFallbackHelper.ResolveLaunch() : null;
+        if (!TryGetBridgePath(out var configured) && fallback is null) return null;
+        // Installer-owned path, never a path in the request, home directory or PATH. A custom provider can
+        // corroborate only the original OS main HWND; it cannot grant an implicit alternate root.
+        var bundled = Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe");
+        var packaged = fallback is null && File.Exists(bundled) && (File.GetAttributes(bundled) & FileAttributes.ReparsePoint) == 0 &&
+            (File.GetAttributes(Path.GetDirectoryName(bundled)!) & FileAttributes.ReparsePoint) == 0;
+        var result = await ObserveBoundAsync(current, token, (_, live, anchor, authorized) =>
+            target.Equals(live) ? _uiInvoke.ReadInitialStateWindowAsync(packaged ? bundled : configured, live, anchor,
+                packaged, authorized, token, fallback) : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED")), allowUnconfiguredBridge: fallback.HasValue).ConfigureAwait(false);
+        return (string?)result["kind"] == "window_state_primary" && result["window"] is JsonObject window && current() &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var still) && still.Equals(target) ? new(target, window, packaged) : null;
+    }
+
+    internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
+            return new JsonObject { ["message"] = "The bound debuggee window is unavailable." };
+        if (NativeControlFocus.ResolveLaunch(NativeForeground.Mode) is not { } launch)
+            return new JsonObject { ["message"] = "The packaged foreground helper is unavailable." };
+        bool Current() => Volatile.Read(ref _disposed) == 0 && current() && !token.IsCancellationRequested &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) && TryGetBoundWindowHandle(out var live) && live == hwnd;
+        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, token).ConfigureAwait(false);
+        if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
+        {
+            var last = NativeForeground.Observe(hwnd, target.ProcessId, (bool)result["activation_attempted"]!, (bool?)result["activation_api_result"], Current());
+            last["activated"] = (bool)result["activated"]! && (bool)last["activated"]! && Current();
+            reply["data"] = last;
+        }
+        return reply;
+    }
+
+    internal Task<JsonObject> SetControlFocusAsync(JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
+        Func<bool> current, CancellationToken token)
+    {
+        static Task<JsonObject> Deny(string why) => Task.FromResult(new JsonObject { ["message"] = why });
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd)) return Deny("The bound debuggee window is unavailable.");
+        var primary = _bridgePath is not null;
+        if (primary && !TryGetBridgePath(out _)) return Deny("The configured window provider is unavailable.");
+        if (NativeControlFocus.SelectorRefusal(selector, primary) is { } reason) return Deny(reason);
+        if (selected is null)
+        {
+            if (initial is null || !target.Equals(initial.Target) || !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture))
+                return Deny("The original window could not be verified for control focus.");
+            selected = initial.Window;
+        }
+        if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _)) return Deny("The selected window identity is unavailable.");
+        bool AnchorCurrent() => TryGetBoundWindowHandle(out var now) && (now == hwnd || primary && now == selectedHwnd &&
+            GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId);
+        if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged control focus helper is unavailable.");
+        return _uiInvoke.FocusAsync(launch, target, hwnd, selector, primary, selected,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
+                AnchorCurrent(), token);
+    }
+
+    internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected,
+        InitialStateRoot? initial, (int First, int Second)? transform, Func<bool> current, CancellationToken token)
+    {
+        static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current()) return Deny("The debug session is unavailable or retired.");
+        if (!TryGetBridgePath(out var bridge)) return Deny(_bridgePath is null ? transform.HasValue ? "FlaUI bridge required for TransformPattern" : "FlaUI bridge required for WindowPattern" : "The configured window provider is unavailable.");
+        if (_session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
+            return Deny("The bound debuggee process or window cannot be established.");
+        if (string.IsNullOrEmpty(title) && selected is null)
+        {
+            if (initial is null || !initial.Target.Equals(target) || !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture))
+                return Deny("The connection's original window could not be verified. Supply a unique window title or explicitly select an owned window.");
+            selected = initial.Window;
+        }
+        return _uiInvoke.WindowStateAsync(bridge, target, hwnd, tool, title, selected, transform,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
+                TryGetBoundWindowHandle(out var bound) && bound == hwnd, token);
+    }
+
     internal Task<JsonObject> ObserveWindowTreeAsync(int maxDepth, int maxChildren, Func<bool> isSessionCurrent,
         CancellationToken cancellationToken) => ObserveBoundAsync(isSessionCurrent, cancellationToken,
             (bridge, target, hwnd, current) => _uiInvoke.ObserveAsync(bridge, target, hwnd, maxDepth, maxChildren, current, cancellationToken));
@@ -142,8 +223,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     /// but unusable or failing bridge stays fail-closed and never reaches the fallback.
     /// </summary>
     internal Task<JsonObject> ObserveLegacyDiscoveryAsync(string tool, JsonObject arguments, JsonObject? selectedWindow,
-        Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
-            tool, arguments, selectedWindow, isSessionCurrent, cancellationToken);
+        InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
+            tool, arguments, selectedWindow, initial, isSessionCurrent, cancellationToken);
 
     private async Task<JsonObject> ObserveBoundAsync(Func<bool> isSessionCurrent, CancellationToken cancellationToken,
         Func<string, NativeSceneTargetIdentity, long, Func<bool>, Task<JsonObject>> observe, bool allowUnconfiguredBridge = false)
