@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
@@ -347,6 +348,45 @@ public sealed class LegacyUiEventEvidenceTests
 
     private static JsonObject Envelope(CallToolResult result) =>
         JsonNode.Parse(result.StructuredContent!.Value.GetRawText())!.AsObject();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiscoveryWait_WhileAMonitorOwnsTheSample_ReturnsTimeoutOrCallerCancellation(bool callerCancels)
+    {
+        var scope = NewScope();
+        var gate = (SemaphoreSlim)scope.GetType().GetProperty("WindowSample", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scope)!;
+        Assert.True(gate.Wait(0));
+        using var caller = new CancellationTokenSource();
+        try
+        {
+            var args = new Dictionary<string, JsonElement>
+            {
+                ["automation_id"] = JsonSerializer.SerializeToElement("Target"),
+                ["timeout"] = JsonSerializer.SerializeToElement(0.5),
+            };
+            // No provider is needed: the queued lookup must not be dispatched in either case.
+            var pending = (Task<CallToolResult>)RegistryMethod("CallLegacyDiscoveryAsync").Invoke(null,
+                ["ui_wait_for", args, "running", scope, null, (Func<bool>)(() => true), caller.Token])!;
+            if (callerCancels)
+            {
+                caller.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            else
+            {
+                var reply = Envelope(await pending.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal("Element not found within 0.5s. Last error: ", (string?)reply["error"]);
+            }
+            Assert.False(gate.Wait(0));
+        }
+        finally
+        {
+            caller.Cancel();
+            gate.Release();
+            scope.GetType().GetMethod("Retire", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(scope, null);
+        }
+    }
 
     [Fact]
     public void Host_RefusesUnknownFieldsBeforeAnyWindowForBothStartTools()
