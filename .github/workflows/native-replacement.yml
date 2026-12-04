@@ -43,6 +43,7 @@ on:
             winforms-controls,
             named-no-id,
             named-scope,
+            read-selectors,
           ]
       mode:
         type: choice

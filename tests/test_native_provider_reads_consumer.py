@@ -78,6 +78,18 @@ def marker_observation(text="Main marker"):
 # ── the released maps ────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("fallback", [True, False])
+def test_first_selected_row_must_identify_the_fixture_row_not_just_a_selected_index(fallback):
+    from .native_provider_reads_consumer import selected_row_evidence
+    row = {"index": 1, "name": "Pattern item 1", "automationId": "PatternItem1", "controlType": "ListItem"}
+    if not fallback:
+        row.update(selected=True, selected_count=2, method="SelectionPattern")
+    assert selected_row_evidence(row, [1, 2], fallback)["index"] == 1
+    for change in ({"index": 2}, {"name": "Pattern item 2"}, {"automationId": "PatternItem2"}, {"controlType": "Text"}):
+        with pytest.raises(ObservationError):
+            selected_row_evidence({**row, **change}, [1, 2], fallback)
+
+
 def test_the_accepted_property_names_are_the_released_seven():
     assert ACCEPTED_PROPERTIES == [
         "AutomationId",

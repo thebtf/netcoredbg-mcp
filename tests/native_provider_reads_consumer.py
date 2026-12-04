@@ -459,11 +459,75 @@ def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict
     return facts
 
 
+def selected_row_evidence(body, ordered_indices, fallback):
+    require(ordered_indices, "no independently observed selected row")
+    first = ordered_indices[0]
+    expected = {"index": first, "name": f"Pattern item {first}", "automationId": f"PatternItem{first}", "controlType": "ListItem"}
+    require(type(body.get("index")) is int and all(body.get(k) == v for k, v in expected.items()),
+            f"wrong first selected receiver: {body!r}, expected {expected!r}")
+    if fallback:
+        require(set(body) == set(expected), "unexpected optional selection fields")
+    else:
+        require(body.get("selected") is True and type(body.get("selected_count")) is int and
+                body["selected_count"] == len(ordered_indices) and body.get("method") in ("SelectionPattern", "SelectionItemPatternScan"),
+                "missing primary selection evidence")
+    return {k: v for k, v in body.items() if k != "rect"}
+
+
+async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback):
+    """Cover the previously unobserved selector options without dispatching any UI action."""
+    controls = patterns.PatternOracle(directory, recorder.framework)
+    controls.sequence = read_observation(directory)["seq"]
+    initial = await controls.sample(main, wire.next_id)
+    require(initial["selected"] == [2], "list was not independently preselected by the fixture")
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-selector-reads", witness[1], next_request=wire.next_id)
+    calls, facts = {}, {}
+
+    async def record(tool, args, validate, key, error=None):
+        answer = await call(wire, tool, args)
+        require_envelope(answer, "running", error=error)
+        evidence = {"error": error} if error else validate(answer)
+        require(await controls.sample(main, wire.next_id) == initial, "a read changed a provider receiver")
+        calls.setdefault(tool, []).append(answer)
+        facts.setdefault(tool, []).append(evidence)
+        recorder.record(f"tool:{tool}/{key}", f"{key}: verified the scoped receiver or the provider's explicit refusal", evidence, [answer])
+
+    named = {"name": expected_text, "control_type": TEXT_CONTROL_TYPE, "root_id": ROOT_ID}
+    marker_xpath = f"//*[@AutomationId='{TEXT_AUTOMATION_ID}']"
+    prop = "ui_property"
+    def check_property(answer, key, value):
+        return require_property_from_fixture(property_facts(answer), key, value)
+    await record(prop, {"action": "read", "property": "Name", "property_name": "AutomationId", **named},
+                 lambda a: check_property(a, "AutomationId", TEXT_AUTOMATION_ID), "name")
+    await record(prop, {"action": "read", "property": "ControlType", "property_name": None, **named},
+                 lambda a: check_property(a, "ControlType", TEXT_CONTROL_TYPE), "control_type")
+    xpath_error = "XPath search requires FlaUI backend. Install FlaUIBridge.exe or use automationId/name/controlType search instead."
+    await record(prop, {"action": "read", "property": "Name", "xpath": marker_xpath, "root_id": ROOT_ID},
+                 lambda a: check_property(a, "Name", expected_text), "xpath", xpath_error if fallback else None)
+    def check_text(answer):
+        data = text_facts(answer)
+        require_text_from_fixture(data, expected_text)
+        require(data["source"] == "Name", "unexpected source for the WPF marker")
+        return data
+    text_error = "XPath search requires FlaUI backend. Use automationId/name/controlType for text extraction on pywinauto."
+    await record("ui_read_text", {"xpath": marker_xpath, "root_id": ROOT_ID}, check_text, "xpath", text_error if fallback else None)
+    await record("ui_get_selected_item", {"automation_id": patterns.LIST, "root_id": "PatternGroup", "xpath": "//*[@AutomationId='AbsentList']"},
+                 lambda a: selected_row_evidence(a.body, initial["selected"], fallback), "xpath")
+    if not fallback:
+        await record("ui_get_selected_item", {"automation_id": "AbsentList", "root_id": "PatternGroup", "xpath": f"//*[@AutomationId='{patterns.LIST}']"},
+                     lambda a: selected_row_evidence(a.body, initial["selected"], fallback), "xpath-backstop")
+    final = require_fresh_pair(witness, await decoy.bracket(), main)
+    witness_log(decoy.directory, "after-selector-reads", final, next_request=wire.next_id)
+    for tool, samples in calls.items():
+        recorder.record("tool:" + tool, "read-only selector and independent unchanged list/controls", {"reads": facts[tool]}, samples)
+
+
 # ── one peer ─────────────────────────────────────────────────────────────────────
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -484,7 +548,7 @@ async def journey(
             "program": str(fixture_dll),
             "cwd": str(fixture_dll.parent),
             "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1",
-                    "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback else "0",
+                    "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only else "0",
                     "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0"},
             "pre_build": False,
             "stop_at_entry": False,
@@ -514,6 +578,9 @@ async def journey(
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
+    if selectors_only:
+        await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback)
+        return recorder
     if idless:
         await patterns.observe_idless(wire, recorder, oracle_dir, main_state, decoy, scope_only=idless == "named-scope")
         return recorder
@@ -773,13 +840,15 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors"), f"unknown provider diagnostic slice: {scope}")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins")
     controls_only = scope == "winforms-controls"
     idless = scope if scope in ("named-no-id", "named-scope") else None
-    chosen = partial(journey, selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless)
+    chosen = partial(journey, selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope == "read-selectors")
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
+    if scope == "read-selectors":
+        tools = ("ui_property", "ui_read_text", "ui_get_selected_item")
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope == "winforms-avalonia" else ("wpf",),
         candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope") else None)
