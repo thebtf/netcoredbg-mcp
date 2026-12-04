@@ -54,6 +54,7 @@ async def click_cases(wire, sample, previous, side):
     if side == 'candidate':
         cases += [({'automation_id': 'MissingPointerButton'}, False),
                   ({'automation_id': 'PointerScroll'}, False),
+                  ({'automation_id': 'PointerAmbiguous'}, False),
                   ({'automation_id': 'PointerTarget', 'name': 'Different control'}, False)]
     calls = []
     initial_count = previous['buttonClicks']

@@ -39,6 +39,13 @@ internal sealed class PointerScene
         _button.Click += (_, _) => ++_clicks;
         panel.Children.Add(_button);
         panel.Children.Add(_scroll);
+        for (var index = 0; index < 2; index++)
+        {
+            var duplicate = new Button { Content = $"Ambiguous pointer target {index + 1}" };
+            AutomationProperties.SetAutomationId(duplicate, "PointerAmbiguous");
+            duplicate.Click += (_, _) => ++_clicks;
+            panel.Children.Add(duplicate);
+        }
     }
 
     internal void Bind(Window window)
