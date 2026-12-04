@@ -184,11 +184,11 @@ public static class SnapshotCommands
                     var start = TextOffset(
                         textPattern.DocumentRange,
                         range,
-                        TextPatternRangeEndpoint.Start, snapshot);
+                        TextPatternRangeEndpoint.Start);
                     var end = TextOffset(
                         textPattern.DocumentRange,
                         range,
-                        TextPatternRangeEndpoint.End, snapshot);
+                        TextPatternRangeEndpoint.End);
                     var selectedText = ReadRange(range, snapshot);
                     return new JsonObject
                     {
@@ -218,14 +218,15 @@ public static class SnapshotCommands
     private static int TextOffset(
         ITextRange documentRange,
         ITextRange targetRange,
-        TextPatternRangeEndpoint targetEndpoint, bool snapshot)
+        TextPatternRangeEndpoint targetEndpoint)
     {
         var prefix = documentRange.Clone();
         prefix.MoveEndpointByRange(
             TextPatternRangeEndpoint.End,
             targetRange,
             targetEndpoint);
-        return ReadRange(prefix, snapshot).Length;
+        // A prefix is not returned on the wire. The isolated snapshot job bounds this read.
+        return (prefix.GetText(-1) ?? "").Length;
     }
 
     private static string ReadRange(ITextRange range, bool snapshot)

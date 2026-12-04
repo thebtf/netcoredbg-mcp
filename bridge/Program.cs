@@ -35,11 +35,11 @@ public static class Program
                 return;
             }
 
-            if (args.Length > 0 && args[0] is "--native-ui-invoke-pipe" or "--native-ui-observe-pipe" or DiscoveryResponseJson.SnapshotPipeMode)
+            if (args.Length > 0 && args[0] is "--native-ui-invoke-pipe" or "--native-ui-observe-pipe")
             {
                 if (TryParseNativeScenePipeArguments(args, out var pipeName, out var nonce, out var processId))
                 {
-                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId, args[0]);
+                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId, observationOnly: args[0] == "--native-ui-observe-pipe");
                 }
 
                 return;
@@ -133,7 +133,7 @@ public static class Program
         }
     }
 
-    private static async Task RunNativeUiInvokePipeAsync(string pipeName, string nonce, int processId, string mode)
+    private static async Task RunNativeUiInvokePipeAsync(string pipeName, string nonce, int processId, bool observationOnly)
     {
         const int maximumInvokeFrameBytes = 8_192;
         using var pipe = new NamedPipeServerStream(
@@ -152,10 +152,10 @@ public static class Program
             }
 
             var correlationId = envelope["correlationId"]!.GetValue<string>();
-            if (mode != "--native-ui-invoke-pipe")
+            if (observationOnly)
             {
                 var legacy = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request);
-                var snapshot = mode == DiscoveryResponseJson.SnapshotPipeMode;
+                var snapshot = pipeName.StartsWith(DiscoveryResponseJson.SnapshotPipePrefix, StringComparison.Ordinal);
                 if (snapshot && (!legacy || request["tool"]?.GetValue<string>() != "ui_query"))
                     return;
                 var observation = legacy

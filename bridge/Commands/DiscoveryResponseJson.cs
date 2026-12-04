@@ -25,7 +25,7 @@ internal static class DiscoveryResponseJson
 
     internal const int MaximumObservationFrameBytes = 262_144;
     internal const int MaximumSnapshotFrameBytes = 1_048_576;
-    internal const string SnapshotPipeMode = "--native-ui-snapshot-pipe";
+    internal const string SnapshotPipePrefix = "native-ui-snapshot-";
 
     internal static byte[] SerializeObservation(string nonce, string correlationId, JsonObject observation, bool snapshot)
     {

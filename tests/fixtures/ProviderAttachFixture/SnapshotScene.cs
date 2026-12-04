@@ -20,17 +20,18 @@ internal sealed class SnapshotScene
 
     internal TextBox? Large { get; }
 
-    internal SnapshotScene(bool large = false)
+    internal SnapshotScene(string? largeCase)
     {
         AutomationProperties.SetAutomationId(Root, "SnapshotGroup");
         Root.Content = _panel;
         _panel.Children.Add(_changed);
         _panel.Children.Add(Item("SnapshotKept"));
 
-        if (!large) return;
+        if (largeCase is not ("1" or "selection")) return;
+        var selection = largeCase == "selection";
         Large = new TextBox
         {
-            Text = new string('L', LargeCharacterCount),
+            Text = new string('L', selection ? 1_048_600 : LargeCharacterCount),
             IsReadOnly = true,
             AcceptsReturn = false,
             TextWrapping = TextWrapping.NoWrap,
@@ -42,6 +43,7 @@ internal sealed class SnapshotScene
         };
         AutomationProperties.SetAutomationId(Large, LargeAutomationId);
         AutomationProperties.SetName(Large, LargeAutomationId);
+        if (selection) Large.Select(Large.Text.Length - 1, 1);
     }
 
     private static Button Item(string id)
@@ -95,6 +97,12 @@ internal sealed class SnapshotScene
             _lastLargeDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
             _lastLargeText = text;
         }
-        return new JsonObject { ["length"] = text.Length, ["sha256"] = _lastLargeDigest };
+        return new JsonObject
+        {
+            ["length"] = text.Length,
+            ["sha256"] = _lastLargeDigest,
+            ["selectionStart"] = Large.SelectionStart,
+            ["selectionLength"] = Large.SelectionLength,
+        };
     }
 }

@@ -261,7 +261,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
-                       journey=None, tools=TOOLS, after_stop=None, reopen=None):
+                       journey=None, tools=TOOLS, after_stop=None, reopen=None, configured_bridge=False):
     if journey is None:
         if cell == "fallback":
             from .native_window_fallback_consumer import fallback_journey as journey
@@ -273,7 +273,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     oracle.mkdir(parents=True)
     decoy.mkdir()
     env = private_environment(
-        workspace, host, debugger, bridge if side == "reference" else None, dotnet
+        workspace, host, debugger, bridge if side == "reference" or configured_bridge else None, dotnet
     )
     label = f"{framework}-{side}" if cell == "primary" else f"{cell}-{framework}-{side}"
     if side == "candidate":

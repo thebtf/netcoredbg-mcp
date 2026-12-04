@@ -108,14 +108,16 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             }
             else
             {
-                var pipeName = (observation ? "native-ui-observe-" : "native-ui-invoke-") + CreateToken();
+                // Older configured bridges accept the same request and keep their original response ceiling.
+                var prefix = snapshot ? DiscoveryResponseJson.SnapshotPipePrefix : observation ? "native-ui-observe-" : "native-ui-invoke-";
+                var pipeName = prefix + CreateToken();
                 var nonce = CreateToken();
                 var isAssembly = bridgePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
                 var executable = isAssembly
                     ? Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } dotnetHost ? dotnetHost : "dotnet.exe"
                     : bridgePath;
                 var processId = target.ProcessId.ToString(CultureInfo.InvariantCulture);
-                var mode = snapshot ? DiscoveryResponseJson.SnapshotPipeMode : observation ? "--native-ui-observe-pipe" : "--native-ui-invoke-pipe";
+                var mode = observation ? "--native-ui-observe-pipe" : "--native-ui-invoke-pipe";
                 string[] arguments = isAssembly
                     ? [bridgePath, mode, pipeName, nonce, processId]
                     : [mode, pipeName, nonce, processId];

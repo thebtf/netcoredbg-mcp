@@ -76,10 +76,11 @@ class SnapshotOracle(Oracle):
                     fixture = state(raw, required=("main",))
                     if large:
                         observed = raw.get("snapshotLargeText")
-                        require(observed == {"length": LARGE_TEXT_LENGTH, "sha256": LARGE_TEXT_SHA256},
+                        require(isinstance(observed, dict) and observed.get("length") == LARGE_TEXT_LENGTH
+                                and observed.get("sha256") == LARGE_TEXT_SHA256,
                                 "the owned UI field does not contain the expected text")
                         witness_log(self.directory, action, raw, next_request=next_request)
-                        return fixture, observed
+                        return fixture, {"length": observed["length"], "sha256": observed["sha256"]}
                     values = raw.get("snapshotControls")
                     if (
                         not isinstance(values, dict)
@@ -457,6 +458,46 @@ async def large_snapshot_journey(wire, fixture_dll, oracle_dir, decoy_dir, frame
     return recorder
 
 
+async def late_selection_journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side):
+    oracle = SnapshotOracle(oracle_dir)
+    decoy = DecoyOracle(decoy_dir)
+    launch = await call(wire, 'start_debug', {
+        'program': str(fixture_dll), 'cwd': str(fixture_dll.parent), 'pre_build': False,
+        'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), 'NATIVE_DISCOVERY_SNAPSHOTS': '1',
+                'NATIVE_DISCOVERY_SNAPSHOT_LARGE': 'selection'},
+    })
+    require(not launch.error and launch.body.get('success') is True, 'selection fixture did not start')
+    await wait_for_phase(oracle, 'main', required=('main',))
+    before, _ = await oracle.observe('snapshot-sample', wire.next_id)
+    field = read_observation(oracle_dir)['snapshotLargeText']
+    require(field['selectionStart'] > 1_048_576 and field['selectionLength'] == 1, 'fixture does not have a late selection')
+    owner = await call(wire, 'get_debug_state')
+    require(not owner.error and owner.body.get('debuggeePid') == before['pid'], 'peer does not own the selection fixture')
+    foreign = await decoy.bracket()
+    witness_log(decoy_dir, 'before-late-selection', foreign[1], next_request=wire.next_id)
+    args = {'snapshot': 'late', 'automation_id': 'SnapshotLargeText', 'fields': ['selection']}
+    reply = await call(wire, 'ui_snapshot', args)
+    stored = await call(wire, 'ui_diff', {'before': 'late', 'after': 'late', 'fields': ['selection']})
+    after, _ = await oracle.observe('snapshot-sample', wire.next_id)
+    require(read_observation(oracle_dir)['snapshotLargeText'] == field, 'fixture selection changed across reads')
+    require((after['pid'], after['started'], after['windows']['main']['hwnd']) ==
+            (before['pid'], before['started'], before['windows']['main']['hwnd']), 'receiver changed during selection')
+    witness_log(decoy_dir, 'after-late-selection', require_fresh_pair(foreign, await decoy.bracket(), after),
+                next_request=wire.next_id)
+    capture = checked(reply, 'PASS')
+    require(capture.get('snapshot') == 'late' and capture.get('fields') == ['selection'] and
+            len(capture.get('elements', [])) == 1, 'snapshot did not identify one requested selection')
+    selection = capture['elements'][0].get('selection', {})
+    require(selection.get('selected_text') == 'L' and selection.get('start') == field['selectionStart'] and
+            selection.get('end') == field['selectionStart'] + field['selectionLength'], 'selection text or offset differs from the fixture')
+    diff = checked(stored, 'PASS')
+    require(all(diff.get(k) == [] for k in ('added', 'removed', 'changed')), 'same-name selection snapshot was not retained')
+    recorder = Recorder(framework, side, 'primary')
+    recorder.record('tool:ui_snapshot', 'one character selected after a large document prefix', selection, [reply])
+    recorder.record('tool:ui_diff', 'stored selection checked without recapture', {'stored': True}, [stored])
+    return recorder
+
+
 async def after_stop(wire, recorder):
     recorder.collect(await Session.empty_store(wire, "after-stop"), effects=False)
     recorder.finish()
@@ -467,8 +508,10 @@ if __name__ == "__main__":
     from .native_window_read_pair import run
 
     case = os.environ.get('PARITY_SNAPSHOT_CASE', 'normal')
-    require(case in ('normal', 'large'), 'unknown snapshot experiment case')
+    require(case in ('normal', 'large', 'selection'), 'unknown snapshot experiment case')
     if case == 'large':
         run('NCD-035', ('ui_snapshot', 'ui_diff'), large_snapshot_journey, primary_only=True)
+    elif case == 'selection':
+        run('NCD-035', ('ui_snapshot', 'ui_diff'), late_selection_journey, primary_only=True, prior_bridge=True)
     else:
         run("NCD-035", TOOLS, journey, fallback=partial(journey, fallback=True), after_stop=after_stop)

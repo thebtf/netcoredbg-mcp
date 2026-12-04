@@ -38,7 +38,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=False):
+def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=False, prior_bridge=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -81,7 +81,10 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
         stockDebuggerSha256=sha256(adapter),
     )
     if primary_only:
-        stamp["diagnostic"] = "large-snapshot-acquisition"
+        stamp["diagnostic"] = "late-snapshot-selection" if prior_bridge else "large-snapshot-acquisition"
+    previous_bridge = inside(scratch / 'prior-bridge/FlaUIBridge.exe') if prior_bridge else None
+    if previous_bridge is not None:
+        stamp['priorBridgeSha256'] = sha256(previous_bridge)
     root = scratch / "installed-read"
     output = scratch / ("evidence" if qualifying else "read-diagnostic")
     root.mkdir()
@@ -113,9 +116,13 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
     from .native_monitor_lifetime import Lifetime, verify as verify_lifetime
 
     lifetime_results = {}
-    for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
-        if (lifetime_only or primary_only) and profile != "primary":
-            continue
+    primary_reference = None
+    profiles = [("primary", journey)]
+    if prior_bridge:
+        profiles.append(("configured-prior", journey))
+    elif not (lifetime_only or primary_only):
+        profiles.append(("fallback", fallback or journey))
+    for profile, callback in profiles:
         host, selected = candidate, bridge
         if profile == "fallback":
             host = unpack(package, root / "optional-bridge-install")
@@ -130,11 +137,14 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
             )  # The separate disposable install only.
             selected = None
         sides = {}
-        for side, entry, helper in (
-            ("reference", reference, reference_bridge if selected else None),
-            ("candidate", host, selected),
-        ):
-            label = ("fallback-" if profile == "fallback" else "") + "wpf-" + side
+        if profile == "configured-prior":
+            require(primary_reference is not None, "missing reference selection witness")
+            sides["reference"] = primary_reference
+            peers = [("candidate", host, previous_bridge)]
+        else:
+            peers = [("reference", reference, reference_bridge if selected else None), ("candidate", host, selected)]
+        for side, entry, helper in peers:
+            label = (profile + "-" if profile != "primary" else "") + "wpf-" + side
             paths = (fixture, entry, helper, adapter, runtime)
             lifetime = Lifetime(side, paths, root / ("lifetime-" + side), output) if profile == "primary" and (qualifying or lifetime_only) else None
             if lifetime_only:
@@ -164,6 +174,7 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
                         tools=tools,
                         after_stop=after_stop,
                         reopen=lifetime.reopen if lifetime is not None else None,
+                        configured_bridge=profile == "configured-prior",
                     )
                 )
                 if lifetime is not None:
@@ -179,6 +190,8 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
                 cleanup.is_file() and drained(load(cleanup)),
                 f"{label}: cleanup unconfirmed; no further fixture may start",
             )
+        if profile == "primary":
+            primary_reference = sides.get("reference")
         if set(sides) == {"reference", "candidate"}:
             try:
                 save(
@@ -197,7 +210,7 @@ def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=Fa
             "errors": errors,
             "verifiedSessionLifetimes": lifetime_results,
             "comparedProfiles": [
-                p for p in ("primary", "fallback") if (output / f"{p}-comparison.json").is_file()
+                p for p, _ in profiles if (output / f"{p}-comparison.json").is_file()
             ],
         },
     )

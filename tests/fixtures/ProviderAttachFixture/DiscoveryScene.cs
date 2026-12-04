@@ -102,7 +102,7 @@ internal sealed class DiscoveryScene
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
             {
                 _snapshotScene = new SnapshotScene(
-                    Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOT_LARGE") == "1");
+                    Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOT_LARGE"));
                 content.Children.Add(_snapshotScene.Root);
                 // Keep the large field outside the monitor group so its default rows stay unchanged.
                 if (_snapshotScene.Large is { } large)
