@@ -191,7 +191,7 @@ public sealed class LegacyBuildLogRelayTests
         });
         _ = server.RunAsync(token);
         await using var client = await channel.CreateClientTransport().ConnectAsync(token);
-        var relay = Activator.CreateInstance(RelayType, Instance, binder: null, args: [server], culture: null)!;
+        var relay = Activator.CreateInstance(RelayType, Instance, binder: null, args: [server, true], culture: null)!;
         var received = new List<(string Level, string Text)>();
         var id = 0;
 

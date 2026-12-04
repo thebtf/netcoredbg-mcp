@@ -5819,7 +5819,8 @@ internal static partial class Program
                     DapBuildResult build;
                     string? buildStage = null;
                     var buildTimer = Stopwatch.StartNew();
-                    var buildLog = buildReporter is null ? null : new LegacyBuildLog(buildReporter);
+                    var buildLog = buildReporter is null ? null : new LegacyBuildLog(buildReporter,
+                        ToolCatalog.IsReleasedEncoding(context.JsonRpcRequest.Context?.ProtocolVersion ?? buildReporter.NegotiatedProtocolVersion));
                     void CaptureInterruptedBuild(string interruption)
                     {
                         if (argumentsOverride is null || buildStage is null) return;

@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace NetCoreDbg.Mcp.Stateless;
@@ -14,17 +15,17 @@ internal sealed class LegacyBuildLog
     private const string LoggingMessageNotification = "notifications/message";
     private static readonly TimeSpan NotificationTimeout = TimeSpan.FromSeconds(2);
 
-    private readonly Func<string, string, CancellationToken, Task> _send;
+    private readonly McpServer? _server;
+    private readonly bool _honorLegacyLogLevel;
+    private readonly Func<string, string, CancellationToken, Task>? _send;
     private readonly object _gate = new();
     private int _lines;
     private bool _stopped;
 
-    internal LegacyBuildLog(McpServer server)
-        : this((level, message, cancellationToken) => server.SendNotificationAsync(
-            LoggingMessageNotification,
-            new JsonObject { ["level"] = level, ["data"] = message },
-            cancellationToken: cancellationToken))
+    internal LegacyBuildLog(McpServer server, bool honorLegacyLogLevel)
     {
+        _server = server;
+        _honorLegacyLogLevel = honorLegacyLogLevel;
     }
 
     /// <summary>Injects the notification write so the line rules need no live session.</summary>
@@ -67,11 +68,22 @@ internal sealed class LegacyBuildLog
     private async Task<bool> TrySendAsync(string level, string message, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested) return false;
+        var server = _server;
+#pragma warning disable MCP9005 // Only initialize-era requests use logging/setLevel.
+        if (_honorLegacyLogLevel && server?.LoggingLevel is { } minimum
+            && minimum > (level == "warning" ? LoggingLevel.Warning : LoggingLevel.Info))
+            return true;
+#pragma warning restore MCP9005
+
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         bound.CancelAfter(NotificationTimeout);
         try
         {
-            await _send(level, message, bound.Token).ConfigureAwait(false);
+            var write = server is not null
+                ? server.SendNotificationAsync(LoggingMessageNotification,
+                    new JsonObject { ["level"] = level, ["data"] = message }, cancellationToken: bound.Token)
+                : _send!(level, message, bound.Token);
+            await write.ConfigureAwait(false);
             return true;
         }
         catch (Exception)
