@@ -19,10 +19,15 @@ internal static class NativeDbgshimCache
     private const uint FileAttributeReparsePoint = 0x400;
     private const uint FileAttributeDirectory = 0x10;
 
-    internal static NativeDbgshimCacheResult Populate(string home) => Populate(home,
-        [Environment.GetEnvironmentVariable("DOTNET_ROOT"),
-         DotnetUnder(Environment.GetEnvironmentVariable("ProgramFiles") ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)),
-         DotnetUnder(Environment.GetEnvironmentVariable("ProgramFiles(x86)"))], MaxNewCacheBytes);
+    internal static NativeDbgshimCacheResult Populate(string home)
+    {
+        var configured = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        string?[] roots = OperatingSystem.IsWindows()
+            ? [configured, DotnetUnder(Environment.GetEnvironmentVariable("ProgramFiles") ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)),
+               DotnetUnder(Environment.GetEnvironmentVariable("ProgramFiles(x86)"))]
+            : [configured, OperatingSystem.IsLinux() ? "/usr/share/dotnet" : null, "/usr/local/share/dotnet", Path.Combine(home, ".dotnet")];
+        return Populate(home, roots, MaxNewCacheBytes);
+    }
 
     private static NativeDbgshimCacheResult Populate(string home, string?[] roots, long maxNewBytes) =>
         Populate(home, roots, maxNewBytes, MaxScannedBytes, MaxShimBytes);
@@ -36,11 +41,11 @@ internal static class NativeDbgshimCache
         long newBytes = 0;
         long scannedBytes = 0;
         var scanBudgetExhausted = false;
-        if (!OperatingSystem.IsWindows())
-        {
-            warnings.Add("dbgshim caching is unavailable on this platform: safe regular-file opening has not been established; no cache files were written.");
-            return new(cached, reused, conflicts, warnings);
-        }
+        var windows = OperatingSystem.IsWindows();
+        if (!windows && (!(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) ||
+            RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.Arm64)))
+            return new(0, 0, 0, ["dbgshim caching is unavailable on this platform."]);
+        var shimName = windows ? "dbgshim.dll" : "libdbgshim.so";
 
         void Warn(string message)
         {
@@ -52,7 +57,7 @@ internal static class NativeDbgshimCache
         {
             var managed = Path.Combine(Path.GetFullPath(home), ".netcoredbg-mcp");
             var cache = Path.Combine(managed, "dbgshim");
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = new HashSet<string>(windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             foreach (var root in roots)
             {
                 if (scanBudgetExhausted) break;
@@ -79,7 +84,7 @@ internal static class NativeDbgshimCache
                         try
                         {
                             RequireDirectory(versionPath);
-                            var source = Path.Combine(versionPath, "dbgshim.dll");
+                            var source = Path.Combine(versionPath, shimName);
                             if (!TryGetAttributes(source, out _)) continue;
                             seen.Add(version);
                             using var sourceStream = OpenRegularFile(source);
@@ -96,12 +101,12 @@ internal static class NativeDbgshimCache
                                 break;
                             }
                             scannedBytes += sourceLength;
-                            var bytes = ReadBounded(sourceStream, maxShimBytes);
+                            var bytes = ReadBounded(sourceStream, sourceLength, maxShimBytes);
                             EnsureDirectory(managed);
                             EnsureDirectory(cache);
                             var destinationDirectory = Path.Combine(cache, version);
                             EnsureDirectory(destinationDirectory);
-                            var destination = Path.Combine(destinationDirectory, "dbgshim.dll");
+                            var destination = Path.Combine(destinationDirectory, shimName);
                             if (TryGetAttributes(destination, out _))
                             {
                                 using var existing = OpenRegularFile(destination);
@@ -213,6 +218,7 @@ internal static class NativeDbgshimCache
 
     internal static FileStream OpenRegularFile(string path)
     {
+        if (!OperatingSystem.IsWindows()) return UnixShimFile.Open(path);
         var handle = CreateFile(ToExtendedPath(path), GenericRead, (uint)FileShare.Read, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
         if (handle.IsInvalid)
         {
@@ -234,11 +240,16 @@ internal static class NativeDbgshimCache
         }
     }
 
-    private static byte[] ReadBounded(FileStream stream, int maxShimBytes)
+    // The caller already charged this exact length against the scan budget, so the read is
+    // sized from it. A length that moved in between is a changed file, not a bigger read:
+    // it fails before any allocation or extra byte is consumed.
+    private static byte[] ReadBounded(FileStream stream, long chargedLength, int maxShimBytes)
     {
-        var length = stream.Length;
-        if (length > maxShimBytes) throw new IOException($"dbgshim exceeds the {maxShimBytes}-byte size limit.");
-        var bytes = new byte[(int)length];
+        if (chargedLength < 0 || chargedLength > maxShimBytes)
+            throw new IOException($"dbgshim exceeds the {maxShimBytes}-byte size limit.");
+        if (stream.Length != chargedLength)
+            throw new IOException("dbgshim changed while being read.");
+        var bytes = new byte[(int)chargedLength];
         stream.ReadExactly(bytes);
         if (stream.ReadByte() != -1) throw new IOException("dbgshim changed while being read.");
         return bytes;

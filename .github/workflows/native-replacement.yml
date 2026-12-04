@@ -1,7 +1,9 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
+  ${{ inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
+      inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
+      inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -18,11 +20,11 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-035, NCD-029]
+        options: [NCD-027, NCD-028, NCD-008, NCD-035, NCD-029, NCD-046]
         default: NCD-027
         required: true
       scope:
-        description: Full acceptance, build checks only, or one WinForms modal diagnostic
+        description: Full acceptance, build checks, or an isolated installed diagnostic
         type: choice
         options:
           [
@@ -32,9 +34,16 @@ on:
             owned-reads,
             monitor-lifetime,
             owned-window-states,
+            intel-shim-diagnostic,
           ]
         default: qualification
         required: true
+      install_platform:
+        description: One install platform for diagnosis, or all five for acceptance
+        type: choice
+        default: all
+        options:
+          [all, windows-x64, linux-x64, linux-arm64, macos-x64, macos-arm64]
       read_profile:
         type: choice
         description: Backends to compare in a window-read diagnostic only
@@ -70,8 +79,160 @@ permissions:
   contents: read
 
 jobs:
+  verify-stock-metadata:
+    name: Verify publisher metadata
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the install card's selected scope
+        shell: bash
+        env:
+          SCOPE: ${{ inputs.scope }}
+          INSTALL_PLATFORM: ${{ inputs.install_platform }}
+        run: |
+          if [ "$SCOPE" = "qualification" ] || { [ "$SCOPE" = "intel-shim-diagnostic" ] && [ "$INSTALL_PLATFORM" = "macos-x64" ]; }; then
+            exit 0
+          fi
+          echo "Expected qualification, or intel-shim-diagnostic on macos-x64 only." >&2
+          exit 1
+      - name: Compare both frozen release records to Samsung's published metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tests.native_install_metadata
+
+  install:
+    needs: verify-stock-metadata
+    name: NCD-046 / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && inputs.scope == 'qualification'
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON((!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
+    env:
+      INSTALL_PLATFORM: ${{ matrix.platform }}
+      NCD_INTEL_RUNTIME_OBSERVE: ${{ matrix.platform == 'macos-x64' && '1' || '0' }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external proof driver (not part of the native client)
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 mcp==1.25.0
+      - name: Resolve the numeric job for this exact hosted attempt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-046 / $env:INSTALL_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Expected one running job for this platform, run, attempt and SHA.' }
+          "INSTALL_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+      - name: Verify a refused configuration, a failed function-breakpoint startup and a retained failed launch are not a missing session
+        if: matrix.platform == 'windows-x64'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -c Release --filter 'FullyQualifiedName~ConfigurationRoundTripDescribesOnlyWhatThisClientSaw|FullyQualifiedName~LegacyStart_UnadoptedStageSettlesBeforeFailureIsReported|FullyQualifiedName~LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_StartupProtocolFailureIsNotSessionNotFound|FullyQualifiedName~FailedWindowsLaunch_UnconfirmedExitWait_RetainsAssignedCreationHandles|FullyQualifiedName~IntelNet8DebuggerTests'
+      - name: Check installer observation and receipt failures without a debugger
+        if: matrix.platform == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install pytest==9.0.2
+          dotnet build tests/fixtures/NativePauseApp/NativePauseApp.csproj -c Debug -o "$RUNNER_TEMP/entry-fixture"
+          export NCD_ENTRY_FIXTURE="$RUNNER_TEMP/entry-fixture/NativePauseApp.dll"
+          python -m pytest -q -o addopts= tests/test_native_install_entry_fixture.py tests/test_native_install_journey.py tests/test_native_install_target_trace.py tests/test_native_install_preservation.py tests/test_native_intel_companion_packaging.py
+      - name: Configure installed clients and debug the owned console project
+        shell: pwsh
+        run: python -m tests.native_install_runner capture $env:INSTALL_PLATFORM
+      - name: Retain installed native package
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-046-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.*
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Retain original client and preservation observations
+        id: archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-046-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Print the receipt for this uploaded artifact
+        if: "!inputs.install_platform || inputs.install_platform == 'all'"
+        shell: pwsh
+        env:
+          INSTALL_ARCHIVE_DIGEST: ${{ steps.archive.outputs.artifact-digest }}
+        run: python -m tests.native_install_runner receipt $env:INSTALL_PLATFORM --job $env:INSTALL_JOB_ID --archive-digest $env:INSTALL_ARCHIVE_DIGEST
+      - name: Preserve partial observations without an acceptance receipt
+        if: failure() && steps.archive.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-NCD-046-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  intel-shim:
+    needs: verify-stock-metadata
+    name: Intel shim comparison (diagnostic only)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && inputs.scope == 'intel-shim-diagnostic' && inputs.install_platform == 'macos-x64'
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    env:
+      NCD_INTEL_RUNTIME_OBSERVE: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install only the external consumer
+        run: python -m pip install psutil==7.2.2 mcp==1.25.0
+      - name: Fetch the exact failed qualification package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/thebtf/netcoredbg-mcp/actions/artifacts/15820336007/zip > "$RUNNER_TEMP/ncd046-original.zip"
+      - name: Compare one first no-build launch per shim
+        run: python -m tests.native_install_intel_shim "$RUNNER_TEMP/ncd046-original.zip"
+      - name: Retain the diagnostic, never an acceptance receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-046-intel-shim-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1

@@ -77,7 +77,7 @@ internal static class NativeLegacyReceiptMigration
             var metadata = await NativeDebuggerInstaller.ReadBoundedAsync(response.Content, MaxManifest, ct);
             using var document = JsonDocument.Parse(metadata);
             if (document.RootElement.GetProperty("tag_name").GetString() != tag) return LegacyReceiptOutcome.NotEligible;
-            var (size, expectedHash, assetUri) = NativeDebuggerInstaller.ParseManifest(metadata, AssetName);
+            var (size, expectedHash, assetUri) = NativeDebuggerInstaller.ParseManifest(document.RootElement, AssetName, tag!);
             var expectedUrl = "https://github.com/Samsung/netcoredbg/releases/download/" + tag + "/" + AssetName;
             if (!string.Equals(assetUri.AbsoluteUri, expectedUrl, StringComparison.Ordinal)) return LegacyReceiptOutcome.NotEligible;
             using var archiveResponse = await NativeDebuggerInstaller.GetAsync(client, assetUri, ct);

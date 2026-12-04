@@ -46,7 +46,7 @@ public sealed class LegacyDebuggerDiscoveryTests
                 _ => throw new InvalidOperationException("Unknown selection."),
             };
             var executableName = OperatingSystem.IsWindows() ? "netcoredbg.exe" : "netcoredbg";
-            var shimName = OperatingSystem.IsWindows() ? "dbgshim.dll" : "libdbgshim.so";
+            var shimName = OperatingSystem.IsWindows() ? "dbgshim.dll" : OperatingSystem.IsMacOS() ? "libdbgshim.dylib" : "libdbgshim.so";
             var drive = selection == "homedrive" ? Path.GetPathRoot(home)!.TrimEnd(Path.DirectorySeparatorChar) : null;
             var environment = new Dictionary<string, string?>
             {
@@ -114,7 +114,7 @@ public sealed class LegacyDebuggerDiscoveryTests
                 var owner = new JsonObject { ["muxSessionId"] = "late-debugger-discovery" };
                 var inspection = await CallAsync(driver, "inspect_debug_launch_compatibility",
                     new JsonObject { ["program"] = driver.InertProgramPath }, owner);
-                var shimName = OperatingSystem.IsWindows() ? "dbgshim.dll" : "libdbgshim.so";
+                var shimName = OperatingSystem.IsWindows() ? "dbgshim.dll" : OperatingSystem.IsMacOS() ? "libdbgshim.dylib" : "libdbgshim.so";
                 Assert.Equal(Path.Combine(managed, shimName), inspection["data"]?["activeDbgshim"]?["path"]?.GetValue<string>());
                 startAttempted = true;
                 var started = await CallAsync(driver, "start_debug", new JsonObject
@@ -163,7 +163,7 @@ public sealed class LegacyDebuggerDiscoveryTests
                 }));
             var inspection = await CallAsync(driver, "inspect_debug_launch_compatibility",
                 new JsonObject { ["program"] = driver.InertProgramPath }, new JsonObject());
-            var shimName = OperatingSystem.IsWindows() ? "dbgshim.dll" : "libdbgshim.so";
+            var shimName = OperatingSystem.IsWindows() ? "dbgshim.dll" : OperatingSystem.IsMacOS() ? "libdbgshim.dylib" : "libdbgshim.so";
             Assert.Equal(Path.Combine(Path.GetDirectoryName(explicitPath)!, shimName),
                 inspection["data"]?["activeDbgshim"]?["path"]?.GetValue<string>());
             Assert.Empty(await driver.ReadNativeActionsAsync());
