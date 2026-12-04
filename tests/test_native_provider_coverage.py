@@ -87,8 +87,8 @@ def test_successful_action_cannot_count_as_a_missing_argument_refusal():
         refusal(reply, "automation_id")
 
 
-@pytest.mark.parametrize("corrupt_reply", [False, True])
-def test_omissions_bind_to_the_recent_requests_on_an_existing_wire(corrupt_reply):
+@pytest.mark.parametrize("gap", [None, "other-request", "body-refusal"])
+def test_omissions_bind_to_the_recent_requests_on_an_existing_wire(gap):
     import asyncio
 
     from .native_provider_argument_probe import capture_omissions, cases
@@ -107,17 +107,19 @@ def test_omissions_bind_to_the_recent_requests_on_an_existing_wire(corrupt_reply
             request_id = self.next_id
             self.next_id += 1
             self.frames.append(frame("sent", id=request_id, method=method, params=params))
-            self.frames.append(frame("received", id=15 if corrupt_reply else request_id, result={
-                "isError": True, "content": [{"type": "text", "text": "indices: Field required"}],
+            is_error = gap != "body-refusal"
+            text = "indices: Field required" if is_error else json.dumps({"error": "Invalid argument"})
+            self.frames.append(frame("received", id=15 if gap == "other-request" else request_id, result={
+                "isError": is_error, "content": [{"type": "text", "text": text}],
             }))
 
     label = "ui_select_items.indices"
     expected = {label: cases()[label]}
-    if corrupt_reply:
-        with pytest.raises(ValueError, match="correlated reply"):
-            asyncio.run(capture_omissions(Connection(), expected))
+    if gap:
+        with pytest.raises(ValueError, match="correlated reply" if gap == "other-request" else "released argument-error"):
+            asyncio.run(capture_omissions(Connection(), expected, side="candidate"))
     else:
-        row = asyncio.run(capture_omissions(Connection(), expected))[label]
+        row = asyncio.run(capture_omissions(Connection(), expected, side="candidate"))[label]
         assert row["id"] == 16 and row["namedField"] and row["channel"] == "tool-error"
 
 
@@ -130,12 +132,13 @@ def test_provider_descriptors_do_not_mask_contract_drift_as_an_invoke_safety_cha
     candidate = {**reference, "ui_invoke": {**reference["ui_invoke"],
         "description": "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.",
         "annotations": {"openWorldHint": False, "readOnlyHint": False}}}
-    require_provider_descriptors(reference, candidate, reference)
+    require_provider_descriptors(reference, reference, side="reference")
+    require_provider_descriptors(candidate, reference, side="candidate")
     for wrong in ({**candidate["ui_invoke"], "description": reference["ui_invoke"]["description"]},
                   {**candidate["ui_invoke"], "inputSchema": {**candidate["ui_invoke"]["inputSchema"], "required": ["xpath"]}},
                   {**candidate["ui_invoke"], "annotations": {"openWorldHint": False, "readOnlyHint": True}}):
-        with pytest.raises(ValueError, match="native provider descriptor differs"):
-            require_provider_descriptors(reference, {**candidate, "ui_invoke": wrong}, reference)
+        with pytest.raises(ValueError, match="candidate provider descriptor differs"):
+            require_provider_descriptors({**candidate, "ui_invoke": wrong}, reference, side="candidate")
 
 
 @pytest.mark.parametrize("gap", [None, "other-stage", "other-selector", "same-sample", "other-owner", "changed-selection"])

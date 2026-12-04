@@ -209,6 +209,21 @@ def require_duplicate_refusal(before, after, error):
                 f"missing or changed duplicate receiver {key}")
 
 
+def require_observable_duplicate_attempt(controls, tool, args):
+    for key in ("patternControls", "otherPatternControls"):
+        receiver = controls[key]
+        if tool in ("ui_expand", "ui_collapse"):
+            distinguishable = receiver["expanded"] != (tool == "ui_expand")
+        elif tool == "ui_set_value":
+            distinguishable = receiver["value"] != args["value"]
+        elif tool == "ui_select_items":
+            distinguishable = receiver["selected"] != args["indices"]
+        else:
+            require(tool == "ui_toggle", f"unchecked duplicate action {tool}")
+            distinguishable = True
+        require(distinguishable, f"{tool} would be a no-op on {key}; it cannot prove an ambiguity refusal")
+
+
 def require_late_duplicate(before, after):
     require("otherPatternControls" not in before and isinstance(after.get("otherPatternControls"), dict),
             "the second pattern group was not introduced after the unique receiver")
@@ -231,8 +246,9 @@ async def observe_duplicate_actions(wire, recorder, directory, bound, decoy, *, 
         before = added
     require(isinstance(before.get("otherPatternControls"), dict), "second WPF receiver not loaded")
     scoped = []
-    for root, own, other in (("PatternGroup", "patternControls", "otherPatternControls"),
-                              ("SecondPatternGroup", "otherPatternControls", "patternControls")):
+    roots = (("PatternGroup", "patternControls", "otherPatternControls"),
+             ("SecondPatternGroup", "otherPatternControls", "patternControls"))
+    for root, own, other in roots:
         reply = await call(wire, "ui_toggle", {"automation_id": TOGGLE, "root_id": root})
         after = await oracle.snapshot(bound, wire.next_id)
         require(not reply.error and after[other] == before[other],
@@ -243,13 +259,23 @@ async def observe_duplicate_actions(wire, recorder, directory, bound, decoy, *, 
         before = after
     for tool, args in (("ui_toggle", {"automation_id": TOGGLE}), ("ui_expand", {"automation_id": BRANCH}),
                        ("ui_collapse", {"automation_id": BRANCH}), ("ui_set_value", {"automation_id": RANGE, "value": 3}),
-                       ("ui_select_items", {"automation_id": LIST, "indices": [1]})):
+                       ("ui_select_items", {"automation_id": LIST, "indices": [0]})):
+        prerequisite = scoped if tool == "ui_toggle" else []
+        if tool == "ui_collapse":
+            for root, own, other in roots:
+                expanded = await call(wire, "ui_expand", {"automation_id": BRANCH, "root_id": root})
+                sample = await oracle.snapshot(bound, wire.next_id)
+                require(not expanded.error and sample[other] == before[other], "scoped expansion changed the wrong receiver")
+                require_effect(before[own], sample[own], "ui_expand")
+                prerequisite.append(expanded)
+                before = sample
+        require_observable_duplicate_attempt(before, tool, args)
         reply = await call(wire, tool, args)
         after = await oracle.snapshot(bound, wire.next_id)
         require_duplicate_refusal(before, after, reply.error)
         recorder.record(prefix + "tool:" + tool, "duplicate ID refused without altering either owned receiver",
                         {"refusal": reply.error, "first": after["patternControls"], "second": after["otherPatternControls"]},
-                        [*scoped, reply] if tool == "ui_toggle" else [reply])
+                        [*prerequisite, reply])
         before = after
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-duplicate-actions", foreign, next_request=wire.next_id)

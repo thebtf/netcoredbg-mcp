@@ -173,14 +173,15 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     completed = set()
     if provider_idle:
         from .native_provider_argument_probe import (
-            capture_omissions, cases, require_provider_descriptors, require_released_validation,
+            capture_omissions, cases, require_provider_descriptors,
         )
 
         omitted, idle_records = cases(), {}
 
         async def at_idle(wire, catalog, side):
-            idle_records[side] = {"descriptors": {name: catalog[name] for name in tools},
-                                  "omissions": await capture_omissions(wire, omitted)}
+            require_provider_descriptors(catalog, tools, side=side)
+            omissions = await capture_omissions(wire, omitted, side=side)
+            idle_records[side] = {"descriptors": {name: catalog[name] for name in tools}, "omissions": omissions}
 
     for profile, callback in profile_calls:
         host, selected = candidate, bridge
@@ -204,6 +205,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 if side == "reference" and framework not in reference_frameworks:
                     continue
                 label = (profile + "-" if profile != "primary" else "") + framework + "-" + side
+                first_provider = provider_idle and profile == "primary" and framework == "wpf"
+                if provider_idle and not first_provider and side not in idle_records:
+                    errors[label] = "peer did not qualify the initial idle contract; target not admitted"
+                    continue
                 paths = (fixture, entry, helper, adapter, runtime)
                 lifetime = (Lifetime(side, paths, root / ("lifetime-" + side), output)
                             if profile == "primary" and (qualifying or lifetime_only) else None)
@@ -225,7 +230,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     workplace = f"{profile}-{side}" if card in ("NCD-029", "NCD-035") else f"{profile}-{framework}-{side}"
                     observed = asyncio.run(capture_side(
                         side, framework, paths, root / workplace, output, {}, profile, journey=callback, tools=tools,
-                        at_idle=at_idle if provider_idle and profile == "primary" and framework == "wpf" else None,
+                        at_idle=at_idle if first_provider else None,
                         after_stop=after_stop, reopen=lifetime.reopen if lifetime is not None else None,
                         configured_bridge=profile == "configured-prior",
                     ))
@@ -287,12 +292,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     errors[cell] = str(exc)
     if provider_idle:
         save(output / "idle-contract.json", idle_records)
-        try:
-            require(set(idle_records) == {"reference", "candidate"}, "incomplete installed idle comparison")
-            require_provider_descriptors(*(idle_records[s]["descriptors"] for s in ("reference", "candidate")), tools)
-            require_released_validation({s: e["omissions"] for s, e in idle_records.items()}, omitted)
-        except ValueError as exc:
-            errors["idleProviderContract"] = str(exc)
+        if set(idle_records) != {"reference", "candidate"}:
+            errors["idleProviderContract"] = "incomplete installed idle comparison"
     if (qualifying or lifetime_only) and (set(lifetime_results) != {"reference", "candidate"}
             or lifetime_results["reference"] != lifetime_results["candidate"]):
         errors["lifetimes"] = "incomplete or different installed-client EOF and session-retirement outcomes"

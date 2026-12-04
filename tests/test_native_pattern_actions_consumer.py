@@ -40,6 +40,23 @@ def test_duplicate_action_requires_the_ambiguity_error_and_both_unchanged_receiv
         require_duplicate_refusal(source, {"patternControls": BASE}, AMBIGUOUS)
 
 
+@pytest.mark.parametrize("tool,arguments,before,bad", [
+    ("ui_select_items", {"indices": [0]}, {"selected": [1]}, {"selected": [0]}),
+    ("ui_collapse", {}, {"expanded": True}, {"expanded": False}),
+    ("ui_expand", {}, {"expanded": False}, {"expanded": True}),
+    ("ui_set_value", {"value": 3}, {"value": 3.5}, {"value": 3}),
+])
+def test_a_no_op_cannot_demonstrate_a_duplicate_refusal(tool, arguments, before, bad):
+    from .native_pattern_actions_consumer import require_observable_duplicate_attempt
+
+    receiver = {**BASE, **before}
+    controls = {"patternControls": receiver, "otherPatternControls": dict(receiver)}
+    require_observable_duplicate_attempt(controls, tool, arguments)
+    for key in controls:
+        with pytest.raises(ObservationError, match=f"would be a no-op on {key}"):
+            require_observable_duplicate_attempt({**controls, key: {**receiver, **bad}}, tool, arguments)
+
+
 @pytest.mark.parametrize("gap", [None, "already-present", "reset", "input", "stale"])
 def test_adding_a_duplicate_preserves_the_original_lifetime_counters(gap):
     from .native_pattern_actions_consumer import require_late_duplicate

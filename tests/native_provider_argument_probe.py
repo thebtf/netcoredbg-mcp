@@ -80,35 +80,39 @@ def observations(frames, expected):
             for (label, (field, _)), key in zip(expected.items(), sent, strict=True)}
 
 
-def require_released_validation(records, expected):
+def require_peer_validation(records, expected, side):
     for label in expected:
-        reference, candidate = (records[side][label] for side in ("reference", "candidate"))
-        require(reference["channel"] == candidate["channel"] == "tool-error"
-                and reference["wireKeys"] == candidate["wireKeys"] == ["content", "isError"]
-                and reference["namedField"] and candidate["namedField"] and not candidate["echoedInput"],
-                f"{label}: the installed candidate did not return the released argument-error channel and field")
+        row = records[label]
+        require(row["channel"] == "tool-error" and row["wireKeys"] == ["content", "isError"] and row["namedField"]
+                and (side == "reference" or not row["echoedInput"]),
+                f"{label}: the installed {side} did not return the released argument-error channel and field")
 
 
-async def capture_omissions(wire, expected):
+def require_released_validation(records, expected):
+    for side in ("reference", "candidate"):
+        require_peer_validation(records[side], expected, side)
+
+
+async def capture_omissions(wire, expected, *, side):
     start = len(wire.frames)
     for _, params in expected.values():
         await wire.call("tools/call", params)
-    return observations(wire.frames[start:], expected)
+    rows = observations(wire.frames[start:], expected)
+    require_peer_validation(rows, expected, side)
+    return rows
 
 
-def require_provider_descriptors(reference, candidate, tools):
+def require_provider_descriptors(descriptors, tools, *, side):
     catalog = frozen("catalog")["catalog"]["tools"]
     for name in tools:
-        require(name in reference and name in candidate, f"missing provider descriptor: {name}")
         expected = catalog[name]
-        require(reference[name] == expected, f"{name}: released descriptor does not match the frozen catalog")
-        if name == "ui_invoke":
+        if side == "candidate" and name == "ui_invoke":
             expected = {
                 **expected,
                 "description": "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.",
                 "annotations": {**expected["annotations"], "readOnlyHint": False},
             }
-        require(candidate[name] == expected, f"{name}: native provider descriptor differs from the accepted contract")
+        require(descriptors.get(name) == expected, f"{name}: {side} provider descriptor differs from the accepted contract")
 
 
 async def capture(entry, flags, workspace, debugger, output, side, expected):
@@ -128,7 +132,7 @@ async def capture(entry, flags, workspace, debugger, output, side, expected):
                         "clientInfo": {"name": "required-provider-arguments", "version": "1"}, "capabilities": {}})
                     require(hello.get("protocolVersion") == PROTOCOL, "wrong released protocol")
                     await wire.send(method="notifications/initialized", params={})
-                    records = await capture_omissions(wire, expected)
+                    records = await capture_omissions(wire, expected, side=side)
     finally:
         save(output / f"{side}-wire.json", frames)
         save(output / f"{side}-processes.json", proof)
