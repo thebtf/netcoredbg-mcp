@@ -15,6 +15,7 @@ import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import psutil
 
@@ -484,6 +485,11 @@ def undiscoverable(label, env, empty, initialized, found):
             'markerFile': found['results'][0]['file'], 'markerCount': found['count']}
 
 
+class IntelCompanion(NamedTuple):
+    adapter: Path
+    shim_uuid: str
+
+
 def installed_intel_companion(platform, entry):
     if platform != 'macos-x64':
         return None
@@ -494,7 +500,7 @@ def installed_intel_companion(platform, entry):
     require(os.access(adapter, os.X_OK) and sha256(adapter) == pins['stockFiles']['netcoredbg']['sha256']
             and sha256(shim) == pins['shimPackage']['file']['sha256'],
             'installed package did not carry the expected Intel debugger companion')
-    return adapter
+    return IntelCompanion(adapter, pins['shimPackage']['uuid'])
 
 
 async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *,
@@ -562,7 +568,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                 receipt = entry_receipt(project.parent) if INTEL_MAC else None
                                 if receipt is not None:
                                     launch_env[ENTRY_RECEIPT] = receipt['token']
-                                    if not prebuild and os.environ.get('NCD_INTEL_RUNTIME_OBSERVE') == '1':
+                                    if (not prebuild or expected_adapter is not None) and os.environ.get('NCD_INTEL_RUNTIME_OBSERVE') == '1':
                                         directory = scratch.enter_context(tempfile.TemporaryDirectory(prefix='.target-runtime-', dir=project.parent.parent))
                                         runtime_trace = TargetRuntimeTrace(directory)
                                         receipt['runtimeTrace'] = runtime_trace
@@ -590,7 +596,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                                      wall_requested, time.monotonic(), time.time()))
                                 loaded_adapter = None
                                 if adapter_trace is not None and (expected_adapter is not None or not prebuild):
-                                    adapter_path = str(expected_adapter) if expected_adapter is not None else runtime_env['NETCOREDBG_PATH']
+                                    adapter_path = str(expected_adapter.adapter) if expected_adapter is not None else runtime_env['NETCOREDBG_PATH']
                                     loaded_adapter = adapter_trace.observe(family.current_adapters(adapter_path), adapter_path)
                                     event(kind='adapter-images', boundary='start-reply', launch=marker,
                                           **loaded_adapter)
@@ -602,7 +608,8 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                 try:
                                     if expected_adapter is not None:
                                         image = loaded_adapter and loaded_adapter['loaded']['libdbgshim.dylib']
-                                        require(image is not None and image['adjacentToAdapter'] is True and image['uuid'] != 'no uuid',
+                                        require(image is not None and image['adjacentToAdapter'] is True
+                                                and image['uuid'].casefold() == expected_adapter.shim_uuid.casefold(),
                                                 'successful launch did not load the verified adjacent shim for the expected adapter lifetime')
                                     until = time.monotonic() + 20
                                     while True:
@@ -613,8 +620,13 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                                 event(kind='managed-entry', boundary='ready-output', launch=marker,
                                                       entry=entry_observed(receipt, family))
                                                 if rt := receipt.get('runtimeTrace'):
-                                                    event(kind='target-runtime', boundary='ready-output', launch=marker,
-                                                          **rt.observe(family.current_targets()))
+                                                    target_runtime = rt.observe(family.current_targets())
+                                                    event(kind='target-runtime', boundary='ready-output', launch=marker, **target_runtime)
+                                                    if expected_adapter is not None:
+                                                        loaded_clr = target_runtime['loadedCoreClr']
+                                                        require(loaded_clr is not None and
+                                                                (loaded_clr['frameworkPatch'] or '').startswith('8.'),
+                                                                'Intel companion launch did not attest a loaded .NET 8 runtime')
                                             break
                                         require(time.monotonic() < until, f'{label}: target output did not confirm {marker}: {lines}')
                                         await asyncio.sleep(.25)

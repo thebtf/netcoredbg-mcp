@@ -55,6 +55,9 @@ public static class DiscoveryContract
     public const string OpenPopup = "open-popup";
     public const string PostEnter = "post-enter";
     public const string CloseChild = "close-child";
+    public const string SnapshotSample = "snapshot-sample";
+    public const string SnapshotChange = "snapshot-change";
+    public const string SnapshotRestore = "snapshot-restore";
     public const string Exit = "exit";
 
     /// <summary>
@@ -565,6 +568,9 @@ public static class DiscoveryCommands
         DiscoveryContract.OpenPopup,
         DiscoveryContract.PostEnter,
         DiscoveryContract.CloseChild,
+        DiscoveryContract.SnapshotSample,
+        DiscoveryContract.SnapshotChange,
+        DiscoveryContract.SnapshotRestore,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
         DiscoveryContract.FocusControlA,

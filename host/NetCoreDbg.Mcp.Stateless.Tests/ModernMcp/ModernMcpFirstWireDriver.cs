@@ -32,7 +32,8 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         string method,
         JsonNode? parameters,
         RequestId id,
-        CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+        CancellationToken cancellationToken = default, TimeSpan? timeout = null,
+        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest = null)
     {
         if (Interlocked.CompareExchange(ref _requestInFlight, 1, 0) != 0)
         {
@@ -40,7 +41,7 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         }
         try
         {
-            return await SendFirstRequestCoreAsync(method, parameters, id, cancellationToken, timeout).ConfigureAwait(false);
+            return await SendFirstRequestCoreAsync(method, parameters, id, cancellationToken, timeout, answerServerRequest).ConfigureAwait(false);
         }
         finally
         {
@@ -48,8 +49,12 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         }
     }
 
+    internal Task SendNotificationAsync(string method, CancellationToken cancellationToken) =>
+        _transport.SendMessageAsync(new JsonRpcNotification { Method = method }, cancellationToken);
+
     private async Task<JsonRpcMessage> SendFirstRequestCoreAsync(
-        string method, JsonNode? parameters, RequestId id, CancellationToken cancellationToken, TimeSpan? timeout)
+        string method, JsonNode? parameters, RequestId id, CancellationToken cancellationToken, TimeSpan? timeout,
+        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest)
     {
         var start = method == "tools/call"
             && parameters?["name"] is JsonValue name
@@ -79,6 +84,11 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         while (true)
         {
             var incoming = await _transport.MessageReader.ReadAsync(token).ConfigureAwait(false);
+            if (incoming is JsonRpcRequest serverRequest && answerServerRequest is not null)
+            {
+                await _transport.SendMessageAsync(answerServerRequest(serverRequest), token).ConfigureAwait(false);
+                continue;
+            }
             if (incoming is JsonRpcMessageWithId correlated && correlated.Id == id)
             {
                 if (start && !priorStartUnconfirmed

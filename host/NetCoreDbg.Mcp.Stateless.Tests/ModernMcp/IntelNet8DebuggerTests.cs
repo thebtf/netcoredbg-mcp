@@ -26,7 +26,19 @@ public sealed class IntelNet8DebuggerTests
         string config, string? rollForward, string? legacyRollForward, string? prerelease, bool expected)
     {
         using var document = JsonDocument.Parse(config);
-        Assert.Equal(expected, (bool)Request.Invoke(null, [document.RootElement, rollForward, legacyRollForward, prerelease])!);
+        Assert.Equal(expected, (bool)Request.Invoke(null, [document.RootElement, null, rollForward, legacyRollForward, prerelease])!);
+    }
+
+    [Theory]
+    [InlineData("""{"runtimeOptions":{"rollForward":"LatestMajor"}}""", false)]
+    [InlineData("""{"runtimeOptions":{"rollForwardOnNoCandidateFx":2}}""", false)]
+    [InlineData("""{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"10.0.0"}}}""", false)]
+    [InlineData("""{"runtimeOptions":{"additionalProbingPaths":["test-packages"]}}""", true)]
+    public void DevelopmentSidecarMustNotEnableDifferentMajorOrFramework(string sidecar, bool expected)
+    {
+        using var main = JsonDocument.Parse(Net8);
+        using var development = JsonDocument.Parse(sidecar);
+        Assert.Equal(expected, (bool)Request.Invoke(null, [main.RootElement, development.RootElement, null, null, null])!);
     }
 
     private static MethodInfo LoadRequest()

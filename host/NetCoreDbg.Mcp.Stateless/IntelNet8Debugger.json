@@ -48,6 +48,7 @@
     "size": 200420,
     "sha512": "d703e73b94c31675dff0d58e9f46da399db411f43a43f5d9b9c86362188de95fe82241851c5cd0d47e4fa7e429c02bf95f46c3d80a03bff4970fe5b0b3b2e1dc",
     "member": "runtimes/osx-x64/native/libdbgshim.dylib",
+    "uuid": "091B685B-B98E-3197-9991-2BDAAB95BF69",
     "file": {
       "size": 441472,
       "sha256": "dcf09eb3af9b220ed6f9452922cc3a1de012d21d316316b4acecfd022686b9ea",

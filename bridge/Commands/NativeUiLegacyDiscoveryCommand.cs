@@ -48,7 +48,7 @@ internal static class NativeUiLegacyDiscoveryCommand
 
     internal static bool IsLegacyDiscovery(JsonObject request) => Text(request, "operation") == "legacy_discovery";
 
-    internal static JsonObject Observe(JsonObject request, int boundProcessId, UIA3Automation automation)
+    internal static JsonObject Observe(JsonObject request, int boundProcessId, UIA3Automation automation, bool snapshot)
     {
         if (!TryParseEnvelope(request, boundProcessId, out var envelope))
             return Refused(RefusedUnreadable);
@@ -109,7 +109,7 @@ internal static class NativeUiLegacyDiscoveryCommand
             {
                 ToolTree => ObserveTree(windows, scope, boundProcessId, envelope.Arguments),
                 ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments, scope.Hwnd == envelope.Hwnd),
-                ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments),
+                ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments, snapshot),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
                 _ => ToolOutcome.Refused(RefusedUnreadable),
@@ -124,6 +124,10 @@ internal static class NativeUiLegacyDiscoveryCommand
                 return Refused(recheck);
 
             return Respond(outcome, outcome.Window ?? scope);
+        }
+        catch (SnapshotObservationLimitException)
+        {
+            return Refused("UI_DISCOVERY_LIMIT_EXCEEDED");
         }
         catch (Exception error)
         {
@@ -800,7 +804,7 @@ internal static class NativeUiLegacyDiscoveryCommand
 
     private static ToolOutcome ObserveQuery(
         UIA3Automation automation, int pid, List<AutomationElement> windows, WindowScope scope,
-        JsonObject arguments)
+        JsonObject arguments, bool snapshot)
     {
         // The released grid-selection route never reads the page limit, so only the
         // route that applies it parses it below.
@@ -908,7 +912,7 @@ internal static class NativeUiLegacyDiscoveryCommand
         try
         {
             var requestedFields = SnapshotCommands.ReadFields(new JsonObject { ["fields"] = fields.DeepClone() });
-            raw = SnapshotCommands.BuildQueryResult(requestedFields, maxResults, elements, automation, windowMap, pid);
+            raw = SnapshotCommands.BuildQueryResult(requestedFields, maxResults, elements, automation, windowMap, pid, snapshot);
         }
         catch (ArgumentException ex)
         {

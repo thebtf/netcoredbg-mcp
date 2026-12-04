@@ -49,7 +49,8 @@ internal static class IntelNet8Debugger
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var config = ReadMetadata(Path.ChangeExtension(target, ".runtimeconfig.json"));
-            if (!RequestsNet8(config.RootElement, Variable("DOTNET_ROLL_FORWARD", environment),
+            using var development = ReadDevelopmentMetadata(Path.ChangeExtension(target, ".runtimeconfig.dev.json"));
+            if (!RequestsNet8(config.RootElement, development?.RootElement, Variable("DOTNET_ROLL_FORWARD", environment),
                     Variable("DOTNET_ROLL_FORWARD_ON_NO_CANDIDATE_FX", environment),
                     Variable("DOTNET_ROLL_FORWARD_TO_PRERELEASE", environment))) return null;
             if (!HasOrdinaryAncestors(original) || !StockReceiptMatches(managed, pins) ||
@@ -73,13 +74,15 @@ internal static class IntelNet8Debugger
     private static string? Variable(string name, IReadOnlyDictionary<string, string?>? overrides) =>
         overrides?.TryGetValue(name, out var value) == true ? value : Environment.GetEnvironmentVariable(name);
 
-    internal static bool RequestsNet8(JsonElement config, string? rollForward, string? oldRollForward, string? prerelease)
+    internal static bool RequestsNet8(JsonElement config, JsonElement? development, string? rollForward,
+        string? oldRollForward, string? prerelease)
     {
         if ((rollForward is { Length: > 0 } && !SameMajor(rollForward)) ||
             oldRollForward is { Length: > 0 } and not ("0" or "1") ||
             prerelease is { Length: > 0 } and not "0" || !Unambiguous(config) ||
             !config.TryGetProperty("runtimeOptions", out var options) || !Unambiguous(options) || !SameMajorPolicy(options) ||
-            options.TryGetProperty("includedFrameworks", out _)) return false;
+            options.TryGetProperty("includedFrameworks", out _) ||
+            (development is { } sidecar && !DevelopmentKeepsMajor(sidecar))) return false;
         var single = options.TryGetProperty("framework", out var framework);
         var multiple = options.TryGetProperty("frameworks", out var frameworks);
         if (single == multiple) return false;
@@ -117,6 +120,18 @@ internal static class IntelNet8Debugger
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in element.EnumerateObject()) if (!names.Add(property.Name)) return false;
         return true;
+    }
+
+    private static bool DevelopmentKeepsMajor(JsonElement config) =>
+        Unambiguous(config) && (!config.TryGetProperty("runtimeOptions", out var options) ||
+            (Unambiguous(options) && SameMajorPolicy(options) && !options.TryGetProperty("framework", out _) &&
+             !options.TryGetProperty("frameworks", out _) && !options.TryGetProperty("includedFrameworks", out _)));
+
+    private static JsonDocument? ReadDevelopmentMetadata(string path)
+    {
+        try { _ = File.GetAttributes(path); }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        return ReadMetadata(path);
     }
 
     private static JsonDocument ReadMetadata(string path)
