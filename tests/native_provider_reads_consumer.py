@@ -463,6 +463,44 @@ def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict
     return facts
 
 
+def selected_xpath_cases(fallback):
+    root = "PatternGroup"
+    yield "xpath", {"automation_id": patterns.LIST, "root_id": root, "xpath": "//*[@AutomationId='AbsentList']"}
+    if not fallback:
+        yield "xpath-backstop", {"automation_id": "AbsentList", "root_id": root,
+                                 "xpath": f"//*[@AutomationId='{patterns.LIST}']"}
+
+
+def selected_xpath_evidence(answer, before, after, framework, side, fallback):
+    left, right = (state(sample, required=("main",)) for sample in (before, after))
+    require(left["started"].isdecimal() and int(left["started"]) > 0 and isinstance(left["input"], dict)
+            and left["seq"] + 1 == right["seq"]
+            and all(left[key] == right[key] for key in ("pid", "started", "windows", "input")),
+            "selected-item read did not preserve the same owned window and fresh receiver")
+    receiver = before["patternControls"]
+    require(receiver["selected"] == [2] and receiver == after["patternControls"],
+            "selected-item selector did not preserve the independently preselected row")
+    require_envelope(answer, "running")
+    require(answer.error is None, "selected-item selector reported an action error")
+    return patterns.selected_row_observation(answer.body, receiver["selected"], fallback, framework, side)
+
+
+async def selected_xpath_reads(wire, recorder, directory, main, decoy, fallback):
+    controls = patterns.PatternOracle(directory, recorder.framework)
+    controls.sequence = read_observation(directory)["seq"]
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-selected-selectors", witness[1], next_request=wire.next_id)
+    for key, args in selected_xpath_cases(fallback):
+        label = f"selected-selectors/{key}"
+        before = await controls.snapshot(main, wire.next_id, label=label + ":before")
+        answer = await call(wire, "ui_get_selected_item", args)
+        after = await controls.snapshot(main, wire.next_id, label=label + ":after")
+        evidence = selected_xpath_evidence(answer, before, after, recorder.framework, recorder.side, fallback)
+        recorder.record(label, "selected-item selector bound to fresh before and after receiver samples", evidence, [answer])
+    final = require_fresh_pair(witness, await decoy.bracket(), main)
+    witness_log(decoy.directory, "after-selected-selectors", final, next_request=wire.next_id)
+
+
 async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False, cross_framework=False, repair_only=False):
     """Cover the previously unobserved selector options without dispatching any UI action."""
     controls = patterns.PatternOracle(directory, recorder.framework)
@@ -599,11 +637,9 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         await record(prop, {**name_read, **missing}, lambda a: property_miss(a, missing), "missing-target")
         await record("ui_read_text", missing, missing_text, "missing-text-target", text_miss=True)
     if not (conflicts_only or repair_only or (cross_framework and fallback and recorder.framework == "avalonia")):
-        await record("ui_get_selected_item", {"automation_id": patterns.LIST, "root_id": "PatternGroup", "xpath": "//*[@AutomationId='AbsentList']"},
-                     lambda a: patterns.selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), "xpath")
-        if not fallback:
-            await record("ui_get_selected_item", {"automation_id": "AbsentList", "root_id": "PatternGroup", "xpath": f"//*[@AutomationId='{patterns.LIST}']"},
-                         lambda a: patterns.selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), "xpath-backstop")
+        for key, args in selected_xpath_cases(fallback):
+            await record("ui_get_selected_item", args,
+                         lambda a: patterns.selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), key)
     final = require_fresh_pair(witness, await decoy.bracket(), main)
     witness_log(decoy.directory, "after-selector-reads", final, next_request=wire.next_id)
     for tool, samples in calls.items():
@@ -614,7 +650,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -638,7 +674,7 @@ async def journey(
             "program": str(fixture_dll),
             "cwd": str(fixture_dll.parent),
             "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1",
-                    "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only or pattern_edges else "0",
+                    "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only or pattern_edges or assembled else "0",
                     "NATIVE_DISCOVERY_PATTERN_DUPLICATES": "1" if duplicate_ids else "0",
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
@@ -699,6 +735,8 @@ async def journey(
         await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
                                check_envelope=require_envelope, selection_only=selection_only, invoke_only=invoke_only, pins_only=pins_only, controls_only=controls_only)
         return recorder
+    if assembled:
+        await selected_xpath_reads(wire, recorder, oracle_dir, main_state, decoy, fallback)
     before_decoy = await decoy.bracket()
     witness_log(decoy_dir, "before-reads", before_decoy[1], next_request=wire.next_id)
     by_name = await call(
@@ -917,7 +955,8 @@ async def journey(
         {"windows": sorted(after["windows"]), "input": after["input"]},
         [by_name, text],
     )
-    await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback, check_envelope=require_envelope)
+    await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
+                           check_envelope=require_envelope, preselected=assembled)
     return recorder
 
 
@@ -956,7 +995,7 @@ if __name__ == "__main__":
     invoke_only = scope in ("invoke", "invoke-pins")
     controls_only = scope == "winforms-controls"
     idless = scope if scope in ("named-no-id", "named-scope") else None
-    chosen = partial(journey, wpf_gaps=scope == "wpf-pattern-gaps", invoke_reply_loss=scope if scope in ("invoke-reply-loss", "invoke-cancel") else None, duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read", "provider-read-gaps", "provider-read-repair") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
+    chosen = partial(journey, assembled=scope == "all", wpf_gaps=scope == "wpf-pattern-gaps", invoke_reply_loss=scope if scope in ("invoke-reply-loss", "invoke-cancel") else None, duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read", "provider-read-gaps", "provider-read-repair") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     if scope in ("invoke-reply-loss", "invoke-cancel"):
         tools = ("ui_invoke",)
@@ -975,4 +1014,4 @@ if __name__ == "__main__":
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=FRAMEWORKS if scope in ("pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),
         candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss", "invoke-cancel") else None,
-        reference_frameworks=("avalonia",) if scope == "edge-repair" else None)
+        reference_frameworks=("avalonia",) if scope == "edge-repair" else None, provider_idle=scope == "all")

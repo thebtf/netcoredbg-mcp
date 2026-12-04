@@ -87,6 +87,112 @@ def test_successful_action_cannot_count_as_a_missing_argument_refusal():
         refusal(reply, "automation_id")
 
 
+@pytest.mark.parametrize("corrupt_reply", [False, True])
+def test_omissions_bind_to_the_recent_requests_on_an_existing_wire(corrupt_reply):
+    import asyncio
+
+    from .native_provider_argument_probe import capture_omissions, cases
+
+    def frame(direction, **fields):
+        return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **fields})}
+
+    class Connection:
+        def __init__(self):
+            self.next_id = 16
+            self.frames = [frame("sent", id=15, method="tools/call",
+                                 params={"name": "get_debug_state", "arguments": {}}),
+                           frame("received", id=15, result={})]
+
+        async def call(self, method, params):
+            request_id = self.next_id
+            self.next_id += 1
+            self.frames.append(frame("sent", id=request_id, method=method, params=params))
+            self.frames.append(frame("received", id=15 if corrupt_reply else request_id, result={
+                "isError": True, "content": [{"type": "text", "text": "indices: Field required"}],
+            }))
+
+    label = "ui_select_items.indices"
+    expected = {label: cases()[label]}
+    if corrupt_reply:
+        with pytest.raises(ValueError, match="correlated reply"):
+            asyncio.run(capture_omissions(Connection(), expected))
+    else:
+        row = asyncio.run(capture_omissions(Connection(), expected))[label]
+        assert row["id"] == 16 and row["namedField"] and row["channel"] == "tool-error"
+
+
+def test_provider_descriptors_do_not_mask_contract_drift_as_an_invoke_safety_change():
+    from .native_provider_argument_probe import require_provider_descriptors
+    from .native_replacement_verify import frozen
+
+    catalog = frozen("catalog")["catalog"]["tools"]
+    reference = {name: catalog[name] for name in definitions()}
+    candidate = {**reference, "ui_invoke": {**reference["ui_invoke"],
+        "description": "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.",
+        "annotations": {"openWorldHint": False, "readOnlyHint": False}}}
+    require_provider_descriptors(reference, candidate, reference)
+    for wrong in ({**candidate["ui_invoke"], "description": reference["ui_invoke"]["description"]},
+                  {**candidate["ui_invoke"], "inputSchema": {**candidate["ui_invoke"]["inputSchema"], "required": ["xpath"]}},
+                  {**candidate["ui_invoke"], "annotations": {"openWorldHint": False, "readOnlyHint": True}}):
+        with pytest.raises(ValueError, match="native provider descriptor differs"):
+            require_provider_descriptors(reference, {**candidate, "ui_invoke": wrong}, reference)
+
+
+@pytest.mark.parametrize("gap", [None, "other-stage", "other-selector", "same-sample", "other-owner", "changed-selection"])
+def test_selected_xpath_replay_binds_the_original_request_to_its_own_fresh_receiver(gap):
+    from .native_provider_coverage import replay_selected_xpath
+    from .native_provider_reads_consumer import released_envelope, selected_xpath_cases
+    from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES
+
+    def exchange_at(ident, name, args, data):
+        request = {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                   "params": {"name": name, "arguments": args}}
+        response = {"jsonrpc": "2.0", "id": ident, "result": {"structuredContent": {**released_envelope("running"), "data": data}}}
+        return [{"direction": direction, "text": json.dumps(message)}
+                for direction, message in (("sent", request), ("received", response))]
+
+    case, args = next(selected_xpath_cases(True))
+    receiver = {"schemaVersion": 1, "exitRequested": False, "phase": "main", "pid": 47, "processStartTicks": 200,
+                "rootAutomationId": ROOT_ID, "markerAutomationId": MARKER_ID, "markerNames": MARKERS,
+                "windows": [{"role": "main", "title": TITLES["main"], "visible": True, "handle": "500", "identityKind": "hwnd",
+                             "automationId": "DiscoveryMainWindow", "root": {"automationId": ROOT_ID},
+                             "marker": {"automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}}],
+                "markers": [{"windowRole": "main", "automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}],
+                "input": {"mainPointer": 0}, "patternControls": {"selected": [2]}}
+    starts = exchange_at(7, "get_debug_state", {}, {"debuggeePid": 47})
+    selected = {"index": 2, "automationId": "PatternItem2", "name": "Pattern item 2", "controlType": "ListItem"}
+    actual = exchange_at(8, "ui_get_selected_item", {**args, "xpath": "Wrong"} if gap == "other-selector" else args, selected)
+    frames = starts + actual + exchange_at(9, "ui_get_selected_item", args, selected)
+    before = {"label": f"selected-selectors/{case}:before", "nextRequest": 8, "observation": {**receiver, "seq": 1}}
+    after = {"label": f"selected-selectors/{case}:after", "nextRequest": 9, "observation": {**receiver, "seq": 2}}
+    if gap == "other-stage":
+        before["nextRequest"], after["nextRequest"] = 9, 10
+    elif gap == "same-sample":
+        after["observation"]["seq"] = 1
+    elif gap == "other-owner":
+        after["observation"]["pid"] = 48
+    elif gap == "changed-selection":
+        after["observation"]["patternControls"] = {"selected": []}
+    if gap is None:
+        row = replay_selected_xpath(frames, [before, after], "wpf", "candidate", "fallback")["selected-selectors/xpath"]
+        assert row["calls"][0]["request"]["id"] == 8 and row["fixtureSequences"] == [1, 2]
+    else:
+        with pytest.raises(ValueError):
+            replay_selected_xpath(frames, [before, after], "wpf", "candidate", "fallback")
+
+
+def test_a_reference_false_empty_is_replayable_but_not_equivalent_to_the_right_row():
+    from .native_pattern_actions_consumer import selected_row_observation
+
+    empty = {"index": -1, "automationId": "", "controlType": "", "name": ""}
+    actual = {"index": 2, "automationId": "PatternItem2", "controlType": "ListItem", "name": "Pattern item 2"}
+    reference = selected_row_observation(empty, [2], True, "avalonia", "reference")
+    assert reference == {"reply": empty, "receiver": [2], "falseEmpty": True}
+    assert reference != selected_row_observation(actual, [2], True, "avalonia", "candidate")
+    with pytest.raises(ValueError, match="wrong first selected receiver"):
+        selected_row_observation(empty, [2], True, "avalonia", "candidate")
+
+
 def test_inventory_uses_the_frozen_per_tool_denominator():
     tools = definitions()
     assert len(tools) == 9 and sum(1 + len(fields) for fields in tools.values()) == 41

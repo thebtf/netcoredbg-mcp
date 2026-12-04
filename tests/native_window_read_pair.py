@@ -48,7 +48,7 @@ def diagnostic_profiles(selection):
 
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
         reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None,
-        after_stop=None, primary_only=False, prior_bridge=False):
+        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -94,6 +94,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     if reference_frameworks is None:
         reference_frameworks = () if candidate_slice else frameworks
     require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
+    require(not provider_idle or (card == "NCD-030" and profiles == ("primary", "fallback")
+            and frameworks[0] == "wpf" and "wpf" in reference_frameworks and not candidate_slice),
+            "provider idle contract requires an initial paired primary WPF session")
     reference_bridge = None if not reference_frameworks else inside(scratch / "reference-bridge/FlaUIBridge.exe")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=bool(reference_frameworks))
     stamp.update(
@@ -168,6 +171,17 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
 
     errors, lifetime_results, primary_reference = {}, {}, {}
     completed = set()
+    if provider_idle:
+        from .native_provider_argument_probe import (
+            capture_omissions, cases, require_provider_descriptors, require_released_validation,
+        )
+
+        omitted, idle_records = cases(), {}
+
+        async def at_idle(wire, catalog, side):
+            idle_records[side] = {"descriptors": {name: catalog[name] for name in tools},
+                                  "omissions": await capture_omissions(wire, omitted)}
+
     for profile, callback in profile_calls:
         host, selected = candidate, bridge
         if profile == "fallback":
@@ -209,13 +223,26 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     continue
                 try:
                     workplace = f"{profile}-{side}" if card in ("NCD-029", "NCD-035") else f"{profile}-{framework}-{side}"
-                    sides[side] = asyncio.run(capture_side(
+                    observed = asyncio.run(capture_side(
                         side, framework, paths, root / workplace, output, {}, profile, journey=callback, tools=tools,
+                        at_idle=at_idle if provider_idle and profile == "primary" and framework == "wpf" else None,
                         after_stop=after_stop, reopen=lifetime.reopen if lifetime is not None else None,
                         configured_bridge=profile == "configured-prior",
                     ))
+                    if provider_idle:
+                        from .native_provider_coverage import replay_selected_xpath
+
+                        with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as samples:
+                            replay = replay_selected_xpath(load(output / f"{label}-wire.json"),
+                                                          map(json.loads, samples), framework, side, profile)
+                        for key, row in replay.items():
+                            captured = observed.rows[key]
+                            require(row["facts"] == captured["facts"] and row["calls"] == captured["raw"],
+                                    f"{label}: selected-row replay differs from the original journey")
+                        save(output / f"{label}-selected-selectors.json", replay)
                     if lifetime is not None:
                         lifetime_results[side] = verify_lifetime(lifetime.trace)
+                    sides[side] = observed
                 except Exception as exc:
                     errors[label] = f"{type(exc).__name__}: {exc}"
                     save(output / f"{label}-error.json", {"error": errors[label]})
@@ -250,6 +277,14 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     completed.add((profile, framework))
                 except ValueError as exc:
                     errors[cell] = str(exc)
+    if provider_idle:
+        save(output / "idle-contract.json", idle_records)
+        try:
+            require(set(idle_records) == {"reference", "candidate"}, "incomplete installed idle comparison")
+            require_provider_descriptors(*(idle_records[s]["descriptors"] for s in ("reference", "candidate")), tools)
+            require_released_validation({s: e["omissions"] for s, e in idle_records.items()}, omitted)
+        except ValueError as exc:
+            errors["idleProviderContract"] = str(exc)
     if (qualifying or lifetime_only) and (set(lifetime_results) != {"reference", "candidate"}
             or lifetime_results["reference"] != lifetime_results["candidate"]):
         errors["lifetimes"] = "incomplete or different installed-client EOF and session-retirement outcomes"

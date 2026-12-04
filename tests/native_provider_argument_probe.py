@@ -89,6 +89,28 @@ def require_released_validation(records, expected):
                 f"{label}: the installed candidate did not return the released argument-error channel and field")
 
 
+async def capture_omissions(wire, expected):
+    start = len(wire.frames)
+    for _, params in expected.values():
+        await wire.call("tools/call", params)
+    return observations(wire.frames[start:], expected)
+
+
+def require_provider_descriptors(reference, candidate, tools):
+    catalog = frozen("catalog")["catalog"]["tools"]
+    for name in tools:
+        require(name in reference and name in candidate, f"missing provider descriptor: {name}")
+        expected = catalog[name]
+        require(reference[name] == expected, f"{name}: released descriptor does not match the frozen catalog")
+        if name == "ui_invoke":
+            expected = {
+                **expected,
+                "description": "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.",
+                "annotations": {**expected["annotations"], "readOnlyHint": False},
+            }
+        require(candidate[name] == expected, f"{name}: native provider descriptor differs from the accepted contract")
+
+
 async def capture(entry, flags, workspace, debugger, output, side, expected):
     workspace.mkdir()
     env = environment(workspace, entry, debugger)
@@ -106,8 +128,7 @@ async def capture(entry, flags, workspace, debugger, output, side, expected):
                         "clientInfo": {"name": "required-provider-arguments", "version": "1"}, "capabilities": {}})
                     require(hello.get("protocolVersion") == PROTOCOL, "wrong released protocol")
                     await wire.send(method="notifications/initialized", params={})
-                    for _, params in expected.values():
-                        await wire.call("tools/call", params)
+                    records = await capture_omissions(wire, expected)
     finally:
         save(output / f"{side}-wire.json", frames)
         save(output / f"{side}-processes.json", proof)
@@ -115,7 +136,7 @@ async def capture(entry, flags, workspace, debugger, output, side, expected):
     require(proof["forced"] is False and proof["exit_code"] == 0 and proof["remaining_observed_processes"] == 0
             and all(Path(name).name.casefold() in allowed for name in proof["images"]),
             f"{side} opened a helper/target or did not close naturally")
-    return observations(frames, expected)
+    return records
 
 
 def main():

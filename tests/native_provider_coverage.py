@@ -7,8 +7,9 @@ import zipfile
 from collections import defaultdict
 from pathlib import Path
 
-from .native_provider_reads_consumer import FRAMEWORKS, SIDES, TOOLS
+from .native_provider_reads_consumer import FRAMEWORKS, SIDES, TOOLS, selected_xpath_cases, selected_xpath_evidence
 from .native_replacement_verify import encoded, frozen, load, require, sha256
+from .native_window_discovery_consumer import Call
 
 
 def definitions():
@@ -40,6 +41,58 @@ def indexed_calls(frames, tools):
         if i in responses:
             inventory[key].append(i)
     return inventory, sorted(requests.keys() - responses.keys())
+
+
+def replay_selected_xpath(frames, witnesses, framework, side, profile):
+    prefix = "selected-selectors/"
+    marks = [row for row in witnesses if row["label"].startswith(prefix)]
+    fallback = profile == "fallback"
+    plan = tuple(selected_xpath_cases(fallback))
+    require([row["label"] for row in marks] == [prefix + case + ":" + moment for case, _ in plan
+            for moment in ("before", "after")], "missing, repeated or reordered selected-selector witness")
+    first = marks[0]["nextRequest"]
+    require(type(first) is int and first > 1, "invalid selected-selector request identity")
+    ids = set(range(first - 1, first + len(plan)))
+    messages = {}
+    for frame in frames:
+        msg = json.loads(frame["text"])
+        ident = msg.get("id")
+        if type(ident) is not int or ident not in ids:
+            continue
+        key = (frame["direction"], ident)
+        require(msg.get("jsonrpc") == "2.0" and key[0] in ("sent", "received") and key not in messages,
+                "invalid or duplicate selected-selector exchange")
+        require(key[0] == "sent" or ("sent", ident) in messages, "selected-selector reply precedes its request")
+        messages[key] = msg
+
+    def exchange(ident, name, args):
+        request = messages.get(("sent", ident), {})
+        response = messages.get(("received", ident), {})
+        require(request and request.get("method") == "tools/call" and
+                request.get("params") == {"name": name, "arguments": args} and
+                response and "method" not in response and "result" in response and "error" not in response,
+                f"invalid or unmatched selected-selector request {ident} ({name})")
+        return Call(name, args, request, response)
+
+    binding = exchange(first - 1, "get_debug_state", {})
+    pid = binding.body.get("debuggeePid")
+    require(not binding.error and type(pid) is int and pid > 0, "missing original selected-selector ownership binding")
+    origin = marks[0]["observation"]
+    result = {}
+    for offset, (case, args) in enumerate(plan):
+        before, after = marks[2 * offset : 2 * offset + 2]
+        ident = first + offset
+        require(type(before["nextRequest"]) is int and before["nextRequest"] == ident and
+                type(after["nextRequest"]) is int and after["nextRequest"] == ident + 1,
+                "selected-selector witnesses belong to a different request stage")
+        left, right = before["observation"], after["observation"]
+        require(all(sample.get("pid") == pid and sample.get("processStartTicks") == origin.get("processStartTicks")
+                    and sample.get("windows") == origin.get("windows") for sample in (left, right)),
+                "selected-selector journal changed its bound receiver")
+        call = exchange(ident, "ui_get_selected_item", args)
+        result[prefix + case] = {"facts": selected_xpath_evidence(call, left, right, framework, side, fallback),
+                                 "calls": [call.pair()], "fixtureSequences": [left["seq"], right["seq"]]}
+    return result
 
 
 def request_coverage(directory, stamp, tools=None):

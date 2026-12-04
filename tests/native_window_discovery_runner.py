@@ -261,7 +261,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
-                       journey=None, tools=TOOLS, after_stop=None, reopen=None, configured_bridge=False):
+                       journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False):
     if journey is None:
         if cell == "fallback":
             from .native_window_fallback_consumer import fallback_journey as journey
@@ -321,6 +321,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     await wire.send(method="notifications/initialized", params={})
                     catalog, _, _ = await wire.catalog("tools/list", "tools", "name")
                     require(set(tools) <= catalog.keys(), f"missing installed read tools: {sorted(set(tools) - catalog.keys())}")
+                    if at_idle is not None:
+                        async with asyncio.timeout(60):
+                            await at_idle(wire, catalog, side)
                     async with asyncio.timeout(240):
                         observations = await journey(wire, fixture, oracle, decoy, framework, side)
                     target = published_observation(oracle / "observation.json")

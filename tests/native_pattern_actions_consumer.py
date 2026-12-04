@@ -51,7 +51,7 @@ class PatternOracle(Oracle):
     async def sample(self, bound, next_request, *, action="pattern-sample"):
         return (await self.snapshot(bound, next_request, action=action))["patternControls"]
 
-    async def snapshot(self, bound, next_request, *, action="pattern-sample"):
+    async def snapshot(self, bound, next_request, *, action="pattern-sample", label=None):
         seq = self.send(action)
         async with asyncio.timeout(15):
             while True:
@@ -80,7 +80,7 @@ class PatternOracle(Oracle):
                         and values["selected"] == sorted(set(values["selected"])),
                         "fixture did not publish its real values and transition counts",
                     )
-                    witness_log(self.directory, action, raw, next_request=next_request)
+                    witness_log(self.directory, label or action, raw, next_request=next_request)
                     return raw
                 await asyncio.sleep(0.08)
 
@@ -147,11 +147,8 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         # The released bridge can fall back to physical input. No historical selection is sent unless
         # every row of this fixed nonvirtualized list actually exposes SelectionItemPattern.
         check_batch = not repair or recorder.framework == "avalonia"
-        for index in range(3 if check_batch else 0):
-            row, after = await checked("ui_find_element", {"name": f"Pattern item {index}", "control_type": "ListItem", "root_id": LIST})
-            require(not row.error and row.body.get("found") is True and row.body.get("name") == f"Pattern item {index}" and
-                    "SelectionItem" in (row.body.get("patterns") or []) and after == before,
-                    "unqualified provider row; refusing to exercise a physical fallback")
+        if check_batch:
+            await require_list_patterns(wire, oracle, bound, before)
         batches = (([0, 2], "RePlAcE", [0, 2]), ([2, 1, 1], "ADD", [0, 1, 2])) if check_batch else ()
         for indices, spelling, expected in batches:
             reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": indices, "mode": spelling})
@@ -469,18 +466,39 @@ def selected_row_evidence(body, ordered_indices, fallback, framework):
     return {key: value for key, value in body.items() if key != "rect"}
 
 
-async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope, framework):
+def selected_row_observation(body, indices, fallback, framework, side):
+    false_empty = bool(indices) and fallback and framework == "avalonia" and side == "reference" and body.get("index") == -1
+    reply = selected_row_evidence(body, [] if false_empty else indices, fallback, framework)
+    return {"reply": reply, "receiver": indices, "falseEmpty": false_empty}
+
+
+async def require_list_patterns(wire, oracle, bound, previous):
+    for index in range(3):
+        name = f"Pattern item {index}"
+        row = await call(wire, "ui_find_element", {"name": name, "control_type": "ListItem", "root_id": LIST})
+        after = await oracle.sample(bound, wire.next_id)
+        require(not row.error and row.body.get("found") is True and row.body.get("name") == name and
+                "SelectionItem" in (row.body.get("patterns") or []) and after == previous,
+                "unqualified provider row; refusing to exercise a physical fallback")
+
+
+async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope, framework, *, assembled=False):
     async def read_selection(sample):
         response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
         check_envelope(response, "running")
         after = await oracle.sample(bound, wire.next_id)
         require(after == sample and response.error is None, "selection read refused or changed its receiver")
         indices = sample["selected"]
-        body = selected_row_evidence(response.body, indices, fallback, framework)
+        if assembled:
+            evidence = selected_row_observation(response.body, indices, fallback, framework, side)
+        else:
+            evidence = {"reply": selected_row_evidence(response.body, indices, fallback, framework), "receiver": indices}
         calls["ui_get_selected_item"].append(response)
-        facts["ui_get_selected_item"].append({"reply": body, "receiver": indices})
+        facts["ui_get_selected_item"].append(evidence)
 
     await read_selection(previous)
+    if assembled and not fallback and side == "reference":
+        await require_list_patterns(wire, oracle, bound, previous)
     if fallback:
         for mode in ("replace", "add"):
             args = {"automation_id": LIST, "indices": [], "mode": mode}
@@ -643,11 +661,11 @@ async def observe_wpf_pattern_gaps(wire, recorder, directory, bound, decoy, *, f
                         {"cases": facts[tool]}, replies)
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False):
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, preselected=False):
     oracle = PatternOracle(directory, recorder.framework)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
-    require(previous["selected"] == ([2] if fallback else [])
+    require(previous["selected"] == ([2] if fallback or preselected else [])
             and not any(v for k, v in previous.items() if k != "selected"),
             f"pattern controls did not start in their fixture-owned state: {previous}")
     decoy_before = await decoy.bracket()
@@ -679,7 +697,8 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, expand_only=controls_only)
         previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, recorder.framework)
     if not invoke_only and not controls_only:
-        await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope, recorder.framework)
+        await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope,
+                                recorder.framework, assembled=preselected)
     if invoke_only and recorder.side == "candidate":
         marker = {"automation_id": "PatternInvoke"}
         found = await call(wire, "ui_find_element", marker)
