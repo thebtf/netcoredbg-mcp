@@ -16,7 +16,13 @@ internal sealed class PointerScene
         int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta);
     private readonly Queue<Packet> _packets = new(Capacity);
     private readonly Button _button = new() { Content = "Pointer target", Width = 120, Height = 32 };
-    private readonly ScrollViewer _scroll = new() { Height = 62, VerticalScrollBarVisibility = ScrollBarVisibility.Visible };
+    private readonly ScrollViewer _scroll = new()
+    {
+        Height = 62,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Visible,
+        CanContentScroll = false,
+    };
     private long _last;
     private int _clicks;
     private IntPtr _hwnd;
@@ -25,7 +31,11 @@ internal sealed class PointerScene
     {
         AutomationProperties.SetAutomationId(_button, "PointerTarget");
         AutomationProperties.SetAutomationId(_scroll, "PointerScroll");
-        _scroll.Content = new TextBlock { Text = string.Join('\n', Enumerable.Range(1, 24).Select(n => $"Row {n}")) };
+        _scroll.Content = new TextBlock
+        {
+            MinWidth = 2_400,
+            Text = string.Join('\n', Enumerable.Range(1, 24).Select(n => $"Row {n}")),
+        };
         _button.Click += (_, _) => ++_clicks;
         panel.Children.Add(_button);
         panel.Children.Add(_scroll);
@@ -98,7 +108,11 @@ internal sealed class PointerScene
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
             ["scrollOffset"] = _scroll.VerticalOffset,
-            ["scrollExtent"] = _scroll.ScrollableHeight
+            ["scrollExtent"] = _scroll.ScrollableHeight,
+            ["scrollViewport"] = _scroll.ViewportHeight,
+            ["horizontalOffset"] = _scroll.HorizontalOffset,
+            ["horizontalExtent"] = _scroll.ScrollableWidth,
+            ["horizontalViewport"] = _scroll.ViewportWidth
         };
     }
 
