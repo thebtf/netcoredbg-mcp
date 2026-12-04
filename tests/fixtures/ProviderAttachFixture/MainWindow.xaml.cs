@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private readonly string? _role;
     private readonly bool _replacementHandled;
     private Border? _marker;
+    private TextBox? _readOnlyWitness;
     private bool _replacing;
 
     public MainWindow() : this(false)
@@ -55,6 +56,12 @@ public partial class MainWindow : Window
         _role = Environment.GetEnvironmentVariable("NATIVE_WPF_JOURNEY_ROLE");
         if (_role is "target" or "cover")
             PrepareJourneySurface();
+        if (Environment.GetEnvironmentVariable("PROVIDER_TEXT_FIELD_PROOF") == "1")
+        {
+            _readOnlyWitness = new TextBox { IsReadOnly = true, Text = "read-only witness" };
+            AutomationProperties.SetAutomationId(_readOnlyWitness, "providerReadOnlyTarget");
+            ((Panel)SiblingBox.Parent).Children.Add(_readOnlyWitness);
+        }
         TargetBox.Text = "initial target";
         SiblingBox.Text = "initial sibling";
         PreviewKeyDown += (_, _) => _keyEvents++;
@@ -171,6 +178,10 @@ public partial class MainWindow : Window
             keyEvents = _keyEvents,
             textInputEvents = _textInputEvents,
             siblingChanges = _siblingChanges,
+            readOnlyWitness = _readOnlyWitness?.Text,
+            headingWitness = _readOnlyWitness is null ? null : ((Panel)SiblingBox.Parent).Children.OfType<TextBlock>()
+                .Where(element => AutomationProperties.GetAutomationId(element) == "providerAttachHeading")
+                .Select(element => element.Text).ToArray(),
             exiting = exit,
             exitedHelperPid = _exitedHelperPid,
             lifecycle = File.Exists(Path.Combine(_root, "post-close.marker")) ? "post-close" :

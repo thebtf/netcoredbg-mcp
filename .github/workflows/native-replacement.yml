@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
+  ${{ inputs.scope == 'provider-fields' && 'Installed provider fields / NCD-033' ||
+      inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
@@ -17,7 +18,7 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-029]
+        options: [NCD-027, NCD-028, NCD-008, NCD-029, NCD-033]
         default: NCD-027
         required: true
       scope:
@@ -30,6 +31,7 @@ on:
             winforms-modal,
             owned-reads,
             owned-window-states,
+            provider-fields,
           ]
         default: qualification
         required: true
@@ -333,7 +335,7 @@ jobs:
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-033' || inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
@@ -348,6 +350,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if (($env:PARITY_CARD -eq 'NCD-033') -ne ($env:PARITY_MODE -eq 'provider-fields')) {
+            throw 'Provider fields are only a dedicated NCD-033 diagnostic.'
+          }
           if (($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) -or
               ($env:PARITY_CARD -ne 'NCD-029' -and $env:PARITY_MODE -in @('owned-reads','owned-window-states'))) {
             throw 'Invalid scope for window qualification.'
@@ -515,6 +520,45 @@ jobs:
           foreach ($fixture in $fixtures) {
             dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
           }
+
+      - name: Exercise provider replacement through two installed stdio peers
+        if: env.PARITY_MODE == 'provider-fields'
+        shell: pwsh
+        env:
+          PROVIDER_REFERENCE_SHA: 67d1a515a6c2cee5b89f1798de95542d86b7558c
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::UserInteractive) { throw 'Provider fields require the hosted interactive desktop.' }
+          $scratch = $env:PARITY_SCRATCH
+          $archive = Join-Path $scratch 'maintained-source.zip'
+          git archive --format=zip "--output=$archive" $env:PROVIDER_REFERENCE_SHA -- bridge src pyproject.toml uv.lock scripts tools README.md LICENSE
+          $ref = Join-Path $scratch 'maintained-source'
+          Expand-Archive -LiteralPath $archive -DestinationPath $ref
+          dotnet publish (Join-Path $ref 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'maintained-bridge')
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
+          $wheels = Join-Path $scratch 'maintained-wheel'
+          uv build --wheel --directory $ref --out-dir $wheels
+          $wheel = @(Get-ChildItem -LiteralPath $wheels -Filter '*.whl' -File)
+          if ($wheel.Count -ne 1) { throw 'Expected a single maintained reference wheel.' }
+          $env:PROVIDER_REFERENCE_WHEEL = $wheel[0].FullName
+          $venv = Join-Path $scratch 'proof-driver'
+          uv venv --python 3.12.12 $venv
+          $python = Join-Path $venv 'Scripts/python.exe'
+          $requirements = Join-Path $scratch 'maintained-deps.txt'
+          uv export --directory $ref --frozen --no-dev --no-emit-project --output-file $requirements
+          uv pip install --python $python --require-hashes -r $requirements
+          uv pip install --python $python --no-deps $env:PROVIDER_REFERENCE_WHEEL
+          uv pip check --python $python
+          & $python -m tests.native_provider_fields
+
+      - name: Retain installed field observations, including failed cases
+        if: always() && env.PARITY_MODE == 'provider-fields'
+        uses: actions/upload-artifact@v7
+        with:
+          name: provider-fields-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.PARITY_SCRATCH }}/provider-fields
+          if-no-files-found: warn
 
       - name: Check legacy focus response and root identity contracts
         if: env.PARITY_MODE == 'owned-reads'

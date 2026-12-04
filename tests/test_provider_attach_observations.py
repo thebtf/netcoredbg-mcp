@@ -18,6 +18,26 @@ class ProviderTransitionTests(unittest.TestCase):
             evidence = provider_transition(self.before, after, value)
             self.assertEqual(evidence, {"before": self.before, "after": after})
 
+    def test_installed_result_requires_the_exact_outcome_and_both_independent_witnesses(self):
+        from .native_provider_fields import field_result
+
+        witness = {"readOnlyWitness": "read-only witness", "headingWitness": ["Provider attach fixture"]}
+        before = {**self.before, **witness}
+        after = {**self.after, **witness}
+        completed = {"status": "PASS", "effect_state": "completed", "verified": True, "reason": "verified"}
+        self.assertEqual(field_result(completed, before, after, "Ж😀", "verified")["after"], after)
+        for data, observed in (({**completed, "verified": False}, after), (completed, {**after, "headingWitness": []}),
+                               (completed, {**after, "readOnlyWitness": "changed"}), (completed, {**after, "target": "old"})):
+            with self.subTest(data=data, observation=observed), self.assertRaises(ValueError):
+                field_result(data, before, observed, "Ж😀", "verified")
+        refused = {"status": "BLOCKED", "effect_state": "not_started", "verified": False, "reason": "value_unsupported"}
+        unchanged = {**before, "sequence": 9}
+        self.assertEqual(field_result(refused, before, unchanged, "forbidden", "value_unsupported")["after"], unchanged)
+        with self.assertRaises(ValueError):
+            field_result(refused, before, unchanged, "forbidden", "target_unavailable")
+        with self.assertRaises(ValueError):
+            field_result(refused, before, after, "Ж😀", "value_unsupported")
+
     def test_stale_changed_or_incomplete_receiver_is_not_evidence(self):
         for key, value in (("pid", 42), ("processStartTicks", "6822"), ("hwnd", "401"),
                            ("sequence", 7), ("sequence", 6), ("target", "other"),
