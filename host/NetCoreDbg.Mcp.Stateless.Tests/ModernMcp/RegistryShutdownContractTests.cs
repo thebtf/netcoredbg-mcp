@@ -2305,7 +2305,7 @@ public sealed class RegistryShutdownContractTests
         .GetMethod("AcquireProviderTextTarget", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(session, null);
 
     private static T ProviderLeaseField<T>(IDisposable lease, string name) => Assert.IsType<T>(lease.GetType()
-        .GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(lease));
+        .GetProperty(name, BindingFlags.Instance | BindingFlags.Public)!.GetValue(lease));
 
     [Fact]
     public async Task ProviderTextTarget_AttachIsProvisionalUntilAcknowledgedAndDisconnectDoesNotClaimExit()

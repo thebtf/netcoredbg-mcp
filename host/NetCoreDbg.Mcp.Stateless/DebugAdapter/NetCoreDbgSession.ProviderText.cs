@@ -9,12 +9,13 @@ internal sealed partial class NetCoreDbgSession
     private volatile bool _providerAttachTargetChanged;
 
     // This lease observes the exact kernel object. It grants no UI, debugger or cleanup authority.
-    internal sealed class ProviderTextTargetLease : IDisposable
+    internal sealed class ProviderTextTargetLease : NativeUi.IProviderTextTarget
     {
-        private readonly NetCoreDbgSession _session;
-        private readonly SafeProcessHandle _source, _held;
-        internal int ProcessId { get; }
-        internal long CreationFileTime { get; }
+        private NetCoreDbgSession? _session;
+        private SafeProcessHandle? _source;
+        private readonly SafeProcessHandle _held;
+        public int ProcessId { get; }
+        public long CreationFileTime { get; }
 
         private ProviderTextTargetLease(NetCoreDbgSession session, SafeProcessHandle source, SafeProcessHandle held,
             int pid, long birth) => (_session, _source, _held, ProcessId, CreationFileTime) = (session, source, held, pid, birth);
@@ -39,12 +40,23 @@ internal sealed partial class NetCoreDbgSession
             finally { held?.Dispose(); }
         }
 
-        internal bool IsCurrent => !_held.IsClosed && ReferenceEquals(_source, _session.ProviderTextSource(out var pid)) &&
+        public bool IsCurrent => Volatile.Read(ref _session) is { } session && Volatile.Read(ref _source) is { } source &&
+            !_held.IsClosed && ReferenceEquals(source, session.ProviderTextSource(out var pid)) &&
             pid == ProcessId && WindowsNativeSceneProcess.IsAlive(_held);
 
-        // A revoked session and a failed wait are not proof that an uncertain write's target exited.
-        internal bool HasExited => WindowsNativeSceneProcess.IsExited(_held);
-        public void Dispose() => _held.Dispose();
+        // An uncertain write needs only its independent exit handle, not the session, its debugger or its output.
+        public void ObserveExitOnly()
+        {
+            Interlocked.Exchange(ref _session, null);
+            Interlocked.Exchange(ref _source, null);
+        }
+
+        public bool HasExited => WindowsNativeSceneProcess.IsExited(_held);
+        public void Dispose()
+        {
+            ObserveExitOnly();
+            _held.Dispose();
+        }
     }
 
     private SafeProcessHandle? ProviderTextSource(out int pid)

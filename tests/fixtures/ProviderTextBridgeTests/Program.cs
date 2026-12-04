@@ -120,6 +120,7 @@ Check("native wire: invalid text and selectors never serialize a substituted req
     foreach (var bad in new JsonObject[] { new(), new() { ["xpath"] = "//*" }, new() { ["name"] = "\u001c" } })
         Require(ProviderTextWire.Refusal(bad, "") == "invalid_selector");
 });
+ProviderTextExchangeChecks.Run(Check, Require);
 if (args is ["--wire"]) { Console.WriteLine($"Native provider wire checks passed: {passed}"); return; }
 
 Check("ready banner flushed before first input read", () =>

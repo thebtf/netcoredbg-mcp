@@ -1,0 +1,95 @@
+using System.IO;
+using System.Text;
+using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
+using NetCoreDbg.Mcp.Stateless.NativeUi;
+
+internal static class ProviderTextExchangeChecks
+{
+    internal static void Run(Action<string, Action> check, Action<bool> require)
+    {
+        foreach (var scenario in new[] { "confirmed", "cancel before", "cancel after", "reply lost", "retire before", "retire after" })
+            check($"field write: {scenario}", () =>
+            {
+                using var table = new ProviderTextReservations();
+                var target = new Target();
+                var entry = table.Reserve(target)!;
+                using var cancel = new CancellationTokenSource();
+                using var output = new MemoryStream();
+                output.Write(Encoding.UTF8.GetBytes(ProviderTextWire.ReadyLine));
+                output.Position = 0;
+                using var input = new MemoryStream();
+                var field = new FakeSession();
+                bool current = true;
+                const string literal = "🚀\r\n{Enter}";
+                var response = ProviderTextExchange.RunAsync(entry, input, output, new JsonObject { ["automation_id"] = "field" }, literal,
+                    (marker, token) =>
+                    {
+                        if (scenario == "cancel before") { cancel.Cancel(); require(entry.CancelBeforeDispatch()); }
+                        if (scenario == "retire before") current = false;
+                        var granted = entry.TryCommit(() => current, marker, token);
+                        var bytes = input.ToArray();
+                        var reply = new StringWriter();
+                        ProviderTextCommand.RunStdio(new StringReader(Encoding.UTF8.GetString(bytes)), reply, (_, _) => field);
+                        if (granted)
+                        {
+                            require(!entry.TryCommit(() => true, () => throw new InvalidOperationException("duplicate"), token));
+                            if (scenario == "cancel after") { cancel.Cancel(); require(!entry.CancelBeforeDispatch()); }
+                            if (scenario == "retire after") current = false;
+                            if (scenario != "reply lost")
+                            {
+                                var at = output.Position;
+                                var framed = reply.ToString();
+                                output.Write(Encoding.UTF8.GetBytes(framed[(framed.IndexOf('\n') + 1)..]));
+                                output.Position = at;
+                            }
+                        }
+                        return Task.FromResult(granted);
+                    }, cancel.Token).GetAwaiter().GetResult();
+                var result = entry.Finish(response, () => current);
+                var effect = (string?)result["effect_state"];
+                bool notStarted = scenario is "cancel before" or "retire before";
+                bool unknown = scenario is "cancel after" or "reply lost";
+                require(effect == (notStarted ? "not_started" : unknown ? "unknown" : "completed"));
+                require((bool?)result["verified"] == (scenario == "confirmed"));
+                require(field.Field.Value.SetCalls == (notStarted ? 0 : 1));
+                require(field.Field.Value.Text == (notStarted ? "original private field" : literal));
+                using var next = new Target();
+                var replacement = table.Reserve(next);
+                require((replacement is null) == unknown);
+                if (unknown)
+                {
+                    require(target.Observing && !target.Released);
+                    target.Exited = true;
+                    replacement = table.Reserve(next);
+                }
+                require(target.Released && replacement is not null);
+                replacement!.Finish(ProviderTextWire.Blocked("test"), () => true);
+            });
+        check("late cancelled receiver cannot release a newer writer", () =>
+        {
+            using var table = new ProviderTextReservations();
+            var old = table.Reserve(new Target())!;
+            require(old.CancelBeforeDispatch());
+            var newer = table.Reserve(new Target())!;
+            old.Finish(old.Interrupted("cancelled"), () => false);
+            using var competitor = new Target();
+            require(table.Reserve(competitor) is null);
+            int markers = 0;
+            require(newer.TryCommit(() => true, () => ++markers, default));
+            require(!newer.TryCommit(() => true, () => ++markers, default) && markers == 1);
+            newer.Finish(ProviderTextWire.Unknown(), () => true);
+        });
+    }
+
+    private sealed class Target : IProviderTextTarget
+    {
+        public int ProcessId => 42;
+        public long CreationFileTime => 133700000000000000;
+        public bool IsCurrent => !Observing && !Released && !Exited;
+        public bool HasExited => Exited;
+        internal bool Released, Observing, Exited;
+        public void ObserveExitOnly() => Observing = true;
+        public void Dispose() => Released = true;
+    }
+}

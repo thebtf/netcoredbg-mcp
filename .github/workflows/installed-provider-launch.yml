@@ -33,7 +33,6 @@ jobs:
         if: inputs.scope == 'provider-wire'
         run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire
       - name: Check exact target lifetime without using the desktop or clipboard
-        if: inputs.scope == 'native-target'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter FullyQualifiedName~ProviderTextTarget_
 
   launch:

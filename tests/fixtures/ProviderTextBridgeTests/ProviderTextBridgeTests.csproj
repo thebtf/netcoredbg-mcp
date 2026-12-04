@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="FlaUI.UIA3" Version="5.0.0" />
+    <Compile Include="../../../host/NetCoreDbg.Mcp.Stateless/NativeUi/ProviderTextReservations.cs" Link="ProviderTextReservations.cs" />
+    <Compile Include="../../../host/NetCoreDbg.Mcp.Stateless/NativeUi/ProviderTextExchange.cs" Link="ProviderTextExchange.cs" />
     <Compile Include="../../../bridge/Commands/ProviderTextWire.cs" Link="ProviderTextWire.cs" />
     <Compile Include="../../../bridge/Commands/ProviderTextCommand.cs" Link="ProviderTextCommand.cs" />
   </ItemGroup>
