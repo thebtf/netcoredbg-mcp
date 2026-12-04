@@ -4,6 +4,6 @@ namespace FlaUIBridge.Commands;
 internal static class NativeUiReadContract
 {
     internal static bool Supports(string name) => name is "ui_get_window_tree" or "ui_switch_window" or
-        "ui_find_element" or "ui_query" or NativeUiPropertyContract.ToolProperty or NativeUiPropertyContract.ToolText or
+        "ui_find_element" or "ui_query" or NativeUiFocusObservation.ToolFocus or NativeUiFocusObservation.ToolFocusedElement or NativeUiPropertyContract.ToolProperty or NativeUiPropertyContract.ToolText or
         NativeUiSelectionContract.ToolSelectedItem;
 }

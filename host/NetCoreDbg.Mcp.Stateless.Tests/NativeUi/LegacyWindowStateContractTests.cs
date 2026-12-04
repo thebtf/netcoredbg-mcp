@@ -1,0 +1,222 @@
+using System.Buffers.Binary;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+public sealed class LegacyWindowStateContractTests
+{
+    private static readonly Type Client = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+        Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless")).GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeBridgeClient", true)!;
+    private static JsonObject Window(int id) => new() { ["hwnd"] = "31", ["runtimeId"] = new JsonArray(id) };
+
+    [Theory]
+    [InlineData("ui_maximize_window", "{\"maximized\":false,\"reason\":\"window busy\",\"window_title\":\"A\"}", true)]
+    [InlineData("ui_maximize_window", "{\"maximized\":false,\"window_title\":\"A\"}", false)]
+    [InlineData("ui_minimize_window", "{\"restored\":true,\"window_title\":\"A\"}", false)]
+    [InlineData("ui_restore_window", "{\"restored\":true,\"window_title\":\"B\"}", true)]
+    [InlineData("ui_restore_window", "{\"restored\":true}", false)]
+    public void OnlyTheRequestedOutcomeCanBeReturned(string name, string body, bool expected) =>
+        Assert.Equal(expected, (bool)Client.GetMethod("IsWindowStateReply", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [name, JsonNode.Parse(body)])!);
+
+    [Theory]
+    [InlineData("ui_move_window", "{\"moved\":true,\"x\":-70,\"y\":23,\"window_title\":\"B\"}", true)]
+    [InlineData("ui_move_window", "{\"moved\":true,\"x\":70,\"y\":23,\"window_title\":\"B\"}", false)]
+    [InlineData("ui_move_window", "{\"moved\":false,\"reason\":\"window is not movable\",\"window_title\":\"B\"}", true)]
+    [InlineData("ui_close_window", "{\"closed\":true,\"window_title\":\"B\"}", true)]
+    [InlineData("ui_close_window", "{\"closed\":false,\"window_title\":\"B\"}", false)]
+    [InlineData("ui_resize_window", "{\"resized\":true,\"width\":-70,\"height\":23,\"window_title\":\"B\"}", false)]
+    public void ConfirmationMustDescribeTheRequestedOperationAndCoordinates(string name, string body, bool expected)
+    {
+        var req = new JsonObject { ["tool"] = name, ["first"] = -70, ["second"] = 23 };
+        Assert.Equal(expected, (bool)Client.GetMethod("IsCommittedWindowReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [req, Window(7), JsonNode.Parse(body)])!);
+    }
+
+    [Theory]
+    [InlineData(false, "{}", "At least one search criterion must be provided")]
+    [InlineData(false, "{\"xpath\":\"//Edit\"}", "At least one search criterion must be provided")]
+    [InlineData(false, "{\"root_id\":\"Root\",\"xpath\":\"//Edit\"}", "cannot confirm the requested XPath")]
+    [InlineData(true, "{\"automation_id\":\"one\",\"xpath\":\"//Button\"}", "cannot confirm the requested XPath")]
+    [InlineData(true, "{\"control_type\":\"Edit\"}", "requires an AutomationId or name")]
+    [InlineData(true, "{\"automation_id\":\"one\",\"xpath\":\"//*[@AutomationId='one']\"}", null)]
+    [InlineData(false, "{\"automation_id\":\"one\",\"xpath\":\"//*[@Name='first']\"}", null)]
+    [InlineData(true, "{\"xpath\":\"//*[@AutomationId='one']\"}", "cannot confirm the requested XPath")]
+    [InlineData(true, "{}", null)]
+    [InlineData(false, "{\"root_id\":\"Root\"}", null)]
+    public void UnsupportedSelectorCannotBecomeAWindowFocus(bool primary, string selector, string? expected)
+    {
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeControlFocus", true)!
+            .GetMethod("SelectorRefusal", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var result = (string?)method.Invoke(null, [JsonNode.Parse(selector), primary]);
+        if (expected is null) Assert.Null(result); else Assert.Contains(expected, result);
+    }
+
+    [Theory]
+    [InlineData(true, "{}", "{\"focused\":true,\"method\":\"Window.Focus\"}", true)]
+    [InlineData(true, "{\"automation_id\":\"one\"}", "{\"focused\":true,\"method\":\"Window.Focus\"}", false)]
+    [InlineData(true, "{\"automation_id\":\"one\"}", "{\"focused\":true,\"method\":\"UIA.Focus\",\"automationId\":\"two\",\"name\":null}", false)]
+    [InlineData(false, "{\"root_id\":\"one\"}", "{\"focused\":true,\"method\":\"UIA.Focus\"}", true)]
+    [InlineData(false, "{\"root_id\":\"one\"}", "{\"focused\":true,\"method\":\"pywinauto\"}", false)]
+    public void WindowFocusIsNotControlFocusAndPublicLabelsAreNotExecutionEvidence(bool primary, string selector, string data, bool admitted)
+    {
+        var request = new JsonObject { ["tool"] = "ui_set_focus", ["primary"] = primary, ["focusSelector"] = JsonNode.Parse(selector) };
+        Assert.Equal(admitted, (bool)Client.GetMethod("IsCommittedWindowReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [request, Window(7), JsonNode.Parse(data)])!);
+    }
+
+    [Theory]
+    [InlineData(true, true, false, 1, 1)]
+    [InlineData(true, false, true, 1, 0)]
+    [InlineData(false, true, true, 0, 0)]
+    public void ForegroundRefusalNeverRetriesAndRevocationPreventsDispatch(bool start, bool retained, bool api, int expectedRestore, int expectedCalls)
+    {
+        var count = 0; var restores = 0; var checks = 0;
+        Func<bool> current = () => ++checks == 1 ? start : retained;
+        Action restore = () => restores++;
+        Func<bool> front = () => { count++; return api; };
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!.GetMethod("Request", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var actual = (bool?)method.Invoke(null, [current, restore, front]);
+        Assert.Equal(expectedRestore, restores); Assert.Equal(expectedCalls, count);
+        Assert.Equal(expectedCalls == 1 ? api : (bool?)null, actual);
+    }
+
+    [Theory]
+    [InlineData(8, 58L, 8, false, false, false)]
+    [InlineData(8, 58L, 8, true, false, false)]
+    [InlineData(8, 32L, 8, false, true, true)]
+    [InlineData(8, null, null, true, null, false)]
+    [InlineData(null, 32L, 8, true, null, false)]
+    public void ForegroundApiReturnDoesNotProveWhichWindowIsNowInFront(int? observed, long? front, int? owner, bool api, bool? matches, bool activated)
+    {
+        var t = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!;
+        var result = (JsonObject)t.GetMethod("Project", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [32L, 8, observed, front, owner, true, api, true])!;
+        Assert.Equal(activated, (bool?)result["activated"]); Assert.Equal(matches, (bool?)result["foreground_matches_target"]);
+        Assert.Equal((bool?)api, (bool?)result["activation_api_result"]);
+        var req = new JsonObject { ["hwnd"] = 32L, ["processId"] = 8 };
+        var verify = t.GetMethod("IsReport", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.True((bool)verify.Invoke(null, [req, result])!);
+        result["target"]!["hwnd"] = 58L;
+        Assert.False((bool)verify.Invoke(null, [req, result])!);
+    }
+
+    private sealed class WindowsPipeTheoryAttribute : TheoryAttribute
+    {
+        public WindowsPipeTheoryAttribute() { if (!OperatingSystem.IsWindows()) Skip = "Requires Windows named-pipe peer identity."; }
+    }
+
+    [Theory]
+    [InlineData(null, true, 7, true)]
+    [InlineData("", true, 8, false)]
+    [InlineData(null, false, 7, false)]
+    [InlineData("abc", false, 8, true)]
+    [InlineData("abc", true, 7, false)]
+    public void UntitledCommitCanOnlyUseTheCapturedRuntimeIdentity(string? title, bool pinned, int preparedId, bool expected)
+    {
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeSession", true)!
+            .GetMethod("MatchesWindowStateRequest", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var request = new JsonObject { ["windowTitle"] = title, ["selectedWindow"] = pinned ? Window(7) : null };
+        Assert.Equal(expected, (bool)method.Invoke(null, [request, Window(preparedId)])!);
+    }
+
+    [WindowsPipeTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PipePeerMustBeTheLaunchedProcess(bool sameProcess)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var client = new NamedPipeClientStream(".", key, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await Task.WhenAll(server.WaitForConnectionAsync(deadline.Token), client.ConnectAsync(deadline.Token));
+        var method = Client.GetMethod("IsExpectedPipeServer", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Assert.Equal(sameProcess, (bool)method.Invoke(null, [client.SafePipeHandle, sameProcess ? Environment.ProcessId : 0])!);
+    }
+
+    [WindowsPipeTheory]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, false, false, true)]
+    public async Task RefusalBeforeCommitDiffersFromUnconfirmedCommit(bool admit, bool sendReply, bool contradictoryFailure, bool revokeAfterPreparation)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance, null, [key, TimeSpan.FromSeconds(4)], null)!;
+        async Task<JsonObject> Read()
+        {
+            var header = new byte[4]; await server.ReadExactlyAsync(header, deadline.Token);
+            var length = BinaryPrimitives.ReadInt32LittleEndian(header); Assert.InRange(length, 1, 8192);
+            var data = new byte[length]; await server.ReadExactlyAsync(data, deadline.Token);
+            return JsonNode.Parse(data)!.AsObject();
+        }
+        async Task Send(JsonObject frame, JsonObject response)
+        {
+            var data = JsonSerializer.SerializeToUtf8Bytes(new { nonce = (string?)frame["nonce"], correlationId = (string?)frame["correlationId"], response });
+            var size = new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(size, data.Length);
+            await server.WriteAsync(size, deadline.Token); await server.WriteAsync(data, deadline.Token); await server.FlushAsync(deadline.Token);
+        }
+        var prepare = new JsonObject { ["operation"] = "prepare_window_state", ["tool"] = "ui_restore_window" };
+        using var expectedHelper = System.Diagnostics.Process.GetCurrentProcess();
+        var authorizations = 0;
+        if (revokeAfterPreparation)
+        {
+            prepare["tool"] = "ui_set_focus";
+            prepare["primary"] = true;
+            prepare["selectedWindow"] = Window(7);
+        }
+        Func<JsonObject, bool> authorize = actual => (admit || revokeAfterPreparation && ++authorizations == 1) &&
+            JsonNode.DeepEquals(actual, Window(7));
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["test-nonce", prepare, authorize, expectedHelper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var frame = await Read();
+        if (revokeAfterPreparation)
+        {
+            await Send(frame, new JsonObject { ["status"] = "focus_window_required", ["window"] = Window(7) });
+            var permission = await Read();
+            Assert.True(JsonNode.DeepEquals(permission["request"], new JsonObject { ["operation"] = "prepare_focus_window", ["window"] = Window(7) }));
+            await Send(frame, new JsonObject { ["status"] = "ready", ["window"] = Window(7), ["elementRuntimeId"] = new JsonArray(7, 8) });
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token)); // No focus commit followed the window permission.
+            var refusal = await exchange;
+            Assert.Equal(2, authorizations);
+            Assert.Null(refusal["data"]);
+            Assert.Contains("window may already have been restored or activated", (string?)refusal["message"]);
+            return;
+        }
+        if (contradictoryFailure)
+        {
+            await Send(frame, new JsonObject { ["status"] = "failed", ["message"] = "failed to prepare", ["data"] = new JsonObject { ["restored"] = true, ["window_title"] = "Owned" } });
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            var refusal = await exchange;
+            Assert.Null(refusal["data"]);
+            Assert.Contains("before dispatch", (string?)refusal["message"]);
+            return;
+        }
+        await Send(frame, new JsonObject { ["status"] = "ready", ["window"] = Window(7) });
+        if (!admit)
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.Contains("before dispatch", (string?)(await exchange)["message"]);
+            return;
+        }
+        var commit = await Read();
+        Assert.True(JsonNode.DeepEquals(frame["correlationId"], commit["correlationId"]));
+        Assert.True(JsonNode.DeepEquals(commit["request"], new JsonObject { ["operation"] = "commit_window_state", ["window"] = Window(7) }));
+        if (!sendReply)
+        {
+            server.Dispose();
+            Assert.Contains("do not automatically retry", (string?)(await exchange)["message"]);
+            return;
+        }
+        var changed = new JsonObject { ["restored"] = true, ["window_title"] = "Owned" };
+        await Send(frame, new JsonObject { ["status"] = "complete", ["data"] = changed });
+        Assert.True(JsonNode.DeepEquals(changed, (await exchange)["data"]));
+    }
+}

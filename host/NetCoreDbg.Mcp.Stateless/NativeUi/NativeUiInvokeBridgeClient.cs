@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
 using System.IO.Pipes;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -74,6 +77,131 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+
+    internal static bool IsExpectedPipeServer(SafePipeHandle pipe, int expectedPid) => OperatingSystem.IsWindows() &&
+        GetNamedPipeServerProcessId(pipe, out var actual) && actual == (uint)expectedPid;
+
+    private bool ConnectedTo(Process expected) => !expected.HasExited && IsExpectedPipeServer(_pipe.SafePipeHandle, expected.Id) && !expected.HasExited;
+
+    internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
+        Func<JsonObject, bool> authorizeWindow, Process helper, CancellationToken token)
+    {
+        var windowPreparationApproved = false;
+        JsonObject Failed(string message) => new()
+        {
+            ["message"] = windowPreparationApproved
+            ? "Window preparation was requested; the window may already have been restored or activated. " + message : message
+        };
+        var commitStarted = false;
+        if (Interlocked.Exchange(ref _started, 1) != 0) return Failed("This window operation was already used.");
+        try
+        {
+            var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            await _pipe.ConnectAsync(token).ConfigureAwait(false);
+            if (!ConnectedTo(helper)) return Failed("The window state helper could not be authenticated before dispatch.");
+            await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
+            var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            var focus = (string?)request["tool"] == "ui_set_focus";
+            if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
+            {
+                if (ready.Count != 2 || ready["window"] is not JsonObject minimized || !NativeUiDiscoveryContract.IsWindowIdentity(minimized) ||
+                    !JsonNode.DeepEquals(request["selectedWindow"], minimized) || !authorizeWindow(minimized))
+                    return Failed("The selected window changed before restoration.");
+                token.ThrowIfCancellationRequested();
+                commitStarted = true;
+                windowPreparationApproved = true;
+                await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "prepare_focus_window", ["window"] = minimized.DeepClone() }, token).ConfigureAwait(false);
+                ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            }
+            if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError)
+                return Failed(beforeError);
+            var foreground = (string?)request["operation"] == NativeForeground.Prepare;
+            if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
+                ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
+                !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
+            token.ThrowIfCancellationRequested();
+            commitStarted = true;
+            var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
+            if (focus) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
+            await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
+            var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
+            if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
+                IsCommittedWindowReply(request, window, body))
+            {
+                if (foreground && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                    reply["foregroundExecution"] = new JsonObject
+                    {
+                        ["executor"] = "SetForegroundWindow",
+                        ["helperPid"] = helper.Id,
+                        ["target"] = window.DeepClone(),
+                        ["dispatchCount"] = (bool)body["activation_attempted"]! ? 1 : 0,
+                        ["apiResult"] = body["activation_api_result"]?.DeepClone(),
+                        ["correlationId"] = id
+                    };
+                if (focus)
+                {
+                    reply["optionalBackend"] = (bool?)request["primary"] == false;
+                    if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                        reply["focusExecution"] = new JsonObject
+                        {
+                            ["executor"] = "IUIAutomationElement.SetFocus",
+                            ["windowPreparationApproved"] = windowPreparationApproved,
+                            ["helperPid"] = helper.Id,
+                            ["window"] = window.DeepClone(),
+                            ["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone(),
+                            ["correlationId"] = id
+                        };
+                }
+                return reply;
+            }
+        }
+        catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
+        finally { ClosePipe(); }
+        return Failed(commitStarted ? "Window state change could not be confirmed; do not automatically retry."
+            : "The window state provider was unavailable before dispatch.");
+    }
+
+    internal static bool IsCommittedWindowReply(JsonObject request, JsonObject prepared, JsonObject body)
+    {
+        var tool = (string?)request["tool"];
+        if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
+        if (tool == "ui_set_focus")
+        {
+            if (request["focusSelector"] is not JsonObject selector || (bool?)body["focused"] != true) return false;
+            var hasElement = selector.Any(p => !string.IsNullOrEmpty((string?)p.Value));
+            if ((string?)body["method"] != (hasElement ? "UIA.Focus" : "Window.Focus")) return false;
+            if ((bool?)request["primary"] != true || !hasElement) return body.Count == 2;
+            return body.Count == 4 && body.ContainsKey("automationId") && body.ContainsKey("name") &&
+                (string?)body["automationId"] == (string?)selector["automation_id"] && (string?)body["name"] == (string?)selector["name"];
+        }
+        if (tool is not ("ui_move_window" or "ui_resize_window")) return IsWindowStateReply(tool ?? "", body);
+        var move = tool == "ui_move_window";
+        if (body[move ? "moved" : "resized"] is not JsonValue flag || !flag.TryGetValue<bool>(out var applied) ||
+            body["window_title"] is not JsonValue title || !title.TryGetValue<string>(out _)) return false;
+        if (!applied) return body.Count == 3 && (string?)body["reason"] == (move ? "window is not movable" : "window is not resizable");
+        var x = move ? "x" : "width";
+        var y = move ? "y" : "height";
+        if (request["first"] is null || request["second"] is null || !JsonNode.DeepEquals(body[x], request["first"]) ||
+            !JsonNode.DeepEquals(body[y], request["second"])) return false;
+        if (move) return body.Count == 4;
+        return body.Count == 7 && body["request"] is JsonObject dimensions && JsonNode.DeepEquals(dimensions[x], body[x]) &&
+            JsonNode.DeepEquals(dimensions[y], body[y]) && body["geometry"] is JsonObject geometry && (string?)geometry["status"] == "available" &&
+            geometry["hwnd"] is JsonValue id && id.TryGetValue<long>(out var hwnd) && hwnd.ToString(System.Globalization.CultureInfo.InvariantCulture) == (string?)prepared["hwnd"] &&
+            (string?)body["target_comparability"]?["status"] is "MATCHED" or "MISMATCH";
+    }
+
+    internal static bool IsWindowStateReply(string tool, JsonObject body)
+    {
+        var key = tool switch { "ui_maximize_window" => "maximized", "ui_minimize_window" => "minimized", "ui_restore_window" => "restored", "ui_close_window" => "closed", _ => null };
+        if (key is null || body[key] is not JsonValue flag || !flag.TryGetValue<bool>(out var changed) ||
+            body["window_title"] is not JsonValue title || !title.TryGetValue<string>(out _)) return false;
+        if (changed) return body.Count == 2;
+        return key == "maximized" && body.Count == 3 && NativeUiDiscoveryContract.Text(body, "reason") is "window busy" or "window cannot be maximized";
+    }
+
     private static JsonObject InvalidObservation(Exception? error)
     {
         FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(
@@ -81,17 +209,26 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE");
     }
 
-    internal async Task<JsonObject> ObserveAsync(string authorizationNonce, JsonObject request, CancellationToken cancellationToken)
+    internal Task<JsonObject> ObserveAsync(string authorizationNonce, JsonObject request, CancellationToken cancellationToken) =>
+        ObserveCoreAsync(authorizationNonce, request, null, cancellationToken);
+
+    internal Task<JsonObject> ObserveInitialStateWindowAsync(string nonce, JsonObject request, Process helper, CancellationToken token) =>
+        ObserveCoreAsync(nonce, request, helper, token);
+
+    private async Task<JsonObject> ObserveCoreAsync(string authorizationNonce, JsonObject request, Process? helper, CancellationToken cancellationToken)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
         try
         {
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            var primary = (string?)request["operation"] == "bind_window_state_primary";
+            if (primary != (helper is not null)) return InvalidObservation(null);
             await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            if (helper is not null && !ConnectedTo(helper)) return InvalidObservation(null);
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
             var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken,
-                NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
+                primary ? MaximumFrameBytes : NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
             if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
             {
                 var code = NativeUiDiscoveryContract.Text(response, "code");
@@ -99,7 +236,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
                     "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
             }
-            var expectedKind = NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
+            var expectedKind = primary ? "window_state_primary" : NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
                 ? "legacy_discovery" : "ui_window_tree";
             if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
             return InvalidObservation(null);

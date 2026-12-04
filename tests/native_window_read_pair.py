@@ -44,14 +44,27 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback"), frameworks=("wpf",), candidate_slice=None, reference_frameworks=None):
+def diagnostic_profiles(selection):
+    if selection == "both":
+        return ("primary", "fallback")
+    if selection in ("primary", "fallback"):
+        return (selection,)
+    raise ValueError(f"unknown installed backend: {selection!r}")
+
+
+def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None, reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
+    allowed_stages = {'reads': 'owned-reads', 'controls': 'owned-window-states', 'foreground': 'owned-window-states', 'foreground-denial': 'owned-window-states'}
+    mode_ok = (env['PARITY_MODE'] == 'qualification' and card == 'NCD-029' and allowed_stages.get(qualification_stage) == scope
+               if qualification_stage is not None else env['PARITY_MODE'] == scope)
     require(
-        env["PARITY_CARD"] == card and env["PARITY_MODE"] == "owned-reads",
-        "wrong hosted read scope",
+        env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and mode_ok,
+        "wrong hosted diagnostic scope",
     )
+    if profiles is None:
+        profiles = diagnostic_profiles(env.get("PARITY_READ_PROFILE", "both"))
     run_id, attempt, job_id = (
         int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "PARITY_JOB_ID")
     )
@@ -83,7 +96,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=bool(reference_frameworks))
     stamp.update(
         card=card,
-        scope="owned-reads",
+        scope=scope,
         requestedProfiles=list(profiles),
         requestedReferenceFrameworks=list(reference_frameworks),
         productStatus="NOT_QUALIFIED",
@@ -93,14 +106,38 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
     )
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
-    root, output = scratch / "installed-read", scratch / "read-diagnostic"
-    root.mkdir()
-    output.mkdir()
+    stamp["journey"] = env.get("PARITY_STATE_CASE")
+    root = scratch / ("installed-foreground" if maintained_foreground else "installed-read")
+    output = scratch / "read-diagnostic"
+    if maintained_foreground: output /= "foreground"
+    cached = scratch / "installed-read"
+    if qualification_stage:
+        require(profiles == ('primary', 'fallback'), 'qualification requires both installed backends')
+        root = scratch / ('qualification-' + qualification_stage)
+        output = scratch / 'evidence' / 'raw' / qualification_stage
+        cached = scratch / 'qualification-reads'
+    root.mkdir(); output.mkdir(parents=True)
     reference = None
     if reference_frameworks:
-        wheel = fetch_wheel(root)
-        compare(REFERENCE, install_and_capture(root / "released", wheel, release_dependencies(root), adapter))
-        reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
+        reference_root = root
+        if (maintained_foreground or qualification_stage) and (cached / "released/captured").is_dir():
+            from .installed_python_reference import WHEEL
+            require(sha256(cached / WHEEL) == DIGEST, "wrong immutable published wheel in this run")
+            compare(REFERENCE, cached / "released/captured")
+            dependencies = cached / 'lock/dependencies.txt'
+            reference_root = cached
+        else:
+            wheel = fetch_wheel(root)
+            dependencies = release_dependencies(root)
+            compare(REFERENCE, install_and_capture(root / "released", wheel, dependencies, adapter))
+        if maintained_foreground:
+            from .native_foreground_consumer import maintained_install
+            require(env.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial") and tuple(tools) == ("ui_bring_to_front",), "wrong maintained foreground scope")
+            reference, maintained_bridge, active_reference = maintained_install(root, dependencies, 'primary' in profiles)
+            stamp["activeReference"] = active_reference
+            if maintained_bridge is not None: reference_bridge = maintained_bridge
+        else:
+            reference = (reference_root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
         stamp["wheelSha256"] = DIGEST
     candidate = unpack(package, root / "candidate")
     bridge = (candidate.parent / "bridge/FlaUIBridge.exe").resolve(strict=True)
@@ -148,7 +185,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
                             side,
                             framework,
                             (fixture, entry, helper, adapter, runtime),
-                            root / f"{profile}-{framework}-{side}",
+                            root / (f"{profile}-{side}" if card == "NCD-029" else f"{profile}-{framework}-{side}"),
                             output,
                             {},
                             profile,

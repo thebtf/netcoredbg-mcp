@@ -54,8 +54,10 @@ internal sealed partial class NativeSceneSessionBinding
         if (root is null)
         {
             // A caller's selector/window is never an authority source. Observe the initial main window independently.
+            var initial = await BindInitialStateRootAsync(sameSession, token).ConfigureAwait(false);
+            if (initial is null || !initial.Target.Equals(target)) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
             var read = await ObserveLegacyDiscoveryAsync("ui_get_window_tree", new JsonObject { ["max_depth"] = 0, ["max_children"] = 1 },
-                null, sameSession, token).ConfigureAwait(false);
+                null, initial, sameSession, token).ConfigureAwait(false);
             if (!sameSession() || !TryGetBoundWindowHandle(out var hwnd) || !TryInitialPatternRoot(read, hwnd, out var ids))
                 return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
             var observed = new PatternRoot(target, hwnd, ids);

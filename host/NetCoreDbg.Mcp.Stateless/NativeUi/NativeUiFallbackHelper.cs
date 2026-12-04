@@ -60,7 +60,8 @@ internal static class NativeUiFallbackHelper
                 return 1;
             }
 
-            var response = NativeUiFallbackDiscovery.TryReadEnvelope(request, launch.ProcessId, out var parsed) &&
+            var response = (string?)request["operation"] == "bind_window_state_primary" ? NativeUiFallbackReader.ObserveInitialWindow(request, launch) :
+                NativeUiFallbackDiscovery.TryReadEnvelope(request, launch.ProcessId, out var parsed) &&
                            parsed.Identity == launch.ProcessIdentity && parsed.Hwnd == launch.RootHwnd
                 ? NativeUiFallbackReader.Observe(parsed, launch)
                 : NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
@@ -78,7 +79,7 @@ internal static class NativeUiFallbackHelper
         }
     }
 
-    private static byte[]? ReadFrame(Stream stream)
+    internal static byte[]? ReadFrame(Stream stream)
     {
         var header = new byte[sizeof(int)];
         if (!ReadExactly(stream, header))
@@ -104,7 +105,7 @@ internal static class NativeUiFallbackHelper
         return true;
     }
 
-    private static void WriteFrame(Stream stream, JsonObject envelope)
+    internal static void WriteFrame(Stream stream, JsonObject envelope)
     {
         var payload = FlaUIBridge.Commands.DiscoveryResponseJson.SerializeToUtf8Bytes(envelope);
         var header = new byte[sizeof(int)];

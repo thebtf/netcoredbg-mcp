@@ -8,14 +8,14 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.NativeScene;
 
 public sealed class LegacyDiscoveryContractTests
 {
-    private static bool Accept(JsonObject response, JsonObject request)
+    private static bool Accept(JsonObject response, JsonObject request, long? attestedOwnedWindow = null)
     {
         const string assemblyName = "NetCoreDbg.Mcp.Stateless";
         var path = TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root, Path.Combine("host", assemblyName), assemblyName);
         var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(path);
         var type = assembly.GetType(assemblyName + ".NativeUi.NativeUiDiscoveryContract", throwOnError: true)!;
         return (bool)type.GetMethod("IsLegacyObservation", BindingFlags.NonPublic | BindingFlags.Static)!
-            .Invoke(null, [response, request, "owned-creation", 100L])!;
+            .Invoke(null, [response, request, "owned-creation", 100L, attestedOwnedWindow])!;
     }
 
     private static JsonObject Window(string hwnd, int root) => new() { ["hwnd"] = hwnd, ["runtimeId"] = new JsonArray(root) };

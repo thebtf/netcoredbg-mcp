@@ -398,9 +398,9 @@ public sealed class NativeUiFallbackSelectionTests
         return Activator.CreateInstance(FactsType, values)!;
     }
 
-    private static string Judge(string? automationId, string? name, string? controlType, object facts) =>
+    private static string Judge(string? automationId, string? name, string? controlType, object facts, bool visibleOnly = true) =>
         SelectionType.GetMethod("Judge", BindingFlags.NonPublic | BindingFlags.Static)!
-            .Invoke(null, [automationId, name, controlType, facts])!.ToString()!;
+            .Invoke(null, [automationId, name, controlType, facts, visibleOnly])!.ToString()!;
 
     private static string Decide(int confirmed, int unconfirmed) =>
         SelectionType.GetMethod("Decide", BindingFlags.NonPublic | BindingFlags.Static)!
@@ -420,6 +420,16 @@ public sealed class NativeUiFallbackSelectionTests
             FactsUnread("automationId", name: "Main marker")));
         Assert.Equal("Rejected", Judge(null, null, "Button",
             FactsUnread("name", controlType: "Text")));
+    }
+
+    [Fact]
+    public void PrimaryFocusCanMatchARealizedClippedFieldWithoutLosingExactSelectorChecks()
+    {
+        Assert.Equal("Confirmed", Judge("ScopedMarker", null, null, Facts(visible: false), visibleOnly: false));
+        Assert.Equal("Confirmed", Judge("ScopedMarker", null, null, FactsUnread("visibility"), visibleOnly: false));
+        Assert.Equal("Rejected", Judge("Other", null, null, Facts(visible: false), visibleOnly: false));
+        Assert.Equal("Unconfirmed", Judge("ScopedMarker", null, null, FactsUnread("automationId", visible: false), visibleOnly: false));
+        Assert.Equal("Rejected", Judge("ScopedMarker", null, null, Facts(visible: false)));
     }
 
     [Fact]

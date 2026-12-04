@@ -9,6 +9,11 @@ internal static class NativeCommandLine
 {
     internal static async Task<bool> HandleAsync(string[] arguments)
     {
+        if (arguments.FirstOrDefault() is NativeUi.NativeControlFocus.Mode or NativeUi.NativeForeground.Mode)
+        {
+            Environment.ExitCode = NativeUi.NativeControlFocus.Run(arguments);
+            return true;
+        }
         // The read-only discovery helper is a private one-shot mode, not a client
         // surface; it must be handled before any MCP serving starts.
         if (arguments.Length != 0 &&
