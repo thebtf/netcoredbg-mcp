@@ -1101,7 +1101,7 @@ internal sealed class ControlledDapAdapter
                     var current = reference == _stepLocationReference;
                     await RecordAsync(new { kind = "inspection-location", sequence, reference, current }, cancellationToken);
                     object location = current
-                        ? new { source = new { path = "C:/src/Program.cs", name = "Program.cs" }, line = 12 + reference - 42, column = 3 }
+                        ? new { source = new { path = "C:/src/Program.cs", name = "Program.cs" }, line = 12 + reference - 42, column = 3, endLine = 13 + reference - 42, endColumn = 8 }
                         : new { message = "Variable location is no longer available" };
                     await WriteResponseAsync(sequence, command, location, cancellationToken, success: current);
                     return false;
@@ -1997,6 +1997,7 @@ internal sealed class ControlledDapAdapter
     {
         await WaitForNextResponseReleaseAsync(cancellationToken);
         await WriteResponseAsync(sequence, command, body: null, cancellationToken);
+        await RecordAsync(new { kind = "held-next-ack", sequence }, cancellationToken);
         await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken, reason: "step");
     }
 

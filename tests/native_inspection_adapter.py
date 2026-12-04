@@ -76,6 +76,30 @@ class ControlledInspection:
         require(type(reference) is int and reference > 0 and reference != previous, "Location reference did not change at a new stop")
         return reference
 
+    async def held_movement(self, wire, family, label, name, ordinal, *, cancel=False, **arguments):
+        pending = await wire.request_tool(label, name, **arguments)
+        try:
+            rows = await self.until(family, lambda rows: sum(row.get("kind") == "next-response-gated" for row in rows) == ordinal)
+            gate = [row for row in rows if row.get("kind") == "next-response-gated"][-1]
+            if cancel:
+                await wire.send(method="notifications/cancelled", params={"requestId": pending})
+                result = await wire.take(pending)
+                before_release = self.records()
+                require(not self.release.exists() and not any(row.get("kind") == "held-next-ack"
+                            and row.get("sequence") == gate["sequence"] for row in before_release),
+                        "Cancellation reply arrived after DAP acknowledgement")
+                self.observed["heldCancellation"] = {"mcpRequest": pending, "dapSequence": gate["sequence"],
+                                                       "beforeReleaseRecordCount": len(before_release)}
+            else:
+                self.release.touch(exist_ok=False)
+                result = await wire.take(pending)
+            return result
+        finally:
+            if cancel:
+                self.release.touch(exist_ok=True)
+            else:
+                self.release.unlink(missing_ok=True)
+
     async def capture(self, wire, family, program):
         started = await wire.tool("controlled-start", "start_debug", program=str(program), pre_build=False, stop_at_entry=True)
         require(started.get("data", {}).get("success") is True, "Controlled inspection did not start")
@@ -113,25 +137,19 @@ class ControlledInspection:
         self.observed["controlled-target-default"] = await wire.tool("controlled-target-default", "get_step_in_targets")
         self.observed["controlled-target"] = await wire.tool("controlled-target", "get_step_in_targets", frame_id=frame)
 
-        pending = await wire.request_tool("controlled-step-into", "step_into", thread_id=1, target_id=42)
-        try:
-            await self.until(family, lambda rows: sum(row.get("kind") == "next-response-gated" for row in rows) == 1)
-            self.release.touch(exist_ok=False)
-            self.observed["controlled-step-into"] = await wire.take(pending)
-        finally:
-            self.release.unlink(missing_ok=True)
+        self.observed["controlled-step-into"] = await self.held_movement(
+            wire, family, "controlled-step-into", "step_into", 1, thread_id=1, target_id=42)
         self.observed["controlled-stale-target"] = await wire.tool("controlled-stale-target", "get_step_in_targets", frame_id=frame)
         stack = await wire.tool("controlled-fresh-stack", "get_call_stack", thread_id=1, levels=1)
         frame = stack.get("data", {})["frames"][0]["id"]
         current = await self.issue_location(wire, family, frame, "fresh", previous=location)
         self.observed["controlled-old-location"] = await wire.tool("controlled-old-location", "get_locations", location_reference=location)
         self.observed["controlled-new-location"] = await wire.tool("controlled-new-location", "get_locations", location_reference=current)
-        pending = await wire.request_tool("controlled-cancel-step", "step_over", thread_id=1)
-        try:
-            await self.until(family, lambda rows: sum(row.get("kind") == "next-response-gated" for row in rows) == 2)
-            await wire.send(method="notifications/cancelled", params={"requestId": pending})
-            self.observed["controlled-cancel-step"] = await wire.take(pending)
-        finally:
-            self.release.touch(exist_ok=True)
+        self.observed["controlled-step-out-explicit"] = await self.held_movement(
+            wire, family, "controlled-step-out-explicit", "step_out", 2, thread_id=1)
+        stack = await wire.tool("controlled-before-cancel-stack", "get_call_stack", thread_id=1, levels=1)
+        frame = stack.get("data", {})["frames"][0]["id"]
+        self.observed["controlled-cancel-step"] = await self.held_movement(
+            wire, family, "controlled-cancel-step", "step_over", 3, cancel=True, thread_id=1)
         self.observed["controlled-stale-frame"] = await wire.tool("controlled-stale-frame", "get_scopes", frame_id=frame)
         self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")
