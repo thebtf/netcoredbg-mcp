@@ -71,6 +71,7 @@ on:
             named-no-id,
             named-scope,
             read-selectors,
+            selector-conflicts,
             selected-read,
             pattern-edges,
             edge-repair,
@@ -600,7 +601,7 @@ jobs:
           }
 
       - name: Check provider action contracts without opening a window
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind|FullyQualifiedName~NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow'
