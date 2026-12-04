@@ -57,6 +57,17 @@ class ProviderTransitionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_read("exact", {"status": "PASS", "matched": True}, before, after, True)
 
+    def test_release_stop_ack_is_not_native_detach_evidence(self):
+        from .native_provider_fields import check_stop
+
+        released = {"state": "idle", "data": {"success": True}}
+        native = {"state": "unknown", "error": "CLR detach is unconfirmed; the attach owner is retained until safe cleanup."}
+        check_stop(released, launched=False, published=True)
+        check_stop(native, launched=False, published=False)
+        for response, published in ((released, False), (native, True), ({"state": "idle"}, True)):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                check_stop(response, launched=False, published=published)
+
     def test_stale_changed_or_incomplete_receiver_is_not_evidence(self):
         for key, value in (("pid", 42), ("processStartTicks", "6822"), ("hwnd", "401"),
                            ("sequence", 7), ("sequence", 6), ("target", "other"),

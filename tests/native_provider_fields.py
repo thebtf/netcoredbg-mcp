@@ -80,7 +80,15 @@ async def attached_target(fixture, oracle, env, launched):
         if code != 0:
             raise UnsafeToContinue(f"fixture exit code {code}")
 
-async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields):
+def check_stop(stopped, *, launched, published):
+    if launched or published:
+        require(stopped.get("state") == "idle" and stopped.get("data", {}).get("success") is True and "error" not in stopped, f"stop did not complete: {stopped}")
+    else:
+        reason = stopped.get("error", "").lower()
+        require("detach" in reason and "unconfirmed" in reason, f"unknown attach stop: {stopped}")
+
+
+async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published):
     async def call(name, args):
         record({"method": "tools/call", "name": name, "arguments": args})
         async with asyncio.timeout(45):
@@ -132,10 +140,7 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
     else:
         last = await read_fields(call, sample, oracle, target.pid, first, record, facts)
     stopped = await call("stop_debug", {})
-    if launched:
-        require(stopped["state"] == "idle" and "error" not in stopped, f"launch did not stop: {stopped}")
-    else:
-        require("detach" in stopped.get("error", "").lower() and "unconfirmed" in stopped["error"].lower(), f"unknown attach stop: {stopped}")
+    check_stop(stopped, launched=launched, published=published)
     if read_fields is None:
         inactive = await call("ui_text", {**FIELD, **MODE, "text": "after stop"})
         require(inactive.get("data") == {"status": "BLOCKED", "effect_state": "not_started", "verified": False, "reason": "no_active_session"}, f"retired target accepted: {inactive}")
@@ -147,7 +152,7 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
         await asyncio.to_thread(target.wait, 10)
 
 
-async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None):
+async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True):
     label = f"{side}-{lifecycle}"
     oracle = root / label
     oracle.mkdir()
@@ -203,7 +208,7 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                             cursors.add(cursor)
                         record({"ui_text_schemas": matches})
                         require(matches == [frozen], "missing or incompatible advertised ui_text schema")
-                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields)
+                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, side.split("-", 1)[0] == "published")
                 if attached:
                     (oracle / "post-close.marker").touch()
                     after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])
@@ -230,7 +235,7 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
     require(debugger in images, f"missing stock adapter in {label}")
     if bridge is None:
         require(not any(p.name.lower() == "flauibridge.exe" for p in images), f"unexpected bridge in {label}")
-    else:
+    elif expect_ui_helper:
         require(bridge in images, f"missing selected helper in {label}: {images}")
     if side.split("-", 1)[0] == "native":
         require(not any(p.name.lower().startswith(("python", "pypy")) for p in images), "native peer invoked Python")
@@ -276,7 +281,7 @@ def main():
                 raise
             except Exception as error:
                 failures[f"{side}-{lifecycle}"] = repr(error)
-                save(output / "failures.json", failures)
+                save(output / f"{side}-{lifecycle}-failure.json", {"error": repr(error)})
                 print(f"PROVIDER_FIELDS_FAILED {side} {lifecycle}: {error!r}", flush=True)
                 continue
             pairs.setdefault(lifecycle, {})[side] = pair

@@ -86,6 +86,7 @@ def main():
          "referenceBridgeSha256": sha256(reference_bridge), "bridgeSha256": sha256(native_bridge)})
     reference = Path(sys.prefix) / "Scripts" / "netcoredbg-mcp.exe"
     pairs, failures = {}, {}
+    close_only = os.environ["PARITY_MODE"] == "provider-read-close"
     for profile in ("primary", "fallback"):
         fallback = profile == "fallback"
         parked = scratch / "parked-bridge.exe"
@@ -93,6 +94,8 @@ def main():
             native_bridge.rename(parked)
         try:
             for side, exe, supplied in (("native", native, native_bridge), ("published", reference, reference_bridge)):
+                if close_only and side != "published":
+                    continue
                 bridge = None if fallback else supplied
                 work = scratch / f"{side}-{profile}"
                 work.mkdir()
@@ -102,16 +105,24 @@ def main():
                     command, env = installed_entry(exe, env, fixture, bridge, output / f"{profile}-setup.json")
                 else:
                     command = [str(exe), "--project", str(fixture.parent)]
-                for lifecycle in ("launch", "attach"):
+                for lifecycle in (("attach",) if close_only else ("launch", "attach")):
                     label = f"{side}-{profile}-{lifecycle}"
                     try:
-                        answer = asyncio.run(run_cell(f"{side}-{profile}", lifecycle, command, env, debugger, bridge, fixture, work, output, read_fields=observation(fallback)))
+                        async def witness_close(call, sample, directory, pid, first, record, facts):
+                            before = await sample(directory, pid, first["sequence"])
+                            provider_transition(first, before, first["target"])
+                            record({"beforeStop": before})
+                            return before
+                        answer = asyncio.run(run_cell(f"{side}-{profile}", lifecycle, command, env, debugger, bridge, fixture, work, output, read_fields=witness_close if close_only else observation(fallback), expect_ui_helper=not close_only))
                     except UnsafeToContinue:
                         raise
                     except Exception as error:
                         failures[label] = repr(error)
-                        save(output / "failures.json", failures)
+                        save(output / f"{label}-failure.json", {"error": repr(error)})
                         print(f"PROVIDER_READ_FAILED {label}: {error!r}", flush=True)
+                        continue
+                    if close_only:
+                        print(f"PROVIDER_REFERENCE_CLOSE {label}: target observed alive after stop and SDK close", flush=True)
                         continue
                     require(len(answer) == 6, f"missing read cases in {label}")
                     pairs.setdefault(f"{profile}-{lifecycle}", {})[side] = answer
@@ -120,6 +131,8 @@ def main():
             if fallback:
                 parked.rename(native_bridge)
     require(not failures, f"installed read failures: {failures}")
+    if close_only:
+        return  # No field calls were made; no second field-parity receipt.
     for key, pair in pairs.items():
         # Focus can legitimately differ between separate desktop sessions; it was checked against each field above.
         for case in pair["native"]:
