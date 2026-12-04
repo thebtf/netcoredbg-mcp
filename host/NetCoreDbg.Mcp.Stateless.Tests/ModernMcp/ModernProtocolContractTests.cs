@@ -1630,47 +1630,67 @@ public sealed class ModernProtocolContractTests
     [Fact]
     public async Task LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep()
     {
-        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
-            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
-            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: "hold")),
-            startupTimeout: TimeSpan.FromSeconds(10));
-        var owner = new JsonObject { ["muxSessionId"] = "inspection-cancel-owner" };
-        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var token = observation.Token;
-        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        await using var driver = await ModernMcpProcessDriver.StartFirstWireAsync(token, options: new ModernMcpStartOptions(
+            HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: "hold")));
+        var initialized = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("initialize", new JsonObject
+        {
+            ["protocolVersion"] = "2025-11-25",
+            ["clientInfo"] = new JsonObject { ["name"] = "inspection-cancellation", ["version"] = "1" },
+            ["capabilities"] = new JsonObject(),
+        }, new RequestId("init"), token));
+        Assert.Equal("2025-11-25", initialized.Result?["protocolVersion"]?.GetValue<string>());
+        await driver.SendNotificationAsync("notifications/initialized", token);
+
+        var owner = new JsonObject { ["muxSessionId"] = "inspection-cancel-owner" };
+        Task<JsonRpcMessage> Call(string name, JsonObject arguments, RequestId id) =>
+            driver.SendFirstRequestAsync("tools/call", new JsonObject
+            {
+                ["name"] = name,
+                ["arguments"] = arguments,
+                ["_meta"] = owner.DeepClone(),
+            }, id, token, timeout: TimeSpan.FromSeconds(10));
+        static JsonObject Payload(JsonRpcMessage message) => Assert.IsType<JsonObject>(
+            ModernMcpProcessDriver.LegacyPayload(ModernMcpProcessDriver.RequireResult(Assert.IsType<JsonRpcResponse>(message))));
+
+        var started = Payload(await Call("start_debug", new JsonObject
         {
             ["program"] = driver.InertProgramPath,
             ["pre_build"] = false,
             ["stop_at_entry"] = true,
-        }, owner);
+        }, new RequestId("start")));
         Assert.True(started["data"]?["success"]?.GetValue<bool>());
-        await driver.WaitForFixtureEventAsync("stopped", token);
-        _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
-        var before = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
-        Assert.Equal("stopped", before["state"]?.GetValue<string>());
-        var oldFrame = Assert.IsType<JsonArray>(before["data"]?["frames"])[0]!["id"]!.GetValue<int>();
-        var request = new RequestId("inspection-held-step");
-        var pending = driver.CallToolRawAsync("step_over", new JsonObject(), owner, request, timeout: TimeSpan.FromSeconds(15));
+        await driver.WaitForFixtureStopAsync(token);
+        using var adapter = await driver.CaptureSingleAdapterAsync();
+        JsonRpcMessage stepReply;
+        JsonObject stale;
         try
         {
-            await driver.WaitForFixtureRecordAsync("next-response-gated", token);
+            _ = Payload(await Call("get_threads", new JsonObject(), new RequestId("threads")));
+            var before = Payload(await Call("get_call_stack", new JsonObject(), new RequestId("stack")));
+            Assert.Equal("stopped", before["state"]?.GetValue<string>());
+            var oldFrame = Assert.IsType<JsonArray>(before["data"]?["frames"])[0]!["id"]!.GetValue<int>();
+            const string request = "inspection-held-step";
+            var pending = Call("step_over", new JsonObject(), new RequestId(request));
+            await driver.WaitForHeldNextAsync(token);
             Assert.False(pending.IsCompleted);
-            await driver.Client.SendNotificationAsync(NotificationMethods.CancelledNotification,
-                new CancelledNotificationParams { RequestId = request }, cancellationToken: token);
-            var cancelled = await Assert.ThrowsAsync<McpProtocolException>(async () => await pending.WaitAsync(token));
-            Assert.Equal(0, (int)cancelled.ErrorCode);
-            Assert.Equal("Request cancelled", cancelled.Message);
+            await driver.SendNotificationAsync(NotificationMethods.CancelledNotification, token, new JsonObject { ["requestId"] = request });
+            stepReply = await pending;
+            stale = Payload(await Call("get_scopes", new JsonObject { ["frame_id"] = oldFrame }, new RequestId("stale")));
         }
         finally
         {
             driver.ReleaseNextResponse();
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            await driver.StopSingleLegacySessionAsync(owner, adapter, cleanup.Token);
         }
 
-        var stale = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject { ["frame_id"] = oldFrame }, owner);
+        var cancelled = Assert.IsType<JsonRpcError>(stepReply);
+        Assert.Equal(0, cancelled.Error.Code);
+        Assert.Equal("Request cancelled", cancelled.Error.Message);
         Assert.NotNull(stale["error"]);
-        var stop = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
-        Assert.Equal("idle", stop["state"]?.GetValue<string>());
-        Assert.True(stop["data"]?["success"]?.GetValue<bool>());
         var actions = await driver.ReadNativeActionsAsync();
         Assert.Single(actions, action => action.Kind == "request" && action.Command == "next");
         Assert.DoesNotContain(actions, action => action.Kind == "request" && action.Command == "scopes");
