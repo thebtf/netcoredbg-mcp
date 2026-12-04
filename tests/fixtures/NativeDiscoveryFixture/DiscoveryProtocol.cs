@@ -32,6 +32,8 @@ public static class DiscoveryContract
 
     public const string RootAutomationId = "ScopedRoot";
     public const string MarkerAutomationId = "ScopedMarker";
+    public const string EmptyReadMarkerAutomationId = "EmptyReadMarker";
+    public const string EmptyReadMarkerVariable = "NATIVE_DISCOVERY_EMPTY_READ";
     public const string RootControlType = "Group";
     public const string MarkerControlType = "Text";
     public const string DecoyActionAutomationId = "DecoyAction";

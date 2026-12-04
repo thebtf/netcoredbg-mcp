@@ -111,6 +111,7 @@ TEXT_PROPERTY_NAMES = ("text", "value", "valuetext")
 
 #: A selector no control in the owned window carries.
 ABSENT_AUTOMATION_ID = "providerReadMarkerThatIsNotThere"
+EMPTY_READ_MARKER_ID = "EmptyReadMarker"
 
 #: The text sources each backend can legally report, in its released order. A source
 #: outside its own order would mean the peer claimed a strategy it does not run.
@@ -427,10 +428,12 @@ def require_text_from_fixture(facts: dict, expected: str) -> str:
     """A text read must equal the fixture's own marker text, and be a success at all.
 
     The distinction this keeps is the one that matters: an element whose text the fixture
-    publishes is a success with that text, while an empty answer is a different outcome
-    and is never accepted here as the expected one.
+    publishes is a success only with the same text. A known empty receiver has no source.
     """
     require(not facts["refused"], f"the text read was refused: {facts.get('reason')}")
+    if expected == "":
+        require(facts["text"] == "" and facts["source"] == "None", f"expected a present empty receiver: {facts}")
+        return facts["source"]
     require(
         facts["text"] != "",
         f"the text read reported source {facts['source']!r} with empty text",
@@ -474,21 +477,30 @@ def selected_row_evidence(body, ordered_indices, fallback):
     return {k: v for k, v in body.items() if k != "rect"}
 
 
-async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False):
+async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False, cross_framework=False):
     """Cover the previously unobserved selector options without dispatching any UI action."""
     controls = patterns.PatternOracle(directory, recorder.framework)
     controls.sequence = read_observation(directory)["seq"]
-    initial = await controls.sample(main, wire.next_id)
+    initial_sample = await controls.snapshot(main, wire.next_id)
+    initial = initial_sample["patternControls"]
     require(initial["selected"] == [2], "list was not independently preselected by the fixture")
+    if cross_framework:
+        require(initial_sample.get("emptyReadMarker") == {"automationId": EMPTY_READ_MARKER_ID, "text": ""},
+                "the fixture does not attest a present empty marker")
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-selector-reads", witness[1], next_request=wire.next_id)
     calls, facts = {}, {}
 
-    async def record(tool, args, validate, key, error=None):
+    async def record(tool, args, validate, key, error=None, *, text_miss=False):
         answer = await call(wire, tool, args)
-        require_envelope(answer, "running", error=error)
         evidence = {"error": error} if error else validate(answer)
-        require(await controls.sample(main, wire.next_id) == initial, "a read changed a provider receiver")
+        require_envelope(answer, "running", error=evidence["reason"] if text_miss else error)
+        sample = await controls.snapshot(main, wire.next_id)
+        require(sample["patternControls"] == initial, "a read changed a provider receiver")
+        if cross_framework:
+            require(sample.get("emptyReadMarker") == initial_sample["emptyReadMarker"]
+                    and state(sample, required=("main",))["input"] == main["input"],
+                    "a read altered the marker or produced input")
         calls.setdefault(tool, []).append(answer)
         facts.setdefault(tool, []).append(evidence)
         recorder.record(f"tool:{tool}/{key}", f"{key}: verified the scoped receiver or the provider's explicit refusal", evidence, [answer])
@@ -545,11 +557,54 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         def check_text(answer):
             data = text_facts(answer)
             require_text_from_fixture(data, expected_text)
-            require(data["source"] == "Name", "unexpected source for the WPF marker")
+            if not cross_framework:
+                require(data["source"] == "Name", "unexpected source for the WPF marker")
             return data
         text_error = "XPath search requires FlaUI backend. Use automationId/name/controlType for text extraction on pywinauto."
         await record("ui_read_text", {"xpath": marker_xpath, "root_id": ROOT_ID}, check_text, "xpath", text_error if fallback else None)
-    if not conflicts_only:
+    if cross_framework:
+        def property_refusal(answer, reason):
+            data = property_facts(answer)
+            require(data["status"] == "FAIL" and data["reason"] == reason, f"unexpected property refusal: {data}")
+            return data
+
+        def property_miss(answer, selector):
+            data = property_facts(answer)
+            require(data["status"] in ("BLOCKED", "PASS") and data.get("value") is None
+                    and answer.body.get("found") is not True, f"missing selector identified a receiver: {data}")
+            if data["status"] == "BLOCKED":
+                require(data["reason"] == SELECTOR_MISS_REASON and data["requested"] == selector,
+                        f"wrong requested selector in the refusal: {data}")
+            return data
+
+        def empty_text(answer):
+            data = text_facts(answer)
+            require_text_from_fixture(data, initial_sample["emptyReadMarker"]["text"])
+            return data
+
+        def missing_text(answer):
+            data = text_facts(answer)
+            require(data["refused"] and data["reason"].strip(), f"an absent element returned a value: {data}")
+            return data
+
+        marker = {"automation_id": TEXT_AUTOMATION_ID}
+        empty = {"automation_id": EMPTY_READ_MARKER_ID, "root_id": ROOT_ID}
+        missing = {"automation_id": ABSENT_AUTOMATION_ID}
+        conflicting = {**marker, "name": "Absent marker name", "root_id": ROOT_ID}
+        read = {"action": "read"}
+        name_read = {**read, "property": "Name"}
+        await record(prop, {**name_read, **marker}, lambda a: check_property(a, "Name", expected_text), "unscoped-name")
+        await record("ui_read_text", marker, check_text, "unscoped-marker-text")
+        await record("ui_read_text", {"name": expected_text, "root_id": ROOT_ID}, check_text, "scoped-name-text")
+        await record(prop, {**name_read, **conflicting}, lambda a: property_miss(a, conflicting), "conflicting-name")
+        await record(prop, {**read, "property": "AutomationId", **empty},
+                     lambda a: check_property(a, "AutomationId", EMPTY_READ_MARKER_ID), "present-empty-marker")
+        await record("ui_read_text", empty, empty_text, "empty-text")
+        await record(prop, {**read, **marker}, lambda a: property_refusal(a, INVALID_PROPERTY_REASON), "missing-property")
+        await record(prop, name_read, lambda a: property_refusal(a, INVALID_SELECTOR_REASON), "missing-selector")
+        await record(prop, {**name_read, **missing}, lambda a: property_miss(a, missing), "missing-target")
+        await record("ui_read_text", missing, missing_text, "missing-text-target", text_miss=True)
+    if not conflicts_only and not (cross_framework and fallback and recorder.framework == "avalonia"):
         await record("ui_get_selected_item", {"automation_id": patterns.LIST, "root_id": "PatternGroup", "xpath": "//*[@AutomationId='AbsentList']"},
                      lambda a: selected_row_evidence(a.body, initial["selected"], fallback), "xpath")
         if not fallback:
@@ -589,7 +644,8 @@ async def journey(
                     "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only or pattern_edges else "0",
                     "NATIVE_DISCOVERY_PATTERN_DUPLICATES": "1" if duplicate_ids else "0",
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps else "0",
-                    "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0"},
+                    "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0",
+                    "NATIVE_DISCOVERY_EMPTY_READ": "1" if selectors_only == "provider-read-gaps" else "0"},
             "pre_build": False,
             "stop_at_entry": False,
         },
@@ -630,7 +686,8 @@ async def journey(
         return recorder
     if selectors_only:
         await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback,
-                             selected_only=selectors_only == "selected-read", conflicts_only=selectors_only == "selector-conflicts")
+                             selected_only=selectors_only == "selected-read", conflicts_only=selectors_only == "selector-conflicts",
+                             cross_framework=selectors_only == "provider-read-gaps")
         return recorder
     if idless:
         await patterns.observe_idless(wire, recorder, oracle_dir, main_state, decoy, scope_only=idless == "named-scope")
@@ -891,16 +948,16 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "wpf-pattern-gaps"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "wpf-pattern-gaps", "provider-read-gaps"), f"unknown provider diagnostic slice: {scope}")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins")
     controls_only = scope == "winforms-controls"
     idless = scope if scope in ("named-no-id", "named-scope") else None
-    chosen = partial(journey, wpf_gaps=scope == "wpf-pattern-gaps", duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
+    chosen = partial(journey, wpf_gaps=scope == "wpf-pattern-gaps", duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read", "provider-read-gaps") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     if scope == "read-selectors":
         tools = ("ui_property", "ui_read_text", "ui_get_selected_item")
-    elif scope == "selector-conflicts":
+    elif scope in ("selector-conflicts", "provider-read-gaps"):
         tools = ("ui_property", "ui_read_text")
     elif scope in ("pattern-edges", "edge-repair"):
         tools = ("ui_toggle", "ui_select_items", "ui_set_value")
@@ -911,6 +968,6 @@ if __name__ == "__main__":
     elif scope == "selected-read":
         tools = ("ui_get_selected_item",)
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
-        frameworks=FRAMEWORKS if scope in ("pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope == "winforms-avalonia" else ("wpf",),
+        frameworks=FRAMEWORKS if scope in ("pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps") else ("wpf",),
         candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids") else None,
         reference_frameworks=("avalonia",) if scope == "edge-repair" else None)

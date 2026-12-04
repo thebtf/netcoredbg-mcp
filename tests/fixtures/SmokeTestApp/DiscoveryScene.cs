@@ -34,6 +34,7 @@ internal sealed class DiscoveryScene
     private long _sequence;
     private bool _exitRequested;
     private Form? _main;
+    private Label? _emptyReadMarker;
     private Form? _modal;
     private Form? _popup;
     private string? _mainHandle;
@@ -89,6 +90,18 @@ internal sealed class DiscoveryScene
     {
         var marker = CreateMarker(DiscoveryContract.MarkerName(role));
         var root = CreateRoot(role, marker);
+        if (role == "main" && Environment.GetEnvironmentVariable(DiscoveryContract.EmptyReadMarkerVariable) == "1")
+        {
+            _emptyReadMarker = new Label
+            {
+                Name = DiscoveryContract.EmptyReadMarkerAutomationId,
+                Text = "",
+                AccessibleName = "",
+                Location = new System.Drawing.Point(290, 30),
+                Size = new System.Drawing.Size(120, 18),
+            };
+            root.Controls.Add(_emptyReadMarker);
+        }
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             _patterns = new PatternScene();
@@ -451,6 +464,12 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
+        if (_main is not null && _emptyReadMarker is not null)
+            observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["automationId"] = _emptyReadMarker.Name,
+                ["text"] = _emptyReadMarker.Text,
+            };
         if (_patternSibling is not null && _siblingControls is not null)
             observation["patternSibling"] = new System.Text.Json.Nodes.JsonObject
             {

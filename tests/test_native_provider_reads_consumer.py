@@ -30,6 +30,7 @@ from .native_provider_reads_consumer import (
     property_facts,
     released_envelope,
     require_envelope,
+    require_text_from_fixture,
     require_uncertain_envelope,
     text_facts,
     text_profile,
@@ -207,11 +208,13 @@ def test_a_text_read_with_extra_members_is_rejected():
     assert "selector" in str(caught.value)
 
 
-def test_empty_text_is_a_success_with_the_none_source_and_is_not_the_expected_answer():
+def test_empty_text_is_a_success_only_for_an_expected_empty_receiver():
     facts = text_facts(result("ui_read_text", {"text": "", "source": "None"}))
-    assert facts == {"refused": False, "text": "", "source": "None"}
-    # The journey asks for the fixture's non-empty marker text; an empty answer is not it.
-    assert facts["text"] != "Main marker"
+    assert require_text_from_fixture(facts, "") == "None"
+    with pytest.raises(ObservationError, match="empty text"):
+        require_text_from_fixture(facts, "Main marker")
+    with pytest.raises(ObservationError, match="present empty receiver"):
+        require_text_from_fixture({**facts, "source": "Name"}, "")
     # "None" reports no strategy at all, so it belongs to neither order.
     with pytest.raises(ObservationError):
         text_profile("None")
