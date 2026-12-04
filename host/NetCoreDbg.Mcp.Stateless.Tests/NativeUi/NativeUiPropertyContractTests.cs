@@ -358,14 +358,12 @@ public sealed class NativeUiPropertyContractTests
     private static bool SubstitutesDescendants(object strategy) =>
         (bool)strategy.GetType().GetProperty("SubstitutesDescendantsForClrName")!.GetValue(strategy)!;
 
-    private static (bool Found, string? Text, string? Source) ReadFirstText(
-        Func<string, string?> read, Func<string?> descendants)
+    private static (string Text, string Source) ReadFirstText(
+        Func<string, string?> read, Func<string?> descendants, string order = "BridgeStrategies")
     {
-        var method = Method("TryReadFirstText", typeof(IReadOnlyList<>).MakeGenericType(TextStrategyType),
-            typeof(Func<string, string?>), typeof(Func<string?>), typeof(string).MakeByRefType(),
-            typeof(string).MakeByRefType());
-        var (found, values) = CallOut(method, 2, StaticField("BridgeStrategies"), read, descendants);
-        return (found, (string?)values[0], (string?)values[1]);
+        var method = Method("ReadFirstText", typeof(IReadOnlyList<>).MakeGenericType(TextStrategyType),
+            typeof(Func<string, string?>), typeof(Func<string?>));
+        return ((string, string))Invoke(method, StaticField(order), read, descendants)!;
     }
 
     [Fact]
@@ -373,7 +371,6 @@ public sealed class NativeUiPropertyContractTests
     {
         var read = ReadFirstText(StrategyAnswer, () => "descendant text");
         // ValuePattern answers nothing, TextPattern answers, so Name is never asked.
-        Assert.True(read.Found);
         Assert.Equal("TextPattern text", read.Text);
         Assert.Equal("TextPattern", read.Source);
     }
@@ -382,18 +379,19 @@ public sealed class NativeUiPropertyContractTests
     public void WhitespaceIsTextForTheReleaseBecauseAnEmptyStringIsTheOnlySkip()
     {
         var read = ReadFirstText(source => source == "ValuePattern" ? "  " : "later", () => null);
-        Assert.True(read.Found);
         Assert.Equal("  ", read.Text);
         Assert.Equal("ValuePattern", read.Source);
     }
 
-    [Fact]
-    public void AnElementWithNoTextIsTheReleasedEmptyResultWithTheNoneSource()
+    [Theory]
+    [InlineData("BridgeStrategies")]
+    [InlineData("FallbackStrategies")]
+    public void AnEmptyValueDoesNotTurnAnUnreadableProviderIntoASuccess(string order)
     {
-        var read = ReadFirstText(_ => null, () => string.Empty);
-        Assert.False(read.Found);
-        Assert.Equal(string.Empty, read.Text);
-        Assert.Equal("None", read.Source);
+        Assert.Equal(("", "None"), ReadFirstText(_ => null, () => string.Empty, order));
+        var failure = Assert.Throws<TargetInvocationException>(() =>
+            ReadFirstText(_ => null, () => throw new InvalidOperationException("Unreadable descendants"), order));
+        Assert.IsType<InvalidOperationException>(failure.InnerException);
     }
 
     private static string? StrategyAnswer(string source) => source == "TextPattern" ? "TextPattern text" : null;
@@ -404,13 +402,11 @@ public sealed class NativeUiPropertyContractTests
     public void AClrTypeNameIsReplacedByTheVisibleDescendantText()
     {
         var replaced = ReadFirstText(ClrName, () => "Cue text");
-        Assert.True(replaced.Found);
         Assert.Equal("Cue text", replaced.Text);
         Assert.Equal("TextDescendants", replaced.Source);
 
         // With no descendant text the name is kept exactly as read.
         var kept = ReadFirstText(ClrName, () => string.Empty);
-        Assert.True(kept.Found);
         Assert.Equal("MyApp.Views.CuePanel", kept.Text);
         Assert.Equal("Name", kept.Source);
 

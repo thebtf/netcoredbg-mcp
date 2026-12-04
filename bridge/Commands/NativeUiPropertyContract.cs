@@ -386,8 +386,8 @@ internal static class NativeUiPropertyContract
     /// when that text exists, exactly as the release does. An element with no text at all
     /// is the released empty result with source <c>None</c>, not a failure.
     /// </summary>
-    internal static bool TryReadFirstText(IReadOnlyList<TextStrategy> strategies, Func<string, string?> read,
-        Func<string?> readDescendants, out string text, out string source)
+    internal static (string Text, string Source) ReadFirstText(IReadOnlyList<TextStrategy> strategies,
+        Func<string, string?> read, Func<string?> readDescendants)
     {
         foreach (var strategy in strategies)
         {
@@ -400,21 +400,13 @@ internal static class NativeUiPropertyContract
             {
                 var descendants = readDescendants();
                 if (!string.IsNullOrEmpty(descendants))
-                {
-                    text = descendants;
-                    source = DescendantsSource;
-                    return true;
-                }
+                    return (descendants, DescendantsSource);
             }
 
-            text = value;
-            source = strategy.Source;
-            return true;
+            return (value, strategy.Source);
         }
 
-        text = string.Empty;
-        source = "None";
-        return false;
+        return (string.Empty, "None");
     }
 
     /// <summary>The released source label for text joined from visible Text descendants.</summary>

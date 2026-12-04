@@ -467,9 +467,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     {
         try
         {
-            return NativeUiPropertyContract.TryReadFirstText(NativeUiPropertyContract.BridgeStrategies,
+            (text, source) = NativeUiPropertyContract.ReadFirstText(NativeUiPropertyContract.BridgeStrategies,
                 strategy => ReadStrategy(element, strategy), () => DescendantText(automation, element, pid, boundary,
-                    rootCount), out text, out source);
+                    rootCount));
+            return true;
         }
         catch (Exception)
         {

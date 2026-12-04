@@ -159,9 +159,9 @@ internal static partial class NativeUiFallbackReader
     {
         try
         {
-            return NativeUiPropertyContract.TryReadFirstText(NativeUiPropertyContract.FallbackStrategies,
-                strategy => ReadStrategy(element, strategy),
-                () => DescendantText(automation, element, launch, processId), out text, out source);
+            (text, source) = NativeUiPropertyContract.ReadFirstText(NativeUiPropertyContract.FallbackStrategies,
+                strategy => ReadStrategy(element, strategy), () => DescendantText(automation, element, launch, processId));
+            return true;
         }
         catch (Exception)
         {
