@@ -88,7 +88,9 @@ def outcome(exchange):
 
 
 RETAINED_READS = frozenset(('get_debug_state', 'get_output_tail', 'get_modules', 'get_progress', 'list_breakpoints',
-                            'list_snapshots', 'diff_snapshots', 'get_build_diagnostics', 'search_output', 'output_assert_since'))
+                            'list_snapshots', 'diff_snapshots', 'get_build_diagnostics', 'search_output', 'output_assert_since',
+                            'get_threads', 'get_exception_info', 'get_loaded_sources', 'read_memory',
+                            'disassemble', 'get_locations'))
 
 
 def effective_annotations(raw):
