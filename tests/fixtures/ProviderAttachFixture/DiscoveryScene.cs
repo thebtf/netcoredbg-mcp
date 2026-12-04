@@ -37,6 +37,7 @@ internal sealed class DiscoveryScene
 
     private DiscoveryPostResult? _post;
     private readonly FocusSceneState? _focus;
+    private readonly ThemeScene? _theme;
 
     private long _sequence;
     private bool _exitRequested;
@@ -54,6 +55,8 @@ internal sealed class DiscoveryScene
             _decoy = new DecoySceneState();
         else if (focus)
             _focus = new FocusSceneState();
+        if (!decoy && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OBSERVE_THEME") == "1")
+            _theme = new ThemeScene();
         _writer = new DiscoveryObservationWriter(
             directory,
             decoy ? DiscoveryContract.DecoyObservationFileName : null);
@@ -84,6 +87,7 @@ internal sealed class DiscoveryScene
             _main.Show();
             _main.UpdateLayout();
             _focus?.Start(_main);
+            _theme?.Start(_main);
         }
 
         _timer.Start();
@@ -115,6 +119,7 @@ internal sealed class DiscoveryScene
             // whose row is selected when the scene is built and one that never is.
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+            _theme?.Add(content);
         }
 
         var root = new GroupBox
@@ -565,6 +570,7 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
             _focus?.Snapshot());
+        if (_theme is not null) observation["theme"] = _theme.Observation();
         _writer.Write(observation, force);
     }
 }

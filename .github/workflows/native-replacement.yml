@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
+  ${{ inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
+      inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -31,6 +32,7 @@ on:
             winforms-modal,
             owned-reads,
             owned-window-states,
+            theme-effects,
           ]
         default: qualification
         required: true
@@ -352,7 +354,7 @@ jobs:
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-032' && inputs.scope == 'theme-effects') || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
@@ -370,6 +372,9 @@ jobs:
           if (($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) -or
               ($env:PARITY_CARD -ne 'NCD-029' -and $env:PARITY_MODE -in @('owned-reads','owned-window-states'))) {
             throw 'Invalid scope for window qualification.'
+          }
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -eq 'theme-effects')) {
+            throw 'Theme effects require the dedicated NCD-032 scope.'
           }
           if ($env:PARITY_MODE -eq 'winforms-modal' -and $env:PARITY_CARD -ne 'NCD-028') {
             throw 'The WinForms modal diagnostic applies only to NCD-028.'
@@ -514,7 +519,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Prepare the released reference bridge and owned desktop fixtures
-        if: ((env.PARITY_CARD == 'NCD-028' || env.PARITY_CARD == 'NCD-029') && env.PARITY_MODE == 'qualification') || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'owned-window-states'
+        if: ((env.PARITY_CARD == 'NCD-028' || env.PARITY_CARD == 'NCD-029') && env.PARITY_MODE == 'qualification') || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -563,8 +568,12 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter
           python -m tests.native_window_state_consumer
 
+      - name: Compare both installed theme routes and verify account restoration
+        if: env.PARITY_CARD == 'NCD-032' && env.PARITY_MODE == 'theme-effects'
+        run: python -m tests.native_theme_consumer
+
       - name: Retain the window diagnostic and original client frames
-        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'owned-window-states')
+        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

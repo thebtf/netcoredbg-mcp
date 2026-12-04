@@ -1,4 +1,4 @@
-"""Run one read-only WPF tool slice on each installed backend; never issue a full-card receipt."""
+"""Run one WPF diagnostic slice on each installed backend; never issue a full-card receipt."""
 
 import asyncio
 import os
@@ -59,11 +59,14 @@ def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_
     allowed_stages = {'reads': 'owned-reads', 'controls': 'owned-window-states', 'foreground': 'owned-window-states', 'foreground-denial': 'owned-window-states'}
     mode_ok = (env['PARITY_MODE'] == 'qualification' and card == 'NCD-029' and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else env['PARITY_MODE'] == scope)
+    theme_effects = card == "NCD-032" and scope == "theme-effects"
     require(
-        env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and mode_ok,
+        env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states") or theme_effects) and mode_ok,
         "wrong hosted diagnostic scope",
     )
     profiles = diagnostic_profiles(env.get("PARITY_READ_PROFILE", "both"))
+    if theme_effects:
+        require(profiles == ("primary", "fallback"), "theme diagnostic requires both installed backends")
     run_id, attempt, job_id = (
         int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "PARITY_JOB_ID")
     )
@@ -181,6 +184,8 @@ def run(card, tools, journey, *, fallback=None, scope="owned-reads", maintained_
                 cleanup.is_file() and drained(load(cleanup)),
                 f"{label}: cleanup unconfirmed; no further fixture may start",
             )
+            if theme_effects:
+                require(label not in errors, f"{label}: theme proof interrupted; no further fixture may start: {errors}")
         if set(sides) == {"reference", "candidate"}:
             try:
                 if maintained_foreground:
