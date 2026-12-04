@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
+  ${{ inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-admission' && 'Windows mux namespace inspection / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'encoding' && 'MCP encoding without a target / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -30,7 +31,7 @@ on:
       mcp_journey:
         description: Combined, isolated mux, or raw result encoding without a target
         type: choice
-        options: [full, mux, encoding]
+        options: [full, mux, encoding, mux-admission]
         default: full
       mcp_platform:
         description: Run both systems or only the affected MCP consumer
@@ -571,9 +572,70 @@ jobs:
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
 
+  mux-admission:
+    name: NCD-043 / Windows namespace inspection
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-admission'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: thebtf/mcp-mux
+          ref: 094bc5655fcffb2a2558651824da2ac58fe12927
+          path: .work/mux-release-source
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.25.x
+          cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Allocate the ordinary private namespace and read its original maintenance authority
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install psutil==7.2.2
+          $out = Join-Path $env:RUNNER_TEMP "mux-admission-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $env:NCD043_OBSERVATION = Join-Path $out 'namespace.json'
+          $layout = @'
+          import json, os, tempfile
+          from pathlib import Path
+          from tests.native_protocol_mux import ambient_temp, layout, private_namespace
+          from tests.native_protocol_content_runner import mux_scratch_parent
+          root = Path(tempfile.mkdtemp(prefix="n43-", dir=mux_scratch_parent("windows-x64", os.environ)))
+          where = layout(root, "reference")
+          for name in ("private", "temp", "home", "evidence"):
+              where[name].mkdir(parents=True)
+          space = private_namespace("windows-x64", where["temp"], root, Path(ambient_temp("windows-x64")))
+          print(json.dumps({"root": str(root), "control": space["control"]}))
+          '@ | python - | ConvertFrom-Json
+          $env:NCD043_NAMESPACE_ROOT = $layout.root
+          $env:NCD043_CONTROL = $layout.control
+          $mux = Join-Path $env:GITHUB_WORKSPACE '.work/mux-release-source'
+          if ((git -C $mux rev-parse HEAD) -ne '094bc5655fcffb2a2558651824da2ac58fe12927') { throw 'Wrong mux source.' }
+          $probe = Join-Path $mux 'muxcore/daemon/ncd043_admission_windows_test.go'
+          if (Test-Path -LiteralPath $probe) { throw 'Existing probe would be overwritten.' }
+          Copy-Item tests/fixtures/MuxMaintenanceAdmission/maintenance_admission_windows_test.go -Destination $probe
+          Push-Location (Join-Path $mux 'muxcore')
+          try { go test -count=1 -run '^TestNCD043AllocatedNamespaceAdmission$' -v ./daemon } finally { Pop-Location }
+          if (!(Test-Path -LiteralPath $env:NCD043_OBSERVATION -PathType Leaf)) { throw 'No namespace observations.' }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mux-admission-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/namespace.json
+          if-no-files-found: error
+
   content:
     name: NCD-043 / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
