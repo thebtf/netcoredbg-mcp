@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
+  ${{ inputs.card == 'NCD-038' && inputs.scope == 'inspection-cancellation' && 'Native inspection controlled cancellation / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
@@ -36,6 +37,7 @@ on:
             owned-reads,
             monitor-lifetime,
             owned-window-states,
+            inspection-cancellation,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -89,8 +91,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'preflight' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'qualification' && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
     steps:
+      - name: Reject an unrelated inspection scope
+        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation'
+        shell: bash
+        run: |
+          echo 'Use qualification, preflight or inspection-cancellation for NCD-038.' >&2
+          exit 1
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
@@ -104,18 +112,21 @@ jobs:
       - name: Check published inspection argument defaults without starting a debuggee
         if: inputs.scope == 'preflight'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults'
+      - name: Observe an admitted held step and cancellation over MCP with a controlled console adapter
+        if: inputs.scope == 'inspection-cancellation'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep'
       - uses: actions/setup-python@v6
-        if: inputs.scope != 'preflight'
+        if: inputs.scope == 'qualification'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
-        if: inputs.scope != 'preflight'
+        if: inputs.scope == 'qualification'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe two installed console peers and their owned debuggee lifetimes
-        if: inputs.scope != 'preflight'
+        if: inputs.scope == 'qualification'
         run: python -m tests.native_inspection_runner ${{ matrix.platform }}
       - name: Retain the original client, fixture and ownership evidence
-        if: always() && inputs.scope != 'preflight'
+        if: always() && inputs.scope == 'qualification'
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-038-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

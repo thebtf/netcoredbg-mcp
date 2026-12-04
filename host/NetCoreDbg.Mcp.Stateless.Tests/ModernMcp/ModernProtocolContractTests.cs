@@ -1628,6 +1628,55 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: "hold")),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "inspection-cancel-owner" };
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var token = observation.Token;
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        await driver.WaitForFixtureEventAsync("stopped", token);
+        _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+        var before = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
+        Assert.Equal("stopped", before["state"]?.GetValue<string>());
+        var oldFrame = Assert.IsType<JsonArray>(before["data"]?["frames"])[0]!["id"]!.GetValue<int>();
+        var request = new RequestId("inspection-held-step");
+        var pending = driver.CallToolRawAsync("step_over", new JsonObject(), owner, request, timeout: TimeSpan.FromSeconds(15));
+        try
+        {
+            await driver.WaitForFixtureRecordAsync("next-response-gated", token);
+            Assert.False(pending.IsCompleted);
+            await driver.Client.SendNotificationAsync(NotificationMethods.CancelledNotification,
+                new CancelledNotificationParams { RequestId = request }, cancellationToken: token);
+            var cancelled = await Assert.ThrowsAsync<McpProtocolException>(async () => await pending.WaitAsync(token));
+            Assert.Equal(0, (int)cancelled.ErrorCode);
+            Assert.Equal("Request cancelled", cancelled.Message);
+        }
+        finally
+        {
+            driver.ReleaseNextResponse();
+        }
+
+        var stale = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject { ["frame_id"] = oldFrame }, owner);
+        Assert.NotNull(stale["error"]);
+        var stop = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+        Assert.Equal("idle", stop["state"]?.GetValue<string>());
+        Assert.True(stop["data"]?["success"]?.GetValue<bool>());
+        var actions = await driver.ReadNativeActionsAsync();
+        Assert.Single(actions, action => action.Kind == "request" && action.Command == "next");
+        Assert.DoesNotContain(actions, action => action.Kind == "request" && action.Command == "scopes");
+    }
+
+    [Fact]
     public async Task LegacyCompat_OwnerCanStopDuringPendingStep()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
