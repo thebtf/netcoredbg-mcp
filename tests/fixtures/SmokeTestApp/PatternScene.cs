@@ -33,6 +33,13 @@ internal sealed class PatternScene
         _list.SelectedIndexChanged += (_, _) => _events.SelectionChanged();
     }
 
+    internal bool OpenDropdown()
+    {
+        if (_branch.DroppedDown) return false;
+        _branch.DroppedDown = true;
+        return _branch.DroppedDown;
+    }
+
     internal bool ReplaceButton()
     {
         if (_button.Name != "PatternInvoke" || _button.Parent is not { } panel) return false;

@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
+  ${{ inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
+      inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
       (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
       (inputs.scope == 'winforms-modal' || (!inputs.scope && github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[diagnose-winforms]'))) && 'Window diagnostic / NCD-028' ||
@@ -314,12 +315,46 @@ jobs:
         shell: pwsh
         run: dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$env:RUNNER_TEMP/bootstrap-build" -nr:false
 
+  expanded-root:
+    name: NCD-030 / WinForms expanded root inspection
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-030' && inputs.scope == 'owned-reads' && inputs.provider_slice == 'expanded-root'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Observe the original WinForms control before and after the fixture opens its list
+        shell: pwsh
+        env:
+          NCD_EXPANDED_PROBE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong worker or source.' }
+          $root = Join-Path $env:RUNNER_TEMP "expanded-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          dotnet publish tests/fixtures/SmokeTestApp/SmokeTestApp.csproj -c Debug -o (Join-Path $root 'fixture')
+          dotnet run --project tests/fixtures/WinFormsExpandedProbe/WinFormsExpandedProbe.csproj -c Debug
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: expanded-root-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expanded-${{ github.run_id }}-${{ github.run_attempt }}/expanded.json
+          if-no-files-found: error
+
   parity:
     name: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }} / windows-x64
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-030' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-030' && inputs.provider_slice != 'expanded-root') || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:

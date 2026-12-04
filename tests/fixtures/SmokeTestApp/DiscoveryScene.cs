@@ -309,6 +309,8 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.OpenPatternDropdown:
+                return _patterns?.OpenDropdown() == true || Refuse("no closed pattern dropdown");
             case DiscoveryContract.ReplacePatternButton:
                 return _patterns?.ReplaceButton() == true || Refuse("no original button to replace");
             case DiscoveryContract.PatternSample:
