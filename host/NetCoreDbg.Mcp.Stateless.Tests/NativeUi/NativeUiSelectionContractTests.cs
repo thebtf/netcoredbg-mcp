@@ -319,7 +319,8 @@ public sealed class NativeUiSelectionContractTests
         var args = new JsonObject { ["automation_id"] = "PatternList", ["root_id"] = "PatternGroup" };
         var observe = session.GetMethod("ObserveLegacyAsync", members)!;
         var result = await (Task<JsonObject>)observe.Invoke(owner,
-            [string.Empty, target, 321L, name, args, window, (Func<bool>)(() => false), CancellationToken.None, null])!;
+            [string.Empty, target, 321L, name, args, window, (Func<bool>)(() => false), CancellationToken.None,
+                /* fallback */ null, /* snapshot */ false])!;
         Assert.Equal(code, result["code"]!.GetValue<string>());
         Assert.False(result.ContainsKey("target"));
         Assert.False(result.ContainsKey("data"));
