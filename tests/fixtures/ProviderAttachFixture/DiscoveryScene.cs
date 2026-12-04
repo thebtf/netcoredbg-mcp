@@ -354,6 +354,8 @@ internal sealed class DiscoveryScene
             case DiscoveryContract.FocusControlB:
                 return ApplyFocus(command.Action);
 
+            case DiscoveryContract.ClipFocusField:
+                return _focus?.ClipRealizedControl() == true || Refuse("the original field was not clipped");
             case DiscoveryContract.DeferFocusField:
                 return _focus?.DeferControlUntilActivated() == true || Refuse("the original field was not deferred in its background window");
             case DiscoveryContract.FocusSample:

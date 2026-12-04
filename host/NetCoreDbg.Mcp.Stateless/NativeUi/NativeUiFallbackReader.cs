@@ -61,6 +61,7 @@ internal static class NativeUiFallbackContainment
 /// </summary>
 internal static class NativeUiFallbackReader
 {
+    internal enum SearchMode { Visible, VisibleRichTitle, RealizedFocus }
     private const int UiaProcessId = 30002;
     private const int UiaControlType = 30003;
     private const int UiaName = 30005;
@@ -623,7 +624,7 @@ internal static class NativeUiFallbackReader
     /// empty. Only two confirmed matches prove ambiguity.
     /// </summary>
     internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, bool useRichTitle = false)
+        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
     {
         var context = new ReadContext(automation, processId, rootHwnd);
         var pending = new Queue<IUIAutomationElement>();
@@ -653,7 +654,8 @@ internal static class NativeUiFallbackReader
                     continue;
 
                 case ElementScope.Content:
-                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType, useRichTitle)))
+                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType, mode),
+                        visibleOnly: mode != SearchMode.RealizedFocus))
                     {
                         case FallbackMatch.Confirmed:
                             match ??= current;
@@ -689,9 +691,10 @@ internal static class NativeUiFallbackReader
     /// released default: the tolerant row reads exist for the published payload, where an
     /// unread field is reported as its default, and must not decide a match.
     /// </summary>
-    private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType, bool useRichTitle)
+    private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType, SearchMode mode)
     {
-        var visible = TryReadInt(element, UiaIsOffscreen, out var offscreen);
+        var offscreen = 0;
+        var visible = mode != SearchMode.RealizedFocus && TryReadInt(element, UiaIsOffscreen, out offscreen);
         var actualId = string.Empty;
         var actualName = string.Empty;
         var actualType = 0;
@@ -699,7 +702,7 @@ internal static class NativeUiFallbackReader
         var automationId = inspect && wantedId is not null && TryReadString(element, UiaAutomationId, out actualId);
         var controlType = inspect && wantedType is not null && TryReadInt(element, UiaControlType, out actualType);
         var viable = (!automationId || actualId == wantedId) && (!controlType || string.Equals(ControlTypeName(actualType), wantedType, StringComparison.OrdinalIgnoreCase));
-        var name = inspect && viable && wantedName is not null && (useRichTitle ? TryFocusTitle(element, wantedName, out actualName) : TryReadString(element, UiaName, out actualName));
+        var name = inspect && viable && wantedName is not null && (mode == SearchMode.VisibleRichTitle ? TryFocusTitle(element, wantedName, out actualName) : TryReadString(element, UiaName, out actualName));
         return new NativeUiFallbackSelection.MatchFacts(
             visible,
             visible && offscreen == 0,

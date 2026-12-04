@@ -112,7 +112,8 @@ internal static class NativeControlFocus
             var missing = false;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
             {
-                var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd, useRichTitle: !primary);
+                var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd,
+                    mode: primary ? NativeUiFallbackReader.SearchMode.RealizedFocus : NativeUiFallbackReader.SearchMode.VisibleRichTitle);
                 if (found.Outcome == NativeUiFallbackReader.SearchOutcome.Unique) return found.Element;
                 missing = found.Outcome == NativeUiFallbackReader.SearchOutcome.Missing;
                 refused = found.Outcome switch

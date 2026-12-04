@@ -216,6 +216,19 @@ async def observe(wire, recorder, oracle, decoy, before, profile):
         witness_log(oracle.directory, f'confirmed-focus:{ordinary.request["id"]}', raw)
         recorder.record('realized-background-focus', 'B ranked first before the call and the original A2 received focus',
                         {'reply': ordinary.envelope, 'keyboard': current}, [ordinary])
+        await oracle.moved(FOCUS_A, next_request=wire.next_id)
+        clipped = await sample_raw(oracle, wire.next_id, 'clip-control-a2')
+        field = clipped['focus']['clipA2']
+        require(field['loaded'] is True and field['providerOffscreen'] is True and field['top'] >= field['viewport'] > 0 and
+                clipped['focus']['keyboard'] == CONTROL_A and clipped['focus']['foregroundRole'] == 'A' and snapshot(clipped) == before,
+                'A2 must exist below the actual scroll viewport before focusing it')
+        reveal = await call(wire, 'ui_set_focus', {'automation_id': CONTROL_A2})
+        raw = await sample_raw(oracle, wire.next_id)
+        require(reveal.error is None and reveal.body.get('focused') is True, f'provider focus of clipped A2 failed: {reveal.envelope}')
+        current = focus_transition(clipped['focus']['keyboard'], raw, CONTROL_A2, before)
+        witness_log(oracle.directory, f'confirmed-focus:{reveal.request["id"]}', raw)
+        recorder.record('clipped-realized-focus', 'the original realized field was below its viewport before obtaining keyboard focus',
+                        {'reply': reveal.envelope, 'keyboard': current, 'wasOffscreen': field['providerOffscreen']}, [reveal])
     # Both peers must refuse this absent control. Supplying an empty XPath is not an XPath observation.
     selector = {'automation_id': 'MissingControlOutsideFocusScene', 'xpath': "//*[@AutomationId='MissingControlOutsideFocusScene']"}
     refused = await call(wire, 'ui_set_focus', selector)

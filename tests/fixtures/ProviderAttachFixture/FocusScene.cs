@@ -29,6 +29,7 @@ internal sealed class FocusSceneState
     private TextBox? _controlA2;
     private TextBox? _controlB;
     private Panel? _deferredParent;
+    private ScrollViewer? _clip;
     private int _mainStateChanges, _secondStateChanges, _secondClosed;
     private string? _mainHandle;
     private string? _secondHandle;
@@ -78,6 +79,34 @@ internal sealed class FocusSceneState
         _deferredParent = parent;
         parent.Children.Remove(_controlA2);
         return true;
+    }
+
+    internal bool ClipRealizedControl()
+    {
+        if (_main?.IsActive != true || _controlA2?.Parent is not Panel panel || _controlA2.IsKeyboardFocused || _clip is not null) return false;
+        var index = panel.Children.IndexOf(_controlA2);
+        panel.Children.RemoveAt(index);
+        var content = new StackPanel();
+        content.Children.Add(new Border { Height = 200 });
+        AutomationProperties.SetIsOffscreenBehavior(_controlA2, IsOffscreenBehavior.FromClip);
+        content.Children.Add(_controlA2);
+        _clip = new ScrollViewer { Height = 44, Content = content, CanContentScroll = false, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden };
+        panel.Children.Insert(index, _clip);
+        _main.UpdateLayout();
+        return _controlA2.IsLoaded;
+    }
+
+    private JsonObject? ClipObservation()
+    {
+        if (_clip is null || _controlA2 is null) return null;
+        var peer = System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(_controlA2);
+        return new JsonObject
+        {
+            ["loaded"] = _controlA2.IsLoaded,
+            ["top"] = _controlA2.TranslatePoint(new Point(), _clip).Y,
+            ["viewport"] = _clip.ViewportHeight,
+            ["providerOffscreen"] = peer?.IsOffscreen()
+        };
     }
 
     internal void CloseRemainingWindow()
@@ -202,6 +231,7 @@ internal sealed class FocusSceneState
 
             ["rankedWindowRole"] = ranked == _mainHandle ? "A" : ranked == _secondHandle ? "B" : null,
             ["focusFieldDeferred"] = _deferredParent is not null,
+            ["clipA2"] = ClipObservation(),
             ["observedForegroundHwnd"] = foreground == IntPtr.Zero ? null : foreground.ToInt64(),
             ["observedForegroundPid"] = foreground != IntPtr.Zero && GetWindowThreadProcessId(foreground, out var fgPid) != 0 ? fgPid : null,
             ["foregroundRole"] = foregroundText == _mainHandle ? "A" : foregroundText == _secondHandle ? "B" : null,

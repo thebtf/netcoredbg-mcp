@@ -198,7 +198,7 @@ def assemble(output, stamp, *, store):
                       {'invalid-width', 'invalid-height', 'refused:Discovery', 'refused:Discovery Decoy', 'refused-foreign-geometry', 'AC-029-2'})
             if case == CASES[0] and profile == 'primary':
                 needed.update(('default-before-selection','initial/named-b','focus-before-default','initial/tool:ui_maximize_window',
-                               'initial/tool:ui_restore_window','initial/switched-b','initial/reselected-a','minimized-control-focus','realized-control-focus','realized-background-focus'))
+                               'initial/tool:ui_restore_window','initial/switched-b','initial/reselected-a','minimized-control-focus','realized-control-focus','realized-background-focus','clipped-realized-focus'))
             if case == CASES[1] and profile == 'primary': needed.add('stale-secondary')
             selected = [r for r in pool if r[1] in needed]
             require({r[1] for r in selected} == needed, 'missing transition or refusal witnesses for ' + case)
