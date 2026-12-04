@@ -20,7 +20,7 @@ import psutil
 
 from .native_install_preservation import bare_environment, environment, run
 from .native_install_runner import admit, require, save, sha256
-from .native_install_target_trace import TargetRuntimeTrace
+from .native_install_target_trace import AdapterImageTrace, TargetRuntimeTrace
 
 MARKER = 'InstallScopeMarker'
 PROFILE = 'NCD_INSTALL_PROFILE'
@@ -324,6 +324,10 @@ class Family:
                 'adapterSeenMs': seen(adapter), 'targetSeenMs': seen(target),
                 'adapterBirth': born(adapter), 'targetBirth': born(target)}
 
+    def current_adapters(self, adapter_path):
+        return [key for key, row in self.seen.items() if self.state[key]['round'] > self.opened and
+                row['image'] and same_file(row['image'], adapter_path)]
+
     def current_targets(self):
         return [key for key, row in self.seen.items() if row['target'] and self.state[key]['round'] > self.opened]
 
@@ -463,6 +467,11 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
             return result
 
         runtime_env = {**env, **config.get('env', {})}
+        adapter_trace = None
+        if INTEL_MAC and launches and os.environ.get('NCD_INTEL_RUNTIME_OBSERVE') == '1':
+            private = scratch.enter_context(tempfile.TemporaryDirectory(prefix='.peer-runtime-', dir=project.parent.parent))
+            adapter_trace = AdapterImageTrace(private)
+            runtime_env.update(adapter_trace.environment())
         params = StdioServerParameters(command=config['command'], args=config['args'], env=runtime_env, cwd=cwd)
         target = project.parent / 'bin/Debug/net8.0/NativePauseApp.dll'
         markers, undiscovered, failed_entry = [], None, None
@@ -527,6 +536,10 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                         await asyncio.gather(pending, return_exceptions=True)
                                 event(**start_window(family, receipt, marker, failure, start,
                                                      wall_requested, time.monotonic(), time.time()))
+                                if adapter_trace is not None and not prebuild:
+                                    adapter_path = runtime_env['NETCOREDBG_PATH']
+                                    event(kind='adapter-images', boundary='start-reply', launch=marker,
+                                          **adapter_trace.observe(family.current_adapters(adapter_path), adapter_path))
                                 if receipt is not None and (failure is not None or start.get('success') is not True):
                                     failed_entry = (marker, receipt)
                                 if failure is not None:

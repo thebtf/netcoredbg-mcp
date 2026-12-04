@@ -24,6 +24,29 @@ def test_resolution_and_load_are_independent_and_raw_paths_do_not_leave_the_priv
     assert trace.observe([(42, 123.0), (42, 124.0)])['loadedCoreClr'] is None
 
 
+def test_adapter_images_need_the_exact_owned_adapter_not_server_or_target(tmp_path):
+    from tests.native_install_target_trace import AdapterImageTrace
+    trace = AdapterImageTrace(tmp_path)
+    exe = '/owned/debugger/netcoredbg'
+    trace.path.write_text(f'dyld[40]: <{UUID}> {FX}/libmscordbi.dylib\n'
+                          f'dyld[42]: <{UUID}> /owned/debugger/libdbgshim.dylib\n'
+                          f'dyld[42]: searching path: {FX}/libmscordbi.dylib\n', encoding='utf-8')
+    facts = trace.observe([(42, 101.0)], exe)
+    assert facts['adapterLifetimeCount'] == 1
+    assert facts['loaded']['libdbgshim.dylib']['adjacentToAdapter'] is True
+    assert facts['loaded']['libmscordbi.dylib'] is None
+    assert '/owned/debugger' not in str(facts)
+    with trace.path.open('a', encoding='utf-8') as stream:
+        stream.write(f'dyld[42]: <{UUID}> {FX}/libmscordbi.dylib\n')
+    facts = trace.observe([(42, 101.0)], exe)
+    assert facts['loaded']['libmscordbi.dylib']['frameworkPatch'] == '8.0.13'
+    assert facts['loaded']['libmscordbi.dylib']['birth'] == 101.0
+    with trace.path.open('a', encoding='utf-8') as stream:
+        stream.write(f'dyld[42]: <{UUID}> /another/libmscordbi.dylib\n')
+    assert trace.observe([(42, 101.0)], exe)['loaded']['libmscordbi.dylib'] is None
+    assert all(v is None for v in trace.observe([(42, 101.0), (42, 102.0)], exe)['loaded'].values())
+
+
 def test_search_paths_silence_conflicting_summaries_and_partial_lines_are_not_loads(tmp_path):
     trace = TargetRuntimeTrace(tmp_path)
     trace.host.write_text('--- Summary of all frameworks:\n' + SUMMARY + SUMMARY.replace('8.0.13', '8.0.14'), encoding='utf-8')

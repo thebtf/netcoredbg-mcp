@@ -1,4 +1,4 @@
-"""Target-only diagnostics for the first owned Intel macOS launch, outside the uploaded evidence tree."""
+"""Launch-scoped Intel macOS diagnostics; raw files are outside the uploaded evidence tree."""
 import os
 import re
 import stat
@@ -9,7 +9,7 @@ _MAX = 8 * 1024 * 1024
 _PATCH = r'[0-9]+\.[0-9]+\.[0-9]+'
 _FRAMEWORK = re.compile(r"\s+framework:'Microsoft\.NETCore\.App', lowest requested version='[^']+', "
                         rf"found version='({_PATCH})', effective reference version='[^']+' [^\n]+, folder=(/[^\n]+)")
-_IMAGE = re.compile(r'dyld\[([1-9][0-9]*)\]: <([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}|no uuid)> (/[^\n]+/libcoreclr\.dylib)')
+_IMAGE = re.compile(r'dyld\[([1-9][0-9]*)\]: <([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}|no uuid)> (/[^\n]+/(?:libcoreclr|libdbgshim|libmscordbi)\.dylib)')
 
 
 def _lines(path):
@@ -29,6 +29,44 @@ def _lines(path):
                 yield line.rstrip(b'\r\n').decode('utf-8', errors='replace')
     except OSError:
         return
+
+
+def _loaded_images(path, lifetimes, names):
+    result = dict.fromkeys(names)
+    if len(lifetimes) != 1:
+        return result
+    pid, birth = lifetimes[0]
+    images = {}
+    for line in _lines(path):
+        row = _IMAGE.fullmatch(line)
+        if row and int(row[1]) == pid:
+            parent = PurePosixPath(row[3]).parent
+            name = PurePosixPath(row[3]).name
+            if name in result:
+                images.setdefault(name, set()).add((row[2], parent))
+    for name, matches in images.items():
+        if len(matches) != 1:
+            continue
+        uuid, parent = matches.pop()
+        patch = parent.name if parent.parent.name == 'Microsoft.NETCore.App' and re.fullmatch(_PATCH, parent.name) else None
+        result[name] = ({'pid': pid, 'birth': birth, 'image': name, 'uuid': uuid, 'frameworkPatch': patch}, parent)
+    return result
+
+
+class AdapterImageTrace:
+    def __init__(self, private_directory):
+        self.path = Path(private_directory) / 'peer-images.trace'
+        os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
+    def environment(self):
+        return {'DYLD_PRINT_LIBRARIES': '1', 'DYLD_PRINT_TO_FILE': str(self.path)}
+
+    def observe(self, adapter_lifetimes, adapter_path):
+        matches = _loaded_images(self.path, adapter_lifetimes, ('libdbgshim.dylib', 'libmscordbi.dylib', 'libcoreclr.dylib'))
+        directory = os.path.realpath(os.path.dirname(adapter_path))
+        return {'source': 'owned-peer-loader-file', 'adapterLifetimeCount': len(adapter_lifetimes),
+                'loaded': {name: None if item is None else {**item[0], 'adjacentToAdapter': os.path.realpath(item[1]) == directory}
+                           for name, item in matches.items()}}
 
 
 class TargetRuntimeTrace:
@@ -55,18 +93,7 @@ class TargetRuntimeTrace:
                     patches.add(patch)
             elif not line.startswith('     framework:'):
                 summary = False
-        loaded = None
-        if len(target_lifetimes) == 1:
-            images = set()
-            pid, birth = target_lifetimes[0]
-            for line in _lines(self.loader):
-                row = _IMAGE.fullmatch(line)
-                if row and int(row[1]) == pid:
-                    images.add((row[2], row[3]))
-            if len(images) == 1:
-                uuid, image = images.pop()
-                parent = PurePosixPath(image).parent
-                patch = parent.name if parent.parent.name == 'Microsoft.NETCore.App' and re.fullmatch(_PATCH, parent.name) else None
-                loaded = {'pid': pid, 'birth': birth, 'image': 'libcoreclr.dylib', 'uuid': uuid, 'frameworkPatch': patch}
+        match = _loaded_images(self.loader, target_lifetimes, ('libcoreclr.dylib',))['libcoreclr.dylib']
+        loaded = match[0] if match else None
         return {'source': 'owned-target-launch-files', 'frameworkPatch': patches.pop() if len(patches) == 1 else None,
                 'loadedCoreClr': loaded, 'targetLifetimeCount': len(target_lifetimes)}
