@@ -581,7 +581,7 @@ async def journey(
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
     if pattern_edges:
-        await patterns.observe_pattern_edges(wire, recorder, oracle_dir, main_state, decoy, fallback)
+        await patterns.observe_pattern_edges(wire, recorder, oracle_dir, main_state, decoy, fallback, repair=pattern_edges == "edge-repair")
         return recorder
     if selectors_only:
         await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback, selected_only=selectors_only == "selected-read")
@@ -845,19 +845,20 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selected-read", "pattern-edges"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selected-read", "pattern-edges", "edge-repair"), f"unknown provider diagnostic slice: {scope}")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins")
     controls_only = scope == "winforms-controls"
     idless = scope if scope in ("named-no-id", "named-scope") else None
-    chosen = partial(journey, selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selected-read") else None, pattern_edges=scope == "pattern-edges")
+    chosen = partial(journey, selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selected-read") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     if scope == "read-selectors":
         tools = ("ui_property", "ui_read_text", "ui_get_selected_item")
-    elif scope == "pattern-edges":
+    elif scope in ("pattern-edges", "edge-repair"):
         tools = ("ui_toggle", "ui_select_items", "ui_set_value")
     elif scope == "selected-read":
         tools = ("ui_get_selected_item",)
-    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
-        frameworks=FRAMEWORKS if scope == "pattern-edges" else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope == "winforms-avalonia" else ("wpf",),
-        candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read") else None)
+    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope == "edge-repair" else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
+        frameworks=FRAMEWORKS if scope in ("pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope == "winforms-avalonia" else ("wpf",),
+        candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read") else None,
+        reference_frameworks=("avalonia",) if scope == "edge-repair" else None)

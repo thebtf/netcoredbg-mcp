@@ -587,23 +587,10 @@ internal static class NativeUiActionContract
     /// </summary>
     internal static JsonObject BlockedEnvelope(UiActionRequest request, JsonObject backend)
     {
-        var candidate = ReadIdentity(backend);
+        var controlType = ReadText(backend, "controlType");
+        var candidate = new UiActionIdentity(ReadText(backend, backend.ContainsKey("automationId") ? "automationId" : "automation_id"),
+            ReadText(backend, "name"), string.IsNullOrEmpty(controlType) ? ReadText(backend, "control_type") : controlType);
         return Mismatch(request.Kind, request, candidate, backend);
-    }
-
-    private static UiActionIdentity? ReadIdentity(JsonObject backend)
-    {
-        if (backend["candidate"] is JsonObject candidate &&
-            ReadText(candidate, "automationId") is { } candidateId)
-        {
-            return new UiActionIdentity(candidateId, ReadText(candidate, "name") ?? string.Empty,
-                ReadText(candidate, "controlType") ?? string.Empty);
-        }
-
-        return ReadText(backend, "automationId") is { } id
-            ? new UiActionIdentity(id, ReadText(backend, "name") ?? string.Empty,
-                ReadText(backend, "controlType") ?? string.Empty)
-            : null;
     }
 
     /// <summary>
@@ -762,4 +749,4 @@ internal readonly record struct UiActionRequest(
     string? Mode = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>
-internal readonly record struct UiActionIdentity(string AutomationId, string Name, string ControlType);
+internal readonly record struct UiActionIdentity(string? AutomationId, string? Name, string? ControlType);

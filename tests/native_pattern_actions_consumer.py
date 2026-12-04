@@ -90,7 +90,7 @@ def require_tri_transition(before, after, reply):
             f"tri-state response does not match exactly one isolated transition: {actual}")
 
 
-async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback):
+async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback, *, repair=False):
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
     before = await oracle.sample(bound, wire.next_id)
@@ -109,14 +109,28 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         return reply, await oracle.sample(bound, wire.next_id)
 
     states = []
-    for _ in range(3):
+    if repair and recorder.framework == "avalonia":
+        missing = "NoSuchThreeStateReceiver"
+        refusal, after = await checked("ui_toggle", {"automation_id": missing})
+        data = refusal.body
+        require(not refusal.error and after == before and data.get("status") == "BLOCKED" and data.get("candidate") ==
+                {"automationId": None, "name": None, "controlType": None} and data.get("requested", {}).get("automationId") == missing and
+                data.get("backend_result", {}).get("action") == "ui_toggle", "wrong exact-ID refusal or unintended effect")
+        note("ui_toggle", refusal, {"blocked": data})
+    for _ in range(0 if repair else 3):
         reply, after = await checked("ui_toggle", {"automation_id": "PatternTriState"})
         require(not reply.error, f"three-state provider refused: {reply.error}")
+        if reply.body.get("status") == "BLOCKED":
+            require(not states and after == before and reply.body.get("reason") == "selector result did not match exact automation_id" and
+                    reply.body.get("requested", {}).get("automationId") == "PatternTriState", "unexpected refusal or partial toggle cycle")
+            note("ui_toggle", reply, {"blocked": reply.body, "state": after["edges"]["triState"], "cycleObserved": False})
+            break  # No retry after a rejected target; the other controls have independent selectors.
         require_tri_transition(before, after, reply.body)
         states.append(after["edges"]["triState"])
         note("ui_toggle", reply, {"state": states[-1], "transitions": after["edges"]["triTransitions"]})
         before = after
-    require(set(states) == {"On", "Off", "Indeterminate"} and states[-1] == "On", "provider did not complete a three-state cycle")
+    if states:
+        require(set(states) == {"On", "Off", "Indeterminate"} and states[-1] == "On", "provider did not complete a three-state cycle")
 
     if fallback:
         for mode in ("ADD", "RePlAcE", ""):
@@ -127,12 +141,14 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
     else:
         # The released bridge can fall back to physical input. No historical selection is sent unless
         # every row of this fixed nonvirtualized list actually exposes SelectionItemPattern.
-        for index in range(3):
+        check_batch = not repair or recorder.framework == "avalonia"
+        for index in range(3 if check_batch else 0):
             row, after = await checked("ui_find_element", {"name": f"Pattern item {index}", "control_type": "ListItem", "root_id": LIST})
             require(not row.error and row.body.get("found") is True and row.body.get("name") == f"Pattern item {index}" and
                     "SelectionItem" in (row.body.get("patterns") or []) and after == before,
                     "unqualified provider row; refusing to exercise a physical fallback")
-        for indices, spelling, expected in (([0, 2], "RePlAcE", [0, 2]), ([2, 1, 1], "ADD", [0, 1, 2])):
+        batches = (([0, 2], "RePlAcE", [0, 2]), ([2, 1, 1], "ADD", [0, 1, 2])) if check_batch else ()
+        for indices, spelling, expected in batches:
             reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": indices, "mode": spelling})
             require(not reply.error and reply.body == {"selected": len(indices), "selected_count": len(indices), "automationId": LIST,
                     "indices": indices, "mode": spelling.lower(), "method": "SelectionItemPattern"}, f"wrong batch reply: {reply.envelope}")
@@ -143,6 +159,9 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         # never reproduce it in the native client or call it equivalent to zero changes.
         reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": [0, 99]})
         require(bool(reply.error), "out-of-range mixed batch claimed success")
+        if repair:
+            require(reply.error == "FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. (Parameter 'Index 99 out of range (0..2)')",
+                    f"the error lost the actual rejected index or its bounds: {reply.error}")
         if recorder.side == "candidate":
             require(after == before, "native mixed invalid batch applied some indices")
         else:
@@ -152,7 +171,7 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         before = after
 
     if not fallback:
-        for value in (-1, 0, 10, 10):
+        for value in ((-1, 0, 10, 10) if not repair or recorder.framework == "avalonia" else ()):
             reply, after = await checked("ui_set_value", {"automation_id": RANGE, "value": value})
             require(not reply.error and reply.body.get("set") is (value >= 0) and reply.body.get("minimum") == 0 and
                     reply.body.get("maximum") == 10 and reply.body.get("automation_id") == RANGE, f"range bounds response: {reply.envelope}")
@@ -165,6 +184,9 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
                 "the progress bar lacks RangeValuePattern; it cannot prove a read-only range")
     reply, after = await checked("ui_set_value", {"automation_id": "PatternReadOnlyRange", "value": 6})
     require(bool(reply.error) and after == before, "read-only/control-profile refusal missing, or receiver changed")
+    if repair and not fallback and recorder.framework in ("wpf", "winforms"):
+        require(reply.error == "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object.",
+                "a known read-only refusal was mislabeled as an uncertain write")
     note("ui_set_value", reply, {"error": reply.error, "value": after["edges"]["readOnlyValue"]})
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-pattern-edges", foreign, next_request=wire.next_id)

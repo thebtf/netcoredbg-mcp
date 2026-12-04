@@ -286,10 +286,22 @@ public sealed class NativeUiActionContractTests
             .Invoke(null, [request, backend])!;
         Assert.Equal("BLOCKED", payload["status"]!.GetValue<string>());
         Assert.Equal("ui_toggle", payload["action"]!.GetValue<string>());
-        Assert.Equal("Other", payload["candidate"]!["automationId"]!.GetValue<string>());
+        // The released wrapper projects the backend dictionary's top level, not its nested candidate.
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"automationId":null,"name":null,"controlType":null}"""), payload["candidate"]));
+        Assert.Equal("Other", payload["backend_result"]!["candidate"]!["automationId"]!.GetValue<string>());
         Assert.Equal("Button", payload["requested"]!["controlType"]!.GetValue<string>());
         Assert.Equal("ExactAutomationIdMismatch",
             payload["backend_result"]!["method"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void TheBlockedWrapperUsesTheOptionalBackendsTopLevelIdentityWithoutFillingMissingFields()
+    {
+        var request = Parse("Toggle", Arguments(("automation_id", "Original")));
+        var backend = new JsonObject { ["automation_id"] = "Other", ["control_type"] = "CheckBox", ["status"] = "BLOCKED" };
+        var payload = (JsonObject)Method("BlockedEnvelope", RequestType, typeof(JsonObject)).Invoke(null, [request, backend])!;
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"automationId":"Other","name":null,"controlType":"CheckBox"}"""), payload["candidate"]));
+        Assert.True(JsonNode.DeepEquals(backend, payload["backend_result"]));
     }
 
     [Fact]

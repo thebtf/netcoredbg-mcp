@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback"), frameworks=("wpf",), candidate_slice=None):
+def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback"), frameworks=("wpf",), candidate_slice=None, reference_frameworks=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -76,12 +76,16 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
             "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
     require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read"), "unknown candidate-only slice")
-    reference_bridge = None if candidate_slice else inside(scratch / "reference-bridge/FlaUIBridge.exe")
-    stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=not candidate_slice)
+    if reference_frameworks is None:
+        reference_frameworks = () if candidate_slice else frameworks
+    require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
+    reference_bridge = None if not reference_frameworks else inside(scratch / "reference-bridge/FlaUIBridge.exe")
+    stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=bool(reference_frameworks))
     stamp.update(
         card=card,
         scope="owned-reads",
         requestedProfiles=list(profiles),
+        requestedReferenceFrameworks=list(reference_frameworks),
         productStatus="NOT_QUALIFIED",
         fixtureDigests={framework: sha256(fixture) for framework, fixture in fixtures.items()},
         referenceBridgeSha256=sha256(reference_bridge) if reference_bridge is not None else None,
@@ -93,7 +97,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
     root.mkdir()
     output.mkdir()
     reference = None
-    if not candidate_slice:
+    if reference_frameworks:
         wheel = fetch_wheel(root)
         compare(REFERENCE, install_and_capture(root / "released", wheel, release_dependencies(root), adapter))
         reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
@@ -135,7 +139,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
                 ("reference", reference, reference_bridge if selected else None),
                 ("candidate", host, selected),
             ):
-                if side == "reference" and candidate_slice:
+                if side == "reference" and framework not in reference_frameworks:
                     continue
                 label = ("fallback-" if profile == "fallback" else "") + framework + "-" + side
                 try:
@@ -166,6 +170,9 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
                 suffix = "pins" if candidate_slice == "invoke-pins" else candidate_slice
                 save(output / f"{cell}-{suffix}.json", {"framework": framework, "profile": profile,
                                                   "calls": row["raw"], "facts": row["facts"]})
+            if not candidate_slice and framework not in reference_frameworks and "candidate" in sides:
+                captured = sides["candidate"].rows
+                save(output / f"{cell}-candidate.json", {key: {"calls": row["raw"], "facts": row["facts"]} for key, row in captured.items()})
             if set(sides) == {"reference", "candidate"}:
                 try:
                     save(

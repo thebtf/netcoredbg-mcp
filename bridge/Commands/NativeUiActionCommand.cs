@@ -269,6 +269,10 @@ internal sealed class NativeUiActionCommand : IDisposable
         if (requested < minimum || requested > maximum)
             return Succeeded(NativeUiActionContract.OutOfRangePayload(automationId, requested, minimum, maximum));
 
+        // A declared read-only range is a confirmed refusal; after SetValue starts a failure is uncertain.
+        if (!pattern.IsReadOnly.TryGetValue(out var readOnly))
+            return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+        if (readOnly) return Failed(new InvalidOperationException().Message);
         try
         {
             pattern.SetValue(requested);
@@ -334,9 +338,8 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             if (index >= targets.Count)
             {
-                // The released bridge raises this for the first index past the end, before
-                // anything is selected, so this is a refusal and not an applied change.
-                return Refused(NativeUiActionContract.RefusedInvalidArguments);
+                // Keep the released error, but validate the entire batch before the first write.
+                return Failed(new ArgumentOutOfRangeException($"Index {index} out of range (0..{targets.Count - 1})").Message);
             }
         }
 
@@ -437,6 +440,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         catch (ExactAutomationIdMismatchException error)
         {
             // The released bridge answers this as data and the action never ran.
+            error.Payload["action"] = NativeUiActionContract.Tool(kind);
             return Resolution.Blocked(error.Payload);
         }
         catch (ArgumentException error)
@@ -657,6 +661,8 @@ internal sealed class NativeUiActionCommand : IDisposable
         values.Count == runtimeId.Length && values.Select(value => value!.GetValue<int>()).SequenceEqual(runtimeId);
 
     private static JsonObject Refused(string code) => new() { ["status"] = "refused", ["code"] = code };
+
+    private static JsonObject Failed(string message) => new() { ["status"] = "failed", ["message"] = message };
 
     private static JsonObject Unknown() => new() { ["status"] = "unknown" };
 
