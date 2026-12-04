@@ -1974,9 +1974,12 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
             live(first["pid"], first["birth"]) is not None, "Read-only cleanup affected the owned fixture")
     result = await peer.call("terminate_debug", {})
     report["terminateReply"] = result[1]
+    exited = await owned.gone(first["label"])
+    report["targetExitedBeforeEof"] = exited
+    if exited:
+        report["terminatedIdentity"] = {key: first[key] for key in ("pid", "birth")}
     require(refusal_of(*result) is None and data_of(result[1]).get("state") in ("idle", "terminated") and
-            await owned.gone(first["label"]), "Terminate did not prove the exit of the exact owned target")
-    report["terminatedIdentity"] = {key: first[key] for key in ("pid", "birth")}
+            exited, "Terminate must report a terminal state and prove exit of the exact owned target before peer EOF")
 
 
 async def journey(
