@@ -6355,6 +6355,33 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults()
+    {
+        string[] names = ["get_call_stack", "get_stop_context", "get_exception_context", "get_exception_info",
+            "configure_exceptions", "get_step_in_targets", "step_over", "step_into", "step_out", "pause_execution", "continue_execution"];
+        var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
+        var released = Assert.IsType<JsonObject>(JsonNode.Parse(await File.ReadAllTextAsync(baseline))?["catalog"]?["tools"]);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("inspection-catalog")));
+        var native = Assert.IsType<JsonArray>(catalog["tools"]).Select(static item => Assert.IsType<JsonObject>(item))
+            .ToDictionary(static item => item["name"]!.GetValue<string>(), StringComparer.Ordinal);
+        var differences = new List<string>();
+        foreach (var name in names)
+        {
+            var actual = Assert.IsType<JsonObject>(native[name]["inputSchema"]?["properties"]);
+            foreach (var (field, property) in Assert.IsType<JsonObject>(released[name]?["inputSchema"]?["properties"]))
+            {
+                if (property is not JsonObject expected || !expected.ContainsKey("default")) continue;
+                if (actual[field] is not JsonObject schema || !schema.ContainsKey("default")
+                    || !JsonNode.DeepEquals(expected["default"], schema["default"]))
+                    differences.Add($"{name}.{field}");
+            }
+        }
+        Assert.Empty(differences);
+    }
+
+    [Fact]
     public async Task LegacyCompat_Freshness_CatalogExposesOptionalInputsAndReadOnlyAnnotation()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
