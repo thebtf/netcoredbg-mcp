@@ -3,6 +3,7 @@ name: Native replacement
 run-name: >-
   ${{ inputs.card == 'NCD-038' && inputs.scope == 'inspection-cancellation' && 'Native inspection controlled cancellation / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'inspection-movement' && 'Native inspection movement and capabilities / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-source' && 'Native inspection bounded source / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
@@ -40,6 +41,7 @@ on:
             owned-window-states,
             inspection-cancellation,
             inspection-movement,
+            inspection-source,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -93,13 +95,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.scope == 'qualification' || inputs.scope == 'inspection-movement') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
+        platform: ${{ fromJSON((inputs.scope == 'qualification' || inputs.scope == 'inspection-movement' || inputs.scope == 'inspection-source') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
     steps:
       - name: Reject an unrelated inspection scope
-        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement'
+        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement' && inputs.scope != 'inspection-source'
         shell: bash
         run: |
-          echo 'Use qualification, preflight, inspection-cancellation or inspection-movement for NCD-038.' >&2
+          echo 'Use qualification, preflight, inspection-cancellation, inspection-movement or inspection-source for NCD-038.' >&2
           exit 1
       - uses: actions/checkout@v6
         with:
@@ -120,6 +122,9 @@ jobs:
       - name: Observe movement coordinates, stale stops and supported adapter capabilities without a desktop
         if: inputs.scope == 'inspection-movement'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LegacyCompat_StepIntoOut_UsesCurrentThread|FullyQualifiedName~LegacyCompat_StepTargets_RequireOwner|FullyQualifiedName~LegacyCompat_InventoryAndTargets_UnsupportedOrRefused|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitions|FullyQualifiedName~LegacyCompat_MemoryInspection_MapsRequestsAndPythonFields|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~StepPair_AllStopWithoutStackCapabilitySendsExactlyOneTypedRequest'
+      - name: Check bounded source excerpts without a debugger or target
+        if: inputs.scope == 'inspection-source'
+        run: dotnet test host/NetCoreDbg.Mcp.CodeSearch.Core.Tests/NetCoreDbg.Mcp.CodeSearch.Core.Tests.csproj --filter 'FullyQualifiedName~FrameSourceWindowTests'
       - uses: actions/setup-python@v6
         if: inputs.scope == 'qualification'
         with:
