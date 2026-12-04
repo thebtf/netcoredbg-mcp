@@ -27,6 +27,10 @@ FIELDS = {
     "collapsedCount", "value", "valueChangedCount", "selected", "selectionChangedCount", "invokeCount", "buttonPointerCount", "replacementInvokeCount",
 }
 UNSUPPORTED = "FlaUI bridge required for ExpandCollapsePattern"
+NO_INVOKE_XPATH = (
+    "XPath search requires FlaUI backend. "
+    "Use automationId/name/controlType for invoke on pywinauto."
+)
 NO_XPATH = (
     "XPath search requires FlaUI backend. "
     "Use automationId/name/controlType for toggle on pywinauto."
@@ -506,6 +510,69 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         previous = current
 
 
+def require_invoke_reply(body, fallback):
+    fields = {"automationId", "name", "controlType", "invoked", "method"}
+    require(set(body) == (fields if fallback else fields | {"className", "rect", "found"}) and
+            body["method"] == "InvokePattern" and body["invoked"] is True and
+            body["automationId"] == "PatternInvoke" and body["name"] == "Pattern action" and
+            body["controlType"] == "Button", f"unexpected invoke payload: {body}")
+    if not fallback:
+        require(body["found"] is True and bool(body["className"]) and body["rect"]["width"] > 0
+                and body["rect"]["height"] > 0, "missing original control details")
+
+
+def toggle_result(body, current):
+    data = {k: body.get(k) for k in ("toggled", "newState", "automationId", "name", "controlType")}
+    require(data["toggled"] is True and data["newState"] == ("On" if current["checked"] else "Off") and
+            data["automationId"] == TOGGLE and data["name"] == "Pattern option" and
+            data["controlType"] == "CheckBox", f"toggle reply differs from its receiver: {data}")
+    return data
+
+
+async def observe_wpf_pattern_gaps(wire, recorder, directory, bound, decoy, *, fallback, check_envelope):
+    require(recorder.framework == "wpf", "the WPF pattern receivers are required")
+    oracle = PatternOracle(directory, recorder.framework, edges=True)
+    oracle.sequence = read_observation(directory)["seq"]
+    before = await oracle.sample(bound, wire.next_id)
+    require(before["selected"] == ([2] if fallback else []) and not before["checked"] and
+            not before["invokeCount"] and not before["buttonPointerCount"] and
+            before["edges"] == {"triState": "On", "triTransitions": 0, "readOnlyValue": 4, "pointerDown": 0, "keyDown": 0},
+            "the fixture has no independent initial receiver and input state")
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-wpf-pattern-gaps", witness[1], next_request=wire.next_id)
+    calls = {tool: [] for tool in ("ui_invoke", *PATTERNS)}
+    facts = {tool: [] for tool in calls}
+    no_pattern = (UNSUPPORTED if fallback else
+                  "FlaUI bridge error: Internal error: Element 'PatternInvoke' does not support ExpandCollapsePattern")
+    for tool, selector, error in (
+        ("ui_invoke", {"automation_id": "PatternInvoke"}, None),
+        ("ui_invoke", {"xpath": "//*[@AutomationId='PatternInvoke']"}, NO_INVOKE_XPATH if fallback else None),
+        ("ui_toggle", {"name": "Pattern option", "control_type": "CheckBox", "root_id": "PatternGroup"}, None),
+        ("ui_expand", {"automation_id": "PatternInvoke"}, no_pattern),
+        ("ui_collapse", {"automation_id": "PatternInvoke"}, no_pattern),
+    ):
+        answer = await call(wire, tool, selector)
+        after = await oracle.sample(bound, wire.next_id)
+        check_envelope(answer, "running", error=error)
+        require(answer.error == error, f"{tool} reply for {selector}: {answer.envelope}")
+        require_effect(before, after, tool, refused=error is not None)
+        if error is not None:
+            observed = {"error": answer.error}
+        elif tool == "ui_invoke":
+            require_invoke_reply(answer.body, fallback)
+            observed = {"method": answer.body["method"], "activations": after["invokeCount"] - before["invokeCount"]}
+        else:
+            observed = {"reply": toggle_result(answer.body, after), "before": before["checked"], "after": after["checked"]}
+        calls[tool].append(answer)
+        facts[tool].append({"selector": selector, **observed})
+        before = after
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-wpf-pattern-gaps", foreign, next_request=wire.next_id)
+    for tool, replies in calls.items():
+        recorder.record("tool:" + tool, "WPF actions checked against independent receiver and input counters",
+                        {"cases": facts[tool]}, replies)
+
+
 async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False):
     oracle = PatternOracle(directory, recorder.framework)
     oracle.sequence = read_observation(directory)["seq"]
@@ -528,21 +595,12 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
             xpath_refusal = fallback and "xpath" in args
-            expected_error = ("XPath search requires FlaUI backend. Use automationId/name/controlType for invoke on pywinauto."
-                              if xpath_refusal else None)
+            expected_error = NO_INVOKE_XPATH if xpath_refusal else None
             check_envelope(answer, "running", error=expected_error)
             require(answer.error == expected_error, f"unexpected invocation response: {answer.envelope}")
             require_effect(previous, current, "ui_invoke", refused=xpath_refusal)
             if not xpath_refusal:
-                body = answer.body
-                fields = {"automationId", "name", "controlType", "invoked", "method"}
-                require(set(body) == (fields if fallback else fields | {"className", "rect", "found"}) and
-                        body["method"] == "InvokePattern" and body["invoked"] is True and
-                        body["automationId"] == "PatternInvoke" and body["name"] == "Pattern action" and
-                        body["controlType"] == "Button", f"unexpected invoke payload: {body}")
-                if not fallback:
-                    require(body["found"] is True and bool(body["className"]) and body["rect"]["width"] > 0
-                            and body["rect"]["height"] > 0, "missing original control details")
+                require_invoke_reply(answer.body, fallback)
             calls["ui_invoke"].append(answer)
             facts["ui_invoke"].append({"selector": args, "error": answer.error, "method": answer.body.get("method"),
                                        "receiverDelta": current["invokeCount"] - previous["invokeCount"]})
@@ -645,18 +703,7 @@ async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback
             require(answer.error is None, f"{tool} refused a supported action: {answer.error}")
             body = answer.body
             if tool == "ui_toggle":
-                data = {
-                    k: body.get(k)
-                    for k in ("toggled", "newState", "automationId", "name", "controlType")
-                }
-                require(
-                    data["toggled"] is True
-                    and data["newState"] == ("On" if current["checked"] else "Off")
-                    and data["automationId"] == TOGGLE
-                    and data["name"] == "Pattern option"
-                    and data["controlType"] == "CheckBox",
-                    f"toggle reply differs from its receiver: {data}",
-                )
+                data = toggle_result(body, current)
             else:
                 result_key = "expanded" if tool == "ui_expand" else "collapsed"
                 data = body
