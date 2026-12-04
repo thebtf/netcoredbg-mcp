@@ -76,6 +76,12 @@ public static class TransformCommands
         pattern.Resize(width, height);
         Program.Log($"resize_window: resized '{title}' to {width}x{height}");
 
+        return DescribeResize(target, title, width, height);
+    }
+
+    // Readback only. The caller has already dispatched its single resize request.
+    internal static JsonObject DescribeResize(AutomationElement target, string title, int width, int height, ScreenshotCommands.WindowGeometry? measured = null)
+    {
         var result = new JsonObject
         {
             ["resized"] = true,
@@ -94,7 +100,7 @@ public static class TransformCommands
         try
         {
             var hwnd = target.Properties.NativeWindowHandle.ValueOrDefault;
-            var native = ScreenshotCommands.ReadWindowGeometry(hwnd);
+            var native = measured ?? ScreenshotCommands.ReadWindowGeometry(hwnd);
             var uia = target.BoundingRectangle;
             var dpiScale = native.Dpi / 96d;
             var uiaWidth = uia.Right - uia.Left;
