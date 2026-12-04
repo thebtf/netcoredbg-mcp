@@ -2336,7 +2336,9 @@ public sealed class RegistryShutdownContractTests
             Assert.False(ProviderLeaseField<bool>(lease, "IsCurrent"));
             Assert.Null(AcquireProviderLease(observer));
             Assert.False(ProviderLeaseField<bool>(lease, "HasExited"));
+            using var exitWitness = OpenControlledWitness(target.Id, target.StartTime.ToUniversalTime().Ticks);
             await FixtureProcess.StopOwnedTargetAsync(target);
+            Assert.Equal(0u, WaitForSingleObject(exitWitness, 5000));
             Assert.True(ProviderLeaseField<bool>(lease, "HasExited"));
         }
         finally
