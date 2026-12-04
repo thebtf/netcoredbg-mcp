@@ -1340,7 +1340,7 @@ def _overlapping_discovery(capture, cell, side):
                  if type((m := json.loads(f["text"])).get("id")) is int}
     search = [(key, req) for (direction, key), req in index.items() if direction == "sent"
               and req.get("params") == {"name": "ui_wait_for", "arguments": {
-                  "automation_id": "NoMonitorFixtureControl", "timeout": 8.0}}]
+                  "automation_id": CHANGED, "root_id": "NoMonitorFixtureRoot", "timeout": 8.0}}]
     require(len(search) == 1, f"{cell}/{side}: missing independent discovery")
     search_id, req = search[0]
     res = index.get(("received", search_id), {})

@@ -325,7 +325,7 @@ def primary_journey(side="reference"):
                "status": "BLOCKED", "reason": "ui monitor wait timed out",
                "next_step": "Poll again with ui_monitor_poll or increase timeout_ms."})
     # The fixture restores its control while discovery retries an absent element.
-    discovery, _ = wire.begin("ui_wait_for", {"automation_id": "NoMonitorFixtureControl", "timeout": 8.0})
+    discovery, _ = wire.begin("ui_wait_for", {"automation_id": CHANGED, "root_id": "NoMonitorFixtureRoot", "timeout": 8.0})
     wire.call("ui_monitor_wait",
               {"monitor_id": "monitor", "after_cursor": 2, "timeout_ms": 5000, "poll_interval_ms": 5},
               monitor("monitor", cursor=2, sequences=(3, 4), next_cursor=4, retained=4,

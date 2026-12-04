@@ -409,7 +409,7 @@ class EventFlow:
             return await self._refused_reads(), []
         calls: list[Call] = []
 
-        discovery = {"automation_id": "NoMonitorFixtureControl", "timeout": 8.0}
+        discovery = {"automation_id": CHANGED, "root_id": "NoMonitorFixtureRoot", "timeout": 8.0}
         discover_id = await self.wire.begin("tools/call", {"name": "ui_wait_for", "arguments": discovery})
         reverse = await call(self.wire, "ui_monitor_wait",
                              {"monitor_id": "monitor", "after_cursor": 2, "timeout_ms": 5000, "poll_interval_ms": 5})
