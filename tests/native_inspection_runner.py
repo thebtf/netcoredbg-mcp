@@ -34,7 +34,7 @@ class InspectionWire(Wire):
         self.inbox: dict[int, dict] = {}
         self.calls: dict[str, int] = {}
 
-    async def request_tool(self, label, name, **arguments):
+    async def request_tool(self, label, name, /, **arguments):
         require(label not in self.calls, f"Duplicate inspection operation: {label}")
         key = await self.begin("tools/call", {"name": name, "arguments": arguments})
         self.calls[label] = key
@@ -71,7 +71,7 @@ class InspectionWire(Wire):
         require(not result.get("isError") or "error" in body, "Tool error arrived without an explicit refusal")
         return body
 
-    async def tool(self, label, name=None, **arguments):
+    async def tool(self, label, name=None, /, **arguments):
         return await self.take(await self.request_tool(label, name or label, **arguments))
 
 

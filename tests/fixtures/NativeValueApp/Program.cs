@@ -42,9 +42,22 @@ internal static class Program
         oracle.Write("final", selectedValue + numbers[3] + model.Child.Branch.Number);
     }
 
-    private sealed record Model(Nested Child, string Name);
-    private sealed record Nested(Leaf Branch, string Label);
-    private sealed record Leaf(int Number);
+    private sealed class Model(Nested child, string name)
+    {
+        public readonly Nested Child = child;
+        public readonly string Name = name;
+    }
+
+    private sealed class Nested(Leaf branch, string label)
+    {
+        public readonly Leaf Branch = branch;
+        public readonly string Label = label;
+    }
+
+    private sealed class Leaf(int number)
+    {
+        public readonly int Number = number;
+    }
 
     private sealed class Oracle : IDisposable
     {
