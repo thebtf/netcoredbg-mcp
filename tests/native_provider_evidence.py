@@ -179,7 +179,7 @@ def review_capture(output, source):
                 observations[side] = stages
 
             differences = {}
-            matched = set()
+            matched = {}
             if set(observations) == set(SIDES):
                 left, right = (observations[side] for side in SIDES)
                 for key in sorted(left.keys() | right.keys()):
@@ -191,16 +191,20 @@ def review_capture(output, source):
                     except ValueError as exc:
                         differences[key] = str(exc)
                         continue
-                    for params in requests[0]:
+                    for reference, native in zip(left[key]["calls"], right[key]["calls"], strict=True):
+                        params = native["request"]["params"]
                         tool = params["name"]
                         if tool in tools:
                             anchor = "tool:" + tool
-                            matched.add(anchor)
-                            matched.update(anchor + "/" + field for field in tools[tool]
-                                           if params["arguments"].get(field) is not None)
+                            locator = {"stage": key, "referenceRequestId": reference["request"]["id"],
+                                       "candidateRequestId": native["request"]["id"]}
+                            matched.setdefault(anchor, locator)
+                            for field in tools[tool]:
+                                if params["arguments"].get(field) is not None:
+                                    matched.setdefault(anchor + "/" + field, locator)
             result[name] = {"sides": sides, "differences": differences,
                             "missingInputAnchors": input_coverage[name]["missingAnchors"],
-                            "missingMatchedAnchors": sorted(expected - matched)}
+                            "missingMatchedAnchors": sorted(expected - matched.keys()), "matchedLocators": matched}
     return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "cells": result}
 
 
