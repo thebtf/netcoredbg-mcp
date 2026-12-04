@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from .native_inspection_oracle import matches_execution_location, matches_source_window, read_journal
+from .native_inspection_oracle import (matches_execution_location, matches_source_window, read_journal,
+                                       require_exception_profile, require_stop_context, require_unavailable)
 from .native_inspection_runner import InspectionWire, Journal, inspect
 
 NONCE = "f1e2d3c4b5a64789a0b1c2d3e4f50617"
@@ -40,6 +41,40 @@ def test_source_window_rejects_replayed_text_or_current_line():
     assert not matches_source_window(window[:2], source, 2)
     assert not matches_source_window([window[0], {**window[1], "text": "// current"}, window[2]], source, 2)
     assert not matches_source_window([window[0], {**window[1], "current": 1}, window[2]], source, 2)
+
+
+def test_unavailable_outcome_does_not_certify_an_unrelated_error_or_fabricated_frames():
+    require_unavailable({"state": "stopped", "data": {"frames": []}}, "frames", "DAP_STACK_TRACE_REFUSED")
+    require_unavailable({"state": "stopped", "error": "DAP_STACK_TRACE_REFUSED"}, "frames", "DAP_STACK_TRACE_REFUSED")
+    for result in ({"data": {"frames": [{"id": 12}]}}, {"error": "session ended"},
+                   {"error": "DAP_STACK_TRACE_REFUSED", "data": {"frames": []}}):
+        with pytest.raises(ValueError):
+            require_unavailable({"state": "stopped", **result}, "frames", "DAP_STACK_TRACE_REFUSED")
+
+
+def test_stop_context_rejects_an_ignored_output_limit_or_wrong_fixture_value():
+    frame = {"name": "WorkerA", "source": "Program.cs", "line": 33}
+    common = {"state": "stopped", "reason": "breakpoint", "threadId": 12, "hitCount": 1, "frames": [frame]}
+    output = [{"text": f"NCD038:{name}-ready", "category": "stdout"} for name in ("a", "b")]
+    full = {**common, "locals": [{"name": "seed", "value": "41"}], "recentOutput": output}
+    require_stop_context((full, common, {**common, "recentOutput": output[-1:]}), 12, frame)
+    with pytest.raises(ValueError, match="output-tail"):
+        require_stop_context((full, common, {**common, "recentOutput": output}), 12, frame)
+    with pytest.raises(ValueError, match="fixture seed"):
+        require_stop_context(({**full, "locals": [{"name": "seed", "value": "42"}]}, common,
+                              {**common, "recentOutput": output[-1:]}), 12, frame)
+
+
+def test_exception_profile_rejects_data_from_a_different_stop_or_beyond_the_limit():
+    top = {"name": "Throw", "source": "Program.cs", "line": 92}
+    profile = {"threadId": 19, "totalFrames": 1, "frames": [top], "innerExceptions": [],
+               "exception": {"breakMode": "always", "details": {"fullTypeName": "System.InvalidOperationException",
+                             "message": "outer-caught-2", "innerException": [{"message": "inner-caught-2"}]}}}
+    require_exception_profile(profile, 19, top, "caught-2", 1, False, False)
+    with pytest.raises(ValueError, match="payload"):
+        require_exception_profile(profile, 19, top, "caught-1", 1, False, False)
+    with pytest.raises(ValueError, match="variable limit"):
+        require_exception_profile({**profile, "frames": [{**top, "variables": {}}]}, 19, top, "caught-2", 1, False, False)
 
 
 def sample(n, worker, phase, value=None):

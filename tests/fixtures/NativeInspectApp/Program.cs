@@ -18,7 +18,7 @@ internal static class Program
         using var process = Process.GetCurrentProcess();
         using var oracle = new Oracle(directory, nonce, process.StartTime.ToUniversalTime().Ticks - DateTime.UnixEpoch.Ticks);
         var workerA = new Thread(() => WorkerA(oracle)) { Name = "inspection-a", IsBackground = true };
-        var workerB = new Thread(() => WorkerB(oracle)) { Name = "inspection-b" };
+        var workerB = new Thread(() => WorkerBAtDepth(oracle, 24)) { Name = "inspection-b" };
         workerA.Start();
         workerB.Start();
         workerB.Join();
@@ -56,11 +56,23 @@ internal static class Program
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void WorkerBAtDepth(Oracle oracle, int depth)
+    {
+        if (depth == 0) WorkerB(oracle);
+        else WorkerBAtDepth(oracle, depth - 1);
+        GC.KeepAlive(oracle);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void WorkerB(Oracle oracle)
     {
         oracle.Write("b-ready");
         oracle.WaitFor("b-begin");
         oracle.Write("b-begin"); // B_BEGIN
+        Catch(oracle, "omitted-filter");
+        oracle.Write("b-omitted-checkpoint"); // B_AFTER_OMITTED
+        Catch(oracle, "null-filter");
+        oracle.Write("b-null-checkpoint"); // B_AFTER_NULL
         Catch(oracle, "filtered");
         oracle.Write("b-filtered-checkpoint"); // B_AFTER_FILTERED
         Catch(oracle, "caught-1");

@@ -12,7 +12,8 @@ PHASES = {
         "a-ready", "inner", "outer", "a-running-1", "a-running-2", "a-parked",
     ),
     "inspection-b": (
-        "b-ready", "b-begin", "throw-filtered", "catch-filtered", "b-filtered-checkpoint",
+        "b-ready", "b-begin", "throw-omitted-filter", "catch-omitted-filter", "b-omitted-checkpoint",
+        "throw-null-filter", "catch-null-filter", "b-null-checkpoint", "throw-filtered", "catch-filtered", "b-filtered-checkpoint",
         "throw-caught-1", "catch-caught-1", "throw-caught-2", "catch-caught-2",
         "b-before-fatal", "throw-terminal-filter-sentinel", "catch-terminal-filter-sentinel",
         "b-fatal-about-to-throw",
@@ -21,7 +22,7 @@ PHASES = {
 VALUES = {"inner": 42, "outer": 84, "a-running-1": 84, "a-running-2": 84, "a-parked": 84}
 MARKERS = (
     "A_CALL", "INNER_VALUE", "INNER_EFFECT", "OUTER_VALUE", "OUTER_EFFECT",
-    "B_BEGIN", "B_AFTER_FILTERED", "B_BEFORE_FATAL", "B_THROW",
+    "B_BEGIN", "B_AFTER_OMITTED", "B_AFTER_NULL", "B_AFTER_FILTERED", "B_BEFORE_FATAL", "B_THROW",
 )
 
 
@@ -46,6 +47,57 @@ def matches_source_window(window, source_lines: list[str], line: int) -> bool:
     return all(isinstance(row, dict) and type(row.get("line")) is int and row["line"] == number
                and row.get("text") == source_lines[number - 1] and row.get("current") is (number == line)
                for number, row in enumerate(window, start=first))
+
+
+def frame_coordinates(frame: dict):
+    return frame.get("source"), frame.get("line"), frame.get("name")
+
+
+def require_unavailable(reply: dict, field: str, *errors: str, explicit: bool = False):
+    body, error = reply.get("data"), reply.get("error")
+    require(reply.get("state") == "stopped" and "protocolError" not in reply, f"Wrong unavailable {field} context")
+    if isinstance(error, str):
+        require(error.startswith(errors) and (body is None or isinstance(body, dict) and field not in body),
+                f"Inaccurate refusal for {field}: {reply}")
+    else:
+        require(not explicit and isinstance(body, dict) and body.get(field) == [], f"Unexpected {field} availability: {reply}")
+
+
+def require_stop_context(contexts, thread: int, frame: dict):
+    default, restricted, one_line = contexts
+    for context in contexts:
+        require(context.get("state") == "stopped" and context.get("reason") == "breakpoint"
+                and context.get("threadId") == thread and context.get("hitCount") == 1
+                and frame_coordinates(context["frames"][0]) == frame_coordinates(frame), "Wrong stopped-context anchor")
+    require(any(local.get("name") == "seed" and local.get("value") == "41" for local in default["locals"]), "Default stopped locals omit fixture seed")
+    recent = default["recentOutput"]
+    require({"NCD038:a-ready", "NCD038:b-ready"} <= {item.get("text") for item in recent if item.get("category") == "stdout"}
+            and one_line.get("recentOutput") == recent[-1:], "The output-tail limit did not select the fixture's latest output")
+    require("locals" not in restricted and "recentOutput" not in restricted, "Excluded stopped-context data returned")
+
+
+def require_exception_info(info: dict, episode: str, mode: str):
+    details = info["details"]
+    require(info.get("breakMode") == mode and details.get("fullTypeName") == "System.InvalidOperationException"
+            and details.get("message") == f"outer-{episode}"
+            and len(details["innerException"]) == 1 and details["innerException"][0].get("message") == f"inner-{episode}",
+            f"Wrong exception payload or mode for {episode}")
+
+
+def require_exception_profile(profile: dict, thread: int, stopped_frame: dict, episode: str,
+                              count: int, variables: bool, inner: bool):
+    frames = profile["frames"]
+    require(profile.get("threadId") == thread and profile.get("totalFrames") == count and len(frames) == count
+            and frame_coordinates(frames[0]) == frame_coordinates(stopped_frame), "Wrong exception-context frame selection or limit")
+    require_exception_info(profile["exception"], episode, "always")
+    with_variables = [index for index, frame in enumerate(frames) if "variables" in frame]
+    require(with_variables == ([0] if variables else []), "Exception variable limit returned the wrong frames")
+    if variables:
+        require(any(local.get("name") == "episode" and local.get("value") == f'"{episode}"'
+                    for local in frames[0]["variables"]["Locals"]), "Exception variables do not identify their fixture stop")
+    chain = profile["innerExceptions"]
+    require(chain == ([{"depth": 1, "type": '"System.ArgumentException"', "message": f'"inner-{episode}"'}] if inner else []),
+            "Exception inner limit returned the wrong chain")
 
 
 def marker_lines(source: Path) -> dict[str, int]:
