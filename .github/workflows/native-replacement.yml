@@ -3,7 +3,6 @@ name: Native replacement
 run-name: >-
   ${{ inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
       inputs.scope == 'provider-fields' && 'Installed provider fields / NCD-033' ||
-      inputs.scope == 'clipboard-affinity' && 'Private station affinity without clipboard access / NCD-033' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -38,7 +37,6 @@ on:
             provider-read-close,
             provider-clipboard,
             clipboard-preflight,
-            clipboard-affinity,
           ]
         default: qualification
         required: true
@@ -319,46 +317,6 @@ jobs:
           print(f"Removed {owned}")
           PY
 
-  clipboard-affinity:
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-affinity'
-    runs-on: windows-latest
-    timeout-minutes: 5
-    env:
-      PARITY_CARD: NCD-033
-      PARITY_MODE: clipboard-affinity
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Observe pipe-only child station affinity without opening any clipboard
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected probe source.' }
-          $env:PARITY_SCRATCH = Join-Path $env:RUNNER_TEMP "clipboard-affinity-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          New-Item -ItemType Directory -Path $env:PARITY_SCRATCH | Out-Null
-          python -I tests/native_clipboard_affinity.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/affinity.json
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/worker-started.txt
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/worker-bootstrap-failed.txt
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/worker-station.json
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/worker-failed.json
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/native-shape-failed.json
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/wheel-shape-failed.json
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/native-shape.json
-            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/wheel-shape.json
-          if-no-files-found: warn
-
   clipboard-preflight:
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'
     runs-on: windows-latest
@@ -405,7 +363,7 @@ jobs:
     env:
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.scope != 'clipboard-preflight' && inputs.scope != 'clipboard-affinity' && (inputs.card == 'NCD-033' || inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.scope != 'clipboard-preflight' && (inputs.card == 'NCD-033' || inputs.card == 'NCD-029' || inputs.card == 'NCD-028' || (inputs.card == 'NCD-027' && inputs.mode != 'preflight') || (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
     runs-on: windows-latest
     timeout-minutes: ${{ (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
