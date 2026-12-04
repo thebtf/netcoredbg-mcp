@@ -32,7 +32,11 @@ jobs:
       - name: Exercise the native client codec against the maintained helper without a desktop
         if: inputs.scope == 'provider-wire'
         run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire
+      - name: Build the bridge DLL for the STA callback check
+        if: inputs.scope == 'clipboard-sta'
+        run: dotnet build bridge/FlaUIBridge.csproj -c Release -o host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge
       - name: Stage the shipped helper for the parser-only boundary check
+        if: inputs.scope != 'clipboard-sta'
         run: dotnet publish bridge/FlaUIBridge.csproj -c Release -o host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge
       - name: Propagate clipboard worker failures without opening the system clipboard
         if: inputs.scope == 'clipboard-sta'
