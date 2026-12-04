@@ -6,7 +6,7 @@ import json
 import pytest
 
 from .native_inspection_runner import InspectionWire
-from .native_value_runner import NUMBERS, fixture_rows, require_collection, require_snapshot_effect
+from .native_value_runner import NUMBERS, fixture_rows, require_collection, require_object_depth, require_snapshot_effect
 
 
 def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection():
@@ -36,6 +36,21 @@ def test_copied_value_witness_from_a_different_target_is_refused(field, other):
     assert fixture_rows(json.dumps(original).encode() + b"\n", "original", target) == [original]
     with pytest.raises(ValueError, match="original owned birth"):
         fixture_rows(json.dumps({**original, field: other}).encode() + b"\n", "original", target)
+
+
+@pytest.mark.parametrize("ignored_limit", ["depth", "properties"])
+def test_object_summary_cannot_report_limits_without_enforcing_them(ignored_limit):
+    root = {"path": "Child", "value": "{Model}"}
+    label = {"path": "Child.Label", "value": '"NCD040-child"'}
+    leaf = {"path": "Child.Branch.Number", "value": "17"}
+    default = {"depth_reached": 2, "properties": [root, label, leaf]}
+    shallow = {"depth_reached": 1, "properties": [root, label]}
+    limited = {"truncated": True, "properties": [root]}
+    require_object_depth(default, shallow, limited)
+    target = shallow if ignored_limit == "depth" else limited
+    target["properties"] = default["properties"]
+    with pytest.raises(ValueError, match="Object depth or property limits"):
+        require_object_depth(default, shallow, limited)
 
 
 def test_mutated_value_cannot_retroactively_change_the_before_snapshot():

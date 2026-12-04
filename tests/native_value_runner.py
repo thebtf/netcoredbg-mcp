@@ -63,6 +63,17 @@ def require_collection(summary, sample):
             "Collection sample or statistics do not match independently known fixture contents")
 
 
+def require_object_depth(default, shallow, limited):
+    leaf = "Child.Branch.Number"
+    deep_properties, shallow_properties, limited_properties = (item["properties"] for item in (default, shallow, limited))
+    require(default["depth_reached"] == 2 and shallow["depth_reached"] == 1
+            and only(shallow_properties, "path", "Child.Label")["value"] == '"NCD040-child"'
+            and only(deep_properties, "path", leaf)["value"] == "17"
+            and not any(row["path"] == leaf for row in shallow_properties)
+            and limited["truncated"] is True and limited_properties == deep_properties[:1],
+            "Object depth or property limits did not change the witnessed path")
+
+
 class ValueWitness:
     def __init__(self, path, nonce, family, program):
         self.path, self.nonce, self.family, self.program = path, nonce, family, program
@@ -145,13 +156,10 @@ async def inspect_values(wire, witness, source, marker):
     model = only(variables, "name", "model")["variablesReference"]
     for label, args, size in (("collection-default", {}, 5), ("collection-selected", {"sample_size": 2}, 2)):
         require_collection(data(await wire.tool(label, "analyze_collection", variables_reference=numbers, **args), state="stopped"), size)
-    default_summary = data(await wire.tool("object-default", "summarize_object", variables_reference=model), state="stopped")["properties"]
-    deep_summary = data(await wire.tool("object-deep", "summarize_object", variables_reference=model, max_depth=3), state="stopped")["properties"]
-    short_summary = data(await wire.tool("object-limited", "summarize_object", variables_reference=model, max_properties=1), state="stopped")["properties"]
-    require(any(row["path"] == "Child.Label" and row["value"] == '"NCD040-child"' for row in default_summary)
-            and not any(row["path"] == "Child.Branch.Number" for row in default_summary)
-            and only(deep_summary, "path", "Child.Branch.Number")["value"] == "17" and short_summary == default_summary[:1],
-            "Object depth or property limits did not change the witnessed path")
+    default_summary = data(await wire.tool("object-default", "summarize_object", variables_reference=model), state="stopped")
+    shallow_summary = data(await wire.tool("object-shallow", "summarize_object", variables_reference=model, max_depth=1), state="stopped")
+    short_summary = data(await wire.tool("object-limited", "summarize_object", variables_reference=model, max_properties=1), state="stopped")
+    require_object_depth(default_summary, shallow_summary, short_summary)
     for label, args, expected in (("evaluate-selected", {"expression": "selectedValue + 1"}, "42"),
                                   ("evaluate-caller", {"expression": "callerSentinel", "frame_id": caller["id"]}, "909")):
         require(data(await wire.tool(label, "evaluate_expression", **args), state="stopped")["result"] == expected,
