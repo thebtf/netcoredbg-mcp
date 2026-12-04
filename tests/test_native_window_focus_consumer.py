@@ -468,6 +468,7 @@ class FakeWire:
         matched = focused == expected
         return {
             "status": "PASS" if matched else "FAIL",
+            "selector": selector,
             "focused": matched,
             "reason": FOCUS_MATCHED if matched else FOCUS_OUTSIDE,
             "expected": {

@@ -1078,13 +1078,11 @@ internal static class NativeUiLegacyDiscoveryCommand
         // The host decides the action and the empty selector first, but the bridge enforces
         // both again: an action outside the one released read, or a call with no criterion,
         // never reaches a selector resolution here.
-        if (!NativeUiFocusObservation.FitsFocusArguments(arguments) ||
-            NativeUiFocusObservation.Selector(arguments).Count == 0)
+        var selector = NativeUiFocusObservation.Selector(arguments);
+        if (!NativeUiFocusObservation.FitsFocusArguments(arguments) || selector.Count == 0)
             return ToolOutcome.Refused(RefusedUnreadable);
 
-        var selector = NativeUiFocusObservation.Selector(arguments);
-
-        var rootFailure = ResolveSearchRoot(scope, RootIdOf(arguments), pid, windows, out var searchRoot, out var rootError, releasedFocusError: true);
+        var rootFailure = ResolveSearchRoot(scope, RootIdOf(selector), pid, windows, out var searchRoot, out var rootError, releasedFocusError: true);
         if (rootFailure is not null)
             return ToolOutcome.Refused(rootFailure);
         if (rootError is not null)
@@ -1105,8 +1103,8 @@ internal static class NativeUiLegacyDiscoveryCommand
         AutomationElement expected;
         try
         {
-            var bridgeSelector = BridgeSelector(arguments);
-            var xpath = Text(arguments, "xpath");
+            var bridgeSelector = BridgeSelector(selector);
+            var xpath = Text(selector, "xpath");
             expected = xpath is not null && bridgeSelector.Count == 0
                 ? FirstBoundXPath(searchRoot, xpath, pid, boundary)
                 : CascadeMatch(searchRoot, bridgeSelector, xpath, pid, boundary, walk)

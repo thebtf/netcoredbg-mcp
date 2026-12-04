@@ -534,11 +534,17 @@ async def journey(
             and (mismatch_facts["actual"] or {}).get("automationId") == CONTROL_A,
             f"{side} did not report the real focused control after a mismatch: {mismatch_facts}",
         )
+        mixed = await call(wire, "ui_focus", {"action": "assert", "name": NAME_A2, "automation_id": "", "control_type": "", "root_id": "", "xpath": ""})
+        mixed_facts = assert_facts(mixed)
+        require(mixed_facts['selector'] == {'name': NAME_A2} and mixed_facts['status'] == 'FAIL' and mixed_facts['focused'] is False and
+                mixed_facts['expected']['automationId'] == CONTROL_A2 and (mixed_facts['actual'] or {}).get('automationId') == CONTROL_A,
+                f"{side}: empty criteria changed the target of a named focus assertion: {mixed.envelope}")
+        mismatch_facts['nameWithEmptyCriteria'] = mixed_facts
         recorder.record(
             "tool:ui_focus/mismatch",
             f"asserting {CONTROL_A2!r} while the fixture held {CONTROL_A!r} answered FAIL with the real focus",
             mismatch_facts,
-            [mismatch],
+            [mismatch, mixed],
         )
 
         miss = await call(wire, "ui_focus", {"action": "assert", "automation_id": ABSENT_CONTROL})

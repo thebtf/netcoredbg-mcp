@@ -88,7 +88,12 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
         Func<JsonObject, bool> authorizeWindow, Process helper, CancellationToken token)
     {
-        static JsonObject Failed(string message) => new() { ["message"] = message };
+        var windowPreparationApproved = false;
+        JsonObject Failed(string message) => new()
+        {
+            ["message"] = windowPreparationApproved
+            ? "Window preparation was requested; the window may already have been restored or activated. " + message : message
+        };
         var commitStarted = false;
         if (Interlocked.Exchange(ref _started, 1) != 0) return Failed("This window operation was already used.");
         try
@@ -99,7 +104,6 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
             var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             var focus = (string?)request["tool"] == "ui_set_focus";
-            var windowPreparationApproved = false;
             if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
             {
                 if (ready.Count != 2 || ready["window"] is not JsonObject minimized || !NativeUiDiscoveryContract.IsWindowIdentity(minimized) ||
@@ -112,7 +116,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
                 ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             }
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError)
-                return Failed(commitStarted ? "Window preparation was requested. " + beforeError : beforeError);
+                return Failed(beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||

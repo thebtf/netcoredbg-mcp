@@ -138,11 +138,12 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [WindowsPipeTheory]
-    [InlineData(false, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, false)]
-    [InlineData(true, false, true)]
-    public async Task RefusalBeforeCommitDiffersFromUnconfirmedCommit(bool admit, bool sendReply, bool contradictoryFailure)
+    [InlineData(false, false, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, false, false, true)]
+    public async Task RefusalBeforeCommitDiffersFromUnconfirmedCommit(bool admit, bool sendReply, bool contradictoryFailure, bool revokeAfterPreparation)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var key = Guid.NewGuid().ToString("N");
@@ -163,11 +164,32 @@ public sealed class LegacyWindowStateContractTests
         }
         var prepare = new JsonObject { ["operation"] = "prepare_window_state", ["tool"] = "ui_restore_window" };
         using var expectedHelper = System.Diagnostics.Process.GetCurrentProcess();
-        Func<JsonObject, bool> authorize = actual => admit && JsonNode.DeepEquals(actual, Window(7));
+        var authorizations = 0;
+        if (revokeAfterPreparation)
+        {
+            prepare["tool"] = "ui_set_focus";
+            prepare["primary"] = true;
+            prepare["selectedWindow"] = Window(7);
+        }
+        Func<JsonObject, bool> authorize = actual => (admit || revokeAfterPreparation && ++authorizations == 1) &&
+            JsonNode.DeepEquals(actual, Window(7));
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(client, ["test-nonce", prepare, authorize, expectedHelper, deadline.Token])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var frame = await Read();
+        if (revokeAfterPreparation)
+        {
+            await Send(frame, new JsonObject { ["status"] = "focus_window_required", ["window"] = Window(7) });
+            var permission = await Read();
+            Assert.True(JsonNode.DeepEquals(permission["request"], new JsonObject { ["operation"] = "prepare_focus_window", ["window"] = Window(7) }));
+            await Send(frame, new JsonObject { ["status"] = "ready", ["window"] = Window(7), ["elementRuntimeId"] = new JsonArray(7, 8) });
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token)); // No focus commit followed the window permission.
+            var refusal = await exchange;
+            Assert.Equal(2, authorizations);
+            Assert.Null(refusal["data"]);
+            Assert.Contains("window may already have been restored or activated", (string?)refusal["message"]);
+            return;
+        }
         if (contradictoryFailure)
         {
             await Send(frame, new JsonObject { ["status"] = "failed", ["message"] = "failed to prepare", ["data"] = new JsonObject { ["restored"] = true, ["window_title"] = "Owned" } });
