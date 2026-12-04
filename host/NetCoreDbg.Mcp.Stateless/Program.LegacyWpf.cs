@@ -739,8 +739,8 @@ internal static partial class Program
                 if (LegacyActionCompletionIssue(request.Kind, fallback, current(), state) is { } issue) return issue;
                 return FlaUIBridge.Commands.NativeUiActionContract.ReadStatus(fallback) switch
                 {
-                    "succeeded" when fallback["result"] is JsonObject data && current() => LegacyResponse(data.DeepClone(), state),
-                    "succeeded" => LegacyUncertainError("The provider confirmed its response for the original target. Do not automatically retry.", "unknown"),
+                    "succeeded" when fallback["result"] is JsonObject data && current() => RememberUiAction(LegacyResponse(data.DeepClone(), state)),
+                    "succeeded" => RememberUiAction(LegacyUncertainError(AcknowledgedUiAction, "unknown")),
                     "blocked" when fallback["result"] is JsonObject blocked => LegacyResponse(FlaUIBridge.Commands.NativeUiActionContract.BlockedEnvelope(request, blocked), state),
                     "failed" => LegacyError(RaisedText(fallback, false), state),
                     _ => LegacyError(RefusalText(fallback), state),
@@ -772,14 +772,14 @@ internal static partial class Program
             {
                 var message = result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.";
                 return result["outcome"]?.GetValue<string>() is "unknown" or "invoked"
-                    ? LegacyUncertainError(message, state) : LegacyError(message, state);
+                    ? RememberUiAction(LegacyUncertainError(message, state), message) : LegacyError(message, state);
             }
             var payload = new JsonObject();
             foreach (var key in new[] { "found", "automationId", "name", "controlType", "className", "rect" })
                 payload[key] = element[key]?.DeepClone();
             payload["invoked"] = true;
             payload["method"] = "InvokePattern";
-            return LegacyResponse(payload, state);
+            return RememberUiAction(LegacyResponse(payload, state));
         }
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,

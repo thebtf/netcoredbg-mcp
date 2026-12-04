@@ -138,11 +138,12 @@ internal static partial class Program
                     var name = context.Params.Name;
                     var version = context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion;
                     var releasedProtocol = ToolCatalog.IsReleasedEncoding(version);
+                    CallToolResult? legacy = null;
                     try
                     {
                         var search = NativeCodeSearch.IsNativeTool(name) || name == "search_source";
                         var invalid = releasedProtocol ? ToolCatalog.CheckReleasedRequiredInput(name, context.Params.Arguments) : null;
-                        var legacy = invalid ?? (search
+                        legacy = invalid ?? (search
                             ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
                             : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false));
                         if (releasedProtocol) cancellationToken.ThrowIfCancellationRequested();
@@ -157,8 +158,8 @@ internal static partial class Program
                     catch (OperationCanceledException) when (releasedProtocol && cancellationToken.IsCancellationRequested &&
                         !sessions.ShutdownToken.IsCancellationRequested)
                     {
-                        // Signal the wheel's terminal error before the SDK starts writing the ordinary response.
-                        throw new McpProtocolException("Request cancelled", (McpErrorCode)0);
+                        // Signal cancellation before the SDK attempts an ordinary result using the cancelled token.
+                        throw new McpProtocolException(LegacyCancellationMessage(legacy), (McpErrorCode)0);
                     }
                 }
                 if (!NativeCodeSearch.IsNativeTool(context.Params.Name))

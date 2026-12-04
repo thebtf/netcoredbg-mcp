@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
@@ -8,6 +9,18 @@ namespace NetCoreDbg.Mcp.Stateless;
 
 internal static partial class Program
 {
+    private const string AcknowledgedUiAction = "The provider confirmed its response for the original target. Do not automatically retry.";
+    private static readonly ConditionalWeakTable<CallToolResult, string> CompletedUiActions = new();
+
+    private static CallToolResult RememberUiAction(CallToolResult result, string detail = AcknowledgedUiAction)
+    {
+        CompletedUiActions.Add(result, detail);
+        return result;
+    }
+
+    private static string LegacyCancellationMessage(CallToolResult? result) =>
+        result is not null && CompletedUiActions.TryGetValue(result, out var detail) ? detail : "Request cancelled";
+
     private sealed partial class DebugSessionRegistry
     {
         /// <summary>
@@ -122,7 +135,7 @@ internal static partial class Program
             switch (NativeUiActionContract.ReadStatus(result))
             {
                 case "succeeded" when result["result"] is JsonObject data:
-                    return LegacyResponse(data.DeepClone(), state);
+                    return RememberUiAction(LegacyResponse(data.DeepClone(), state));
                 case "blocked" when result["result"] is JsonObject blocked:
                     // The released wrapper reports the requested and resolved identities,
                     // and keeps the backend's own answer under backend_result. A call that
@@ -159,7 +172,7 @@ internal static partial class Program
             var detail = status switch
             {
                 "unknown" => UnknownActionText(kind),
-                "succeeded" => "The provider confirmed its response for the original target. Do not automatically retry.",
+                "succeeded" => AcknowledgedUiAction,
                 "blocked" or "refused" => "This request was refused without applying the action.",
                 "failed" => "The provider reported a failure on the original request. Do not automatically retry.",
                 _ => UnknownActionText(kind),
@@ -167,9 +180,10 @@ internal static partial class Program
             if (!current) detail += " The original session is no longer current.";
             if (cleanup) detail += " Owned helper cleanup is unconfirmed; new helpers remain blocked.";
             var responseState = current ? state : "unknown";
-            return current && status == "succeeded" && result["result"] is JsonObject data
+            var response = current && status == "succeeded" && result["result"] is JsonObject data
                 ? LegacyUncertainError(detail, responseState, data)
                 : LegacyUncertainError(detail, responseState);
+            return status is "unknown" or "succeeded" ? RememberUiAction(response, detail) : response;
         }
 
         private static string RefusalText(JsonObject result) =>

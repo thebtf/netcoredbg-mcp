@@ -281,9 +281,11 @@ public sealed class NativeSceneBridgeLifecycleTests
         var transport = await pending;
         Assert.Equal("unknown", Text(transport["status"]));
         if (cleanupUnconfirmed) transport["cleanupUnconfirmed"] = true;
-        var body = PublicToggleCompletion(transport, current).StructuredContent!.Value;
+        var completion = PublicToggleCompletion(transport, current);
+        var body = completion.StructuredContent!.Value;
         var message = body.GetProperty("message").GetString()!;
         Assert.Contains("TogglePattern may have run", message);
+        Assert.Equal(body.GetProperty("error").GetString(), LegacyCancellationMessage(completion));
         Assert.Contains("do not automatically retry", message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Try one of the suggested", message);
         Assert.Equal(current ? "running" : "unknown", body.GetProperty("state").GetString());
@@ -294,13 +296,32 @@ public sealed class NativeSceneBridgeLifecycleTests
         Assert.Equal(2, observer.RequestsObserved);
     }
 
+    private static string LegacyCancellationMessage(ModelContextProtocol.Protocol.CallToolResult result)
+    {
+        const string assemblyName = "NetCoreDbg.Mcp.Stateless";
+        var host = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
+            RepositoryLayout.Root, Path.Combine("host", assemblyName), assemblyName));
+        var program = host.GetType(assemblyName + ".Program", throwOnError: true)!;
+        return (string)program.GetMethod("LegacyCancellationMessage", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [result])!;
+    }
+
+    [Fact]
+    public void ActionPipe_PreDispatchCancellationDoesNotClaimTheProviderRan()
+    {
+        var result = PublicToggleCompletion(new JsonObject { ["status"] = "refused" }, current: false);
+        Assert.Equal("Request cancelled", LegacyCancellationMessage(result));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void ActionPipe_CleanupDoesNotEraseAnAcknowledgedResponseOrExposeItAcrossSessions(bool current)
     {
         var transport = new JsonObject { ["status"] = "succeeded", ["result"] = new JsonObject { ["toggleState"] = "On" }, ["cleanupUnconfirmed"] = true };
-        var body = PublicToggleCompletion(transport, current).StructuredContent!.Value;
+        var completion = PublicToggleCompletion(transport, current);
+        var body = completion.StructuredContent!.Value;
+        Assert.Equal(body.GetProperty("error").GetString(), LegacyCancellationMessage(completion));
         Assert.Equal(current, body.TryGetProperty("data", out var data));
         if (current) Assert.Equal("On", data.GetProperty("toggleState").GetString());
         var message = body.GetProperty("message").GetString()!;
