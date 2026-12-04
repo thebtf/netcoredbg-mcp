@@ -59,6 +59,36 @@ def test_fallback_does_not_mask_a_missing_read_or_unclean_eof(gap):
     assert summary["cleanEof"] is (gap == "missing-read")
 
 
+@pytest.mark.parametrize("problem", [None, "missing-peer", "incomplete-read", "unclean-eof"])
+def test_roots_fallback_command_exits_successfully_only_for_two_complete_peers(monkeypatch, problem):
+    report = {}
+    for peer in ("reference", "candidate"):
+        if peer == "candidate" and problem == "missing-peer":
+            continue
+        record = {
+            "observation": {"empty": {"observedStartupCwd": True}, "silent": {"observedStartupCwd": True}},
+            "afterClose": {"stdoutEof": True, "exitCode": 0, "bytes": 0},
+            "forced": False,
+        }
+        if peer == "candidate" and problem == "incomplete-read":
+            del record["observation"]["silent"]
+        if peer == "candidate" and problem == "unclean-eof":
+            record["afterClose"]["bytes"] = 1
+        report[peer] = runner.fallback_observation(record)
+    source = "a" * 40
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", source)
+    monkeypatch.setattr(runner.pair, "admission", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(runner, "run", lambda *_args: {"rootsFallback": report})
+    monkeypatch.setattr("sys.argv", ["runner", "--journey", "roots-fallback", "--platform", "linux-x64",
+                                    "--source-sha", source, "--run-id", "7", "--attempt", "1"])
+    if problem is None:
+        runner.main()
+    else:
+        with pytest.raises(ValueError, match="both startup-CWD markers and close naturally"):
+            runner.main()
+
+
 def test_frames_that_carry_the_stored_exchanges_are_accepted():
     summary = runner.verify_frames(side(), "candidate")
     assert summary["requests"] == 2 and summary["replies"] == 2

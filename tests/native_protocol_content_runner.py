@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import TypedDict
 
 import psutil
 
@@ -655,7 +656,14 @@ def capture_mux(platform, sides, adapter, work, output):
     return {"staged": plan["staged"], "sides": results}
 
 
-def fallback_observation(record: dict) -> dict:
+class RootsFallbackObservation(TypedDict):
+    reads: dict
+    error: str | None
+    cleanEof: bool
+    usedStartupCwd: bool
+
+
+def fallback_observation(record: dict) -> RootsFallbackObservation:
     reads = record.get("observation") or {}
     close = record.get("afterClose") or {}
     return {"reads": reads, "error": record.get("observationError"),
@@ -663,6 +671,12 @@ def fallback_observation(record: dict) -> dict:
                         and close.get("bytes") == 0 and record.get("forced") is False,
             "usedStartupCwd": set(reads) == {case for case, _, _ in negotiation.ROOT_FALLBACK_CASES}
                               and all(row.get("observedStartupCwd") is True for row in reads.values())}
+
+
+def require_matching_roots_fallback(observations: dict[str, RootsFallbackObservation]) -> None:
+    require(observations.keys() == set(SIDES) and all(
+        side["error"] is None and side["usedStartupCwd"] and side["cleanEof"] for side in observations.values()),
+        "the installed peers did not read both startup-CWD markers and close naturally")
 
 
 def breakpoint_observation(side: dict) -> dict:
@@ -814,8 +828,7 @@ def main() -> None:
     summary = run(args, checkout)
     if args.journey == "roots-fallback":
         print("NCD-043 ROOTS FALLBACK " + json.dumps(summary["rootsFallback"], separators=(",", ":")))
-        require(all(side["startupCwd"] and side["cleanEof"] for side in summary["rootsFallback"].values()),
-                "the installed peers did not read both startup-CWD markers and close naturally")
+        require_matching_roots_fallback(summary["rootsFallback"])
         return
     if args.journey == "breakpoints":
         print("NCD-043 LIVE BREAKPOINTS " + json.dumps(summary["breakpoints"], separators=(",", ":")))
