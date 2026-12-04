@@ -349,6 +349,10 @@ jobs:
           name: clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/affinity.json
+            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/worker-station.json
+            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/worker-failed.json
+            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/native-shape-failed.json
+            ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/wheel-shape-failed.json
             ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/native-shape.json
             ${{ runner.temp }}/clipboard-affinity-${{ github.run_id }}-${{ github.run_attempt }}/wheel-shape.json
           if-no-files-found: warn

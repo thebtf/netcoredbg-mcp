@@ -214,7 +214,8 @@ def await_process(handle, timeout):
         _winapi.TerminateProcess(handle, 1)  # Only the retained probe process, never by PID.
         require(_winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0, 'probe teardown unconfirmed')
         raise RuntimeError('probe required forced teardown; no affinity result')
-    require(_winapi.GetExitCodeProcess(handle) == 0, 'probe process failed')
+    exit_code = _winapi.GetExitCodeProcess(handle)
+    require(exit_code == 0, f'probe process exited with status {exit_code}')
 
 
 def reporter(api, root, station, desktop, shape):
@@ -324,17 +325,26 @@ def main():
     mode, station, desktop, *shape = sys.argv[1:]
     require(re.fullmatch(r'NetCoreDbgProof-[0-9a-f]{32}', station) is not None
             and re.fullmatch(r'Probe-[0-9a-f]{32}', desktop) is not None, 'invalid private object identities')
-    actual = observation(api, station, desktop)
     allowed_shapes = ('native-shape', 'wheel-shape')
     if mode == 'worker' and not shape:
-        require(match_observation(actual, os.getpid(), api.birth(api.current_process()), api.session_id(os.getpid())),
-                'child with explicit lpDesktop does not have private affinity')
-        children = {name: reporter(api, root, station, desktop, name) for name in allowed_shapes}
-        publish(root, 'worker.json', {'worker': actual, 'children': children})
+        role = 'worker'
     elif mode == 'reporter' and len(shape) == 1 and shape[0] in allowed_shapes:
-        publish(root, f'{shape[0]}.json', actual)
+        role = shape[0]
     else:
         raise ValueError('invalid diagnostic child mode')
+    try:
+        actual = observation(api, station, desktop)
+        if role == 'worker':
+            publish(root, 'worker-station.json', actual)
+            require(actual['onPrivateStation'] and actual['onPrivateDesktop'] and not actual['visibleStation'],
+                    'child with explicit lpDesktop does not have private affinity')
+            children = {name: reporter(api, root, station, desktop, name) for name in allowed_shapes}
+            publish(root, 'worker.json', {'worker': actual, 'children': children})
+        else:
+            publish(root, f'{role}.json', actual)
+    except Exception as error:
+        publish(root, f'{role}-failed.json', {'type': type(error).__name__, 'error': str(error), 'clipboardOpened': False})
+        raise
 
 
 if __name__ == '__main__':
