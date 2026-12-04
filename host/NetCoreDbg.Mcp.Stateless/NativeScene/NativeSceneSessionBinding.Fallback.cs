@@ -5,6 +5,10 @@ namespace NetCoreDbg.Mcp.Stateless.NativeScene;
 
 internal sealed partial class NativeSceneSessionBinding
 {
+    internal bool HasClipboardBackend => _bridgePath is not null;
+    internal bool IsPackagedClipboardBackend => TryGetBridgePath(out var bridge) &&
+        string.Equals(bridge, Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe"), StringComparison.OrdinalIgnoreCase);
+
     private long _attachedTextRoot;
     private JsonObject? _attachedTextWindow;
 

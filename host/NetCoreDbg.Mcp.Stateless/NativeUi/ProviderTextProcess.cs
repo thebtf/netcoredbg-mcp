@@ -11,11 +11,11 @@ internal static class ProviderTextProcess
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(2);
 
-    internal static async Task<JsonObject> RunAsync(ProviderTextReservations.Entry entry, JsonObject selector, string text,
+    internal static async Task<JsonObject> RunAsync(ProviderTextReservations.Entry entry, JsonObject? selector, string? text,
         Func<Action, CancellationToken, Task<bool>> admit, Action<Func<Task>> retainCleanup, CancellationToken token)
     {
         if (!OperatingSystem.IsWindows()) return ProviderTextWire.Blocked("unsupported_platform");
-        if (ProviderTextWire.Refusal(selector, text) is { } reason) return ProviderTextWire.Blocked(reason);
+        if (selector is not null && ProviderTextWire.Refusal(selector, text!) is { } reason) return ProviderTextWire.Blocked(reason);
         if (!entry.Target.IsCurrent) return ProviderTextWire.Blocked("process_identity_unavailable");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(Timeout);
@@ -29,11 +29,13 @@ internal static class ProviderTextProcess
             var exe = Path.Combine(directory, "FlaUIBridge.exe");
             if (!File.Exists(exe) || (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0 ||
                 (File.GetAttributes(exe) & FileAttributes.ReparsePoint) != 0) return ProviderTextWire.Blocked("provider_helper_unavailable");
-            launch = NetCoreDbgSession.WindowsProcessTreeOwnership.StartProviderTextHelper(exe);
+            launch = NetCoreDbgSession.WindowsProcessTreeOwnership.StartOwnedProviderHelper(exe, clipboard: selector is null);
             // Synchronous anonymous pipe handles may not wake on token cancellation. Keep the deadline
             // independent of either reader so it can terminate the private job before waiting on them.
             stderr = launch.Error.CopyToAsync(Stream.Null);
-            var work = Task.Run(() => ProviderTextExchange.RunAsync(entry, launch.Input, launch.Output, selector, text, admit, deadline.Token));
+            var work = Task.Run(() => selector is null
+                ? OwnedClipboardWire.ExchangeAsync(launch.Input, launch.Output, entry.Target.ProcessId, entry.Target.CreationFileTime, text, admit, entry.Interrupted, deadline.Token)
+                : ProviderTextExchange.RunAsync(entry, launch.Input, launch.Output, selector, text!, admit, deadline.Token));
             exchange = work;
             outcome = await work.WaitAsync(deadline.Token).ConfigureAwait(false);
         }

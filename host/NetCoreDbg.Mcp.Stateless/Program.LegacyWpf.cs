@@ -61,10 +61,12 @@ internal static partial class Program
             return g.Second <= 0 ? WindowStateReply(state, null, $"height must be positive, got {g.Second}") : null;
         }
 
-        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_text" or "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front";
+        private static bool IsLegacyWpfTool(string name) => IsLegacyDiscoveryTool(name) || IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (name == "ui_clipboard_read") return args.Count == 0;
+            if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
             if (name == "ui_text") return args.ContainsKey("action") && ValidTextArguments(args);
             if (name == "ui_bring_to_front") return args.Count == 0;
             if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&

@@ -16,6 +16,12 @@ void Check(string name, Action action)
     catch { Console.Error.WriteLine($"FAIL {name}"); Environment.ExitCode = 1; }
 }
 void Require(bool value) { if (!value) throw new InvalidOperationException(); }
+if (args is ["--clipboard-wire"])
+{
+    ClipboardWireChecks.Run(Check, Require);
+    Console.WriteLine($"Clipboard protocol checks passed: {passed}");
+    return;
+}
 JsonObject Request(string text = "replacement") => new()
 {
     ["jsonrpc"] = "2.0",

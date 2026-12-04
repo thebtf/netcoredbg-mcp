@@ -155,8 +155,24 @@ internal static partial class Program
             if (!args.TryGetValue("replacement_mode", out var mode) || mode.GetString() != "provider_value")
                 return Reply(ProviderTextWire.Blocked("replacement_mode_required"));
             if (ProviderTextWire.Refusal(selector, text) is { } reason) return Reply(ProviderTextWire.Blocked(reason));
+            return BeginOwnedProvider(selector, text, owner, requestId, cancellationToken, state);
+        }
+
+        private Task<CallToolResult> BeginOwnedProvider(JsonObject? selector, string? text, string? owner,
+            RequestId requestId, CancellationToken cancellationToken, string state)
+        {
+            var clipboard = selector is null;
+            Task<CallToolResult> Reply(JsonObject data) => Task.FromResult(clipboard
+                ? LegacyError((string?)data["reason"] == "no_active_session" ? "No debug session is active. Start debugging first." : "Process identity is unavailable.", state)
+                : WindowStateReply(state, data));
             if (_legacySessionId is not { } id || _legacyAttachClosing || _legacyStarting || _legacyStopping)
                 return Reply(ProviderTextWire.Blocked("no_active_session"));
+            if (clipboard)
+            {
+                if (!_nativeSceneBindings.TryGetValue(id, out var binding)) return Reply(ProviderTextWire.Blocked("process_identity_unavailable"));
+                if (!binding.HasClipboardBackend) return Task.FromResult(LegacyError("FlaUI bridge required for Clipboard (STA threading)", state));
+                if (!binding.IsPackagedClipboardBackend) return Task.FromResult(LegacyError("The packaged clipboard provider is unavailable.", state));
+            }
             var session = _legacyAttachSession ?? _sessions.GetValueOrDefault(id);
             var slot = _legacyAttachSlot ?? _slots.GetValueOrDefault(id);
             if (session is null || slot is null || slot.TryAcquire() is not { } lifetime)
@@ -196,8 +212,11 @@ internal static partial class Program
                     }
                     try
                     {
-                        var reply = await _providerText.ReplaceAsync(target, selector, text, Admit, Current, cancel.Token).ConfigureAwait(false);
-                        return WindowStateReply(state, reply);
+                        if (!clipboard) return WindowStateReply(state, await _providerText.ReplaceAsync(target, selector!, text!, Admit, Current, cancel.Token).ConfigureAwait(false));
+                        var reply = await _providerText.ClipboardAsync(target, text, Admit, Current, cancel.Token).ConfigureAwait(false);
+                        if (reply["data"] is JsonObject data && Current() && !slot.IsClosing) return WindowStateReply(state, data);
+                        return LegacyError((string?)reply["effect_state"] == "unknown" && text is not null
+                            ? "Clipboard write outcome is unknown; do not retry automatically." : "The clipboard operation could not be confirmed.", state);
                     }
                     finally { _uiInvokeRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, cancel)); }
                 }

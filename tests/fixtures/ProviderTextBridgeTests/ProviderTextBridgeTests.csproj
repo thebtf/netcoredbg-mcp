@@ -13,6 +13,7 @@
     <Compile Include="../../../host/NetCoreDbg.Mcp.Stateless/NativeUi/ProviderTextExchange.cs" Link="ProviderTextExchange.cs" />
     <Compile Include="../../../bridge/Commands/DiscoveryResponseJson.cs" Link="DiscoveryResponseJson.cs" />
     <Compile Include="../../../bridge/Commands/NativeTextObservation.cs" Link="NativeTextObservation.cs" />
+    <Compile Include="../../../bridge/Commands/OwnedClipboardWire.cs" Link="OwnedClipboardWire.cs" />
     <Compile Include="../../../bridge/Commands/ProviderTextWire.cs" Link="ProviderTextWire.cs" />
     <Compile Include="../../../bridge/Commands/ProviderTextCommand.cs" Link="ProviderTextCommand.cs" />
   </ItemGroup>

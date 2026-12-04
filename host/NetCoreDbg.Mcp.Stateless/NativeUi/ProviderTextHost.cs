@@ -16,7 +16,15 @@ internal sealed class ProviderTextHost
     private bool _closed;
 
     // Takes the lease, including refusal paths. Request cancellation does not discard a late reply.
-    internal async Task<JsonObject> ReplaceAsync(IProviderTextTarget target, JsonObject selector, string text,
+    internal Task<JsonObject> ReplaceAsync(IProviderTextTarget target, JsonObject selector, string text,
+        Func<Func<bool>, CancellationToken, Task<bool>> admit, Func<bool> current, CancellationToken caller) =>
+        ReceiveAsync(target, selector, text, admit, current, caller);
+
+    internal Task<JsonObject> ClipboardAsync(IProviderTextTarget target, string? text,
+        Func<Func<bool>, CancellationToken, Task<bool>> admit, Func<bool> current, CancellationToken caller) =>
+        ReceiveAsync(target, null, text, admit, current, caller);
+
+    private async Task<JsonObject> ReceiveAsync(IProviderTextTarget target, JsonObject? selector, string? text,
         Func<Func<bool>, CancellationToken, Task<bool>> admit, Func<bool> current, CancellationToken caller)
     {
         ProviderTextReservations.Entry? entry = null;
@@ -44,10 +52,10 @@ internal sealed class ProviderTextHost
                     }
                     catch
                     {
-                        entry.Finish(entry.Interrupted("provider_unavailable"), current);
+                        entry.Finish(entry.Interrupted("provider_unavailable"), current, mayMutate: selector is not null || text is not null);
                         throw;
                     }
-                    return entry.Finish(result, current);
+                    return entry.Finish(result, current, mayMutate: selector is not null || text is not null);
                 });
                 _receivers.Add(receiver);
             }

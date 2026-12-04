@@ -5756,8 +5756,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments, string workingDirectory) =>
             StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory);
 
-        internal static WindowsProcessTreeLaunch StartProviderTextHelper(string packagedExecutable) =>
-            StartCore(packagedExecutable, ["--provider-text-stdio"], atomicJobAssignment: true, environment: null,
+        internal static WindowsProcessTreeLaunch StartOwnedProviderHelper(string packagedExecutable, bool clipboard) =>
+            StartCore(packagedExecutable, [clipboard ? FlaUIBridge.Commands.OwnedClipboardWire.Mode : "--provider-text-stdio"], atomicJobAssignment: true, environment: null,
                 workingDirectory: Path.GetDirectoryName(packagedExecutable), retainAtomicFailure: true);
 
         private static WindowsProcessTreeLaunch StartCore(

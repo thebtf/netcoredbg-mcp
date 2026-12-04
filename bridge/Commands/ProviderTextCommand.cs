@@ -363,14 +363,10 @@ internal sealed class NativeProviderTextSession : IProviderTextSession
 
     internal static IProviderTextSession Open(int pid, ulong creationTime)
     {
-        var handle = OpenProcess(QueryLimitedInformation | Synchronize, false, pid);
+        var handle = OpenBoundProcess(pid, creationTime);
         UIA3Automation? automation = null;
         try
         {
-            if (handle.IsInvalid)
-                throw new ProviderTextRefusal("process_unavailable");
-            if (!IsProcessCurrent(handle, pid, creationTime))
-                throw new ProviderTextRefusal("process_changed");
             automation = new UIA3Automation();
             ConfigureAutomation(automation);
             return new NativeProviderTextSession(handle, pid, creationTime, automation);
@@ -393,7 +389,16 @@ internal sealed class NativeProviderTextSession : IProviderTextSession
 
     public bool IsCurrent() => IsProcessCurrent(_process, _pid, _creationTime);
 
-    private static bool IsProcessCurrent(SafeProcessHandle handle, int pid, ulong expectedCreation) =>
+    internal static SafeProcessHandle OpenBoundProcess(int pid, ulong birth)
+    {
+        var handle = OpenProcess(QueryLimitedInformation | Synchronize, false, pid);
+        if (!handle.IsInvalid && IsProcessCurrent(handle, pid, birth)) return handle;
+        var reason = handle.IsInvalid ? "process_unavailable" : "process_changed";
+        handle.Dispose();
+        throw new ProviderTextRefusal(reason);
+    }
+
+    internal static bool IsProcessCurrent(SafeProcessHandle handle, int pid, ulong expectedCreation) =>
         !handle.IsInvalid && !handle.IsClosed && WaitForSingleObject(handle, 0) == WaitTimeout &&
         GetProcessId(handle) == (uint)pid && GetProcessTimes(handle, out var creation, out _, out _, out _) &&
         (((ulong)creation.High << 32) | creation.Low) == expectedCreation && WaitForSingleObject(handle, 0) == WaitTimeout;

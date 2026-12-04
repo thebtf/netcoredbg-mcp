@@ -62,7 +62,7 @@ internal sealed class ProviderTextReservations : IDisposable
                 return _dispatched ? ProviderTextWire.Unknown() : ProviderTextWire.Blocked(reason);
         }
 
-        internal JsonObject Finish(JsonObject outcome, Func<bool> current)
+        internal JsonObject Finish(JsonObject outcome, Func<bool> current, bool mayMutate = true)
         {
             lock (owner._gate)
             {
@@ -71,7 +71,7 @@ internal sealed class ProviderTextReservations : IDisposable
                 var effect = (string?)outcome["effect_state"];
                 if (effect == "completed" && (!current() || !Target.IsCurrent))
                     outcome = ProviderTextWire.Result("FAIL", "completed", false, "provider_session_changed");
-                if (_dispatched && effect == "unknown" && !owner._closed && !Target.HasExited)
+                if (mayMutate && _dispatched && effect == "unknown" && !owner._closed && !Target.HasExited)
                 {
                     Target.ObserveExitOnly();
                     return outcome;

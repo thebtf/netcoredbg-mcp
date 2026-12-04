@@ -66,60 +66,43 @@ public static class ClipboardCommands
     /// </summary>
     private static JsonObject RunStaWithRetry(Func<JsonObject> action)
     {
-        for (var attempt = 1; attempt <= ClipboardRetryCount; attempt++)
+        return RunSta(() =>
         {
-            JsonObject? staResult = null;
-            COMException? busyException = null;
-
-            var thread = new Thread(() =>
+            for (var attempt = 1; ; ++attempt)
             {
-                try
+                try { return action(); }
+                catch (COMException error) when (error.HResult == ClipboardOpenError)
                 {
-                    staResult = action();
-                }
-                catch (COMException comEx) when (comEx.HResult == ClipboardOpenError)
-                {
-                    busyException = comEx;
-                }
-            });
-
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.Start();
-            thread.Join();
-
-            if (staResult is not null)
-                return staResult;
-
-            if (busyException is not null)
-            {
-                if (attempt < ClipboardRetryCount)
-                {
-                    Program.Log($"clipboard: busy on attempt {attempt}/{ClipboardRetryCount}, retrying in {ClipboardRetryDelayMs} ms");
+                    if (attempt == ClipboardRetryCount) return new JsonObject { ["success"] = false, ["reason"] = "clipboard busy" };
                     Thread.Sleep(ClipboardRetryDelayMs);
-                    continue;
                 }
-
-                Program.Log($"clipboard: still busy after {ClipboardRetryCount} attempts, giving up");
-                return new JsonObject
-                {
-                    ["success"] = false,
-                    ["reason"] = "clipboard busy"
-                };
             }
-
-            // Unexpected null (action threw non-COM exception) — re-run via
-            // standard RunSta to re-throw on this thread.
-            break;
-        }
-
-        // Fallback: let RunSta propagate the original exception.
-        return RunSta(action);
+        });
     }
 
-    public static JsonNode ReadClipboard(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
+    internal static JsonObject OnOwnedTarget(int pid, long birth, string? value)
+    {
+        Microsoft.Win32.SafeHandles.SafeProcessHandle process;
+        try { process = NativeProviderTextSession.OpenBoundProcess(pid, checked((ulong)birth)); }
+        catch (ProviderTextRefusal) { throw new System.IO.InvalidDataException("The original process is unavailable."); }
+        using (process)
+        {
+            void CheckTarget()
+            {
+                if (!NativeProviderTextSession.IsProcessCurrent(process, pid, checked((ulong)birth)))
+                    throw new System.IO.InvalidDataException("The original process is no longer current.");
+            }
+            return value is null ? ReadText(CheckTarget) : WriteText(value, CheckTarget);
+        }
+    }
+
+    public static JsonNode ReadClipboard(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow) => ReadText(null);
+
+    private static JsonObject ReadText(Action? checkTarget)
     {
         var resultObj = RunStaWithRetry(() =>
         {
+            checkTarget?.Invoke();
             var hasText = System.Windows.Clipboard.ContainsText();
             var text = hasText ? System.Windows.Clipboard.GetText() : string.Empty;
             return new JsonObject
@@ -143,9 +126,14 @@ public static class ClipboardCommands
     {
         var text = @params?["text"]?.GetValue<string>()
             ?? throw new ArgumentException("Missing required parameter: text");
+        return WriteText(text, null);
+    }
 
+    private static JsonObject WriteText(string text, Action? checkTarget)
+    {
         var writeResult = RunStaWithRetry(() =>
         {
+            checkTarget?.Invoke();
             System.Windows.Clipboard.SetText(text);
             return new JsonObject { ["ok"] = true };
         });
