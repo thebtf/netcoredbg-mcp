@@ -46,6 +46,18 @@ def test_attachment_sample_must_follow_the_request_on_the_same_process_lifetime(
             observer.validate_attach_sample({**row, **wrong}, 2, incarnation)
 
 
+@pytest.mark.parametrize("error", [
+    "CLR detach is unconfirmed; the attach owner is retained until safe cleanup.",
+    "CLR detach is unconfirmed; adapter cleanup completed without proving detach.",
+])
+def test_attached_stop_may_retain_an_owner_but_never_confirm_clr_detach(error):
+    result = {"error": error, "state": "unknown"}
+    observer.require_unconfirmed_attach_stop((False, result))
+    for wrong in ({"data": {"success": True}}, {"state": "idle"}, {"error": "CLR detach confirmed"}):
+        with pytest.raises(ValueError):
+            observer.require_unconfirmed_attach_stop((False, {**result, **wrong}))
+
+
 # ------------------------------------------------------------------ admission
 
 

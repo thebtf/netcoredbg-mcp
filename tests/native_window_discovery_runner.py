@@ -244,11 +244,12 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 )
 
 
-async def capture_side(side, framework, paths, workspace, output, proof, cell="primary"):
-    from .native_window_discovery_consumer import journey
-
-    if cell == "fallback":
-        from .native_window_fallback_consumer import fallback_journey as journey
+async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *, journey=None, tools=TOOLS):
+    if journey is None:
+        if cell == "fallback":
+            from .native_window_fallback_consumer import fallback_journey as journey
+        else:
+            from .native_window_discovery_consumer import journey
 
     fixture, host, bridge, debugger, dotnet = paths
     oracle, decoy = workspace / "fixture", workspace / "decoy"
@@ -261,6 +262,8 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
+        if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
+            env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [host, "--project", fixture.parent]
     shares = {"peer": {}, "decoy": {}}
@@ -276,6 +279,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 {
                     **env,
                     "NATIVE_DISCOVERY_ROLE": "decoy",
+                    **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),
                     "NATIVE_DISCOVERY_ORACLE_DIR": str(decoy),
                 },
                 de,
@@ -299,7 +303,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     require(hello.get("protocolVersion") == PROTOCOL, "wrong negotiated protocol")
                     await wire.send(method="notifications/initialized", params={})
                     catalog, _, _ = await wire.catalog("tools/list", "tools", "name")
-                    require(set(TOOLS) <= catalog.keys(), "incomplete installed discovery surface")
+                    require(set(tools) <= catalog.keys(), f"missing installed read tools: {sorted(set(tools) - catalog.keys())}")
                     async with asyncio.timeout(240):
                         observations = await journey(wire, fixture, oracle, decoy, framework, side)
                     target = published_observation(oracle / "observation.json")
@@ -333,6 +337,16 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 not any(p.name.lower().startswith(("python", "pypy")) for p in images),
                 "candidate launched Python",
             )
+        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("controls", "control-focus"):
+            from .native_control_focus_consumer import verify_executions
+            witnesses = [json.loads(line) for line in (oracle / "witnesses.jsonl").read_text(encoding="utf-8").splitlines()]
+            receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
+                                         witnesses, target["pid"], cell)
+            save(output / f"{label}-focus-execution.json", receipts)
+        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial"):
+            from .native_foreground_consumer import native_receipt
+            receipt = native_receipt(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"), observations.rows['tool:ui_bring_to_front']['facts'])
+            save(output / f"{label}-foreground-execution.json", receipt)
         proof[side] = shares["peer"]
         proof[side + "Decoy"] = shares["decoy"]
         return observations

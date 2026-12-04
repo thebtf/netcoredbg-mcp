@@ -737,6 +737,13 @@ public sealed class ModernProtocolContractTests
             Assert.False(string.IsNullOrWhiteSpace(own["error"]?.GetValue<string>()));
             Assert.Null(own["data"]);
         }
+        // The inert session has no desktop target; control focus must reach its own admission without an earlier find.
+        var focusArgs = new JsonObject { ["automation_id"] = "FocusControlA2" };
+        var alienFocus = await LegacyConsoleCallAsync(driver, "ui_set_focus", focusArgs, foreign);
+        Assert.Contains("owned by another", alienFocus["error"]!.GetValue<string>());
+        var ownFocus = await LegacyConsoleCallAsync(driver, "ui_set_focus", focusArgs.DeepClone().AsObject(), owner);
+        Assert.Equal("The bound debuggee window is unavailable.", ownFocus["error"]!.GetValue<string>());
+        Assert.Null(ownFocus["data"]);
         foreach (var literal in new[] { "1280.0", "1.28e3", "1280.000000000000000000000000000001" })
         {
             var numeric = await LegacyConsoleCallAsync(driver, "ui_take_screenshot",

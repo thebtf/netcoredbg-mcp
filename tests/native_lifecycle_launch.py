@@ -1846,6 +1846,16 @@ def validate_attach_sample(record: dict[str, Any], sequence: int, incarnation: t
             "Attach witness process birth disagrees with the independent operating system identity")
 
 
+def require_unconfirmed_attach_stop(reply: tuple[bool, dict[str, Any]]) -> None:
+    _, body = reply
+    error = refusal_of(*reply)
+    require(state_event(body) == "unknown" and error in (
+        "CLR detach is unconfirmed; the attach owner is retained until safe cleanup.",
+        "CLR detach is unconfirmed; adapter cleanup completed without proving detach.",
+    ) and data_of(body).get("success") is not True,
+        "The native passive stop must not claim confirmed CLR detach")
+
+
 async def attach_sibling(
     inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any],
 ) -> None:
@@ -1900,11 +1910,9 @@ async def attach_sibling(
         result["route"] = "attached"
         stopped = await peer.call("stop_debug", {})
         result["stopReply"] = stopped[1]
-        error = refusal_of(*stopped)
-        if inputs.peer == "native":
-            require(error is not None and error.startswith("CLR detach unconfirmed ("),
-                    "The native passive stop must not claim confirmed CLR detach")
         result["afterPassiveStop"] = await sample(2)
+        if inputs.peer == "native":
+            require_unconfirmed_attach_stop(stopped)
     finally:
         (directory / "finish").touch()
         forced = False
