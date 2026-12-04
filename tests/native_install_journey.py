@@ -262,6 +262,17 @@ class Family:
         if observed is None:
             note['unread'] += 1
             return
+        # exe() and cmdline() are PID-based reads. Bookend them with a NEW Process:
+        # psutil caches create_time() on each instance, including the one used above.
+        try:
+            if self.process(pid).create_time() != birth:
+                self.unidentified.add(pid)
+                return
+        except psutil.NoSuchProcess:
+            return
+        except (OSError, psutil.Error):
+            self.unidentified.add(pid)
+            return
         row['image'], is_target = observed
         row['target'] = row['target'] or is_target
         note['probes'] += 1
@@ -649,14 +660,25 @@ def marker_file(directory):
     (directory / (directory.name + '-marker.cs')).write_text(f'public class {MARKER} {{ }}\n', encoding='utf-8')
 
 
+async def _paired_sides(observe, host, reference):
+    candidate, stock, original = await observe('candidate', host, None)
+    try:
+        wheel, _, _ = await observe('reference', reference, stock)
+    except Exception as secondary:
+        if original is not None:
+            raise original from secondary
+        raise
+    if original is not None:
+        raise original
+    return {'candidate': candidate, 'reference': wheel}
+
+
 async def capture(root: Path, output: Path, platform: str, host: Path, reference: Path, wheel: Path, project: Path, sdk: Path) -> dict:
     admit(platform)
     require(not any(root.iterdir()) and not any(output.iterdir()), 'fresh positive workspace required')
-    facts = {}
-    candidate_launch_failure = None
-    stock = None
-    for side, entry in (('candidate', host), ('reference', reference)):
+    async def observe(side, entry, stock):
         native = side == 'candidate'
+        candidate_launch_failure = None
         work = root / side
         work.mkdir()
         env = private_env(work, platform, sdk, entry, native)
@@ -762,12 +784,13 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             appended = content[len(prefix_bytes):].decode('utf-8')
             require((' - INFO - ' in appended) == (level == 'INFO'), f'{side}-{name}: log level or destination mismatch')
             route_rows[name]['diagnostics'] = {'file': log.name, 'level': level, 'appendedBytes': len(content) - len(prefix_bytes)}
-        facts[side] = {'setup': first['argv'], 'emitted': config, 'reusedConfig': json.loads(again['stdout']),
-                       'adapter': str(stock), 'adapterSha256': adapter_hash, 'cachedShimSha256': sha256(cached),
-                       'routes': route_rows, 'clientStore': str(work / 'client.json'), 'clientCwd': str(cwd),
-                       'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'}
-    if candidate_launch_failure is not None:
-        raise candidate_launch_failure
+        return ({'setup': first['argv'], 'emitted': config, 'reusedConfig': json.loads(again['stdout']),
+                 'adapter': str(stock), 'adapterSha256': adapter_hash, 'cachedShimSha256': sha256(cached),
+                 'routes': route_rows, 'clientStore': str(work / 'client.json'), 'clientCwd': str(cwd),
+                 'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'},
+                stock, candidate_launch_failure)
+
+    facts = await _paired_sides(observe, host, reference)
     return {'ownedCleanup': True, 'observed': f'{platform}: both installed entries produced usable SDK configurations, '
             'resolved five distinct project-root cases, and started and stopped a real prebuilt and pre-build/profile target.',
             'request': {'client': 'mcp', 'clientVersion': importlib.metadata.version('mcp'), 'project': str(project),

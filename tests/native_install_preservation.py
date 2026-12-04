@@ -49,9 +49,9 @@ PREBUILT_MARKER = "Downloading EnC-capable netcoredbg:"
 # What the host hands the PowerShell child, read from its source rather than from the
 # observer's argv. This is the whole argument list: the build switch is not in it.
 HOST_SCRIPT_CALL = {
-    "source": "host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs:100",
+    "source": "host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs — RunEncSetupAsync, process.StartInfo.ArgumentList.Add",
     "arguments": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "<packaged script>"],
-    "note": "the source adds these four arguments only; no switch is passed to the script",
+    "note": "the host passes four PowerShell arguments followed by the script path; no switch is passed to the script",
 }
 STAGE_SOURCE = {
     "fixture": "tests/fixtures/NativeInstallProbe/Program.cs",
@@ -290,8 +290,8 @@ def script_mode(result: dict, case: str) -> dict:
     """Read the branch the setup script took from the script's own output.
 
     ``result['argv']`` is what this observer passed to the host, so it cannot show what the
-    host handed the PowerShell child. The host adds exactly four arguments and no switch
-    (host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs:100), and the prebuilt branch
+    host handed the PowerShell child. RunEncSetupAsync adds the PowerShell arguments
+    followed by the script path and no script switch (see HOST_SCRIPT_CALL). The prebuilt branch
     announces its download (scripts/build-netcoredbg-enc.ps1:327) while the source branch
     never does, so the marker is evidence of the executed branch rather than of argv.
     """
@@ -1031,13 +1031,13 @@ async def case_enc(root: Path, output: Path, platform: str, host: Path, store: P
     unchanged = assert_untouched(before, snapshot(store), "enc store")
     # This run observes the returned refusal and the unchanged store. No script ran, so no
     # script output exists here and none is claimed; that the refusal precedes dispatch, and
-    # that the host passes the script only the four arguments named in HOST_SCRIPT_CALL, are
+    # that the host adds only the arguments in HOST_SCRIPT_CALL to PowerShell, are
     # read from NativeCommandLine.cs, not proved by this invocation.
     detail = {"outcome": "the host returned a platform refusal and the store is unchanged",
               "cli": cli_state, "storeDiff": unchanged,
               "hostArgvObserved": cli["argv"][1:],
               "noBuildFlagSource": HOST_SCRIPT_CALL,
-              "earlyReturnSource": "host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs:88-89 "
+              "earlyReturnSource": "host/NetCoreDbg.Mcp.Stateless/NativeCommandLine.cs — RunEncSetupAsync: the Windows x64 guard "
                                    "returns the refusal before the script is resolved or started"}
     observed = (
         f"On {platform} the packaged setup --enc exited {cli['code']} returning "

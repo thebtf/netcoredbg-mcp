@@ -976,7 +976,10 @@ def test_script_mode_refuses_a_run_that_never_reported_the_prebuilt_branch() -> 
 
 
 def test_no_build_flag_claim_names_its_source_and_not_the_host_argv() -> None:
-    assert HOST_SCRIPT_CALL["source"].endswith("NativeCommandLine.cs:100")
+    assert "NativeCommandLine.cs" in HOST_SCRIPT_CALL["source"]
+    assert "RunEncSetupAsync" in HOST_SCRIPT_CALL["source"]
+    assert "ArgumentList.Add" in HOST_SCRIPT_CALL["source"]
+    assert HOST_SCRIPT_CALL["arguments"] == ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "<packaged script>"]
     assert "-BuildFromSource" not in HOST_SCRIPT_CALL["arguments"]
     assert "no switch is passed" in HOST_SCRIPT_CALL["note"]
 

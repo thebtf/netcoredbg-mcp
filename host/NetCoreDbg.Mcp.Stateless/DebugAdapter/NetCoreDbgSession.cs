@@ -119,6 +119,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private string? _legacyProcessName;
     private Dictionary<int, (string? Name, double ObservedAt)>? _legacyProcessObservations;
     private bool _legacyProcessObservationsIncomplete;
+    private bool _legacyProcessEventSeen;
     private double? _legacyLastStopAt;
     private double? _legacyLastResumeAt;
     private long _activityContinued, _activityStopped, _activityStepStops, _activityOutput;
@@ -2317,7 +2318,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     var roundTrip = Stopwatch.GetElapsedTime(sent);
                     bool? processEvent;
-                    lock (_stateGate) processEvent = _resourceEventObserver is null ? null : _legacyProcessObservations?.Count > 0;
+                    lock (_stateGate) processEvent = _resourceEventObserver is null ? null : _legacyProcessEventSeen;
                     NativeStartupDiagnostic.RecordConfigurationWindow(refused, roundTrip, processEvent, launchBefore, LaunchReply());
                     throw;
                 }
@@ -3930,6 +3931,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     lock (_stateGate)
                     {
+                        _legacyProcessEventSeen = true;
                         _legacyProcessId = TryGetInt32(body, "systemProcessId");
                         var name = TryGetString(body, "name");
                         _legacyProcessName = name is not null && Encoding.UTF8.GetByteCount(name) <= 4096 ? name : null;

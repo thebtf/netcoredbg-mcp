@@ -511,6 +511,55 @@ def test_a_receipt_for_an_unobserved_pid_is_unconfirmed(tmp_path):
     assert observed['birth'] is None
 
 
+@pytest.mark.parametrize('after', ['reuse', 'unreadable', 'exited'])
+def test_mid_probe_lifetime_change_never_attributes_replacement_arguments(tmp_path, after):
+    program = fixture(tmp_path)
+    tree = Tree()
+
+    class First(Fake):
+        def cmdline(self):
+            if after == 'exited':
+                del tree.processes[self.pid]
+            else:
+                tree.processes[self.pid] = Fake(self.pid, 900 if after == 'reuse' else None)
+            return [str(program)]
+
+    def process(pid):
+        if pid not in tree.processes:
+            raise psutil.NoSuchProcess(pid)
+        return tree.processes[pid]
+
+    family = tree.family(process=process)
+    tree.born(0, First(11, 100, image='/usr/bin/dotnet'))
+    complete = family.sample(program)
+    assert not family.entry_identity(11, 100)
+    assert not family.current_targets()
+    assert all(not row['image'] for row in family.seen.values())
+    if after != 'exited':
+        assert not complete
+
+
+@pytest.mark.parametrize('native_refused,wheel_refused', [(True, True), (True, False), (False, True)])
+def test_original_launch_failure_survives_the_reference_observation(native_refused, wheel_refused):
+    native_error, wheel_error = ValueError('native launch refused'), RuntimeError('wheel launch refused')
+    sides = []
+
+    async def observe(side, entry, stock):
+        sides.append(side)
+        if side == 'candidate':
+            return {}, 'stock', native_error if native_refused else None
+        assert stock == 'stock'
+        if wheel_refused:
+            raise wheel_error
+        return {}, stock, None
+
+    with pytest.raises((ValueError, RuntimeError)) as failure:
+        asyncio.run(journey._paired_sides(observe, 'native', 'wheel'))
+    assert sides == ['candidate', 'reference']
+    assert failure.value is (native_error if native_refused else wheel_error)
+    assert failure.value.__cause__ is (wheel_error if native_refused and wheel_refused else None)
+
+
 def test_each_sighting_rechecks_the_cheap_identity_but_not_the_image(tmp_path):
     program = fixture(tmp_path)
     child = Fake(11, 100, image='/usr/bin/netcoredbg', command=[str(program)])
@@ -519,8 +568,8 @@ def test_each_sighting_rechecks_the_cheap_identity_but_not_the_image(tmp_path):
     tree.born(0, child)
     for _ in range(5):
         family.sample(program)
-    # Birth is asked every sighting (a reused pid is a new lifetime); image only once.
-    assert child.births == 5
+    # One initial birth per sighting, one fresh bookend for the single image/argv probe.
+    assert child.births == 6
     assert child.images == 1
 
 

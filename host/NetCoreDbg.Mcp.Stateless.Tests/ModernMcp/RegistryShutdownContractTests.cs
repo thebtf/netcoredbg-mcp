@@ -3322,12 +3322,24 @@ public sealed class RegistryShutdownContractTests
         Assert.False(Directory.Exists(stagedPath));
     }
 
-    [Fact]
-    public async Task LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task LegacyStart_ConfigurationRefused_ReportsTheRefusalInsteadOfAMissingSession(bool sendProcess, bool includePid)
     {
+        var script = new JsonObject { ["configurationDoneRefused"] = true };
+        if (sendProcess)
+        {
+            var body = new JsonObject { ["name"] = "fixture" };
+            if (includePid) body["systemProcessId"] = 42;
+            script["processBeforeRefusal"] = body;
+        }
+        var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
         await using var harness = await RegistryHostHarness.CreateAsync(
-            new FixtureConfiguration(SuppressLifecycleEvents: true),
-            outputScript: new JsonObject { ["configurationDoneRefused"] = true });
+            new FixtureConfiguration(SuppressLifecycleEvents: true), outputScript: script,
+            provisioner: _ => throw new InvalidOperationException("Fixture adapter is installed."),
+            diagnostic: diagnostics.Enqueue);
         harness.EnableLegacyCompat();
         try
         {
@@ -3346,6 +3358,8 @@ public sealed class RegistryShutdownContractTests
             Assert.DoesNotContain("DEBUG_SESSION_NOT_FOUND", error, StringComparison.Ordinal);
             Assert.Equal("idle", result["state"]?.GetValue<string>());
             Assert.Null(result["data"]);
+            Assert.Contains(diagnostics, message => message.Contains(
+                "DAP process event observed: " + (sendProcess ? "yes;" : "no;"), StringComparison.Ordinal));
             Assert.Contains(await harness.Fixture.ReadTranscriptAsync(),
                 static entry => entry.Kind == "request" && entry.Command == "configurationDone");
         }
