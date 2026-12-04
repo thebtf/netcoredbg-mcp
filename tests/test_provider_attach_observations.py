@@ -38,6 +38,25 @@ class ProviderTransitionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             field_result(refused, before, after, "Ж😀", "value_unsupported")
 
+    def test_read_checks_the_field_and_observed_selection_not_just_a_pass_flag(self):
+        from .native_provider_reads import check_read
+
+        before = {**self.before, "target": "initial target", "selectionStart": 1, "selectionLength": 4,
+                  "selectedText": "niti", "fieldFocused": False}
+        after = {**before, "sequence": 10}
+        selection = {"start": 1, "end": 5, "selected_text": "niti"}
+        good = {"status": "PASS", "value": "initial target", "enabled": True, "visible": True,
+                "focus_within": False, "selection": selection}
+        check_read("state", good, before, after, False)
+        for invalid in ({**good, "selection": {**selection, "start": 0}}, {**good, "focus_within": True},
+                        {**good, "value": "initial sibling"}):
+            with self.assertRaises(ValueError):
+                check_read("state", invalid, before, after, False)
+        with self.assertRaises(ValueError):
+            check_read("alias", good, before, {**after, "selectedText": "other"}, False)
+        with self.assertRaises(ValueError):
+            check_read("exact", {"status": "PASS", "matched": True}, before, after, True)
+
     def test_stale_changed_or_incomplete_receiver_is_not_evidence(self):
         for key, value in (("pid", 42), ("processStartTicks", "6822"), ("hwnd", "401"),
                            ("sequence", 7), ("sequence", 6), ("target", "other"),

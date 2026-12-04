@@ -168,6 +168,16 @@ public static class SnapshotCommands
         return record;
     }
 
+    internal static string? ReadWholeRange(ITextRange range, int limit)
+    {
+        if (limit < 0) return range.GetText(limit);
+        var text = NativeTextObservation.Complete(range.GetText(limit));
+        if (text is null) return null;
+        if (text.Length == 0) return range.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) == 0 ? text : null;
+        var extent = range.FindText(text, false, false);
+        return extent is not null && extent.Compare(range) ? text : null;
+    }
+
     internal static JsonObject SelectedTextState(AutomationElement element)
     {
         var selection = SelectionState(element, bounded: true);
@@ -205,7 +215,7 @@ public static class SnapshotCommands
                         textPattern.DocumentRange,
                         range,
                         TextPatternRangeEndpoint.End, limit);
-                    var selectedText = range.GetText(limit);
+                    var selectedText = ReadWholeRange(range, limit);
                     if (bounded) return NativeTextObservation.Range(start, end, selectedText, ranges.Length);
                     return new JsonObject
                     {
@@ -243,8 +253,7 @@ public static class SnapshotCommands
             TextPatternRangeEndpoint.End,
             targetRange,
             targetEndpoint);
-        var text = prefix.GetText(limit);
-        return (limit < 0 ? text : NativeTextObservation.Complete(text))?.Length;
+        return ReadWholeRange(prefix, limit)?.Length;
     }
 
     private static string? ValueState(AutomationElement element)
@@ -263,8 +272,9 @@ public static class SnapshotCommands
         try
         {
             if (element.Patterns.Text.TryGetPattern(out var pattern))
-                return pattern.DocumentRange.GetText(limit) ?? "";
+                return ReadWholeRange(pattern.DocumentRange, limit) ?? (limit < 0 ? "" : throw new InvalidOperationException("Text extent is unknown."));
         }
+        catch (NativeTextLimitException) { throw; }
         catch { /* fallback to name */ }
         return SafeString(() => element.Name);
     }

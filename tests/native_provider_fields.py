@@ -80,7 +80,7 @@ async def attached_target(fixture, oracle, env, launched):
         if code != 0:
             raise UnsafeToContinue(f"fixture exit code {code}")
 
-async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached):
+async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields):
     async def call(name, args):
         record({"method": "tools/call", "name": name, "arguments": args})
         async with asyncio.timeout(45):
@@ -116,38 +116,43 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
     require((first["target"], first["sibling"]) == ("initial target", "initial sibling"), "fixture not fresh")
     target = psutil.Process(first["pid"])
     require((target in peer.children(recursive=True)) == launched, "wrong target ownership")
-    previous = first
-    for label, arguments, expected in CASES:
-        before = await sample(oracle, target.pid, previous["sequence"])
-        provider_transition(previous, before, previous["target"])
-        record({"case": label, "before": before})
-        body = await call("ui_text", arguments)
-        watermark = (await sample(oracle, target.pid))["sequence"]
-        after = await sample(oracle, target.pid, watermark)
-        record({"case": label, "after": after})
-        facts[label] = {"data": body.get("data"), **field_result(body.get("data"), before, after, arguments["text"], expected)}
-        previous = after
+    if read_fields is None:
+        previous = first
+        for label, arguments, expected in CASES:
+            before = await sample(oracle, target.pid, previous["sequence"])
+            provider_transition(previous, before, previous["target"])
+            record({"case": label, "before": before})
+            body = await call("ui_text", arguments)
+            watermark = (await sample(oracle, target.pid))["sequence"]
+            after = await sample(oracle, target.pid, watermark)
+            record({"case": label, "after": after})
+            facts[label] = {"data": body.get("data"), **field_result(body.get("data"), before, after, arguments["text"], expected)}
+            previous = after
+        last = previous
+    else:
+        last = await read_fields(call, sample, oracle, target.pid, first, record, facts)
     stopped = await call("stop_debug", {})
     if launched:
         require(stopped["state"] == "idle" and "error" not in stopped, f"launch did not stop: {stopped}")
     else:
         require("detach" in stopped.get("error", "").lower() and "unconfirmed" in stopped["error"].lower(), f"unknown attach stop: {stopped}")
-    inactive = await call("ui_text", {**FIELD, **MODE, "text": "after stop"})
-    require(inactive.get("data") == {"status": "BLOCKED", "effect_state": "not_started", "verified": False, "reason": "no_active_session"}, f"retired target accepted: {inactive}")
+    if read_fields is None:
+        inactive = await call("ui_text", {**FIELD, **MODE, "text": "after stop"})
+        require(inactive.get("data") == {"status": "BLOCKED", "effect_state": "not_started", "verified": False, "reason": "no_active_session"}, f"retired target accepted: {inactive}")
+        facts["inactive"] = inactive["data"]
     if attached:
         after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])
-        facts["retired"] = provider_transition(facts["empty"]["after"], after, "")
+        facts["retired"] = provider_transition(last, after, last["target"])
     else:
         await asyncio.to_thread(target.wait, 10)
-    facts["inactive"] = inactive["data"]
 
 
-async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output):
+async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None):
     label = f"{side}-{lifecycle}"
     oracle = root / label
     oracle.mkdir()
     facts, inventory = {}, {}
-    child_env = {**env, "PROVIDER_ATTACH_ORACLE_DIR": str(oracle), "PROVIDER_TEXT_FIELD_PROOF": "1"}
+    child_env = {**env, "PROVIDER_ATTACH_ORACLE_DIR": str(oracle), "PROVIDER_TEXT_FIELD_PROOF": "read" if read_fields else "1"}
     server = StdioServerParameters(command=str(command[0]), args=list(map(str, command[1:])), cwd=fixture.parent, env=env)
     launched = lifecycle == "launch"
     async with attached_target(fixture, oracle, child_env, launched) as attached:
@@ -182,12 +187,28 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                     async with asyncio.timeout(30):
                         hello = await client.initialize()
                     record({"initialize": hello.model_dump(mode="json", by_alias=True, exclude_none=True)})
-                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached)
+                    if read_fields is not None:
+                        from .installed_python_reference import REFERENCE
+                        frozen = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]["tools"]["ui_text"]["inputSchema"]
+                        if side.split("-", 1)[0] == "native":
+                            frozen["properties"]["replacement_mode"] = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Replacement Mode"}
+                        cursor, matches, cursors = None, [], set()
+                        while True:
+                            page = await client.list_tools(cursor=cursor)
+                            matches.extend(tool.inputSchema for tool in page.tools if tool.name == "ui_text")
+                            cursor = page.nextCursor
+                            if not cursor:
+                                break
+                            require(cursor not in cursors, "repeated tool catalog cursor")
+                            cursors.add(cursor)
+                        record({"ui_text_schemas": matches})
+                        require(matches == [frozen], "missing or incompatible advertised ui_text schema")
+                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields)
                 if attached:
                     (oracle / "post-close.marker").touch()
                     after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])
                     require(after["lifecycle"] == "post-close" and attached.returncode is None, "attach target did not survive client close")
-                    facts["postClose"] = provider_transition(facts["retired"]["after"], after, "")
+                    facts["postClose"] = provider_transition(facts["retired"]["after"], after, facts["retired"]["after"]["target"])
             except BaseException as error:
                 record({"failure": repr(error)})
                 raise
@@ -206,10 +227,14 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                 if remaining or unknown:
                     raise UnsafeToContinue(f"{label} cleanup unconfirmed: {remaining}, {unknown}")
     images = {Path(p["image"]) for p in inventory.values()}
-    require(debugger in images and bridge in images, f"missing selected adapter or helper in {label}: {images}")
-    if side == "native":
+    require(debugger in images, f"missing stock adapter in {label}")
+    if bridge is None:
+        require(not any(p.name.lower() == "flauibridge.exe" for p in images), f"unexpected bridge in {label}")
+    else:
+        require(bridge in images, f"missing selected helper in {label}: {images}")
+    if side.split("-", 1)[0] == "native":
         require(not any(p.name.lower().startswith(("python", "pypy")) for p in images), "native peer invoked Python")
-    return {name: facts[name]["data"] for name, _, _ in CASES}
+    return {name: row["data"] for name, row in facts.items() if isinstance(row, dict) and "data" in row}
 
 
 def main():

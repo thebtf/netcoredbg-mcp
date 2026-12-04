@@ -1641,11 +1641,12 @@ public static class ElementCommands
         {
             if (element.Patterns.Text.IsSupported)
             {
-                var text = element.Patterns.Text.Pattern.DocumentRange.GetText(textLimit);
+                var text = SnapshotCommands.ReadWholeRange(element.Patterns.Text.Pattern.DocumentRange, textLimit);
                 if (!string.IsNullOrEmpty(text))
                     return new JsonObject { ["text"] = text, ["source"] = "TextPattern" };
             }
         }
+        catch (NativeTextLimitException) { throw; }
         catch { /* fall through */ }
 
         // Strategy 3: Name property

@@ -82,6 +82,10 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken, fallback: fallback);
     }
 
+    internal Task<JsonObject> ReadAttachedTextRootAsync(string bridge, NetCoreDbgSession.ProviderTextTargetLease lease, long hwnd,
+        Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback) => RunAsync(bridge, lease, hwnd,
+            TargetRequest("bind_window_state_primary", lease, hwnd), observation: true, current, token, fallback: fallback);
+
     internal Task<JsonObject> ReadInitialStateWindowAsync(string bridge, NativeSceneTargetIdentity target, long anchor,
         bool packaged, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback = null) => RunAsync(bridge, target, anchor,
             TargetRequest("bind_window_state_primary", target, anchor), true, current, token, fallback: fallback, packagedObserver: packaged);

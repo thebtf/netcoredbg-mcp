@@ -6,9 +6,10 @@ namespace NetCoreDbg.Mcp.Stateless.NativeScene;
 internal sealed partial class NativeSceneSessionBinding
 {
     private long _attachedTextRoot;
+    private JsonObject? _attachedTextWindow;
 
     internal async Task<JsonObject> ObserveAttachedTextAsync(DebugAdapter.NetCoreDbgSession.ProviderTextTargetLease target,
-        string tool, JsonObject selector, JsonObject? selected, Func<bool> current, CancellationToken token)
+        string tool, JsonObject selector, Func<bool> current, CancellationToken token)
     {
         bool Live() => Volatile.Read(ref _disposed) == 0 && !token.IsCancellationRequested && target.IsCurrent && current();
         if (!OperatingSystem.IsWindows() || !Live()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
@@ -29,7 +30,15 @@ internal sealed partial class NativeSceneSessionBinding
             var original = Interlocked.CompareExchange(ref _attachedTextRoot, hwnd.ToInt64(), 0);
             if (original != 0 && original != hwnd.ToInt64()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
             bool StillBound() { process.Refresh(); return Live() && !process.HasExited && process.MainWindowHandle == hwnd; }
-            var result = await _uiInvoke.ReadAttachedTextAsync(bridge, target, hwnd.ToInt64(), tool, selector, selected, StillBound, token, fallback).ConfigureAwait(false);
+            var root = Volatile.Read(ref _attachedTextWindow);
+            if (root is null)
+            {
+                var initial = await _uiInvoke.ReadAttachedTextRootAsync(bridge, target, hwnd.ToInt64(), StillBound, token, fallback).ConfigureAwait(false);
+                if ((string?)initial["kind"] != "window_state_primary" || initial["window"] is not JsonObject pin || !StillBound())
+                    return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
+                root = Interlocked.CompareExchange(ref _attachedTextWindow, pin, null) ?? pin;
+            }
+            var result = await _uiInvoke.ReadAttachedTextAsync(bridge, target, hwnd.ToInt64(), tool, selector, root, StillBound, token, fallback).ConfigureAwait(false);
             return StillBound() ? result : NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -46,7 +55,8 @@ internal sealed partial class NativeSceneSessionBinding
             if (NativeUiDiscoveryContract.Text(route, "route") == NativeUiFallbackDiscovery.RouteRefused)
                 return Task.FromResult(NativeUiDiscoveryResult.Error(NativeUiFallbackDiscovery.RefusedUnavailable));
             var root = selectedWindow;
-            if (tool is "ui_get_window_tree" or "ui_focus" or FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State && root is null && _bridgePath is not null)
+            var textRead = tool is FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State;
+            if (root is null && (textRead || _bridgePath is not null && tool is ("ui_get_window_tree" or "ui_focus")))
             {
                 if (initial is null || !target.Equals(initial.Target) ||
                     !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(System.Globalization.CultureInfo.InvariantCulture)) return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED"));

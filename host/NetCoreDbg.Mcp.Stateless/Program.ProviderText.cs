@@ -57,6 +57,33 @@ internal static partial class Program
             return null;
         }
 
+        private static string FieldFailureMessage(string tool, JsonObject selector, JsonObject failure)
+        {
+            var root = (string?)selector["root_id"];
+            var id = (string?)selector["automation_id"];
+            var name = (string?)selector["name"];
+            var type = (string?)selector["control_type"];
+            var code = (string)failure["failure"]!;
+            if (code.StartsWith("fallback_", StringComparison.Ordinal))
+            {
+                if (code == "fallback_xpath") return "XPath search requires FlaUI backend. Use automationId/name/controlType for text extraction on pywinauto.";
+                var criteria = code.StartsWith("fallback_root_", StringComparison.Ordinal)
+                    ? NativeUiFallbackDiscovery.CriteriaText(root, null, null) : NativeUiFallbackDiscovery.CriteriaText(id, name, type);
+                return code.EndsWith("ambiguous", StringComparison.Ordinal) ? NativeUiFallbackDiscovery.AmbiguousReason(criteria, (int)failure["matches"]!) : NativeUiFallbackDiscovery.NotFoundReason(criteria);
+            }
+            const string prefix = "FlaUI bridge error: Internal error: ";
+            if (code == "primary_root_missing") return prefix + $"Root element not found: '{root}'. Use get_tree to verify the element exists or use set_active_window to target a top-level window by name.";
+            if (code == "primary_root_ambiguous") return $"Ambiguous root '{root}': more than one element matches in the selected window.";
+            if (code == "primary_invalid_type") return prefix + $"Unknown controlType: {type}";
+            if (tool == NativeTextObservation.State) return prefix + "Element not found for the query selector.";
+            var parts = new List<string>(4);
+            if (id is not null) parts.Add($"automationId='{id}'");
+            if ((string?)selector["xpath"] is { } xpath) parts.Add($"xpath='{xpath}'");
+            if (name is not null) parts.Add($"name='{name}'");
+            if (type is not null) parts.Add($"controlType='{type}'");
+            return prefix + "Element not found. Search: " + (parts.Count == 0 ? "(no criteria)" : string.Join(", ", parts));
+        }
+
         private async Task<CallToolResult> ReadTextAsync(Dictionary<string, JsonElement> args, string state, LegacyWpfScope scope,
             NativeScene.NativeSceneSessionBinding binding, NetCoreDbgSession session, Func<bool> current, CancellationToken token)
         {
@@ -74,7 +101,7 @@ internal static partial class Program
                 {
                     using var target = session.AcquireProviderTextTarget();
                     if (target is null) return LegacyError("The attached process identity is unavailable.", state);
-                    reply = await binding.ObserveAttachedTextAsync(target, tool, selector, scope.TextWindow, Live, operation.Token).ConfigureAwait(false);
+                    reply = await binding.ObserveAttachedTextAsync(target, tool, selector, Live, operation.Token).ConfigureAwait(false);
                 }
                 else
                 {
@@ -84,8 +111,9 @@ internal static partial class Program
                 }
                 if (!Live() || (string?)reply["kind"] != "legacy_discovery")
                     return LegacyError((string?)reply["message"] ?? "The selected window is no longer observable.", state);
-                if ((string?)reply["error"] is { } error)
+                if (reply["data"] is JsonObject failure && NativeTextObservation.IsFieldFailure(failure))
                 {
+                    var error = FieldFailureMessage(tool, selector, failure);
                     if (tool == NativeTextObservation.State) return WindowStateReply(state, NativeTextObservation.QueryFailure(selector, error));
                     if (new[] { "not found", "not_found", "no element", "no such element", "no matching element", "unable to find" }.Any(s => error.Contains(s, StringComparison.OrdinalIgnoreCase)))
                         return WindowStateReply(state, new JsonObject

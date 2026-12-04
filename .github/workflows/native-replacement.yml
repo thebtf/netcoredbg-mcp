@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'provider-fields' && 'Installed provider fields / NCD-033' ||
+  ${{ inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
+      inputs.scope == 'provider-fields' && 'Installed provider fields / NCD-033' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -32,6 +33,7 @@ on:
             owned-reads,
             owned-window-states,
             provider-fields,
+            provider-reads,
           ]
         default: qualification
         required: true
@@ -350,7 +352,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (($env:PARITY_CARD -eq 'NCD-033') -ne ($env:PARITY_MODE -eq 'provider-fields')) {
+          if (($env:PARITY_CARD -eq 'NCD-033') -ne ($env:PARITY_MODE -in @('provider-fields','provider-reads'))) {
             throw 'Provider fields are only a dedicated NCD-033 diagnostic.'
           }
           if (($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) -or
@@ -521,11 +523,11 @@ jobs:
             dotnet publish "tests/fixtures/$fixture/$fixture.csproj" -c Debug -o (Join-Path $scratch $fixture)
           }
 
-      - name: Exercise provider replacement through two installed stdio peers
-        if: env.PARITY_MODE == 'provider-fields'
+      - name: Exercise the selected provider contract through two installed stdio peers
+        if: env.PARITY_MODE == 'provider-fields' || env.PARITY_MODE == 'provider-reads'
         shell: pwsh
         env:
-          PROVIDER_REFERENCE_SHA: 67d1a515a6c2cee5b89f1798de95542d86b7558c
+          PROVIDER_REFERENCE_SHA: ${{ env.PARITY_MODE == 'provider-reads' && '0532ba3b77daf7b1604d86d54c91b7a05a0d7e50' || '67d1a515a6c2cee5b89f1798de95542d86b7558c' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -538,7 +540,10 @@ jobs:
           dotnet publish (Join-Path $ref 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'maintained-bridge')
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
           $wheels = Join-Path $scratch 'maintained-wheel'
-          uv build --wheel --directory $ref --out-dir $wheels
+          if ($env:PARITY_MODE -eq 'provider-reads') {
+            New-Item -ItemType Directory -Path $wheels | Out-Null
+            python -m pip download --no-deps --only-binary=:all: netcoredbg-mcp==0.23.17 -d $wheels
+          } else { uv build --wheel --directory $ref --out-dir $wheels }
           $wheel = @(Get-ChildItem -LiteralPath $wheels -Filter '*.whl' -File)
           if ($wheel.Count -ne 1) { throw 'Expected a single maintained reference wheel.' }
           $env:PROVIDER_REFERENCE_WHEEL = $wheel[0].FullName
@@ -550,13 +555,16 @@ jobs:
           uv pip install --python $python --require-hashes -r $requirements
           uv pip install --python $python --no-deps $env:PROVIDER_REFERENCE_WHEEL
           uv pip check --python $python
-          & $python -m tests.native_provider_fields
+          if ($env:PARITY_MODE -eq 'provider-reads') {
+            dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire
+            & $python -m tests.native_provider_reads
+          } else { & $python -m tests.native_provider_fields }
 
       - name: Retain installed field observations, including failed cases
-        if: always() && env.PARITY_MODE == 'provider-fields'
+        if: always() && (env.PARITY_MODE == 'provider-fields' || env.PARITY_MODE == 'provider-reads')
         uses: actions/upload-artifact@v7
         with:
-          name: provider-fields-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.PARITY_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.PARITY_SCRATCH }}/provider-fields
           if-no-files-found: warn
 

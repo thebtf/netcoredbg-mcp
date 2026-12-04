@@ -14,17 +14,14 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return ToolOutcome.Refused(RefusedUnreadable);
         var failure = ResolveSearchRoot(scope, rootId, pid, windows, out var root, out var error, releasedFocusError: true);
         if (failure is not null) return ToolOutcome.Refused(failure);
-        if (error is not null) return ToolOutcome.Failed(error);
+        ToolOutcome Error(string code) => ToolOutcome.Success(NativeTextObservation.Failure(code), null, scope);
+        if (error is not null) return Error(error.StartsWith("Ambiguous root", StringComparison.Ordinal) ? "primary_root_ambiguous" : "primary_root_missing");
         var boundary = new NativeRootBoundary(windows, scope.Root);
         var walk = DiscoveryWalk.For(windows.Count);
-        var field = selector.Count == 0 && xpath is null && tool == NativeTextObservation.State ? root :
-            CascadeMatch(root, selector, xpath, pid, boundary, walk);
-        if (field is null)
-        {
-            if (tool == NativeTextObservation.State) return ToolOutcome.Failed("FlaUI bridge error: Internal error: Element not found for the query selector.");
-            if (xpath is not null) selector["xpath"] = xpath;
-            return ToolOutcome.Failed("FlaUI bridge error: Internal error: Element not found. Search: " + ElementCommands.DescribeSearch(selector));
-        }
+        AutomationElement? field;
+        try { field = selector.Count == 0 && xpath is null && tool == NativeTextObservation.State ? root : CascadeMatch(root, selector, xpath, pid, boundary, walk); }
+        catch (ArgumentException) when (selector.ContainsKey("controlType") && !Enum.TryParse<ControlType>((string?)selector["controlType"], true, out _)) { return Error("primary_invalid_type"); }
+        if (field is null) return Error("primary_missing");
         var runtime = NativeUiInvokeCommand.ReadRuntimeId(field);
         bool Current() => ScopedDiscoveryXPath.WithinRoot(root, scope.Root, pid, n => !boundary.IsContentOfRoot(n)) &&
             ScopedDiscoveryXPath.WithinRoot(field, root, pid, n => !boundary.IsContentOfRoot(n)) &&
@@ -37,7 +34,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 ElementCommands.ExtractResolvedText(field, DiscoveryResponseJson.MaximumFrameBytes + 1,
                     () => DescendantText(field, pid, boundary, walk));
             _ = NativeTextObservation.Complete((string?)data["text"]);
-            return Current() ? ToolOutcome.Success(data, null, scope) : ToolOutcome.Refused(RefusedTargetChanged);
+            return Current() && field.Properties.IsPassword.TryGetValue(out var password) && !password ? ToolOutcome.Success(data, null, scope) : ToolOutcome.Refused(RefusedTargetChanged);
         }
         catch (NativeTextLimitException) { return ToolOutcome.Refused("UI_DISCOVERY_LIMIT_EXCEEDED"); }
     }
@@ -58,10 +55,15 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 if (!node.Properties.IsPassword.TryGetValue(out var password)) throw new InvalidOperationException("Unknown text protection.");
                 if (!password)
                 {
-                    if (node.ControlType == ControlType.Text && node.Name is { Length: > 0 } name)
+                    if (node.ControlType == ControlType.Text)
                     {
+                        var id = NativeUiInvokeCommand.ReadRuntimeId(node);
+                        var name = node.Name ?? string.Empty;
+                        if (!ScopedDiscoveryXPath.WithinRoot(node, field, pid, n => !boundary.IsContentOfRoot(n)) ||
+                            !node.Properties.IsPassword.TryGetValue(out var nowProtected) || nowProtected ||
+                            !NativeUiInvokeCommand.ReadRuntimeId(node).AsSpan().SequenceEqual(id)) throw new InvalidOperationException("Text descendant changed.");
                         if (name.Length > DiscoveryResponseJson.MaximumFrameBytes - text.Length - (text.Length == 0 ? 0 : 1)) throw new NativeTextLimitException();
-                        if (text.Length != 0) text.Append(' ');
+                        if (name.Length != 0 && text.Length != 0) text.Append(' ');
                         text.Append(name);
                     }
                     if (walker.GetFirstChild(node) is { } child) { parents.Push(node); node = child; continue; }

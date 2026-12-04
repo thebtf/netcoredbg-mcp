@@ -70,7 +70,12 @@ public partial class MainWindow : Window
         SiblingBox.TextChanged += (_, _) => _siblingChanges++;
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _timer.Tick += Observe;
-        Loaded += (_, _) => _timer.Start();
+        Loaded += (_, _) =>
+        {
+            if (Environment.GetEnvironmentVariable("PROVIDER_TEXT_FIELD_PROOF") == "read")
+                TargetBox.Select(1, 4);
+            _timer.Start();
+        };
         Closed += (_, _) => _timer.Stop();
     }
 
@@ -174,6 +179,10 @@ public partial class MainWindow : Window
             invokeCount = _invokeCount,
             sequence = ++_sequence,
             target = TargetBox.Text,
+            selectionStart = TargetBox.SelectionStart,
+            selectionLength = TargetBox.SelectionLength,
+            selectedText = TargetBox.SelectedText,
+            fieldFocused = TargetBox.IsKeyboardFocused,
             sibling = SiblingBox.Text,
             keyEvents = _keyEvents,
             textInputEvents = _textInputEvents,

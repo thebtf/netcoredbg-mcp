@@ -19,6 +19,14 @@ internal static class ProviderTextExchangeChecks
             };
             var caret = NativeTextObservation.AssertSelection(State(0, 0), 0, 0);
             require((bool?)caret["matched"] == true && (int?)caret["actual_selection"]?["length"] == 0);
+            var multiple = State(0, 0);
+            multiple["selection"]!["range_count"] = 2;
+            require((string?)NativeTextObservation.AssertSelection(multiple, 0, 0)["status"] == "BLOCKED");
+            var refusal = NativeTextObservation.Failure("primary_missing");
+            require(NativeTextObservation.IsFieldFailure(refusal));
+            refusal["diagnostic"] = "neighbor text";
+            require(!NativeTextObservation.IsFieldFailure(refusal));
+            require(!NativeTextObservation.IsFieldFailure(NativeTextObservation.Failure("neighbor text")));
             var missing = NativeTextObservation.AssertSelection(State(null, 0), 0, 0);
             require((string?)missing["status"] == "BLOCKED" && (bool?)missing["matched"] == false &&
                 missing["actual_selection"] is JsonObject actual && !actual.ContainsKey("start"));

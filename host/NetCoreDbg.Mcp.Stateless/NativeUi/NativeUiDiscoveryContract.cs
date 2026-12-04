@@ -140,7 +140,8 @@ internal static class NativeUiDiscoveryContract
         if (result.ContainsKey("errorType") && (!result.ContainsKey("error") || Text(request, "tool") != "ui_find_element" ||
             Text(result, "errorType") != "element_not_found")) return false;
         if (result.ContainsKey("error"))
-            return !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
+            return Text(request, "tool") is not (FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State) &&
+                !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
         if (result["data"] is not JsonObject data || result["window"] is not JsonObject window || !IsWindowIdentity(window))
             return false;
         var implicitAlternate = false;
