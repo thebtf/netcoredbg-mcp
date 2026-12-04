@@ -138,6 +138,21 @@ def test_encoding_uses_the_wire_channel_not_an_application_error_key():
         see(result={"content": content, "structuredContent": None, "isError": False})
 
 
+def test_list_replay_follows_the_returned_cursor_and_preserves_absent_hints():
+    from tests.native_protocol_encoding import listed_annotations
+    frames = exchange(1, 'tools/list', {}, result={'tools': [{'name': 'read', 'annotations': {'readOnlyHint': True}}], 'nextCursor': 'opaque'})
+    frames += exchange(2, 'tools/list', {'cursor': 'opaque'}, result={'tools': [{'name': 'no-hints'}, {'name': 'empty', 'annotations': {}}]})
+    def replay(rows):
+        messages = {(row['direction'], json.loads(row['text'])['id']): json.loads(row['text']) for row in rows}
+        return listed_annotations(messages, False)
+    assert replay(frames) == {'read': {'readOnlyHint': True}, 'no-hints': None, 'empty': {}}
+    with pytest.raises(ValueError, match='incomplete'):
+        replay(frames[:2])
+    change(frames, 2, lambda m: m['params'].update(cursor='stale'))
+    with pytest.raises(ValueError, match='cursor'):
+        replay(frames)
+
+
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"

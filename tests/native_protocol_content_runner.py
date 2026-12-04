@@ -753,6 +753,8 @@ def main() -> None:
     summary = run(args, checkout)
     if args.journey == "encoding":
         print("NCD-043 ENCODING DIAGNOSTIC " + json.dumps(summary["encoding"], separators=(",", ":")))
+        require(not summary["encoding"]["retainedReadDifferences"],
+                "the installed retained-state reads do not carry the released client hints")
         require(not summary["encoding"]["schemaDifferences"] and not summary["encoding"]["encodingDifferences"],
                 "the installed released wire shapes differ; see the retained original frames")
         return

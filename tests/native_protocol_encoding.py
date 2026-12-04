@@ -78,10 +78,40 @@ def outcome(exchange):
             'blockKeys': sorted(blocks[0]), 'resultType': result.get('resultType'), 'decoded': decoded}
 
 
+RETAINED_READS = frozenset(('get_debug_state', 'get_output_tail', 'get_modules', 'get_progress', 'list_breakpoints',
+                            'list_snapshots', 'diff_snapshots', 'get_build_diagnostics', 'search_output', 'output_assert_since'))
+
+
+def listed_annotations(messages, modern):
+    meta = {'_meta': META} if modern else {}
+    expected = meta
+    seen, tools = set(), {}
+    for (direction, key), request in messages.items():
+        if direction != 'sent' or request.get('method') != 'tools/list':
+            continue
+        require(expected is not None and request.get('params') == expected, 'catalog cursor or metadata differs')
+        reply = messages.get(('received', key), {})
+        page = reply.get('result', {})
+        require(reply.get('jsonrpc') == '2.0' and 'error' not in reply and isinstance(page.get('tools'), list),
+                'catalog page has no correlated list reply')
+        for tool in page['tools']:
+            name = tool['name']
+            require(isinstance(name, str) and name != '' and name not in tools, 'invalid or duplicate tool name')
+            require('annotations' not in tool or isinstance(tool['annotations'], dict), 'invalid tool annotations')
+            tools[name] = tool.get('annotations')
+        cursor = page.get('nextCursor')
+        if cursor is not None:
+            require(isinstance(cursor, str) and cursor != '' and cursor not in seen, 'unusable catalog cursor')
+            seen.add(cursor)
+        expected = None if cursor is None else {**meta, 'cursor': cursor}
+    require(expected is None, 'incomplete catalog pagination')
+    return tools
+
+
 def compare(peers):
     frozen = json.loads((Path(__file__).parent / 'fixtures/installed_python_0.23.17/catalog.json').read_text())['catalog']['tools']
     expected = {n: t['outputSchema'] for n, t in frozen.items() if 'outputSchema' in t}
-    facts = {}
+    facts, annotations = {}, {}
     for side, records in peers.items():
         for dialect, row in records.items():
             require('observationError' not in row and row.get('forced') is False
@@ -94,13 +124,21 @@ def compare(peers):
                     key = (frame['direction'], msg['id'])
                     require(key not in message_ids, 'repeated frame identifier')
                     message_ids[key] = msg
+            if dialect == 'legacy' or side == 'candidate':
+                annotations[side, dialect] = listed_annotations(message_ids, dialect == 'modern')
             for call in row['observation'].get('calls', {}).values():
                 key = call['request']['id']
                 require(message_ids.get(('sent', key)) == call['request'] and message_ids.get(('received', key)) == call['response'],
                         f'{side}/{dialect}: observation is not from its own wire')
         facts[side] = records['legacy']['observation']
     require(facts['reference']['tools'] == {n:t.get('outputSchema') for n,t in frozen.items()}, 'reference catalog differs')
+    released, native = annotations['reference', 'legacy'], annotations['candidate', 'legacy']
+    require(released == {name: tool.get('annotations') for name, tool in frozen.items()}, 'reference annotations differ')
+    require(native == annotations['candidate', 'modern'], 'native annotation catalogs differ between dialects')
     candidate = facts['candidate']['tools']
+    require(set(native) == set(candidate), 'descriptor and annotation inventories differ')
+    hint_delta = {name: {'reference': released[name], 'candidate': native[name]}
+                  for name in sorted(released.keys() & native.keys()) if native[name] != released[name]}
     schema_delta = sorted(n for n in set(candidate) | set(expected) if candidate.get(n) != expected.get(n))
     require('error' in peers['reference']['modern']['observation'].get('discovery', {}), 'unexpected wheel modern negotiation')
     modern = peers['candidate']['modern']['observation']
@@ -133,4 +171,6 @@ def compare(peers):
             differences.append({'probe': label, 'encodingKeys': mismatch})
         rows[label]['sameDecodedBody'] = left.get('decoded', left.get('error')) == right.get('decoded', right.get('error'))
     return {'schemaDifferences': schema_delta, 'encodingDifferences': differences, 'calls': rows,
-            'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected)}
+            'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected),
+            'annotationDifferences': hint_delta,
+            'retainedReadDifferences': sorted((RETAINED_READS - native.keys()) | (RETAINED_READS & hint_delta.keys()))}
