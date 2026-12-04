@@ -69,51 +69,13 @@ public static class SystemEventCommands
         var previousSystemTheme = CaptureRegistryValue(key, SystemUsesLightThemeValueName);
 
         var targetValue = targetMode == "light" ? 1 : 0;
-        key.SetValue(AppsUseLightThemeValueName, targetValue, RegistryValueKind.DWord);
-        key.SetValue(SystemUsesLightThemeValueName, targetValue, RegistryValueKind.DWord);
-        key.Flush();
-
-        var sendResult = SendMessageTimeout(
-            HwndBroadcast,
-            WmSettingChange,
-            UIntPtr.Zero,
-            "ImmersiveColorSet",
-            SmtoAbortIfHung,
-            100,
-            out _);
-
-        if (sendResult == IntPtr.Zero)
-        {
-            // Throw — returning a JsonObject here would reach Python callers
-            // as a normal dict (FlaUIBackend.send_system_event only checks
-            // isinstance(result, dict)) and broadcast/rollback failures would
-            // silently pass as success. A thrown exception turns into a
-            // JSON-RPC error response, which the Python layer surfaces as
-            // RuntimeError — the correct signal for a system-level failure.
-            var errorCode = Marshal.GetLastWin32Error();
-            var broadcastFailure = DescribeBroadcastFailure(errorCode);
-
-            if (TryRestoreThemeValues(
-                key,
-                previousAppsTheme,
-                previousSystemTheme,
-                out var rollbackFailure))
-            {
-                Program.Log(
-                    $"theme_change broadcast failed after registry write ({broadcastFailure}); rolled back to {currentMode}");
-
-                throw new InvalidOperationException(
-                    $"theme_change broadcast failed ({broadcastFailure}); registry rolled back to {currentMode}. " +
-                    $"Attempted target mode: {targetMode}.");
-            }
-
-            Program.Log(
-                $"theme_change broadcast failed after registry write ({broadcastFailure}); rollback failed: {rollbackFailure}");
-
-            throw new InvalidOperationException(
-                $"theme_change broadcast failed ({broadcastFailure}) AND registry rollback failed ({rollbackFailure}). " +
-                $"Registry may still hold target mode '{targetMode}' from '{currentMode}'. Manual recovery required.");
-        }
+        ApplyTheme(currentMode, targetMode,
+            () => key.SetValue(AppsUseLightThemeValueName, targetValue, RegistryValueKind.DWord),
+            () => key.SetValue(SystemUsesLightThemeValueName, targetValue, RegistryValueKind.DWord),
+            key.Flush,
+            BroadcastThemeChange,
+            () => RestoreRegistryValue(key, AppsUseLightThemeValueName, previousAppsTheme),
+            () => RestoreRegistryValue(key, SystemUsesLightThemeValueName, previousSystemTheme));
 
         Program.Log($"theme_change system event: {currentMode} -> {targetMode}");
 
@@ -155,25 +117,51 @@ public static class SystemEventCommands
         }
     }
 
-    private static bool TryRestoreThemeValues(
-        RegistryKey key,
-        RegistryValueSnapshot appsTheme,
-        RegistryValueSnapshot systemTheme,
-        out string rollbackFailure)
+    internal static void ApplyTheme(string currentMode, string targetMode,
+        Action setApps, Action setSystem, Action flush, Action broadcast, Action restoreApps, Action restoreSystem)
     {
+        var broadcasting = false;
         try
         {
-            RestoreRegistryValue(key, AppsUseLightThemeValueName, appsTheme);
-            RestoreRegistryValue(key, SystemUsesLightThemeValueName, systemTheme);
-            key.Flush();
-            rollbackFailure = string.Empty;
-            return true;
+            setApps();
+            setSystem();
+            flush();
+            broadcasting = true;
+            broadcast();
         }
-        catch (Exception ex)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException
+            or InvalidOperationException or Win32Exception)
         {
-            rollbackFailure = ex.Message;
-            return false;
+            List<Exception>? recovery = null;
+            void Restore(Action action)
+            {
+                try { action(); }
+                catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or System.Security.SecurityException
+                    or InvalidOperationException or Win32Exception)
+                {
+                    (recovery ??= []).Add(failure);
+                }
+            }
+
+            Restore(restoreApps);
+            Restore(restoreSystem);
+            Restore(flush);
+            if (broadcasting) Restore(broadcast);
+            var phase = broadcasting ? "broadcast" : "registry write";
+            if (recovery is null)
+                throw new InvalidOperationException($"theme_change {phase} failed ({error.Message}); registry rolled back to {currentMode}. " +
+                    $"Attempted target mode: {targetMode}.", error);
+            recovery.Insert(0, error);
+            throw new InvalidOperationException($"theme_change {phase} failed ({error.Message}); rollback could not be confirmed. " +
+                $"Attempted target mode: {targetMode}. Manual recovery required.", new AggregateException(recovery));
         }
+    }
+
+    private static void BroadcastThemeChange()
+    {
+        if (SendMessageTimeout(HwndBroadcast, WmSettingChange, UIntPtr.Zero, "ImmersiveColorSet",
+                SmtoAbortIfHung, 100, out _) == IntPtr.Zero)
+            throw new InvalidOperationException(DescribeBroadcastFailure(Marshal.GetLastWin32Error()));
     }
 
     private static void RestoreRegistryValue(
