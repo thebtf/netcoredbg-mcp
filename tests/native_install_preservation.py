@@ -1227,7 +1227,7 @@ def read_probe(output: Path, platform: str, host: Path) -> dict:
 
 
 async def verify_working_install(working, output, platform, host, project, sdk):
-    from .native_install_journey import exchange, private_env
+    from .native_install_journey import exchange, installed_intel_companion, private_env
 
     before_run = working["routes"]["emitted"]
     require(before_run["launchMarkers"] == ["from-tool", "from-profile"] and before_run["remaining"] == [],
@@ -1261,7 +1261,8 @@ async def verify_working_install(working, output, platform, host, project, sdk):
     config = json.loads(store.read_bytes())["mcpServers"]["netcoredbg"]
     app = Path(before_run["root"])
     replay = await exchange("working-after-emitted", host, config, Path(working["clientCwd"]), env, app, app,
-                            app / project.name, output, native=True, launches=((False, "from-tool"),))
+                            app / project.name, output, native=True, launches=((False, "from-tool"),),
+                            expected_adapter=installed_intel_companion(platform, host))
     require(replay["launchMarkers"] == ["from-tool"] and replay["remaining"] == [], "working entry did not recover")
     record = recorder.record(
         "working-after-rejection",

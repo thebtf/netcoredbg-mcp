@@ -19,7 +19,7 @@ from pathlib import Path
 import psutil
 
 from .native_install_preservation import bare_environment, environment, run
-from .native_install_runner import admit, require, save, sha256
+from .native_install_runner import REPO, admit, require, save, sha256
 from .native_install_target_trace import AdapterImageTrace, TargetRuntimeTrace
 
 MARKER = 'InstallScopeMarker'
@@ -484,8 +484,21 @@ def undiscoverable(label, env, empty, initialized, found):
             'markerFile': found['results'][0]['file'], 'markerCount': found['count']}
 
 
+def installed_intel_companion(platform, entry):
+    if platform != 'macos-x64':
+        return None
+    pins = json.loads((REPO / 'host/NetCoreDbg.Mcp.Stateless/IntelNet8Debugger.json').read_bytes())
+    directory = Path(entry).parent / pins['directory']
+    adapter = directory / 'netcoredbg'
+    shim = directory / 'libdbgshim.dylib'
+    require(os.access(adapter, os.X_OK) and sha256(adapter) == pins['stockFiles']['netcoredbg']['sha256']
+            and sha256(shim) == pins['shimPackage']['file']['sha256'],
+            'installed package did not carry the expected Intel debugger companion')
+    return adapter
+
+
 async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *,
-                   native, launches=(), bare=None):
+                   native, launches=(), bare=None, expected_adapter=None):
     from mcp import ClientSession, StdioServerParameters, types
     from mcp.client.stdio import stdio_client
 
@@ -575,16 +588,22 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                         await asyncio.gather(pending, return_exceptions=True)
                                 event(**start_window(family, receipt, marker, failure, start,
                                                      wall_requested, time.monotonic(), time.time()))
-                                if adapter_trace is not None and not prebuild:
-                                    adapter_path = runtime_env['NETCOREDBG_PATH']
+                                loaded_adapter = None
+                                if adapter_trace is not None and (expected_adapter is not None or not prebuild):
+                                    adapter_path = str(expected_adapter) if expected_adapter is not None else runtime_env['NETCOREDBG_PATH']
+                                    loaded_adapter = adapter_trace.observe(family.current_adapters(adapter_path), adapter_path)
                                     event(kind='adapter-images', boundary='start-reply', launch=marker,
-                                          **adapter_trace.observe(family.current_adapters(adapter_path), adapter_path))
+                                          **loaded_adapter)
                                 if receipt is not None and (failure is not None or start.get('success') is not True):
                                     failed_entry = (marker, receipt)
                                 if failure is not None:
                                     raise failure
                                 require(start.get('success') is True, f'{label}: launch failed: {start}')
                                 try:
+                                    if expected_adapter is not None:
+                                        image = loaded_adapter and loaded_adapter['loaded']['libdbgshim.dylib']
+                                        require(image is not None and image['adjacentToAdapter'] is True and image['uuid'] != 'no uuid',
+                                                'successful launch did not load the verified adjacent shim for the expected adapter lifetime')
                                     until = time.monotonic() + 20
                                     while True:
                                         family.sample(target)
@@ -765,7 +784,9 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
                                                    {**route_env, **additions, 'LOG_FILE': str(log), 'LOG_LEVEL': level},
                                                    offered, expected, local_project, output, native=native,
                                                    launches=((False, 'from-tool'), (True, 'from-profile')) if name == 'emitted' else (),
-                                                   bare=bare_path if native and name == 'cwd' else None)
+                                                   bare=bare_path if native and name == 'cwd' else None,
+                                                   expected_adapter=installed_intel_companion(platform, host)
+                                                   if native and name == 'emitted' else None)
             except Exception as failure:
                 if native and name == 'emitted' and failed_peer_drained(output / 'candidate-emitted-sdk.jsonl', host):
                     # A version query of the installed stock binary separates loader failure from DAP failure.

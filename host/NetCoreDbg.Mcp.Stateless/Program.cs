@@ -5812,6 +5812,21 @@ internal static partial class Program
                         ReportProvisioningDiagnostic($"Debugger shim stage is owned at {JsonSerializer.Serialize(shimStage.RootPath)} until debugger cleanup is confirmed.");
                 }
                 var launchDebuggerPath = shimStage?.ExecutablePath ?? debuggerPath;
+                if (cleanupAuthority.IsLegacy && IntelNet8Debugger.IsPackaged)
+                {
+                    try
+                    {
+                        if (IntelNet8Debugger.Select(debuggerPath, program!, launchOptions?.Environment, startupCancellation.Token) is { } companion)
+                        {
+                            launchDebuggerPath = companion;
+                            ReportProvisioningDiagnostic("Using the packaged Intel debugger for the target's .NET 8 framework request.");
+                        }
+                    }
+                    catch (InvalidDataException)
+                    {
+                        return Error("debugger_package_invalid", "DEBUGGER_PACKAGE_INVALID");
+                    }
+                }
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
                 adapterStartAttempted?.Invoke();
