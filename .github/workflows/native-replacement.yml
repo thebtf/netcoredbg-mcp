@@ -4,6 +4,7 @@ run-name: >-
   ${{ inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-reply-loss' && 'Installed WPF invoke reply timeout / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'required-fields' && 'Installed provider argument validation / NCD-030' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -68,6 +69,7 @@ on:
             invoke,
             invoke-pins,
             invoke-reply-loss,
+            required-fields,
             expanded-root,
             winforms-controls,
             wpf-pattern-gaps,
@@ -484,8 +486,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install uv==0.13.5 psutil==7.2.2
 
-      - name: Build the native bundle, package it, and stage the stock adapter
+      - name: Build the native bundle and stage the stock adapter when needed
         shell: pwsh
+        env:
+          PROVIDER_SLICE: ${{ inputs.provider_slice }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -503,6 +507,8 @@ jobs:
           foreach ($required in 'NetCoreDbg.Mcp.Stateless.exe', 'coreclr.dll', 'bridge/FlaUIBridge.exe') {
             if ($entries -cnotcontains $required) { throw "The native package is missing $required." }
           }
+          "PARITY_PACKAGE=$package" >> $env:GITHUB_ENV
+          if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -eq 'required-fields') { return }
           $download = Join-Path $scratch 'netcoredbg-win64.zip'
           Invoke-WebRequest 'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip' -OutFile $download -TimeoutSec 90
           if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a') {
@@ -512,7 +518,6 @@ jobs:
           Expand-Archive -LiteralPath $download -DestinationPath $stock
           $adapter = @(Get-ChildItem -LiteralPath $stock -File -Recurse -Filter netcoredbg.exe)
           if ($adapter.Count -ne 1) { throw 'Expected exactly one stock adapter executable.' }
-          "PARITY_PACKAGE=$package" >> $env:GITHUB_ENV
           "PARITY_DEBUGGER=$($adapter[0].FullName)" >> $env:GITHUB_ENV
           Write-Host "Package $package holds $($entries.Count) entries; stock adapter is $($adapter[0].FullName)"
 
@@ -582,7 +587,7 @@ jobs:
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: ((env.PARITY_CARD == 'NCD-028' || env.PARITY_CARD == 'NCD-029') && env.PARITY_MODE == 'qualification') || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'owned-window-states'
+        if: ((env.PARITY_CARD == 'NCD-028' || env.PARITY_CARD == 'NCD-029') && env.PARITY_MODE == 'qualification') || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -606,7 +611,7 @@ jobs:
           }
 
       - name: Check provider action contracts without opening a window
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss' && inputs.provider_slice != 'required-fields'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind|FullyQualifiedName~NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow'
@@ -617,8 +622,14 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release
           --filter FullyQualifiedName~NativeUiPropertyContractTests
 
+      - name: Compare omitted arguments without a target or desktop fixture
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice == 'required-fields'
+        env:
+          PROVIDER_SLICE: required-fields
+        run: python -m tests.native_provider_argument_probe
+
       - name: Compare installed provider reads and actions on the selected owned fixtures
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'required-fields'
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
         run: python -m tests.native_provider_reads_consumer

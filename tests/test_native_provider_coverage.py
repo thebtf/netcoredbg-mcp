@@ -41,6 +41,40 @@ def test_a_different_card_or_duplicated_frame_cannot_supply_an_observation(tmp_p
             indexed_calls([*frames, duplicate], {"ui_property"})
 
 
+def test_missing_required_wire_distinguishes_validation_from_an_application_refusal():
+    from .native_provider_argument_probe import cases, observations
+
+    expected = cases()
+    assert len(expected) == 8
+    frames = []
+    for number, (label, (field, params)) in enumerate(expected.items(), 1):
+        assert field not in params["arguments"]
+        structured = {"error": "Unsupported or invalid argument."}
+        tool_error = label == "ui_set_value.value"
+        error_text = "value: Field required" if tool_error else json.dumps(structured)
+        sent = {"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": params}
+        result = {"jsonrpc": "2.0", "id": number, "result": {"isError": tool_error, "content": [{"type": "text", "text": error_text}]}}
+        if not tool_error:
+            result["result"]["structuredContent"] = structured
+        frames += [{"direction": direction, "text": json.dumps(message)}
+                   for direction, message in (("sent", sent), ("received", result))]
+    rows = observations(frames, expected)
+    assert rows["ui_set_value.value"]["channel"] == "tool-error" and rows["ui_set_value.value"]["namedField"]
+    assert rows["ui_property.action"]["channel"] == "tool-body-error" and not rows["ui_property.action"]["namedField"]
+    with pytest.raises(ValueError, match="correlated reply"):
+        observations(frames[:-1], expected)
+    with pytest.raises(ValueError, match="duplicated or invalid tool reply"):
+        observations([*frames, frames[-1]], expected)
+
+
+def test_successful_action_cannot_count_as_a_missing_argument_refusal():
+    from .native_provider_argument_probe import refusal
+
+    reply = {"result": {"isError": False, "content": [{"type": "text", "text": json.dumps({"invoked": True})}]}}
+    with pytest.raises(ValueError, match="incomplete request was not refused"):
+        refusal(reply, "automation_id")
+
+
 def test_inventory_uses_the_frozen_per_tool_denominator():
     tools = definitions()
     assert len(tools) == 9 and sum(1 + len(fields) for fields in tools.values()) == 41
