@@ -1,4 +1,5 @@
 """Data-only evidence checks. No debugger or managed process is launched."""
+from tests.native_install_intel_shim import CONFIGURATION_REFUSAL, classify
 from tests.native_install_target_trace import TargetRuntimeTrace
 
 
@@ -57,3 +58,13 @@ def test_search_paths_silence_conflicting_summaries_and_partial_lines_are_not_lo
     trace.loader.unlink()
     facts = trace.observe([(42, 55.0)])
     assert facts['frameworkPatch'] is None and facts['loadedCoreClr'] is None
+
+
+def test_shim_variant_is_discriminating_only_against_the_observed_failure_with_distinct_loaded_shims():
+    control = {'main': False, 'shim': 'stock', 'runtime': 'CLR', 'refusal': CONFIGURATION_REFUSAL}
+    variant = {'main': True, 'shim': 'variant', 'runtime': 'CLR', 'refusal': None}
+    assert classify(control, variant) == 'CONTROL_REFUSED_VARIANT_REACHED_MAIN'
+    assert classify({**control, 'main': True, 'refusal': None}, variant) == 'BOTH_REACHED_MAIN_INTERMITTENCY_UNRESOLVED'
+    assert classify(control, {**variant, 'shim': 'stock'}) == 'UNCONFIRMED_LOADED_IMAGES'
+    assert classify(control, {**variant, 'runtime': 'different'}) == 'UNCONFIRMED_LOADED_IMAGES'
+    assert classify({**control, 'refusal': 'different failure'}, variant) == 'NO_MATCHING_CONTROL_VARIANT_SPLIT'

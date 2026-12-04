@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
+  ${{ inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
+      inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -22,7 +23,7 @@ on:
         default: NCD-027
         required: true
       scope:
-        description: Full acceptance, build checks only, or one WinForms modal diagnostic
+        description: Full acceptance, build checks, or an isolated installed diagnostic
         type: choice
         options:
           [
@@ -31,6 +32,7 @@ on:
             winforms-modal,
             owned-reads,
             owned-window-states,
+            intel-shim-diagnostic,
           ]
         default: qualification
         required: true
@@ -79,13 +81,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Reject a window-only scope on the install card
+      - name: Check the install card's selected scope
         shell: bash
+        env:
+          SCOPE: ${{ inputs.scope }}
+          INSTALL_PLATFORM: ${{ inputs.install_platform }}
         run: |
-          if [ "${{ inputs.scope }}" != "qualification" ]; then
-            echo "The install card accepts only scope=qualification; got '${{ inputs.scope }}'." >&2
-            exit 1
+          if [ "$SCOPE" = "qualification" ] || { [ "$SCOPE" = "intel-shim-diagnostic" ] && [ "$INSTALL_PLATFORM" = "macos-x64" ]; }; then
+            exit 0
           fi
+          echo "Expected qualification, or intel-shim-diagnostic on macos-x64 only." >&2
+          exit 1
       - name: Compare both frozen release records to Samsung's published metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,7 +100,7 @@ jobs:
   install:
     needs: verify-stock-metadata
     name: NCD-046 / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && inputs.scope == 'qualification'
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 45
     strategy:
@@ -177,6 +183,44 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: incomplete-NCD-046-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  intel-shim:
+    needs: verify-stock-metadata
+    name: Intel shim comparison (diagnostic only)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && inputs.scope == 'intel-shim-diagnostic' && inputs.install_platform == 'macos-x64'
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    env:
+      NCD_INTEL_RUNTIME_OBSERVE: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install only the external consumer
+        run: python -m pip install psutil==7.2.2 mcp==1.25.0
+      - name: Fetch the exact failed qualification package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/thebtf/netcoredbg-mcp/actions/artifacts/15820336007/zip > "$RUNNER_TEMP/ncd046-original.zip"
+      - name: Compare one first no-build launch per shim
+        run: python -m tests.native_install_intel_shim "$RUNNER_TEMP/ncd046-original.zip"
+      - name: Retain the diagnostic, never an acceptance receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-046-intel-shim-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
