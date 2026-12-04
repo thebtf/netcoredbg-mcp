@@ -935,7 +935,7 @@ jobs:
           Write-Host "Archive for this run is $owned"
 
       - name: Retain the diagnostic archive
-        if: success() || (failure() && inputs.mcp_journey == 'breakpoints')
+        if: success()
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
