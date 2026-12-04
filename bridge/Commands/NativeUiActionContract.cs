@@ -286,6 +286,19 @@ internal static class NativeUiActionContract
     /// </summary>
     internal static bool TryReadSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
     {
+        if (!TryReadPublicSelector(kind, selector, out request)) return false;
+        if (kind != UiActionKind.SelectItems) return true;
+        if (CanonicalSelectionMode(request.Mode) is not { } canonical) return false;
+        request = request with { Mode = canonical };
+        return true;
+    }
+
+    internal static string? CanonicalSelectionMode(string? mode) =>
+        string.Equals(mode, ReplaceMode, StringComparison.OrdinalIgnoreCase) ? ReplaceMode :
+        string.Equals(mode, AddMode, StringComparison.OrdinalIgnoreCase) ? AddMode : null;
+
+    internal static bool TryReadPublicSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
+    {
         request = default;
         if (selector.Any(argument => !Publishes(kind, argument.Key)))
             return false;
@@ -306,11 +319,8 @@ internal static class NativeUiActionContract
                 !TryReadIndices(selector, out var indices) ||
                 !TryReadCriterion(selector, "mode", out var mode))
                 return false;
-            // The released bridge accepts exactly these two modes and raises for anything
-            // else; an absent mode is the published default.
+            if (mode is null && selector.ContainsKey("mode")) return false;
             mode ??= ReplaceMode;
-            if (mode is not (ReplaceMode or AddMode))
-                return false;
             request = new UiActionRequest(kind, containerId, null, null, null, null, Indices: indices, Mode: mode);
             return true;
         }

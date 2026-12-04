@@ -117,6 +117,37 @@ public sealed class NativeUiSelectionContractTests
             ("indices", new JsonArray(0)), ("name", "Item"))).Result);
     }
 
+    [Theory]
+    [InlineData("ADD", "add")]
+    [InlineData("RePlAcE", "replace")]
+    [InlineData("", null)]
+    [InlineData("toggle", null)]
+    public void PublicModeIsEchoedByAnEmptyUnbridgedSelectionButOnlyCanonicalOperationsCanReachTheBridge(string input, string? canonical)
+    {
+        var arguments = Arguments(("automation_id", "ItemsList"), ("indices", new JsonArray()), ("mode", input));
+        var (accepted, fields) = CallOut(Method(ActionContract, "TryReadPublicSelector", KindType, typeof(JsonObject),
+            RequestType.MakeByRefType()), 1, Kind("SelectItems"), arguments);
+        Assert.True(accepted);
+        var empty = (JsonObject)Method(ActionContract, "UnbridgedSelection", RequestType).Invoke(null, [fields[0]])!;
+        Assert.Equal(input, empty["result"]!["mode"]!.GetValue<string>());
+        var parsed = Selector("SelectItems", arguments);
+        Assert.Equal(canonical is not null, parsed.Result);
+        if (canonical is not null) Assert.Equal(canonical, parsed.Request!.GetType().GetProperty("Mode")!.GetValue(parsed.Request));
+    }
+
+    [Fact]
+    public void OmittedListModeHasADefaultButExplicitNullDoesNot()
+    {
+        var arguments = Arguments(("automation_id", "ItemsList"), ("indices", new JsonArray()));
+        var method = Method(ActionContract, "TryReadPublicSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType());
+        var (ok, values) = CallOut(method, 1, Kind("SelectItems"), arguments);
+        Assert.True(ok);
+        Assert.Equal("replace", values[0]!.GetType().GetProperty("Mode")!.GetValue(values[0]));
+        arguments["mode"] = null;
+        Assert.False(CallOut(method, 1, Kind("SelectItems"), arguments).Result);
+        Assert.False(Selector("SelectItems", arguments).Result);
+    }
+
     [Fact]
     public void DuplicateIndicesAreAppliedAsSentAndOrderIsKept()
     {

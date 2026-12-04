@@ -33,7 +33,7 @@ internal static partial class Program
         {
             if (!NativeUiActionContract.TryParseKind(ActionKindName(name), out var kind))
                 return false;
-            if (!NativeUiActionContract.TryReadSelector(kind, JsonSerializer.SerializeToNode(args)!.AsObject(),
+            if (!NativeUiActionContract.TryReadPublicSelector(kind, JsonSerializer.SerializeToNode(args)!.AsObject(),
                     out var request))
                 return false;
             // ui_expand / ui_collapse require a non-empty automation_id; TryReadSelector
@@ -67,10 +67,12 @@ internal static partial class Program
             if (!NativeUiActionContract.TryParseKind(ActionKindName(name), out var kind))
                 return LegacyError("The action is not one of the released pattern actions.", state);
 
-            if (!NativeUiActionContract.TryReadSelector(kind,
+            if (!NativeUiActionContract.TryReadPublicSelector(kind,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out var request))
                 return LegacyError("The action selector is invalid.", state);
 
+            if (kind == UiActionKind.SelectItems && bridgeRoute && NativeUiActionContract.CanonicalSelectionMode(request.Mode) is null)
+                return LegacyError(NativeUiActionContract.BridgeRaisedPrefix + "Unknown multi_select mode. Use 'replace' or 'add'.", state);
             if (kind != UiActionKind.Toggle)
             {
                 return string.IsNullOrWhiteSpace(request.AutomationId)
@@ -110,7 +112,7 @@ internal static partial class Program
             CancellationToken cancellationToken)
         {
             if (!NativeUiActionContract.TryParseKind(ActionKindName(name), out var kind) ||
-                !NativeUiActionContract.TryReadSelector(kind, JsonSerializer.SerializeToNode(args)!.AsObject(),
+                !NativeUiActionContract.TryReadPublicSelector(kind, JsonSerializer.SerializeToNode(args)!.AsObject(),
                     out var request))
                 return LegacyError("The action selector is invalid.", state);
 
