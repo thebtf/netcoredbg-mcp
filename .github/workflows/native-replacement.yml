@@ -626,11 +626,42 @@ jobs:
           Push-Location (Join-Path $mux 'muxcore')
           try { go test -count=1 -run '^TestNCD043AllocatedNamespaceAdmission$' -v ./daemon } finally { Pop-Location }
           if (!(Test-Path -LiteralPath $env:NCD043_OBSERVATION -PathType Leaf)) { throw 'No namespace observations.' }
+          $result = Get-Content -LiteralPath $env:NCD043_OBSERVATION -Raw | ConvertFrom-Json
+          if ($result.firstRejected -eq 'owned-root') {
+            # Inspect only the directory created by this fixture. Do not serialize account IDs, names, or an ACL dump.
+            $item = Get-Item -LiteralPath $env:NCD043_NAMESPACE_ROOT -Force
+            $acl = Get-Acl -LiteralPath $item.FullName
+            $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try { $user = $identity.User.Value } finally { $identity.Dispose() }
+            function Trustee($sid) {
+              switch ($sid) {
+                $user { return 'current-user' }
+                'S-1-5-18' { return 'system' }
+                'S-1-5-32-544' { return 'administrators' }
+                'S-1-3-0' { return 'creator-owner' }
+                'S-1-3-4' { return 'owner-rights' }
+                default { return 'other' }
+              }
+            }
+            $rows = @(foreach ($ace in $raw.DiscretionaryAcl) {
+              $ordinary = $ace -is [Security.AccessControl.KnownAce]
+              $trustee = if ($ordinary) { Trustee $ace.SecurityIdentifier.Value } else { 'unknown-type' }
+              [ordered]@{ type=[string]$ace.AceType; inheritOnly=(($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0);
+                inherited=$ace.IsInherited; trustee=$trustee; sameAsOwner=($ordinary -and $ace.SecurityIdentifier.Value -eq $raw.Owner.Value);
+                grantsWriteOrControl=($ordinary -and ($ace.AccessMask -band 0x500D0152) -ne 0) }
+            })
+            $facts = [ordered]@{ sourceSha=$env:GITHUB_SHA; component='owned-root'; reparse=[bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint);
+              owner=(Trustee $raw.Owner.Value); daclPresent=($null -ne $raw.DiscretionaryAcl); accessEntries=$rows }
+            $facts | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'owned-root-facts.json')
+          }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: mux-admission-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/namespace.json
+          path: |
+            ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/namespace.json
+            ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/owned-root-facts.json
           if-no-files-found: error
 
   content:
