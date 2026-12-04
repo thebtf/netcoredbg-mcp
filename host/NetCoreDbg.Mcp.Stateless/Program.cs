@@ -872,7 +872,9 @@ internal static partial class Program
         internal async ValueTask<CallToolResult> CallLegacyAsync(RequestContext<CallToolRequestParams> context, CancellationToken cancellationToken)
         {
             var name = context.Params.Name;
-            if (name is not (StartDebug or AttachDebug or GetDebugState or GetThreads or GetCallStack or StepOver or StepInto or StepOut
+            var providerWrite = name == "ui_text" && context.Params.Arguments is { } input &&
+                input.TryGetValue("action", out var textAction) && textAction.ValueKind == JsonValueKind.String && textAction.GetString() == "set_text";
+            if (!providerWrite && name is not (StartDebug or AttachDebug or GetDebugState or GetThreads or GetCallStack or StepOver or StepInto or StepOut
                 or PauseExecution or ContinueExecution or StopDebug or CleanupProcesses or RestartDebug or TerminateDebug or GetOutput or GetOutputTail or GetBuildDiagnostics or SearchOutput or DebuggeeActivity or VerifyDebugFreshness or "output_checkpoint" or "output_assert_since"
                 or AddBreakpoint or RemoveBreakpoint or AddFunctionBreakpoint or RemoveFunctionBreakpoint or ListBreakpoints or ClearBreakpoints or HygienePreflight or AddTracepoint or RemoveTracepoint or GroupCreate or GroupInspect or GroupClear or GetTraceLog or ClearTraceLog or MarkTraceCursor or GetTraceDelta or GetScopes or GetVariables or EvaluateExpression or QuickEvaluate
                 or SetVariable or ApplyCodeChange or ConfigureExceptions or GetExceptionInfo or GetStopContext or GetExceptionContext or GetModules or GetProgress or GetLoadedSources or GetStepInTargets or ReadMemory or WriteMemory or Disassemble or GetLocations or InspectLaunchCompatibility or RuntimeSmokeValidatePlan or RunRuntimeSmoke
@@ -976,7 +978,7 @@ internal static partial class Program
                 }
                 await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                 gateHeld = true;
-                if (HasInvalidLegacyArguments(name, arguments))
+                if (providerWrite ? !ValidTextArguments(arguments) : HasInvalidLegacyArguments(name, arguments))
                     return LegacyError("Unsupported or invalid argument.");
                 LegacyDebugFreshness.Arguments? freshnessArguments = null;
                 if (name == VerifyDebugFreshness && !LegacyDebugFreshness.TryParse(arguments, out freshnessArguments))
@@ -995,7 +997,7 @@ internal static partial class Program
                         || !JsonIntegerInput.TryRead(innerDepth, out var depth) || depth != 0);
                 var mutation = name is StartDebug or AttachDebug or StopDebug or RestartDebug or TerminateDebug or StepOver or StepInto or StepOut or PauseExecution
                     or ContinueExecution or AddBreakpoint or RemoveBreakpoint or AddFunctionBreakpoint or RemoveFunctionBreakpoint or ClearBreakpoints or HygienePreflight or AddTracepoint or RemoveTracepoint or GroupCreate or GroupInspect or GroupClear or ClearTraceLog or EvaluateExpression or QuickEvaluate or SetVariable or ApplyCodeChange or WriteMemory or ConfigureExceptions or GetStepInTargets
-                    or "create_snapshot" or "analyze_collection" or "summarize_object" or "output_checkpoint" or "output_assert_since" or RunRuntimeSmoke || IsLegacyWpfTool(name) || LegacyRuntimeSmokeFacade.RequiresOwner(name) || consumesOutput || compositeMayEvaluate;
+                    or "create_snapshot" or "analyze_collection" or "summarize_object" or "output_checkpoint" or "output_assert_since" or RunRuntimeSmoke || providerWrite || IsLegacyWpfTool(name) || LegacyRuntimeSmokeFacade.RequiresOwner(name) || consumesOutput || compositeMayEvaluate;
                 var raw = context.JsonRpcRequest.Params as JsonObject;
                 var mux = raw?["_meta"]?["muxSessionId"];
                 if (mux is not null && (mux is not JsonValue muxValue || !muxValue.TryGetValue<string>(out _)))
@@ -1036,6 +1038,13 @@ internal static partial class Program
                 }
                 if (name is StartDebug or StopDebug or RestartDebug or TerminateDebug or AttachDebug)
                     Volatile.Write(ref _legacyWpfScope, null);
+                if (providerWrite)
+                {
+                    var response = BeginProviderWrite(arguments, muxId, context.JsonRpcRequest.Id, cancellationToken);
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    return await response.ConfigureAwait(false);
+                }
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
@@ -7956,7 +7965,7 @@ internal static partial class Program
             var closes = slots.ToDictionary(static slot => slot, slot => slot.CloseAndDrainAsync(shutdownToken));
             foreach (var entry in owned)
                 _ = CompleteRetirementAsync(entry.Key, entry.Value.Session, entry.Value.Slot, entry.Value.Output, closes[entry.Value.Slot]);
-            var smokeCleanup = _legacySmoke.CloseAsync(shutdownToken);
+            var smokeCleanup = Task.WhenAll(_legacySmoke.CloseAsync(shutdownToken), CloseProviderTextAsync());
             _ = DisposeCoreAsync(closes.Values, outputCleanup, startsDrained, smokeCleanup, provisionCancellation, shutdownToken, completion);
             return new ValueTask(completion.Task);
         }
@@ -8438,6 +8447,11 @@ internal static partial class Program
 
             internal bool IsClosing { get { lock (_gate) return _closed; } }
             internal bool IsAttached => _attachDrain is not null;
+
+            internal bool TryGrantProviderWrite(Func<bool> grant)
+            {
+                lock (_gate) return !_closed && grant();
+            }
 
             internal SessionLease? TryAcquire()
             {

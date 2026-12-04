@@ -9,6 +9,7 @@ internal interface IProviderTextTarget : IDisposable
     long CreationFileTime { get; }
     bool IsCurrent { get; }
     bool HasExited { get; }
+    bool TryMark(Action marker);
     void ObserveExitOnly();
 }
 
@@ -32,10 +33,12 @@ internal sealed class ProviderTextReservations : IDisposable
             lock (owner._gate)
             {
                 if (_finished || _dispatched || _cancelled || owner._closed || token.IsCancellationRequested ||
-                    !owner.Contains(this) || !current() || !Target.IsCurrent) return false;
-                _dispatched = true; // A lost acknowledgement can no longer be reported as not started.
-                commitMarker();
-                return true;
+                    !owner.Contains(this) || !current()) return false;
+                return Target.TryMark(() =>
+                {
+                    _dispatched = true; // A lost acknowledgement can no longer be reported as not started.
+                    commitMarker();
+                });
             }
         }
 

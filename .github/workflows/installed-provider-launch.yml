@@ -32,7 +32,11 @@ jobs:
       - name: Exercise the native client codec against the maintained helper without a desktop
         if: inputs.scope == 'provider-wire'
         run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire
+      - name: Stage the shipped helper for the parser-only boundary check
+        run: dotnet publish bridge/FlaUIBridge.csproj -c Release -o host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge
       - name: Check exact target lifetime without using the desktop or clipboard
+        env:
+          NCD_REQUIRE_PROVIDER_HELPER: "1"
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter FullyQualifiedName~ProviderTextTarget_
 
   launch:

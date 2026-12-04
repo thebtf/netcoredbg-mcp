@@ -5,6 +5,9 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed partial class NetCoreDbgSession
 {
+    private readonly object _providerGrantGate = new();
+    private bool _providerGrantsClosed;
+    private void CloseProviderGrants() { lock (_providerGrantGate) _providerGrantsClosed = true; }
     private volatile bool _providerLaunchAccepted;
     private volatile bool _providerAttachTargetChanged;
 
@@ -43,6 +46,20 @@ internal sealed partial class NetCoreDbgSession
         public bool IsCurrent => Volatile.Read(ref _session) is { } session && Volatile.Read(ref _source) is { } source &&
             !_held.IsClosed && ReferenceEquals(source, session.ProviderTextSource(out var pid)) &&
             pid == ProcessId && WindowsNativeSceneProcess.IsAlive(_held);
+
+        public bool TryMark(Action marker)
+        {
+            if (Volatile.Read(ref _session) is not { } session) return false;
+            lock (session._providerGrantGate)
+            {
+                // Never take a DAP lifecycle lock under this gate. All target-changing lifecycle
+                // paths close the grant before retiring their original identity.
+                if (session._providerGrantsClosed || !ReferenceEquals(Volatile.Read(ref _session), session) ||
+                    !session.IsUsable || !WindowsNativeSceneProcess.IsAlive(_held)) return false;
+                marker();
+                return true;
+            }
+        }
 
         // An uncertain write needs only its independent exit handle, not the session, its debugger or its output.
         public void ObserveExitOnly()

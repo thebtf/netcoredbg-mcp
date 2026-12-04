@@ -89,6 +89,7 @@ internal static class ProviderTextExchangeChecks
         public bool IsCurrent => !Observing && !Released && !Exited;
         public bool HasExited => Exited;
         internal bool Released, Observing, Exited;
+        public bool TryMark(Action marker) { if (!IsCurrent) return false; marker(); return true; }
         public void ObserveExitOnly() => Observing = true;
         public void Dispose() => Released = true;
     }

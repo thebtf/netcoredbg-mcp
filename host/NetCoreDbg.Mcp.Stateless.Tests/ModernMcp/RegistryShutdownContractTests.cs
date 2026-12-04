@@ -2308,6 +2308,46 @@ public sealed class RegistryShutdownContractTests
         .GetProperty(name, BindingFlags.Instance | BindingFlags.Public)!.GetValue(lease));
 
     [Fact]
+    public async Task ProviderTextTarget_PackagedHelperRejectsInvalidControlWithoutDesktopOrTargetMutation()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var bridge = Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe");
+        var packaged = File.Exists(bridge);
+        if (Environment.GetEnvironmentVariable("NCD_REQUIRE_PROVIDER_HELPER") == "1") Assert.True(packaged, bridge);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SupportsTerminate: true, SuppressLifecycleEvents: true));
+        harness.EnableLegacyCompat();
+        using var target = harness.Fixture.StartOwnedTarget();
+        const string owner = "provider-package-owner";
+        var args = new JsonObject { ["action"] = "set_text", ["control_type"] = "NotARealControlType", ["text"] = "", ["replacement_mode"] = "provider_value" };
+        async Task<JsonObject> Write(string id, string who) => Content(await harness.CallLegacyWithMetaAsync("ui_text", args, id, who).WaitAsync(ObservationTimeout));
+        try
+        {
+            Assert.Equal("no_active_session", (string?)(await Write("inactive", owner))["data"]?["reason"]);
+            var attached = Content(await harness.CallLegacyWithMetaAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "pkg-attach", owner).WaitAsync(ObservationTimeout));
+            Assert.True((bool?)attached["data"]?["success"]);
+            Assert.Contains("owned by another", (string?)(await Write("foreign", "another-owner"))["error"]);
+            args.Remove("replacement_mode");
+            Assert.Equal("replacement_mode_required", (string?)(await Write("mode", owner))["data"]?["reason"]);
+            args["replacement_mode"] = "provider_value";
+            // Only the real helper parser rejects this nonempty enum name; it never opens a UI provider.
+            for (var i = 0; i < 2; i++)
+            {
+                var data = (await Write($"parser-{i}", owner))["data"];
+                Assert.Equal(packaged ? "invalid_request" : "provider_helper_unavailable", (string?)data?["reason"]);
+                Assert.Equal("not_started", (string?)data?["effect_state"]);
+            }
+            _ = await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "pkg-detach", owner).WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal("no_active_session", (string?)(await Write("retired", owner))["data"]?["reason"]);
+            Assert.False(target.HasExited);
+        }
+        finally
+        {
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(async () => await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "pkg-cleanup", owner).WaitAsync(ObservationTimeout));
+        }
+    }
+
+    [Fact]
     public async Task ProviderTextTarget_AttachIsProvisionalUntilAcknowledgedAndDisconnectDoesNotClaimExit()
     {
         if (!OperatingSystem.IsWindows()) return;
