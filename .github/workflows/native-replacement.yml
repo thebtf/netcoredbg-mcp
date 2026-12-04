@@ -600,16 +600,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install psutil==7.2.2
+          python -m pip install psutil==7.2.2 pywin32==311
           $out = Join-Path $env:RUNNER_TEMP "mux-admission-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           New-Item -ItemType Directory -Path $out | Out-Null
           $env:NCD043_OBSERVATION = Join-Path $out 'namespace.json'
           $layout = @'
-          import json, os, tempfile
+          import json, os
           from pathlib import Path
           from tests.native_protocol_mux import ambient_temp, layout, private_namespace
-          from tests.native_protocol_content_runner import mux_scratch_parent
-          root = Path(tempfile.mkdtemp(prefix="n43-", dir=mux_scratch_parent("windows-x64", os.environ)))
+          from tests.native_protocol_content_runner import allocate_mux_root
+          root = allocate_mux_root("windows-x64", os.environ)
           where = layout(root, "reference")
           for name in ("private", "temp", "home", "evidence"):
               where[name].mkdir(parents=True)
@@ -699,6 +699,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install uv==0.13.5 psutil==7.2.2
+
+      - name: Install the pinned Windows private-directory API for mux
+        if: runner.os == 'Windows' && inputs.mcp_journey != 'encoding'
+        run: python -m pip install pywin32==311
 
       - name: Verify the affected resource consumers on isolated Windows
         if: runner.os == 'Windows' && inputs.mcp_journey == 'full'

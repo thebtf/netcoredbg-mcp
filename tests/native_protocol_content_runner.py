@@ -572,6 +572,36 @@ def mux_scratch_parent(platform, environ):
     return Path(value)
 
 
+def allocate_mux_root(platform, environ):
+    parent = mux_scratch_parent(platform, environ)
+    if platform != "windows-x64":
+        return Path(tempfile.mkdtemp(prefix="n43-", dir=parent))
+    # Windows mkdtemp's OWNER RIGHTS alias is deliberately not a trusted principal in
+    # mux v0.33.3. Create a fresh owner-only directory atomically; never adopt or re-ACL one.
+    from uuid import uuid4
+
+    import pywintypes
+    import win32api
+    import win32con
+    import win32file
+    import win32security
+
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        user, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+        sid = win32security.ConvertSidToStringSid(user)
+    finally:
+        token.Close()
+    attributes = pywintypes.SECURITY_ATTRIBUTES()
+    attributes.bInheritHandle = False
+    attributes.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        f"O:{sid}D:P(A;OICI;FA;;;{sid})", win32security.SDDL_REVISION_1
+    )
+    root = parent / f"n43-{uuid4().hex}"
+    win32file.CreateDirectory(str(root), attributes)
+    return root
+
+
 def capture_mux(platform, sides, adapter, work, output):
     from .native_protocol_mux_transport import capture as capture_transport
 
@@ -581,8 +611,7 @@ def capture_mux(platform, sides, adapter, work, output):
     }
     # The job workspace can exceed sun_path or have shared Windows ancestors. Use
     # an exclusive directory under this disposable account; never change its parent ACLs.
-    parent = mux_scratch_parent(platform, os.environ)
-    root = Path(tempfile.mkdtemp(prefix="n43-", dir=parent))
+    root = allocate_mux_root(platform, os.environ)
     pair.save(output / "raw" / "mux-namespace.json", {"ownedRoot": str(root)})
     plan = mux.plan(platform, work / "mux-bin", root, launch)
     results = {}
