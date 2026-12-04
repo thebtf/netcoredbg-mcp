@@ -36,6 +36,21 @@ def require_success(result):
             f'{result.name} did not complete: {result.envelope}')
 
 
+async def retirement_replies(wire, wait_id, stop_id, wait_params):
+    pending = {wait_id: wait_params, stop_id: {'name': 'stop_debug', 'arguments': {}}}
+    answered = {}
+    for _ in range(len(pending)):
+        response = await wire.receive()
+        identity = response.get('id')
+        require(type(identity) is int and identity in pending and 'method' not in response
+                and (('result' in response) != ('error' in response)), 'unexpected response during monitor retirement')
+        params = pending.pop(identity)
+        wire.frames[-1]['lifetimeNs'] = time.monotonic_ns()
+        request = {'jsonrpc': '2.0', 'id': identity, 'method': 'tools/call', 'params': params}
+        answered[identity] = Call(params['name'], params['arguments'], request, response)
+    return answered[wait_id], answered[stop_id]
+
+
 class Lifetime:
     def __init__(self, side, paths, workspace, output):
         self.side = side
@@ -154,13 +169,16 @@ class Lifetime:
             require(read.body.get('elements') == [{'element_id': MUTABLE, 'enabled': False}]
                     and not any(f['direction'] == 'received' and json.loads(f['text']).get('id') == pending
                                 for f in wire.frames), 'wait was not pending on the unchanged live window')
-        require_success(await self.invoke('A', wire, 'A2-stop', 'stop_debug', {}))
-        if pending is not None:
-            response = await asyncio.wait_for(wire.response(pending), 8)
-            request = {'jsonrpc': '2.0', 'id': pending, 'method': 'tools/call', 'params': params}
-            ended = Call('ui_monitor_wait', params['arguments'], request, response)
-            require(ended.error == 'The selected window is no longer observable.',
-                    f'waiting request did not return the scope-retirement error: {response}')
+        if pending is None:
+            require_success(await self.invoke('A', wire, 'A2-stop', 'stop_debug', {}))
+            return
+        stop_id = await wire.begin('tools/call', {'name': 'stop_debug', 'arguments': {}})
+        async with asyncio.timeout(8):
+            retired, stopped = await retirement_replies(wire, pending, stop_id, params)
+        require_success(stopped)
+        require(retired.error == 'The selected window is no longer observable.',
+                f'waiting request did not return the scope-retirement error: {retired.response}')
+        self.trace['steps'].append({'owner': 'A', 'label': 'A2-stop', 'id': stop_id})
 
     async def standalone(self):
         async with self.registration('A') as (wire, proc, seen):
@@ -274,6 +292,17 @@ def verify(trace):
         require(s.name == 'ui_diff' and s.arguments == diff_args(snapshot) and s.body.get('status') == 'FAIL'
                 and s.body.get('reason') == 'snapshot not found' and s.body.get('available_snapshots') == owned_s, 'missing or foreign snapshot not isolated')
     require_success(rows['A2-stop'])
+    if trace['side'] == 'candidate':
+        stop_id = rows['A2-stop'].request['id']
+        wait = indexed['A'].get(stop_id - 2)
+        sample = indexed['A'].get(stop_id - 1)
+        require(wait is not None and wait.name == 'ui_monitor_wait' and wait.arguments == {
+                    'monitor_id': MONITOR_A, 'after_cursor': 1, 'timeout_ms': 60_000, 'poll_interval_ms': 30_000,
+                } and wait.error == 'The selected window is no longer observable.',
+                'retirement did not finish its own pending wait')
+        require(sample is not None and sample.name == 'ui_query' and sample.body.get('elements') == [
+                    {'element_id': MUTABLE, 'enabled': False},
+                ], 'no live observation between wait and stop')
     quiet = rows['A-unchanged']
     require_success(quiet)
     require(quiet.name == 'ui_monitor_poll' and quiet.body.get('monitor_id') == MONITOR_A and quiet.body.get('events') == []

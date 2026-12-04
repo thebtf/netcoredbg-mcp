@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,8 +77,43 @@ def trace():
     out['peers']['B']['closedNs'] = tick
     out['steps'].append({'owner':'B','label':'B-eof'})
     change('A','A2',a)
+    send('A','wait','ui_monitor_wait', {'monitor_id': a, 'after_cursor': 1,
+         'timeout_ms': 60_000, 'poll_interval_ms': 30_000}, {})
+    wait_step = out['steps'].pop()
+    wait_reply = out['wires']['A2'].pop()
+    message = json.loads(wait_reply['text'])
+    assert message['id'] == wait_step['id']
+    message['result']['content'][0]['text'] = json.dumps({'error': 'The selected window is no longer observable.'})
+    wait_reply['text'] = json.dumps(message)
+    send('A','sample','ui_query', {'automation_id': life.MUTABLE, 'fields': ['enabled']},
+         {'elements': [{'element_id': life.MUTABLE, 'enabled': False}]})
+    out['steps'].pop()
     send('A','A2-stop','stop_debug',{}, {'success':True})
+    wait_reply['lifetimeNs'] = tick
+    out['wires']['A2'].insert(-1, wait_reply)
     return out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wait_first', (True, False))
+async def test_retirement_keeps_two_pending_outcomes_bound_to_their_requests(wait_first):
+    wait_args = {'monitor_id': life.MONITOR_A, 'after_cursor': 1, 'timeout_ms': 60_000}
+    wait_params = {'name': 'ui_monitor_wait', 'arguments': wait_args}
+    def message(identity, envelope):
+        return {'jsonrpc': '2.0', 'id': identity, 'result': {'structuredContent': envelope}}
+    wait_error = 'The selected window is no longer observable.'
+    retired = message(104, {'error': wait_error})
+    stopped = message(106, {'data': {'success': True}})
+    messages = iter((retired, stopped) if wait_first else (stopped, retired))
+    frames = []
+    async def receive():
+        reply = next(messages)
+        frames.append({'direction': 'received', 'text': json.dumps(reply)})
+        return reply
+    wire = SimpleNamespace(receive=receive, frames=frames)
+    waiting, stopping = await life.retirement_replies(wire, 104, 106, wait_params)
+    assert waiting.error == wait_error and stopping.body['success'] is True
+    assert [json.loads(frame['text'])['id'] for frame in frames] == ([104, 106] if wait_first else [106, 104])
 
 
 def test_two_live_registrations_and_a_reopened_session_are_distinct():
