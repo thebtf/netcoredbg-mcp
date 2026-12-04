@@ -72,6 +72,23 @@ def test_only_one_bound_launch_and_stop_can_supply_a_provider_observation(gap):
             require_single_lifetime(originals, origins)
 
 
+def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
+    from .native_provider_evidence import review_capture
+    from .native_replacement_verify import save
+
+    sha = "a" * 40
+    identity = {"card": "NCD-030", "platform": "windows-x64", "sourceSha": sha,
+                "packageSha256": "b" * 64, "journey": "assembled-provider-matrix"}
+    save(tmp_path / "identity.json", identity)
+    report = review_capture(tmp_path, sha)
+    assert report["productStatus"] == "NOT_QUALIFIED"
+    assert set(report["cells"]) == {f"{framework}/{profile}" for framework in ("wpf", "winforms", "avalonia")
+                                    for profile in ("primary", "fallback")}
+    assert all(side["status"] == "PARTIAL" for cell in report["cells"].values() for side in cell["sides"].values())
+    with pytest.raises(ValueError, match="not the requested assembled source"):
+        review_capture(tmp_path, "c" * 40)
+
+
 def test_original_tool_pairs_retain_terminal_wire_errors_but_refuse_a_second_reply():
     request = exchange(10)["request"]
     error = {"jsonrpc": "2.0", "id": 10, "error": {"code": 0, "message": "Request cancelled"}}

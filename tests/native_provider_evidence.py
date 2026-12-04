@@ -1,9 +1,13 @@
 """Bind composed provider rows to the original MCP and independent decoy journals."""
 
+import argparse
 import json
+import re
+import zipfile
+from pathlib import Path
 
-from .native_replacement_verify import require
-from .native_window_discovery_consumer import Call, require_fresh_pair
+from .native_replacement_verify import load, require, sha256
+from .native_window_discovery_consumer import Call, compare_facts, require_fresh_pair, state
 
 
 def stage_for(key):
@@ -101,3 +105,94 @@ def bind_stage_rows(rows, originals, decoy_journal, bound):
         require(ids, f"{key}: missing installed call")
         origins[key] = {"requestIds": ids, "firstRequest": start, "nextStageRequest": end}
     return origins
+
+
+def review_capture(output, source):
+    """Report independently replayable cells and mismatches, even in a red diagnostic."""
+    from .native_provider_coverage import replay_selected_xpath, request_coverage
+    from .native_provider_reads_consumer import FRAMEWORKS, SIDES
+    from .native_window_read_pair import drained
+
+    stamp = load(output / "identity.json")
+    require(re.fullmatch(r"[0-9a-f]{40}", source) and stamp.get("sourceSha") == source
+            and stamp.get("journey") == "assembled-provider-matrix", "not the requested assembled source")
+    input_coverage = request_coverage(output, stamp)["cells"]
+    result = {}
+    for framework in FRAMEWORKS:
+        for profile in ("primary", "fallback"):
+            name = framework + "/" + profile
+            sides, observations = {}, {}
+            for side in SIDES:
+                label = ("fallback-" if profile == "fallback" else "") + framework + "-" + side
+                error = output / f"{label}-error.json"
+                path = output / f"{label}-provider-stages.json"
+                processes = output / f"{label}-processes.json"
+                cleanup = processes.is_file() and drained(load(processes))
+                side_result = {"cleanup": cleanup, "runnerError": load(error)["error"] if error.is_file() else None}
+                sides[side] = side_result
+                proof = output / f"{label}-provider-origins.json"
+                safety_path = output / f"{label}-provider-safety.json"
+                if not path.is_file() or not proof.is_file() or not cleanup or (side == "candidate" and not safety_path.is_file()):
+                    side_result["status"] = "PARTIAL"
+                    continue
+                wire = load(output / f"{label}-wire.json")
+                stages = load(path)
+                safety = load(safety_path) if side == "candidate" else {}
+                with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as samples:
+                    fixture_samples = [json.loads(line) for line in samples]
+                fixture = next(sample["observation"] for sample in fixture_samples
+                               if sample["label"] == "selected-selectors/xpath:before")
+                try:
+                    selected = replay_selected_xpath(wire, fixture_samples, framework, side, profile)
+                    for key, row in selected.items():
+                        require({"facts": row["facts"], "calls": row["calls"]} == stages.get(key),
+                                "saved selected row differs from original witness")
+                    originals = original_tool_pairs(wire)
+                    with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
+                        origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
+                                                  state(fixture, required=("main",)))
+                    lifetime = require_single_lifetime(originals, origins)
+                    require(load(proof) == {"lifetime": lifetime, "stages": origins},
+                            "saved stage identities differ from the original exchanges")
+                except ValueError as exc:
+                    side_result.update(status="INVALID", replayError=str(exc))
+                    continue
+                side_result.update(status="REPLAYED", pairedRows=len(stages), safetyRows=len(safety))
+                observations[side] = stages
+
+            differences = {}
+            if set(observations) == set(SIDES):
+                left, right = (observations[side] for side in SIDES)
+                for key in sorted(left.keys() | right.keys()):
+                    try:
+                        require(key in left and key in right, "one peer did not observe this stage row")
+                        requests = [[pair["request"]["params"] for pair in rows[key]["calls"]] for rows in (left, right)]
+                        require(requests[0] == requests[1], "different staged requests")
+                        compare_facts(key, left[key]["facts"], right[key]["facts"])
+                    except ValueError as exc:
+                        differences[key] = str(exc)
+            result[name] = {"sides": sides, "differences": differences,
+                            "missingInputAnchors": input_coverage[name]["missingAnchors"]}
+    return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "cells": result}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--archive-sha256")
+    args = parser.parse_args()
+    if args.capture.is_dir():
+        report = review_capture(args.capture, args.source_sha)
+    else:
+        require(args.archive_sha256 and sha256(args.capture) == args.archive_sha256, "provider archive digest mismatch")
+        with zipfile.ZipFile(args.capture) as archive:
+            names = archive.namelist()
+            require(len(names) == len(set(names)) and sum(row.file_size for row in archive.infolist()) <= 64 * 1024**2,
+                    "duplicate members or oversized provider archive")
+            report = review_capture(zipfile.Path(archive), args.source_sha)
+    print(json.dumps(report, ensure_ascii=True, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
