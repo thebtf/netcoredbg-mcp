@@ -474,7 +474,7 @@ def selected_row_evidence(body, ordered_indices, fallback):
     return {k: v for k, v in body.items() if k != "rect"}
 
 
-async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback):
+async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False):
     """Cover the previously unobserved selector options without dispatching any UI action."""
     controls = patterns.PatternOracle(directory, recorder.framework)
     controls.sequence = read_observation(directory)["seq"]
@@ -493,25 +493,26 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         facts.setdefault(tool, []).append(evidence)
         recorder.record(f"tool:{tool}/{key}", f"{key}: verified the scoped receiver or the provider's explicit refusal", evidence, [answer])
 
-    named = {"name": expected_text, "control_type": TEXT_CONTROL_TYPE, "root_id": ROOT_ID}
-    marker_xpath = f"//*[@AutomationId='{TEXT_AUTOMATION_ID}']"
-    prop = "ui_property"
-    def check_property(answer, key, value):
-        return require_property_from_fixture(property_facts(answer), key, value)
-    await record(prop, {"action": "read", "property": "Name", "property_name": "AutomationId", **named},
-                 lambda a: check_property(a, "AutomationId", TEXT_AUTOMATION_ID), "name")
-    await record(prop, {"action": "read", "property": "ControlType", "property_name": None, **named},
-                 lambda a: check_property(a, "ControlType", TEXT_CONTROL_TYPE), "control_type")
-    xpath_error = "XPath search requires FlaUI backend. Install FlaUIBridge.exe or use automationId/name/controlType search instead."
-    await record(prop, {"action": "read", "property": "Name", "xpath": marker_xpath, "root_id": ROOT_ID},
-                 lambda a: check_property(a, "Name", expected_text), "xpath", xpath_error if fallback else None)
-    def check_text(answer):
-        data = text_facts(answer)
-        require_text_from_fixture(data, expected_text)
-        require(data["source"] == "Name", "unexpected source for the WPF marker")
-        return data
-    text_error = "XPath search requires FlaUI backend. Use automationId/name/controlType for text extraction on pywinauto."
-    await record("ui_read_text", {"xpath": marker_xpath, "root_id": ROOT_ID}, check_text, "xpath", text_error if fallback else None)
+    if not selected_only:
+        named = {"name": expected_text, "control_type": TEXT_CONTROL_TYPE, "root_id": ROOT_ID}
+        marker_xpath = f"//*[@AutomationId='{TEXT_AUTOMATION_ID}']"
+        prop = "ui_property"
+        def check_property(answer, key, value):
+            return require_property_from_fixture(property_facts(answer), key, value)
+        await record(prop, {"action": "read", "property": "Name", "property_name": "AutomationId", **named},
+                     lambda a: check_property(a, "AutomationId", TEXT_AUTOMATION_ID), "name")
+        await record(prop, {"action": "read", "property": "ControlType", "property_name": None, **named},
+                     lambda a: check_property(a, "ControlType", TEXT_CONTROL_TYPE), "control_type")
+        xpath_error = "XPath search requires FlaUI backend. Install FlaUIBridge.exe or use automationId/name/controlType search instead."
+        await record(prop, {"action": "read", "property": "Name", "xpath": marker_xpath, "root_id": ROOT_ID},
+                     lambda a: check_property(a, "Name", expected_text), "xpath", xpath_error if fallback else None)
+        def check_text(answer):
+            data = text_facts(answer)
+            require_text_from_fixture(data, expected_text)
+            require(data["source"] == "Name", "unexpected source for the WPF marker")
+            return data
+        text_error = "XPath search requires FlaUI backend. Use automationId/name/controlType for text extraction on pywinauto."
+        await record("ui_read_text", {"xpath": marker_xpath, "root_id": ROOT_ID}, check_text, "xpath", text_error if fallback else None)
     await record("ui_get_selected_item", {"automation_id": patterns.LIST, "root_id": "PatternGroup", "xpath": "//*[@AutomationId='AbsentList']"},
                  lambda a: selected_row_evidence(a.body, initial["selected"], fallback), "xpath")
     if not fallback:
@@ -579,7 +580,7 @@ async def journey(
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
     if selectors_only:
-        await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback)
+        await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback, selected_only=selectors_only == "selected-read")
         return recorder
     if idless:
         await patterns.observe_idless(wire, recorder, oracle_dir, main_state, decoy, scope_only=idless == "named-scope")
@@ -840,15 +841,17 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selected-read"), f"unknown provider diagnostic slice: {scope}")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins")
     controls_only = scope == "winforms-controls"
     idless = scope if scope in ("named-no-id", "named-scope") else None
-    chosen = partial(journey, selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope == "read-selectors")
+    chosen = partial(journey, selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selected-read") else None)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     if scope == "read-selectors":
         tools = ("ui_property", "ui_read_text", "ui_get_selected_item")
+    elif scope == "selected-read":
+        tools = ("ui_get_selected_item",)
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope == "winforms-avalonia" else ("wpf",),
-        candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope") else None)
+        candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read") else None)

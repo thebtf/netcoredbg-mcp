@@ -73,22 +73,12 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         AutomationElement container;
         try
         {
-            // The published signature names the container by AutomationId; the XPath arm is
-            // the released backstop for a caller that supplies one instead.
-            container = string.IsNullOrEmpty(xpath)
-                ? FirstBoundMatch(searchRoot, automationId, null, null, pid, boundary, walk)
-                  ?? throw new InvalidOperationException($"Element not found. Search: automationId='{automationId}'")
-                : ScopedDiscoveryXPath.Select(searchRoot, pid, xpath, node => !boundary.IsContentOfRoot(node),
-                    firstOnly: true).FirstOrDefault()
-                  ?? throw new InvalidOperationException($"Element not found. Search: xpath='{xpath}'");
+            container = CascadeElement(automation, searchRoot, automationId, null, null, xpath, pid, boundary, walk)
+                ?? throw new InvalidOperationException("Element not found. Search: " + SearchText(automationId, xpath, null, null));
         }
-        catch (InvalidOperationException ex)
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
         {
-            return ToolOutcome.Failed(ex.Message);
-        }
-        catch (ArgumentException ex)
-        {
-            return ToolOutcome.Failed(ex.Message);
+            return Raised(ex.Message);
         }
         catch (Exception)
         {

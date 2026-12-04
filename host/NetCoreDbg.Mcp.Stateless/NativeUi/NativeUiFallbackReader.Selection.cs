@@ -23,11 +23,8 @@ internal static partial class NativeUiFallbackReader
         if (!TryReadSelectedItemArguments(envelope.Arguments, out var automationId, out var rootId))
             return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
 
-        // The released signature has no `name` and no `control_type`: the container is named
-        // by its AutomationId, and an XPath it publishes is bridge-only, so it is refused
-        // here rather than silently ignored.
-        if (!string.IsNullOrEmpty(XPath(envelope.Arguments)))
-            return NativeUiFallbackDiscovery.Respond(window, null, TextXPathUnavailableReason);
+        // Unlike text extraction, the released optional list reader always uses the scoped AutomationId.
+        // It does not evaluate a supplied XPath or turn it into a different target.
 
         var criteria = NativeUiFallbackDiscovery.CriteriaText(automationId, null, null);
         var resolved = Resolve(automation, top, launch, envelope, window, rootId, automationId, null, null);

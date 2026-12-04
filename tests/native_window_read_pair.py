@@ -75,7 +75,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks),
             "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
-    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope"), "unknown candidate-only slice")
+    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read"), "unknown candidate-only slice")
     reference_bridge = None if candidate_slice else inside(scratch / "reference-bridge/FlaUIBridge.exe")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=not candidate_slice)
     stamp.update(
@@ -161,7 +161,8 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
                     f"{label}: cleanup unconfirmed; no further fixture may start",
                 )
             if candidate_slice and "candidate" in sides:
-                row = sides["candidate"].rows["tool:ui_invoke"]
+                require(len(tools) == 1, "candidate-only diagnostic must identify one tool")
+                row = sides["candidate"].rows["tool:" + tools[0]]
                 suffix = "pins" if candidate_slice == "invoke-pins" else candidate_slice
                 save(output / f"{cell}-{suffix}.json", {"framework": framework, "profile": profile,
                                                   "calls": row["raw"], "facts": row["facts"]})
@@ -193,6 +194,9 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
     if candidate_slice in ("named-no-id", "named-scope"):
         require(profiles == ("primary",) and frameworks == ("wpf",) and
                 (output / f"primary-{candidate_slice}.json").is_file(), "missing primary WPF named receiver observation")
+    if candidate_slice == "selected-read":
+        require(frameworks == ("wpf",) and set(profiles) == {"primary", "fallback"} and
+                all((output / f"{profile}-selected-read.json").is_file() for profile in profiles), "missing selected-row provider")
     if candidate_slice == "invoke-pins":
         require({p.name for p in output.glob("*-pins.json")} ==
                 {f"{profile}-{f}-pins.json" for profile in ("primary", "fallback") for f in frameworks},
