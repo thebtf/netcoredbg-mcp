@@ -267,7 +267,7 @@ public sealed class NativeUiFallbackContractTests
             .GetMethod("IsLegacyObservation", BindingFlags.Static | BindingFlags.NonPublic)!;
         var window = Window("100", 41, 1);
         var reply = (JsonObject)Result("Respond", window, new JsonObject { ["automationId"] = "Button" }, null)!;
-        bool Valid(string name) => (bool)verify.Invoke(null, [reply, Request(tool: name), "process_4242_start_133", 100L])!;
+        bool Valid(string name) => (bool)verify.Invoke(null, [reply, Request(tool: name), "process_4242_start_133", 100L, null])!;
         reply["observedElement"] = new JsonArray(41, 22);
         Assert.True(Valid("ui_find_element"));
         Assert.False(Valid("ui_get_window_tree"));
