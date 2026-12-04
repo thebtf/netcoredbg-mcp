@@ -782,4 +782,4 @@ if __name__ == "__main__":
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope == "winforms-avalonia" else ("wpf",),
-        candidate_pins=scope == "invoke-pins")
+        candidate_slice=scope if scope in ("invoke-pins", "named-no-id") else None)

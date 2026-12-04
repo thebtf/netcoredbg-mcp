@@ -29,7 +29,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         Func<bool> authorizeDispatch,
         CancellationToken cancellationToken)
     {
-        var observed = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_observed";
+        var observed = NativeUiDiscoveryContract.Text(request, "operation") is "prepare_observed" or "prepare_legacy_named";
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiInvokeResult.Refused("UI_INVOKE_ALREADY_USED", observed);
 
@@ -60,7 +60,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (TryReadRefusal(response, observed, out refusal))
                 return refusal;
             if (response.Count == 1 && ReadString(response, "status") == "succeeded")
-                return NativeUiInvokeResult.Success(ReadString(request, "automationId"), observed);
+                return NativeUiInvokeResult.Success(observed ? "" : ReadString(request, "automationId"), observed);
             return NativeUiInvokeResult.Unknown(observed);
         }
         catch (Exception)

@@ -45,6 +45,28 @@ public sealed class LegacyDiscoveryContractTests
     }
 
     [Fact]
+    public void NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow()
+    {
+        var request = new JsonObject { ["tool"] = "ui_find_element" };
+        var snapshot = new JsonObject { ["processIdentity"] = "owned-creation", ["hwnd"] = "100", ["rootRuntimeId"] = new JsonArray(1), ["elementRuntimeId"] = new JsonArray(7) };
+        var data = new JsonObject { ["found"] = true, ["automationId"] = "", ["name"] = "Run" };
+        var result = new JsonObject { ["kind"] = "legacy_discovery", ["window"] = Window("100", 1), ["data"] = data, ["namedObservation"] = snapshot };
+        Assert.True(Accept(result, request));
+        data.Remove("automationId");
+        Assert.False(Accept(result, request));
+        data["automationId"] = "other";
+        Assert.False(Accept(result, request));
+        data["automationId"] = "";
+        result["target"] = snapshot.DeepClone();
+        Assert.False(Accept(result, request));
+        result.Remove("target");
+        result["window"] = Window("101", 1);
+        request["selectedWindow"] = result["window"]!.DeepClone();
+        snapshot["hwnd"] = "101";
+        Assert.False(Accept(result, request));
+    }
+
+    [Fact]
     public void AFindResultCannotSupplyAnActionTargetFromADifferentRootOrProcess()
     {
         var request = new JsonObject { ["tool"] = "ui_find_element" };

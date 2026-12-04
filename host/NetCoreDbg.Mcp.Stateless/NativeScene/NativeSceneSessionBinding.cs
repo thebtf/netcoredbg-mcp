@@ -109,7 +109,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     private void OnUiInvokeAuthorityRevoked(NetCoreDbgSession _) => _uiInvoke.Retire();
 
     internal Task<JsonObject> InvokeAsync(string automationId, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
-        JsonObject? expectedTarget = null, bool observed = false)
+        JsonObject? expectedTarget = null, bool observed = false, JsonObject? legacyNamedSelector = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return Task.FromResult(NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observed));
@@ -127,12 +127,14 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
 
         // No observation gate or DAP lease spans this separately bounded UIA operation.
-        return _uiInvoke.InvokeAsync(
-            bridgePath, target, hwnd, automationId,
-            () => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
-                  session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
-                  TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd,
-            cancellationToken, expectedTarget, observed);
+        bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
+            TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+        if (legacyNamedSelector is not null)
+            return observed && automationId == "" && expectedTarget is not null
+                ? _uiInvoke.InvokeLegacyNamedAsync(bridgePath, target, hwnd, legacyNamedSelector, expectedTarget, Current, cancellationToken)
+                : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", observed));
+        return _uiInvoke.InvokeAsync(bridgePath, target, hwnd, automationId, Current, cancellationToken, expectedTarget, observed);
     }
 
     internal Task<JsonObject> ObserveWindowTreeAsync(int maxDepth, int maxChildren, Func<bool> isSessionCurrent,

@@ -527,7 +527,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'Window discovery requires an isolated interactive desktop.' }
           $scratch = $env:PARITY_SCRATCH
-          if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -ne 'invoke-pins') {
+          if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id')) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -547,7 +547,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind'
+          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind|FullyQualifiedName~NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow'
 
       - name: Compare installed provider reads and actions on the selected owned fixtures
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'

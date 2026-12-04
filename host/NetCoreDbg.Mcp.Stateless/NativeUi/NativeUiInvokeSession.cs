@@ -43,6 +43,17 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken, observed);
     }
 
+    internal Task<JsonObject> InvokeLegacyNamedAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
+        JsonObject selector, JsonObject expected, Func<bool> authorize, CancellationToken token)
+    {
+        var request = TargetRequest("prepare_legacy_named", target, hwnd);
+        request["namedSelector"] = selector.DeepClone();
+        request["expectedTarget"] = expected.DeepClone();
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridgePath, target, hwnd, request, false, authorize, token, observedInvoke: true)
+            : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", true));
+    }
+
     internal Task<JsonObject> ObserveAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, int maxDepth, int maxChildren,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken)
@@ -150,7 +161,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                             request["maxDepth"]!.GetValue<int>(), request["maxChildren"]!.GetValue<int>()))
                         result = Refused("UNREADABLE");
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
-                        ((fallback.HasValue && result.ContainsKey("target")) || (!fallback.HasValue && result.ContainsKey("observedElement")) ||
+                        ((fallback.HasValue && (result.ContainsKey("target") || result.ContainsKey("namedObservation"))) || (!fallback.HasValue && result.ContainsKey("observedElement")) ||
                          !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd)))
                     {
                         FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(

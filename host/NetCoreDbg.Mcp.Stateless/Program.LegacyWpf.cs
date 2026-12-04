@@ -22,6 +22,7 @@ internal static partial class Program
             internal int Busy;
             internal JsonObject? Window;
             internal JsonObject? Selection;
+            internal JsonObject? NamedObservation;
             internal int[]? ObservedElement;
             internal bool FindRequested;
         }
@@ -140,6 +141,7 @@ internal static partial class Program
             {
                 scope.Selection = null;
                 scope.ObservedElement = null;
+                scope.NamedObservation = null;
                 scope.FindRequested = false;
             }
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
@@ -166,6 +168,7 @@ internal static partial class Program
                     {
                         // The observation is a constraint only. An action must still resolve its own selector and commit.
                         scope.FindRequested = data["found"]?.GetValue<bool>() != false;
+                        scope.NamedObservation = result["namedObservation"] as JsonObject;
                         if (result["observedElement"] is JsonArray ids)
                             scope.ObservedElement = FlaUIBridge.Commands.NativeUiActionContract.ReadPreparedRuntimeId(ids);
                     }
@@ -191,11 +194,11 @@ internal static partial class Program
             if (!FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke, selectors, out var request) ||
                 !FlaUIBridge.Commands.NativeUiActionContract.HasCriterion(request))
                 return LegacyError("At least one search criterion must be provided.", state);
-            if (scope.FindRequested && scope.Selection is null && scope.ObservedElement is not { Length: > 0 })
+            if (scope.FindRequested && scope.Selection is null && scope.NamedObservation is null && scope.ObservedElement is not { Length: > 0 })
                 return LegacyError("The previous find did not establish a current invokable element.", state);
             if (!binding.ActionsUseConfiguredBridge)
             {
-                if (scope.Selection is not null) return LegacyError("The observed provider is unavailable.", state);
+                if (scope.Selection is not null || scope.NamedObservation is not null) return LegacyError("The observed provider is unavailable.", state);
                 if (!string.IsNullOrEmpty(request.XPath)) return LegacyError(
                     "XPath search requires FlaUI backend. Use automationId/name/controlType for invoke on pywinauto.", state);
                 var fallback = await binding.ActAsync(request.Kind, request, current, token, scope.Window, scope.ObservedElement).ConfigureAwait(false);
@@ -214,15 +217,21 @@ internal static partial class Program
             if (scope.ObservedElement is not null) return LegacyError("The observed provider is unavailable.", state);
             selectors["_uniqueForInvoke"] = true;
             var found = await binding.ObserveLegacyDiscoveryAsync("ui_find_element", selectors, scope.Window, current, token).ConfigureAwait(false);
+            selectors.Remove("_uniqueForInvoke");
+            var named = found["namedObservation"] as JsonObject;
+            var target = named ?? found["target"] as JsonObject;
             if (!current() || found["kind"]?.GetValue<string>() != "legacy_discovery" ||
-                found["target"] is not JsonObject target || found["data"] is not JsonObject element ||
-                element["found"]?.GetValue<bool>() != true || element["automationId"]?.GetValue<string>() is not { } id ||
-                !IsValidUiInvokeAutomationId(id) || (!string.IsNullOrEmpty(request.AutomationId) && id != request.AutomationId))
+                target is null || found["data"] is not JsonObject element || element["found"]?.GetValue<bool>() != true ||
+                element["automationId"]?.GetValue<string>() is not { } id || (named is null ? !IsValidUiInvokeAutomationId(id) :
+                    id != "" || selectors["automation_id"] is not null || selectors["xpath"] is not null ||
+                    string.IsNullOrWhiteSpace(request.Name) || request.Name != element["name"]?.GetValue<string>()) ||
+                (!string.IsNullOrEmpty(request.AutomationId) && id != request.AutomationId))
                 return LegacyError(found["error"]?.GetValue<string>() ?? found["message"]?.GetValue<string>() ??
                     "The selector does not identify a unique invokable element in the original window.", state);
-            if (scope.Selection is { } pinned && !JsonNode.DeepEquals(target, pinned))
+            if ((scope.Selection ?? scope.NamedObservation) is { } pinned &&
+                ((named is null) != (scope.NamedObservation is null) || !JsonNode.DeepEquals(target, pinned)))
                 return LegacyError("The invocation target changed since the previous find.", state);
-            var result = await binding.InvokeAsync(id, current, token, target, observed: true).ConfigureAwait(false);
+            var result = await binding.InvokeAsync(id, current, token, target, observed: true, legacyNamedSelector: named is null ? null : selectors).ConfigureAwait(false);
             if (result["kind"]?.GetValue<string>() != "ui_invoke_observed_success")
             {
                 var message = result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.";

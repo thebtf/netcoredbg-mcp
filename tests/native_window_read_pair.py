@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback"), frameworks=("wpf",), candidate_pins=False):
+def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback"), frameworks=("wpf",), candidate_slice=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -75,8 +75,9 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks),
             "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
-    reference_bridge = None if candidate_pins else inside(scratch / "reference-bridge/FlaUIBridge.exe")
-    stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=not candidate_pins)
+    require(candidate_slice in (None, "invoke-pins", "named-no-id"), "unknown candidate-only slice")
+    reference_bridge = None if candidate_slice else inside(scratch / "reference-bridge/FlaUIBridge.exe")
+    stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=not candidate_slice)
     stamp.update(
         card=card,
         scope="owned-reads",
@@ -92,7 +93,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
     root.mkdir()
     output.mkdir()
     reference = None
-    if not candidate_pins:
+    if not candidate_slice:
         wheel = fetch_wheel(root)
         compare(REFERENCE, install_and_capture(root / "released", wheel, release_dependencies(root), adapter))
         reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
@@ -103,7 +104,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
         sha256(candidate) == stamp["hostSha256"] and bridge != reference_bridge,
         "wrong installed product or bridge",
     )
-    stamp.update(candidateBridgeSha256=sha256(bridge), candidatePinsOnly=candidate_pins)
+    stamp.update(candidateBridgeSha256=sha256(bridge), candidatePinsOnly=candidate_slice == "invoke-pins", candidateOnlySlice=candidate_slice)
     save(output / "identity.json", stamp)
     sdk = shutil.which("dotnet")
     if sdk is None:
@@ -134,7 +135,7 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
                 ("reference", reference, reference_bridge if selected else None),
                 ("candidate", host, selected),
             ):
-                if side == "reference" and candidate_pins:
+                if side == "reference" and candidate_slice:
                     continue
                 label = ("fallback-" if profile == "fallback" else "") + framework + "-" + side
                 try:
@@ -159,9 +160,10 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
                     cleanup.is_file() and drained(load(cleanup)),
                     f"{label}: cleanup unconfirmed; no further fixture may start",
                 )
-            if candidate_pins and "candidate" in sides:
+            if candidate_slice and "candidate" in sides:
                 row = sides["candidate"].rows["tool:ui_invoke"]
-                save(output / f"{cell}-pins.json", {"framework": framework, "profile": profile,
+                suffix = "pins" if candidate_slice == "invoke-pins" else "named-no-id"
+                save(output / f"{cell}-{suffix}.json", {"framework": framework, "profile": profile,
                                                   "calls": row["raw"], "facts": row["facts"]})
             if set(sides) == {"reference", "candidate"}:
                 try:
@@ -184,7 +186,10 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
         },
     )
     require(not errors, f"installed read discrepancies: {errors}")
-    if candidate_pins:
+    if candidate_slice == "named-no-id":
+        require(profiles == ("primary",) and frameworks == ("wpf",) and
+                (output / "primary-named-no-id.json").is_file(), "missing primary WPF named receiver observation")
+    if candidate_slice == "invoke-pins":
         require({p.name for p in output.glob("*-pins.json")} ==
                 {f"{profile}-{f}-pins.json" for profile in ("primary", "fallback") for f in frameworks},
                 "missing candidate replacement observations")

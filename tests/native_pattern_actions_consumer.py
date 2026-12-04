@@ -85,7 +85,7 @@ def named_receiver(raw):
     require(button.get("name") == IDLESS_NAME and button.get("automationId") == "" and button.get("supportsInvoke") is True
             and button.get("hitTestVisible") is False and button.get("focusable") is False,
             "no stable ID-less InvokePattern receiver protected from pointer or keyboard activation")
-    require(all(type(button.get(k)) is int and button[k] >= 0 for k in ("activations", "pointerDown", "keyDown")),
+    require(all(type(button.get(k)) is int and button[k] >= 0 for k in ("activations", "replacementActivations", "duplicateActivations", "pointerDown", "keyDown")) and type(button.get("replaced")) is bool,
             "missing receiver counters")
     return button
 
@@ -98,7 +98,7 @@ async def observe_idless(wire, recorder, directory, bound, decoy):
     witness_log(decoy.directory, "before-named", witness[1], next_request=wire.next_id)
     first = await oracle.snapshot(bound, wire.next_id)
     button = named_receiver(first)
-    require(all(button[k] == 0 for k in ("activations", "pointerDown", "keyDown")), "used receiver")
+    require(not button["replaced"] and all(button[k] == 0 for k in ("activations", "replacementActivations", "duplicateActivations", "pointerDown", "keyDown")), "used receiver")
     selector = {"name": IDLESS_NAME, "control_type": "Button"}
     found = await call(wire, "ui_find_element", selector)
     require(found.error is None and found.body.get("found") is True and found.body.get("automationId") == ""
@@ -112,16 +112,49 @@ async def observe_idless(wire, recorder, directory, bound, decoy):
     invoked = await call(wire, "ui_invoke", selector)
     after = await oracle.snapshot(bound, wire.next_id)
     observed = named_receiver(after)
-    require(after["patternControls"] == before["patternControls"] and observed == {**button, "activations": int(invoked.error is None)},
+    def success(reply):
+        require(reply.error is None and reply.body.get("method") == "InvokePattern" and reply.body.get("invoked") is True
+                and reply.body.get("name") == IDLESS_NAME and reply.body.get("controlType") == "Button"
+                and reply.body.get("automationId") == "", f"expected one named InvokePattern dispatch: {reply.error}")
+
+    success(invoked)
+    require(after["patternControls"] == before["patternControls"] and observed == {**button, "activations": 1},
             "unexpected receiver, activation count, pointer input or keyboard input")
-    if invoked.error is None:
-        require(invoked.body.get("method") == "InvokePattern" and invoked.body.get("invoked") is True
-                and invoked.body.get("name") == IDLESS_NAME and invoked.body.get("controlType") == "Button"
-                and invoked.body.get("automationId") == "", "reply does not identify the actual ID-less provider")
+    calls = [found, switched, invoked]
+
+    async def account(expected, action="pattern-sample"):
+        sample = await oracle.snapshot(bound, wire.next_id, action=action)
+        require(named_receiver(sample) == expected and sample["patternControls"] == first["patternControls"],
+                "a receiver, pointer, key or sibling changed unexpectedly")
+
+    for args in ({**selector, "automation_id": "missing-id"}, {**selector, "name": "Ambiguous named receiver"}):
+        refusal = await call(wire, "ui_invoke", args)
+        calls.append(refusal)
+        require(refusal.error is not None, "an invalid or ambiguous selector was accepted")
+        await account(observed)
+    pinned = await call(wire, "ui_find_element", selector)
+    calls.append(pinned)
+    require(not pinned.error and pinned.body.get("found") is True and pinned.body.get("automationId") == "", "no named find")
+    await account(observed)
+    replaced = {**observed, "replaced": True}
+    await account(replaced, "replace-pattern-button")
+    stale = await call(wire, "ui_invoke", selector)
+    calls.append(stale)
+    require(stale.error and "changed" in stale.error.lower(), "the fresh look-alike satisfied a stale find")
+    await account(replaced)
+    fresh = await call(wire, "ui_find_element", selector)
+    calls.append(fresh)
+    require(not fresh.error and fresh.body.get("found") is True and fresh.body.get("automationId") == "", "fresh named find failed")
+    await account(replaced)
+    invoked_fresh = await call(wire, "ui_invoke", selector)
+    calls.append(invoked_fresh)
+    success(invoked_fresh)
+    final = {**replaced, "replacementActivations": 1}
+    await account(final)
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-named", foreign, next_request=wire.next_id)
     recorder.record("tool:ui_invoke", "name-only identity with an empty provider ID, checked against activation and input counters",
-                    {"error": invoked.error, "receiver": observed, "method": invoked.body.get("method")}, [found, switched, invoked])
+                    {"receiver": final, "method": invoked.body["method"], "stale": stale.error}, calls)
 
 
 async def hidden_root_sample(oracle, action, bound, next_request):

@@ -146,6 +146,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return Refused(RefusedUnreadable);
         if (outcome.Target is { } target)
             response["target"] = target;
+        if (outcome.NamedObservation is { } comparison)
+            response["namedObservation"] = comparison;
         return response;
     }
 
@@ -610,7 +612,25 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         // Authority for an action is admitted only by an exact AutomationId-only
         // resolution that is unique across the entire selected root.
         var target = originalWindow && TryBuildTarget(pid, identity, scope, windows, element, out var proven) ? proven : null;
-        return ToolOutcome.Success(info, target, null) with { Window = scope };
+        var comparison = originalWindow && target is null && !string.IsNullOrWhiteSpace(Text(info, "name")) && Text(info, "automationId") == ""
+            ? ObserveEmptyId(identity, scope, element) : null;
+        return ToolOutcome.Success(info, target, null) with { Window = scope, NamedObservation = comparison };
+    }
+
+    private static JsonObject? ObserveEmptyId(string identity, WindowScope scope, AutomationElement element)
+    {
+        try
+        {
+            if (!element.Properties.AutomationId.TryGetValue(out var id) || id != "") return null;
+            return new JsonObject
+            {
+                ["processIdentity"] = identity,
+                ["hwnd"] = scope.HwndText,
+                ["rootRuntimeId"] = RuntimeId(scope.RuntimeId),
+                ["elementRuntimeId"] = RuntimeId(NativeUiInvokeCommand.ReadRuntimeId(element)),
+            };
+        }
+        catch (Exception) { return null; } // The read still succeeds without an identity for later comparison.
     }
 
     /// <summary>
@@ -1115,6 +1135,23 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
     }
 
+    // The private legacy named action resolves its own selector on both sides of the commit boundary.
+    internal static AutomationElement? ResolveNamedInvoke(UIA3Automation automation, AutomationElement root, int pid,
+        IntPtr hwnd, JsonObject args)
+    {
+        if (!TryReadElementArguments(args, out var selector, out var rootId, out _, out _, out _) ||
+            NameOf(selector) is not { } name) return null;
+        var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+        var handles = windows.Select(ElementCommands.SafeHandle).ToArray();
+        if (handles.Contains(IntPtr.Zero) || !handles.Contains(hwnd)) return null;
+        var scope = new WindowScope(root, hwnd.ToInt64(), hwnd.ToInt64().ToString(CultureInfo.InvariantCulture), NativeUiInvokeCommand.ReadRuntimeId(root));
+        if (ResolveSearchRoot(scope, rootId, pid, windows, out var searchRoot, out var error) is not null || error is not null) return null;
+        var element = FirstBoundMatch(searchRoot, null, name, ControlTypeOf(selector), pid, new NativeRootBoundary(windows, root),
+            DiscoveryWalk.For(windows.Count), requireUnique: true);
+        return element is not null && ElementCommands.TryResolveOwningTopLevelHwnd(element, handles, out var owner) && owner == hwnd &&
+            element.Properties.AutomationId.TryGetValue(out var id) && id == "" ? element : null;
+    }
+
     private static bool TryBuildTarget(
         int pid, string identity, WindowScope scope, List<AutomationElement> windows, AutomationElement element,
         out JsonObject target)
@@ -1324,6 +1361,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         WindowScope? Window,
         string? Refusal)
     {
+        internal JsonObject? NamedObservation { get; init; }
+
         internal static ToolOutcome Success(JsonObject data, JsonObject? target, WindowScope? window) =>
             new(data, target, null, window, null);
 

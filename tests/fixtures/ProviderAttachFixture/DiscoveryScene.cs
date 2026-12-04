@@ -27,7 +27,8 @@ internal sealed class DiscoveryScene
     private readonly DecoySceneState? _decoy;
     private PatternScene? _patterns;
     private Button? _namedButton;
-    private int _namedInvocations, _namedPointerDown, _namedKeyDown;
+    private int _namedInvocations, _replacementInvocations, _duplicateInvocations, _namedPointerDown, _namedKeyDown;
+    private bool _replacedNamedButton;
 
     private string _rejectionReason = string.Empty;
 
@@ -110,10 +111,9 @@ internal sealed class DiscoveryScene
 
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_IDLESS") == "1")
         {
-            _namedButton = new Button { Content = "Activate named receiver", IsHitTestVisible = false, Focusable = false };
-            AutomationProperties.SetName(_namedButton, "Named receiver without ID");
-            _namedButton.Click += (_, _) => ++_namedInvocations;
+            _namedButton = NamedButton("Named receiver without ID", () => ++_namedInvocations);
             content.Children.Add(_namedButton);
+            for (int n = 0; n < 2; n++) content.Children.Add(NamedButton("Ambiguous named receiver", () => ++_duplicateInvocations));
         }
         var root = new GroupBox
         {
@@ -144,6 +144,14 @@ internal sealed class DiscoveryScene
         }
         window.SourceInitialized += (_, _) => CaptureHandle(role, window);
         return window;
+    }
+
+    private static Button NamedButton(string name, Action onInvoke)
+    {
+        var button = new Button { Content = "Activate named receiver", IsHitTestVisible = false, Focusable = false };
+        AutomationProperties.SetName(button, name);
+        button.Click += (_, _) => onInvoke();
+        return button;
     }
 
     private void CaptureHandle(string role, Window window)
@@ -350,6 +358,14 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.ReplacePatternButton:
+                if (_replacedNamedButton || _namedButton?.Parent is not Panel panel) return Refuse("no original named receiver");
+                panel.Children.Remove(_namedButton);
+                _namedButton = NamedButton("Named receiver without ID", () => ++_replacementInvocations);
+                panel.Children.Add(_namedButton);
+                _replacedNamedButton = true;
+                panel.UpdateLayout();
+                return true;
             case DiscoveryContract.PatternSample:
                 return _patterns is not null || Refuse("pattern controls are not enabled");
             case DiscoveryContract.CloseChild:
@@ -535,6 +551,9 @@ internal sealed class DiscoveryScene
                 ["hitTestVisible"] = button.IsHitTestVisible,
                 ["focusable"] = button.Focusable,
                 ["activations"] = _namedInvocations,
+                ["replacementActivations"] = _replacementInvocations,
+                ["duplicateActivations"] = _duplicateInvocations,
+                ["replaced"] = _replacedNamedButton,
                 ["pointerDown"] = _namedPointerDown,
                 ["keyDown"] = _namedKeyDown,
             };
