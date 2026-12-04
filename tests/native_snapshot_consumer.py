@@ -425,7 +425,7 @@ async def large_snapshot_journey(wire, fixture_dll, oracle_dir, decoy_dir, frame
     require(actual == fingerprint and (after['pid'], after['started'], after['windows']['main']['hwnd']) ==
             (before['pid'], before['started'], before['windows']['main']['hwnd']), 'receiver changed during snapshot')
     foreign_after = require_fresh_pair(foreign_before, await decoy.bracket(), after)
-    witness_log(decoy_dir, 'after-large-snapshot', foreign_after[1], next_request=wire.next_id)
+    witness_log(decoy_dir, 'after-large-snapshot', foreign_after, next_request=wire.next_id)
 
     capture = snapshot.body
     result, observed = 'refused', None

@@ -1,3 +1,6 @@
+import json
+from types import SimpleNamespace
+
 import pytest
 
 from . import native_snapshot_consumer as observer
@@ -21,6 +24,44 @@ async def test_retirement_with_a_visible_old_name_is_not_an_empty_store(monkeypa
     monkeypatch.setattr(observer, "call", visible_old_name)
     with pytest.raises(ObservationError, match="after-stop"):
         await observer.Session.empty_store(None, "after-stop")
+
+
+@pytest.mark.asyncio
+async def test_large_capture_keeps_the_checked_decoy_acknowledgment(tmp_path, monkeypatch):
+    own = {'pid': 12, 'started': '1500', 'windows': {'main': {'hwnd': '77'}}}
+    fingerprint = {'length': observer.LARGE_TEXT_LENGTH, 'sha256': observer.LARGE_TEXT_SHA256}
+    foreign = {'pid': 13, 'processStartTicks': '1600', 'handle': '88'}
+    before, after = ((seq, {**foreign, 'seq': seq, 'sampledSeq': seq}) for seq in (1, 2))
+    samples = iter((before, after))
+    replies = {
+        'start_debug': {'success': True},
+        'get_debug_state': {'debuggeePid': 12},
+        'ui_snapshot': {'status': 'PASS', 'snapshot': 'large', 'fields': ['text'],
+                        'selector': {'automation_id': 'SnapshotLargeText'},
+                        'elements': [{'text': 'L' * observer.LARGE_TEXT_LENGTH}]},
+        'ui_diff': {'status': 'PASS', 'before': 'large', 'after': 'large', 'fields': ['text'],
+                    'added': [], 'removed': [], 'changed': []},
+    }
+
+    async def observe(*_args, **_kwargs):
+        return own, fingerprint
+
+    async def bracket():
+        return next(samples)
+
+    async def call(_wire, name, _arguments=None):
+        return answer(name, replies.pop(name))
+
+    monkeypatch.setattr(observer, 'wait_for_phase', observe)
+    monkeypatch.setattr(observer, 'SnapshotOracle', lambda _: SimpleNamespace(observe=observe))
+    monkeypatch.setattr(observer, 'DecoyOracle', lambda _: SimpleNamespace(bracket=bracket))
+    monkeypatch.setattr(observer, 'call', call)
+    report = await observer.large_snapshot_journey(SimpleNamespace(next_id=7), tmp_path / 'fixture.dll',
+                                                    tmp_path / 'owned', tmp_path, 'wpf', 'reference')
+    samples_seen = [json.loads(line) for line in (tmp_path / 'witnesses.jsonl').read_text().splitlines()]
+    assert samples_seen[-1]['observation'] == after[1]
+    assert report.rows['tool:ui_snapshot']['facts']['status'] == 'complete'
+    assert report.rows['tool:ui_diff']['facts'] == {'stored': True}
 
 
 def test_a_capture_must_match_the_fixtures_own_fields_and_count():
