@@ -1,6 +1,10 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
+using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
+using NetCoreDbg.Mcp.Host.Tests;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
 
@@ -173,6 +177,62 @@ public sealed class LegacyBuildLogRelayTests
 
         Assert.True(started.Elapsed < TimeSpan.FromSeconds(10), $"reporting blocked for {started.Elapsed}");
         Assert.Equal(1, attempts);
+    }
+
+    [Fact]
+    public async Task Relay_ReceivesOnlyBuildLinesAtOrAboveTheClientsCurrentLevel()
+    {
+        var channel = new DuplexChannel();
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = bound.Token;
+        await using var server = McpServer.Create(channel.CreateServerTransport(), new McpServerOptions
+        {
+            ServerInfo = new Implementation { Name = "build-log-regression", Version = "1" },
+        });
+        _ = server.RunAsync(token);
+        await using var client = await channel.CreateClientTransport().ConnectAsync(token);
+        var relay = Activator.CreateInstance(RelayType, Instance, binder: null, args: [server], culture: null)!;
+        var received = new List<(string Level, string Text)>();
+        var id = 0;
+
+        async Task<JsonNode?> RequestAsync(string method, JsonObject? parameters = null)
+        {
+            var requestId = new RequestId(++id);
+            await client.SendMessageAsync(new JsonRpcRequest { Id = requestId, Method = method, Params = parameters }, token);
+            while (true)
+            {
+                var message = await client.MessageReader.ReadAsync(token);
+                if (message is JsonRpcNotification { Method: "notifications/message", Params: { } log })
+                {
+                    received.Add((log["level"]!.GetValue<string>(), log["data"]!.GetValue<string>()));
+                    continue;
+                }
+                var response = Assert.IsType<JsonRpcResponse>(message);
+                Assert.Equal(requestId, response.Id);
+                return response.Result;
+            }
+        }
+
+        var initialized = await RequestAsync("initialize", new JsonObject
+        {
+            ["protocolVersion"] = "2025-11-25",
+            ["clientInfo"] = new JsonObject { ["name"] = "build-log-client", ["version"] = "1" },
+            ["capabilities"] = new JsonObject(),
+        });
+        Assert.IsType<JsonObject>(initialized?["capabilities"]?["logging"]);
+        await client.SendMessageAsync(new JsonRpcNotification { Method = "notifications/initialized" }, token);
+
+        await ObserveAsync(relay, "visible by default", stderr: false, token);
+        _ = await RequestAsync("logging/setLevel", new JsonObject { ["level"] = "warning" });
+        await ObserveAsync(relay, "hidden at warning", stderr: false, token);
+        await ObserveAsync(relay, "visible at warning", stderr: true, token);
+        _ = await RequestAsync("logging/setLevel", new JsonObject { ["level"] = "error" });
+        await ObserveAsync(relay, "hidden at error", stderr: true, token);
+        _ = await RequestAsync("logging/setLevel", new JsonObject { ["level"] = "info" });
+        await ObserveAsync(relay, "visible again", stderr: false, token);
+        _ = await RequestAsync("ping");
+
+        Assert.Equal([("info", "visible by default"), ("warning", "visible at warning"), ("info", "visible again")], received);
     }
 
     private static async Task<string> ReadAsync(string text, Func<string, bool, Task> observer, bool standardError = false)

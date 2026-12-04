@@ -6,6 +6,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'encoding' && 'MCP encoding without a target / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'breakpoints' && 'MCP live breakpoint resource / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging' && 'MCP build logging without a target / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
@@ -45,10 +46,18 @@ on:
         default: qualification
         required: true
       mcp_journey:
-        description: Combined, isolated mux, headless encoding or roots, or live breakpoint resource
+        description: Combined, isolated mux, headless encoding, roots or build logging, or live breakpoint resource
         type: choice
         options:
-          [full, mux, encoding, breakpoints, roots-fallback, mux-admission]
+          [
+            full,
+            mux,
+            encoding,
+            breakpoints,
+            roots-fallback,
+            mux-admission,
+            build-logging,
+          ]
         default: full
       mcp_platform:
         description: Run both systems or only the affected MCP consumer
@@ -1025,9 +1034,25 @@ jobs:
             ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/owned-root-facts.json
           if-no-files-found: error
 
+  build-logging:
+    name: NCD-043 build logging / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Check pre-build notification delivery without launching an application
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyBuildLogRelayTests'
+
   content:
     name: NCD-043 / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
