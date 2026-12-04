@@ -24,6 +24,8 @@ internal sealed class DiscoveryScene
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
     private PatternScene? _patterns;
+    private Form? _patternSibling;
+    private PatternScene? _siblingControls;
 
     private string _rejectionReason = string.Empty;
 
@@ -309,6 +311,14 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.HidePatternRoot:
+                if (_patterns is null || _main is null || _patternSibling is not null) return Refuse("no unique original pattern window");
+                _siblingControls = new PatternScene();
+                _patternSibling = new Form { Text = "Pattern sibling", Name = "PatternSibling", Width = 520, Height = 380 };
+                _patternSibling.Controls.Add(_siblingControls.Root);
+                _patternSibling.Show();
+                _main.Hide();
+                return true;
             case DiscoveryContract.OpenPatternDropdown:
                 return _patterns?.OpenDropdown() == true || Refuse("no closed pattern dropdown");
             case DiscoveryContract.ReplacePatternButton:
@@ -402,6 +412,8 @@ internal sealed class DiscoveryScene
         _exitRequested = true;
         _timer.Stop();
 
+        _patternSibling?.Close();
+        _patternSibling = null;
         _popup?.Close();
         _modal?.Close();
         _main?.Close();
@@ -439,6 +451,13 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
+        if (_patternSibling is not null && _siblingControls is not null)
+            observation["patternSibling"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["handle"] = DiscoveryContract.HandleText(_patternSibling.Handle),
+                ["visible"] = _patternSibling.Visible,
+                ["controls"] = _siblingControls.Observe()
+            };
         _writer.Write(observation, force);
     }
 }

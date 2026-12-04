@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=("wpf",), candidate_pins=False):
+def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback"), frameworks=("wpf",), candidate_pins=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -80,7 +80,7 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
     stamp.update(
         card=card,
         scope="owned-reads",
-        requestedProfiles=["fallback"] if fallback_only else ["primary", "fallback"],
+        requestedProfiles=list(profiles),
         productStatus="NOT_QUALIFIED",
         fixtureDigests={framework: sha256(fixture) for framework, fixture in fixtures.items()},
         referenceBridgeSha256=sha256(reference_bridge) if reference_bridge is not None else None,
@@ -112,7 +112,7 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
     errors = {}
     completed = set()
     for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
-        if fallback_only and profile != "fallback":
+        if profile not in profiles:
             continue
         host, selected = candidate, bridge
         if profile == "fallback":

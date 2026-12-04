@@ -34,7 +34,11 @@ NO_XPATH = (
 
 
 class PatternOracle(Oracle):
-    commands = ("pattern-sample", "replace-pattern-button")
+    commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root")
+
+    def __init__(self, directory, framework):
+        super().__init__(directory)
+        self.expected_fields = FIELDS | ({"unsupportedValue", "unsupportedChangedCount"} if framework == "winforms" else set())
 
     async def sample(self, bound, next_request, *, action="pattern-sample"):
         seq = self.send(action)
@@ -56,8 +60,8 @@ class PatternOracle(Oracle):
                     values = raw.get("patternControls")
                     require(
                         isinstance(values, dict)
-                        and set(values) == FIELDS
-                        and all(type(values[k]) is int and values[k] >= 0 for k in FIELDS if k.endswith("Count"))
+                        and set(values) == self.expected_fields
+                        and all(type(values[k]) is int and values[k] >= 0 for k in self.expected_fields if k.endswith("Count"))
                         and all(type(values[k]) is bool for k in ("checked", "expanded"))
                         and type(values["value"]) in (int, float) and 0 <= values["value"] <= 10
                         and isinstance(values["selected"], list)
@@ -68,6 +72,25 @@ class PatternOracle(Oracle):
                     witness_log(self.directory, action, raw, next_request=next_request)
                     return values
                 await asyncio.sleep(0.08)
+
+
+async def hidden_root_sample(oracle, action, bound, next_request):
+    sequence = oracle.send(action)
+    async with asyncio.timeout(15):
+        while True:
+            raw = read_observation(oracle.directory)
+            if raw and raw.get("seq") == sequence:
+                sibling = raw.get("patternSibling", {})
+                original = next((w for w in raw["windows"] if w["role"] == "main"), {})
+                require(raw["pid"] == bound["pid"] and str(raw["processStartTicks"]) == bound["started"]
+                        and not raw["rejections"] and original.get("handle") == bound["windows"]["main"]["hwnd"]
+                        and original["visible"] is False and sibling.get("visible") is True
+                        and sibling.get("handle") not in (None, "0", original["handle"])
+                        and set(sibling["controls"]) == set(raw["patternControls"]) == oracle.expected_fields,
+                        "missing independent evidence for the hidden original and visible sibling")
+                witness_log(oracle.directory, action, raw, next_request=next_request)
+                return raw["patternControls"], sibling
+            await asyncio.sleep(0.08)
 
 
 def require_effect(before, after, tool, *, refused=False):
@@ -137,6 +160,14 @@ async def observe_range(wire, oracle, bound, previous, calls, facts, fallback, c
         facts["ui_set_value"].append({"reply": reply, "observedValue": current["value"]})
         previous = current
 
+    if framework == "winforms" and not fallback:
+        answer = await call(wire, "ui_set_value", {"automation_id": "PatternUnsupportedRange", "value": 3})
+        after = await oracle.sample(bound, wire.next_id)
+        refusal = "FlaUI bridge error: Internal error: Element 'PatternUnsupportedRange' does not support RangeValuePattern"
+        check_envelope(answer, "running", error=refusal)
+        require(answer.error == refusal and after == previous, "unsupported TrackBar changed or claimed a write")
+        calls["ui_set_value"].append(answer)
+        facts["ui_set_value"].append({"reply": {"error": refusal}, "observedValue": after["unsupportedValue"]})
     return previous
 
 
@@ -205,8 +236,8 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         previous = current
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False):
-    oracle = PatternOracle(directory)
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False):
+    oracle = PatternOracle(directory, recorder.framework)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
     require(previous["selected"] == ([2] if fallback else [])
@@ -214,10 +245,10 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
             f"pattern controls did not start in their fixture-owned state: {previous}")
     decoy_before = await decoy.bracket()
     witness_log(decoy.directory, "before-patterns", decoy_before[1], next_request=wire.next_id)
-    tools = ("ui_invoke",) if invoke_only else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
+    tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     calls = {tool: [] for tool in tools}
     facts = {tool: [] for tool in tools}
-    if not selection_only and not pins_only:
+    if not selection_only and not pins_only and not controls_only:
         cases = [{"automation_id": "PatternInvoke"}]
         if invoke_only:
             cases += [{"name": "Pattern action"},
@@ -247,9 +278,9 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
                                        "receiverDelta": current["invokeCount"] - previous["invokeCount"]})
             previous = current
     if not selection_only and not invoke_only:
-        previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
+        previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, expand_only=controls_only)
         previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, recorder.framework)
-    if not invoke_only:
+    if not invoke_only and not controls_only:
         await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope, recorder.framework)
     if invoke_only and recorder.side == "candidate":
         marker = {"automation_id": "PatternInvoke"}
@@ -282,6 +313,13 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
             calls["ui_invoke"].extend([found, pinned, stale, replacement, fresh])
             facts["ui_invoke"].append({"originalBefore": initial, "afterOriginal": replaced, "staleRefusal": stale.error,
                                        "afterStale": current, "afterFreshFind": after_find, "afterFreshInvoke": newest})
+    if controls_only and recorder.side == "candidate":
+        lost = await hidden_root_sample(oracle, "hide-pattern-root", bound, wire.next_id)
+        require(lost[0] == previous and not lost[1]["controls"]["expanded"], "fixture changed a control while hiding its original root")
+        denied = await call(wire, "ui_expand", {"automation_id": BRANCH})
+        after_denial = await hidden_root_sample(oracle, "pattern-sample", bound, wire.next_id)
+        require(denied.error == "The session, process, main window, or the element resolved for this action changed before dispatch."
+                and after_denial == lost, "a changed original window was not refused without acting on its sibling")
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
     for tool in tools:
@@ -289,8 +327,8 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
                         {"observations": facts[tool]}, calls[tool])
 
 
-async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope):
-    actions = [
+async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, *, expand_only=False):
+    actions = [] if expand_only else [
         (
             "ui_toggle",
             {

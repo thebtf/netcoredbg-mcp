@@ -58,6 +58,7 @@ public static class DiscoveryContract
     public const string PatternSample = "pattern-sample";
     public const string ReplacePatternButton = "replace-pattern-button";
     public const string OpenPatternDropdown = "open-pattern-dropdown";
+    public const string HidePatternRoot = "hide-pattern-root";
     public const string Exit = "exit";
 
     /// <summary>
@@ -531,6 +532,7 @@ public static class DiscoveryCommands
         DiscoveryContract.PatternSample,
         DiscoveryContract.ReplacePatternButton,
         DiscoveryContract.OpenPatternDropdown,
+        DiscoveryContract.HidePatternRoot,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
     };

@@ -337,14 +337,16 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         return runtimeId;
     }
 
-    internal static bool IsTargetCurrent(Process process, string identity, IntPtr hwnd)
+    internal static bool IsTargetCurrent(Process process, string identity, IntPtr hwnd) =>
+        IsProcessWindowCurrent(process, identity, hwnd) && process.MainWindowHandle == hwnd;
+
+    internal static bool IsProcessWindowCurrent(Process process, string identity, IntPtr hwnd)
     {
         process.Refresh();
         return !process.HasExited &&
             StringComparer.Ordinal.Equals(identity, string.Concat(
                 "process_", process.Id.ToString(CultureInfo.InvariantCulture), "_start_",
                 process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture))) &&
-            process.MainWindowHandle == hwnd &&
             ElementCommands.GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == (uint)process.Id;
     }
 

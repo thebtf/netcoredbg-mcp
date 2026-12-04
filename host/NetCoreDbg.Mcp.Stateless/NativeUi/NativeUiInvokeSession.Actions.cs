@@ -11,7 +11,7 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 internal sealed partial class NativeUiInvokeSession
 {
     internal Task<JsonObject> ActAsync(
-        string bridgePath, NativeSceneTargetIdentity target, long hwnd, UiActionKind kind,
+        string bridgePath, NativeSceneTargetIdentity target, long hwnd, int[] rootRuntimeId, UiActionKind kind,
         UiActionRequest selector, Func<bool> authorizeDispatch, CancellationToken cancellationToken)
     {
         var request = TargetRequest(NativeUiActionContract.OperationPrepare, target, hwnd);
@@ -21,6 +21,7 @@ internal sealed partial class NativeUiInvokeSession
         {
             ["processIdentity"] = target.ProcessIdentity,
             ["hwnd"] = hwnd.ToString(CultureInfo.InvariantCulture),
+            ["rootRuntimeId"] = new JsonArray(rootRuntimeId.Select(i => (JsonNode)JsonValue.Create(i)!).ToArray()),
         };
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedInvalidArguments));

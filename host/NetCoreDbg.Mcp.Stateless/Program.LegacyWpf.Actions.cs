@@ -106,7 +106,7 @@ internal static partial class Program
         /// </list>
         /// </summary>
         private async Task<CallToolResult> CallLegacyActionAsync(string name, Dictionary<string, JsonElement> args,
-            string state, NativeSceneSessionBinding binding, Func<bool> current, bool bridgeRoute,
+            string state, NativeSceneSessionBinding binding, Func<bool> current, bool bridgeRoute, JsonObject? selectedWindow,
             CancellationToken cancellationToken)
         {
             if (!NativeUiActionContract.TryParseKind(ActionKindName(name), out var kind) ||
@@ -114,7 +114,7 @@ internal static partial class Program
                     out var request))
                 return LegacyError("The action selector is invalid.", state);
 
-            var result = await binding.ActAsync(kind, request, current, cancellationToken).ConfigureAwait(false);
+            var result = await binding.ActAsync(kind, request, current, cancellationToken, bridgeRoute ? selectedWindow : null).ConfigureAwait(false);
             if (!current())
                 return LegacyError("The session or its bound window changed during the action.", state);
 

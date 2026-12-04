@@ -137,6 +137,30 @@ public sealed class NativeUiActionContractTests
     }
 
     [Fact]
+    public void FirstPatternActionRequiresOneObservedRootMatchingTheIndependentMainWindow()
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var method = host.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", true)!
+            .GetMethod("TryInitialPatternRoot", Flags)!;
+        var rows = new JsonArray(new JsonObject());
+        var inventory = new JsonObject { ["count"] = 1, ["windows"] = rows };
+        var window = new JsonObject { ["hwnd"] = "1234", ["runtimeId"] = new JsonArray(40, 10) };
+        var response = new JsonObject { ["kind"] = "legacy_discovery", ["window"] = window, ["data"] = inventory };
+        bool Accepts(long hwnd) => (bool)method.Invoke(null, [response, hwnd, null])!;
+        Assert.True(Accepts(1234));
+        Assert.False(Accepts(1235));
+        rows.Add(new JsonObject());
+        Assert.False(Accepts(1234));
+        inventory["count"] = 2;
+        Assert.False(Accepts(1234));
+        rows.RemoveAt(1);
+        inventory["count"] = 1;
+        window["runtimeId"] = new JsonArray();
+        Assert.False(Accepts(1234));
+    }
+
+    [Fact]
     public void InvokeUsesOnlyTheReleasedSelectorsAndNeverAcceptsWireAuthorityFromPublicArguments()
     {
         var issued = Arguments(("automation_id", "Action"), ("name", "Action"), ("control_type", "Button"),

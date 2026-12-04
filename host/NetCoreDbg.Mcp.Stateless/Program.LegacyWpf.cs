@@ -258,7 +258,7 @@ internal static partial class Program
                     var bridgeRoute = binding.ActionsUseConfiguredBridge;
                     if (LegacyActionInputResult(name, args, state, bridgeRoute) is { } invalid)
                         return invalid;
-                    return await CallLegacyActionAsync(name, args, state, binding, Current, bridgeRoute,
+                    return await CallLegacyActionAsync(name, args, state, binding, Current, bridgeRoute, scope.Window,
                         cancellation.Token).ConfigureAwait(false);
                 }
                 if (IsLegacyDiscoveryTool(name))

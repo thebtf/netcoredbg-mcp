@@ -58,13 +58,12 @@ internal sealed class NativeUiActionCommand : IDisposable
         JsonObject request, int boundProcessId, UIA3Automation automation, out NativeUiActionCommand? command)
     {
         command = null;
-        var hasExpected = request.TryGetPropertyValue("expectedTarget", out var expectedNode);
-        if (request.Count != (hasExpected ? 7 : 6) ||
+        if (request.Count != 7 || request["expectedTarget"] is not JsonObject expected ||
             request.Any(property => property.Key is not ("operation" or "action" or "processId" or
                 "processIdentity" or "hwnd" or "selector" or "expectedTarget")) ||
             ReadString(request, "operation") != NativeUiActionContract.OperationPrepare ||
             !NativeUiActionContract.TryParseKind(ReadString(request, "action"), out var kind) ||
-            kind == UiActionKind.Invoke || (hasExpected && !IsExpectation(expectedNode)) ||
+            kind == UiActionKind.Invoke || !IsExpectation(expected) ||
             request["processId"] is not JsonValue pidValue || !pidValue.TryGetValue<int>(out var pid) || pid != boundProcessId ||
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
@@ -81,7 +80,7 @@ internal sealed class NativeUiActionCommand : IDisposable
             // Keep the actual process handle open, not merely its reusable numeric PID.
             _ = process.SafeHandle;
             var handle = new IntPtr(hwnd);
-            if (!NativeUiInvokeCommand.IsTargetCurrent(process, identity, handle))
+            if (!NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
 
             var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
@@ -89,15 +88,14 @@ internal sealed class NativeUiActionCommand : IDisposable
             if (main is null || !NativeUiInvokeCommand.IsRootBound(main, pid, handle))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
 
-            var expected = expectedNode as JsonObject;
-            if (expected is not null &&
-                (ReadString(expected, "processIdentity") != identity ||
-                 ReadString(expected, "hwnd") != hwnd.ToString(CultureInfo.InvariantCulture)))
+            if (ReadString(expected, "processIdentity") != identity ||
+                ReadString(expected, "hwnd") != hwnd.ToString(CultureInfo.InvariantCulture))
             {
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
             }
 
             var rootId = NativeUiInvokeCommand.ReadRuntimeId(main);
+            if (!RuntimeIdMatches(expected["rootRuntimeId"], rootId)) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
             var resolution = Resolve(kind, main, action, pid, handle, windows, automation);
             switch (resolution.Status)
@@ -106,6 +104,8 @@ internal sealed class NativeUiActionCommand : IDisposable
                     return new JsonObject { ["status"] = "blocked", ["result"] = resolution.Payload };
                 case ResolutionStatus.Raised:
                     return new JsonObject { ["status"] = "failed", ["message"] = resolution.Message };
+                case ResolutionStatus.Unreadable:
+                    return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
             }
 
             var element = resolution.Element!;
@@ -113,8 +113,8 @@ internal sealed class NativeUiActionCommand : IDisposable
 
             // Re-read the identities after the pattern probe so the command carries a
             // target that was the same element twice in a row.
-            if (!ElementHolds(main, element, pid, handle, rootId, elementId) ||
-                !NativeUiInvokeCommand.IsTargetCurrent(process, identity, handle))
+            if (!ElementHolds(main, element, pid, handle, rootId, elementId, windows) ||
+                !NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
             {
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
             }
@@ -150,21 +150,21 @@ internal sealed class NativeUiActionCommand : IDisposable
         JsonObject response;
         try
         {
-            if (!NativeUiInvokeCommand.IsTargetCurrent(_process, _processIdentity, _hwnd))
+            if (!NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
-            var main = _automation.FromHandle(_hwnd);
-            if (!NativeUiInvokeCommand.IsRootBound(main, _process.Id, _hwnd) ||
+            var windows = ElementCommands.GetProcessTopLevelWindows(_automation, _process.Id);
+            var main = windows.FirstOrDefault(window => ElementCommands.SafeHandle(window) == _hwnd);
+            if (main is null || !NativeUiInvokeCommand.IsRootBound(main, _process.Id, _hwnd) ||
                 !NativeUiInvokeCommand.ReadRuntimeId(main).SequenceEqual(_rootRuntimeId))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
 
-            var windows = ElementCommands.GetProcessTopLevelWindows(_automation, _process.Id);
             var resolution = Resolve(_kind, main, _request, _process.Id, _hwnd, windows, _automation);
             if (resolution.Status != ResolutionStatus.Resolved)
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
             var element = resolution.Element!;
             if (!NativeUiInvokeCommand.ReadRuntimeId(element).SequenceEqual(_elementRuntimeId) ||
-                !ElementHolds(main, element, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId) ||
-                !NativeUiInvokeCommand.IsTargetCurrent(_process, _processIdentity, _hwnd))
+                !ElementHolds(main, element, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId, windows) ||
+                !NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd))
             {
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
             }
@@ -591,7 +591,7 @@ internal sealed class NativeUiActionCommand : IDisposable
     /// </summary>
     private static bool ElementHolds(
         AutomationElement root, AutomationElement element, int pid, IntPtr hwnd,
-        int[] rootRuntimeId, int[] elementRuntimeId)
+        int[] rootRuntimeId, int[] elementRuntimeId, List<AutomationElement> windows)
     {
         if (!NativeUiInvokeCommand.IsRootBound(root, pid, hwnd) ||
             !NativeUiInvokeCommand.ReadRuntimeId(root).SequenceEqual(rootRuntimeId) ||
@@ -600,7 +600,16 @@ internal sealed class NativeUiActionCommand : IDisposable
             return false;
         }
 
-        return HoldsBoundProcess(element, pid, hwnd);
+        var boundary = new NativeRootBoundary(windows, root);
+        AutomationElement? current = element;
+        for (var depth = 0; current is not null && depth < 128; ++depth, current = current.Parent)
+        {
+            if (!current.Properties.ProcessId.TryGetValue(out var actual) || actual != pid ||
+                !boundary.IsContentOfRoot(current)) return false;
+            if (NativeUiInvokeCommand.ReadRuntimeId(current).AsSpan().SequenceEqual(rootRuntimeId))
+                return ElementCommands.SafeHandle(current) == hwnd;
+        }
+        return false;
     }
 
     private static bool HoldsBoundProcess(AutomationElement element, int pid, IntPtr hwnd)
@@ -630,12 +639,11 @@ internal sealed class NativeUiActionCommand : IDisposable
 
     /// <summary>
     /// The action expectation names the bound incarnation and window the host already
-    /// holds. It never carries a runtime identity, because an action has no prior
-    /// selection: the element is resolved here, and the commit frame is authorized against
-    /// the identity prepare captured.
+    /// holds, including the previously observed top-level root runtime identity. The element
+    /// itself is independently resolved in prepare and compared again before dispatch.
     /// </summary>
-    private static bool IsExpectation(JsonNode? node) => node is JsonObject expected && expected.Count == 2 &&
-        expected.All(property => property.Key is "processIdentity" or "hwnd") &&
+    private static bool IsExpectation(JsonNode? node) => node is JsonObject expected && expected.Count == 3 && IsRuntimeId(expected["rootRuntimeId"]) &&
+        expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId") &&
         !string.IsNullOrWhiteSpace(ReadString(expected, "processIdentity")) &&
         IsPositiveInteger(ReadString(expected, "hwnd"));
 
