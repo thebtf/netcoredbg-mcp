@@ -423,7 +423,7 @@ def entry_observed(receipt, family):
         writer_ticks = body.get('writerStartUnixTicks')
         # Darwin exposes the same kernel birth timestamp to .NET and psutil at microsecond resolution.
         current = (type(writer_ticks) is int and writer_ticks >= 0 and birth is not None and
-                   (writer_ticks + 5) // 10 == round(birth * 1_000_000) and birth * 1000 <= written and
+                   (writer_ticks + 5) // 10 == round(birth * 1_000_000) and writer_ticks // 10_000 <= written and
                    family.entry_identity(pid, birth) and sum(1 for target_pid, _ in family.current_targets() if target_pid == pid) == 1)
         return {'state': 'created', 'token': receipt['token'], 'pid': pid, 'birth': birth if current else None,
                 'pidRelation': 'owned' if current else 'unconfirmed',

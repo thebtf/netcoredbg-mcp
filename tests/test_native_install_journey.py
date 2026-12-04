@@ -546,6 +546,21 @@ def test_missing_birth_during_final_read_is_not_a_proven_reuse_or_exit():
     assert closed['remaining'] == [] and not closed['complete']
 
 
+def test_receipt_in_the_birth_millisecond_retains_the_real_fractional_lifetime(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    tree = Tree()
+    family = tree.family()
+    program = fixture(tmp_path)
+    birth = 1_700_000_000.123456
+    tree.born(0, Fake(12, birth, image='/usr/bin/dotnet', command=[str(program)]))
+    family.sample(program)
+    path = tmp_path / f".ncd-entry-{receipt['token']}.json"
+    path.write_text(json.dumps({'token': receipt['token'], 'pid': 12, 'utcUnixMs': 1_700_000_000_123,
+                                'writerStartUnixTicks': 17_000_000_001_234_560}), encoding='utf-8')
+    facts = journey.entry_observed(receipt, family)
+    assert facts['pidRelation'] == 'owned' and facts['birth'] == birth
+
+
 def test_new_unobserved_writer_cannot_borrow_an_old_observed_target(tmp_path):
     receipt = journey.entry_receipt(tmp_path)
     tree = Tree()
