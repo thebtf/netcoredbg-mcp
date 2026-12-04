@@ -12,7 +12,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -44,6 +44,44 @@ def test_attachment_sample_must_follow_the_request_on_the_same_process_lifetime(
     for wrong in ({"sequence": 1}, {"pid": 48}, {"startedUnixMs": 1_700_000_007_000}, {"startedUnixMs": True}):
         with pytest.raises(ValueError):
             observer.validate_attach_sample({**row, **wrong}, 2, incarnation)
+
+
+def test_linux_attach_refusal_attests_the_original_fixture_is_still_responding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    process = SimpleNamespace(pid=47, ppid=os.getpid, cmdline=list)
+    birth = (process.pid, 1_700_000_000.345)
+    checks = []
+
+    async def spawn(*_args):
+        async def wait():
+            return 0
+        return SimpleNamespace(pid=process.pid, wait=wait)
+
+    async def sample(directory, sequence, lifetime):
+        assert directory == tmp_path / "attach-oracle"
+        assert lifetime == birth
+        checks.append(sequence)
+        return {"sequence": sequence, "pid": lifetime[0]}
+
+    async def call(name, arguments):
+        assert (name, arguments) == ("attach_debug", {"process_id": process.pid})
+        return False, {"error": "Safe process-bound attach is supported only on Windows."}
+
+    monkeypatch.setattr(observer.shutil, "which", lambda _name: str(tmp_path))
+    monkeypatch.setattr(observer, "child_environment", lambda *_args: {})
+    monkeypatch.setattr(observer, "spawn", spawn)
+    monkeypatch.setattr(observer, "live_pid_any", lambda _pid: process)
+    monkeypatch.setattr(observer, "identity", lambda _process: birth)
+    monkeypatch.setattr(observer, "live", lambda *_identity: process)
+    monkeypatch.setattr(observer, "sample_sibling", sample)
+    inputs = cast(observer.Inputs, SimpleNamespace(root=tmp_path, debugger=tmp_path, platform="linux-x64", peer="native"))
+    owned = cast(observer.Owned, SimpleNamespace(names_program=lambda *_args: True))
+    peer = cast(observer.Peer, SimpleNamespace(call=call))
+    stages = {}
+    asyncio.run(observer.attach_sibling(inputs, peer, owned, tmp_path, tmp_path, stages))
+    attach = stages["attach"]
+    assert (attach["route"], attach["afterRefusal"], checks) == ("refused", {"sequence": 2, "pid": process.pid}, [1, 2])
 
 
 @pytest.mark.parametrize("error", [

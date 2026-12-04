@@ -1902,7 +1902,7 @@ async def attach_sibling(
             if inputs.peer == "native":
                 require(refusal == "Safe process-bound attach is supported only on Windows.",
                         "The native Linux response did not identify its platform boundary")
-            result["afterRefusal"] = await sample(2)
+            result["afterRefusal"] = await sample_sibling(directory, 2, incarnation)
             return
 
         require(data_of(attached[1]) == {"success": True, "processId": target.pid},
