@@ -205,6 +205,21 @@ def test_direct_invoke_requires_the_unique_owned_pattern_before_any_dispatch():
             require_invoke_witness({**proof, "button": wrong}, bound)
 
 
+def test_scope_refusal_must_identify_the_missing_target_not_an_unavailable_helper():
+    from types import SimpleNamespace
+
+    from .native_pattern_actions_consumer import require_scoped_invoke_refusal
+
+    unavailable = SimpleNamespace(error="The local UI helper is unavailable before dispatch.", body={})
+    not_found = SimpleNamespace(error="No element matches the requested selector in the bound window.", body={})
+    lost_root = SimpleNamespace(error="Root element not found: 'NoSuchOwnedRoot'.", body={})
+    assert require_scoped_invoke_refusal(not_found, None) == not_found.error
+    assert require_scoped_invoke_refusal(lost_root, "NoSuchOwnedRoot") == lost_root.error
+    for answer, root in ((lost_root, "Other"), (unavailable, None)):
+        with pytest.raises(ObservationError, match="missing authorized target"):
+            require_scoped_invoke_refusal(answer, root)
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)

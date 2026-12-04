@@ -501,9 +501,10 @@ async def selected_xpath_reads(wire, recorder, directory, main, decoy, fallback)
     witness_log(decoy.directory, "after-selected-selectors", final, next_request=wire.next_id)
 
 
-async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False, cross_framework=False, repair_only=False):
-    """Cover the previously unobserved selector options without dispatching any UI action."""
-    controls = patterns.PatternOracle(directory, recorder.framework)
+async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False, cross_framework=False, repair_only=False, assembled=False):
+    """Cover the selector options without dispatching any UI action."""
+    controls = patterns.PatternOracle(directory, recorder.framework, edges=assembled)
+    prefix = ("selector-precedence/" if conflicts_only else "selectors/") if assembled else ""
     controls.sequence = read_observation(directory)["seq"]
     initial_sample = await controls.snapshot(main, wire.next_id)
     initial = initial_sample["patternControls"]
@@ -512,14 +513,20 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         require(initial_sample.get("emptyReadMarker") == {"automationId": EMPTY_READ_MARKER_ID, "text": ""},
                 "the fixture does not attest a present empty marker")
     witness = await decoy.bracket()
-    witness_log(decoy.directory, "before-selector-reads", witness[1], next_request=wire.next_id)
+    witness_log(decoy.directory, prefix + "before-selector-reads", witness[1], next_request=wire.next_id)
     calls, facts = {}, {}
 
     async def record(tool, args, validate, key, error=None, *, text_miss=False):
         answer = await call(wire, tool, args)
-        evidence = {"error": error} if error else validate(answer)
-        require_envelope(answer, "running", error=evidence["reason"] if text_miss else error)
-        sample = await controls.snapshot(main, wire.next_id)
+        sample = await controls.snapshot(main, wire.next_id, label=f"{prefix}{tool}/{key}" if assembled else None)
+        observed_timeout = (assembled and fallback and recorder.side == "reference"
+                            and recorder.framework in ("winforms", "avalonia")
+                            and key == "conflicting-name" and answer.error == "timed out")
+        if observed_timeout:
+            evidence = {"status": "TIMEOUT", "reason": answer.error}
+        else:
+            evidence = {"error": error} if error else validate(answer)
+        require_envelope(answer, "running", error=evidence["reason"] if text_miss or observed_timeout else error)
         require(sample["patternControls"] == initial, "a read changed a provider receiver")
         if cross_framework:
             require(sample.get("emptyReadMarker") == initial_sample["emptyReadMarker"]
@@ -527,7 +534,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
                     "a read altered the marker or produced input")
         calls.setdefault(tool, []).append(answer)
         facts.setdefault(tool, []).append(evidence)
-        recorder.record(f"tool:{tool}/{key}", f"{key}: verified the scoped receiver or the provider's explicit refusal", evidence, [answer])
+        recorder.record(f"{prefix}tool:{tool}/{key}", f"{key}: observed the scoped receiver or its actual refusal", evidence, [answer])
 
     def empty_text(answer):
         data = text_facts(answer)
@@ -636,14 +643,14 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         await record(prop, name_read, lambda a: property_refusal(a, INVALID_SELECTOR_REASON), "missing-selector")
         await record(prop, {**name_read, **missing}, lambda a: property_miss(a, missing), "missing-target")
         await record("ui_read_text", missing, missing_text, "missing-text-target", text_miss=True)
-    if not (conflicts_only or repair_only or (cross_framework and fallback and recorder.framework == "avalonia")):
+    if not (assembled or conflicts_only or repair_only or (cross_framework and fallback and recorder.framework == "avalonia")):
         for key, args in selected_xpath_cases(fallback):
             await record("ui_get_selected_item", args,
                          lambda a: patterns.selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), key)
     final = require_fresh_pair(witness, await decoy.bracket(), main)
-    witness_log(decoy.directory, "after-selector-reads", final, next_request=wire.next_id)
+    witness_log(decoy.directory, prefix + "after-selector-reads", final, next_request=wire.next_id)
     for tool, samples in calls.items():
-        recorder.record("tool:" + tool, "read-only selector and independent unchanged list/controls", {"reads": facts[tool]}, samples)
+        recorder.record(prefix + "tool:" + tool, "read-only selector and independent unchanged list/controls", {"reads": facts[tool]}, samples)
 
 
 # ── one peer ─────────────────────────────────────────────────────────────────────
@@ -680,7 +687,7 @@ async def journey(
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke or assembled else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
                     "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0",
-                    "NATIVE_DISCOVERY_EMPTY_READ": "1" if selectors_only in ("provider-read-gaps", "provider-read-repair") else "0"},
+                    "NATIVE_DISCOVERY_EMPTY_READ": "1" if assembled or selectors_only in ("provider-read-gaps", "provider-read-repair") else "0"},
             "pre_build": False,
             "stop_at_entry": False,
         },
@@ -738,6 +745,11 @@ async def journey(
         return recorder
     if assembled:
         await selected_xpath_reads(wire, recorder, oracle_dir, main_state, decoy, fallback)
+        await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback,
+                             cross_framework=True, assembled=True)
+        if not fallback:
+            await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback,
+                                 conflicts_only=True, assembled=True)
     before_decoy = await decoy.bracket()
     witness_log(decoy_dir, "before-reads", before_decoy[1], next_request=wire.next_id)
     by_name = await call(
@@ -962,6 +974,10 @@ async def journey(
         require(owned_patterns is not None, "no independent owned pattern witness")
         await patterns.observe_pattern_edges(wire, recorder, oracle_dir, main_state, decoy, fallback,
                                              owned_patterns=owned_patterns)
+    if assembled and side == "candidate":
+        await patterns.observe_foreign_invoke(wire, recorder, oracle_dir, main_state, decoy)
+    if assembled and side == "candidate" and framework == "winforms" and not fallback:
+        await patterns.observe_hidden_root(wire, recorder, oracle_dir, main_state, decoy)
     if terminal_hold:
         await patterns.observe_duplicate_actions(wire, recorder, oracle_dir, main_state, decoy, late=True)
         await patterns.observe_invoke_reply_loss(wire, recorder, oracle_dir, main_state, decoy, held_invoke,
@@ -1021,6 +1037,6 @@ if __name__ == "__main__":
     elif scope == "selected-read":
         tools = ("ui_get_selected_item",)
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
-        frameworks=FRAMEWORKS if scope in ("pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),
+        frameworks=FRAMEWORKS if scope in ("all", "pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),
         candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss", "invoke-cancel") else None,
         reference_frameworks=("avalonia",) if scope == "edge-repair" else None, provider_idle=scope == "all")

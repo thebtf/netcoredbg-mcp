@@ -95,8 +95,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         reference_frameworks = () if candidate_slice else frameworks
     require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
     require(not provider_idle or (card == "NCD-030" and profiles == ("primary", "fallback")
-            and frameworks[0] == "wpf" and "wpf" in reference_frameworks and not candidate_slice),
-            "provider idle contract requires an initial paired primary WPF session")
+            and frameworks == reference_frameworks == ("wpf", "winforms", "avalonia") and not candidate_slice),
+            "assembled provider run requires both peers in all six framework and backend cells")
     reference_bridge = None if not reference_frameworks else inside(scratch / "reference-bridge/FlaUIBridge.exe")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=bool(reference_frameworks))
     stamp.update(
@@ -111,7 +111,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     )
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
-    stamp["journey"] = candidate_slice if candidate_slice in ("invoke-reply-loss", "invoke-cancel") else env.get("PARITY_STATE_CASE")
+    stamp["journey"] = ("assembled-provider-matrix" if provider_idle else candidate_slice
+                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel") else env.get("PARITY_STATE_CASE"))
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
     if previous_bridge is not None:
         stamp["priorBridgeSha256"] = sha256(previous_bridge)
@@ -254,15 +255,21 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         tri = stages["edges/tool:ui_toggle"]["facts"]["cases"]
                         if any(case.get("cycleObserved") is False for case in tri):
                             errors[label] = "the hosted provider did not establish the three-state cycle"
-                        if profile == "primary" and framework == "wpf" and side == "candidate":
+                        if side == "candidate":
+                            keys = ["foreign-invoke", "wrong-root-invoke"]
+                            if framework != "wpf":
+                                keys.append("stale-pin")
+                                if framework == "winforms" and profile == "primary":
+                                    keys.append("hidden-root")
+                            elif profile == "primary":
+                                keys.extend(("held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
+                                             "tool:ui_set_value", "tool:ui_select_items"))
                             safety = {}
-                            for tool in ("ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_select_items"):
-                                key = "candidate-safety/tool:" + tool
-                                require(key in observed.rows, f"{label}: missing late duplicate refusal for {tool}")
+                            for case in keys:
+                                key = "candidate-safety/" + case
+                                require(key in observed.rows, f"{label}: missing provider safety case {case}")
                                 row = observed.rows.pop(key)
                                 safety[key] = {"facts": row["facts"], "calls": row["raw"]}
-                            held = observed.rows.pop("candidate-safety/held-invoke")
-                            safety["candidate-safety/held-invoke"] = {"facts": held["facts"], "calls": held["raw"]}
                             save(output / f"{label}-provider-safety.json", safety)
                     if lifetime is not None:
                         lifetime_results[side] = verify_lifetime(lifetime.trace)

@@ -422,6 +422,56 @@ async def hidden_root_sample(oracle, action, bound, next_request):
             await asyncio.sleep(0.08)
 
 
+def require_scoped_invoke_refusal(answer, root_id):
+    reason = answer.error or answer.body.get("reason")
+    no_match = reason in (
+        "No element matches the requested selector in the bound window.",
+        "The selector does not identify a unique invokable element in the original window.",
+        "selector result did not match exact automation_id",
+    )
+    missing_root = root_id and isinstance(reason, str) and f"Root element not found: '{root_id}'." in reason
+    require((no_match or missing_root) and answer.body.get("invoked") is not True,
+            "scope refusal did not identify a missing authorized target")
+    return reason
+
+
+async def observe_foreign_invoke(wire, recorder, directory, bound, decoy):
+    controls = PatternOracle(directory, recorder.framework, edges=True)
+    controls.sequence = read_observation(directory)["seq"]
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-foreign-invoke", witness[1], next_request=wire.next_id)
+    for key, args in (("foreign", {"automation_id": "DecoyAction"}),
+                      ("wrong-root", {"automation_id": "PatternInvoke", "root_id": "NoSuchOwnedRoot"})):
+        previous = await controls.snapshot(bound, wire.next_id, label=key + ":before")
+        answer = await call(wire, "ui_invoke", args)
+        last = await controls.snapshot(bound, wire.next_id, label=key + ":after")
+        error = require_scoped_invoke_refusal(answer, args.get("root_id"))
+        require_effect(previous["patternControls"], last["patternControls"], "ui_invoke", refused=True)
+        recorder.record(f"candidate-safety/{key}-invoke", "refused without affecting the bound or decoy receiver",
+                        {"refusal": error}, [answer])
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-foreign-invoke", foreign, next_request=wire.next_id)
+
+
+async def observe_hidden_root(wire, recorder, directory, bound, decoy):
+    oracle = PatternOracle(directory, recorder.framework, edges=True)
+    oracle.sequence = read_observation(directory)["seq"]
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-hidden-root", witness[1], next_request=wire.next_id)
+    before = await oracle.sample(bound, wire.next_id)
+    lost = await hidden_root_sample(oracle, "hide-pattern-root", bound, wire.next_id)
+    require(lost[0] == before and not lost[0]["expanded"] and not lost[1]["controls"]["expanded"],
+            "the original and sibling controls must both be closed before testing the refusal")
+    reply = await call(wire, "ui_expand", {"automation_id": BRANCH})
+    after = await hidden_root_sample(oracle, "pattern-sample", bound, wire.next_id)
+    require(reply.error == "The session, process, main window, or the element resolved for this action changed before dispatch."
+            and after == lost, "hidden original or visible sibling was affected")
+    final = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-hidden-root", final, next_request=wire.next_id)
+    recorder.record("candidate-safety/hidden-root", "hidden original and visible sibling both unchanged",
+                    {"refusal": reply.error, "original": after[0], "sibling": after[1]["controls"]}, [reply])
+
+
 def require_effect(before, after, tool, *, refused=False):
     expected = before.copy()
     if not refused:
@@ -789,7 +839,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     if not invoke_only and not controls_only:
         await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope,
                                 recorder.framework, assembled=assembled)
-    if invoke_only and recorder.side == "candidate":
+    if recorder.side == "candidate" and (invoke_only or (assembled and recorder.framework != "wpf")):
         marker = {"automation_id": "PatternInvoke"}
         found = await call(wire, "ui_find_element", marker)
         initial = await oracle.sample(bound, wire.next_id)
@@ -816,10 +866,16 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         require(fresh.error is None and fresh.body.get("method") == "InvokePattern"
                 and newest == {**replaced, "replacementInvokeCount": replaced["replacementInvokeCount"] + 1},
                 "freshly selected replacement did not receive exactly one invocation")
-        if pins_only:
-            calls["ui_invoke"].extend([found, pinned, stale, replacement, fresh])
-            facts["ui_invoke"].append({"originalBefore": initial, "afterOriginal": replaced, "staleRefusal": stale.error,
-                                       "afterStale": current, "afterFreshFind": after_find, "afterFreshInvoke": newest})
+        if pins_only or assembled:
+            evidence = {"originalBefore": initial, "afterOriginal": replaced, "staleRefusal": stale.error,
+                        "afterStale": current, "afterFreshFind": after_find, "afterFreshInvoke": newest}
+            actions = [found, pinned, stale, replacement, fresh]
+            if assembled:
+                recorder.record("candidate-safety/stale-pin", "stale observation refused and replacement rediscovered",
+                                evidence, actions)
+            else:
+                calls["ui_invoke"].extend(actions)
+                facts["ui_invoke"].append(evidence)
     if controls_only and recorder.side == "candidate":
         lost = await hidden_root_sample(oracle, "hide-pattern-root", bound, wire.next_id)
         require(lost[0] == previous and not lost[1]["controls"]["expanded"], "fixture changed a control while hiding its original root")
