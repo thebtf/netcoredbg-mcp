@@ -37,6 +37,15 @@ def hosted(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
         monkeypatch.setenv(key, value)
 
 
+def test_attachment_sample_must_follow_the_request_on_the_same_process_lifetime():
+    row = {"sequence": 2, "pid": 47, "startedUnixMs": 1_700_000_000_345}
+    incarnation = (47, 1_700_000_000.345)
+    observer.validate_attach_sample(row, 2, incarnation)
+    for wrong in ({"sequence": 1}, {"pid": 48}, {"startedUnixMs": 1_700_000_007_000}, {"startedUnixMs": True}):
+        with pytest.raises(ValueError):
+            observer.validate_attach_sample({**row, **wrong}, 2, incarnation)
+
+
 # ------------------------------------------------------------------ admission
 
 

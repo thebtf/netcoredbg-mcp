@@ -20,7 +20,34 @@ internal static class Program
     private static void Main()
     {
         Console.WriteLine("NATIVE_PAUSE_READY"); // NATIVE_PAUSE_BREAKPOINT
+        if (Environment.GetEnvironmentVariable("NCD037_ATTACH_ORACLE_DIR") is { Length: > 0 } directory)
+        {
+            ObserveAttachedLifetime(directory);
+            return;
+        }
         RunLoop();
+    }
+
+    private static void ObserveAttachedLifetime(string directory)
+    {
+        var birth = StartUnixMs();
+        int next = 1;
+        while (!File.Exists(Path.Combine(directory, "finish")))
+        {
+            if (File.Exists(Path.Combine(directory, $"sample-{next}.request")))
+            {
+                var path = Path.Combine(directory, $"sample-{next}.json");
+                File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(new
+                {
+                    sequence = next,
+                    pid = Environment.ProcessId,
+                    startedUnixMs = birth,
+                }));
+                File.Move(path + ".tmp", path);
+                next++;
+            }
+            Thread.Sleep(50);
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]

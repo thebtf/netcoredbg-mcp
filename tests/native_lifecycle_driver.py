@@ -475,6 +475,7 @@ def observe_side(
         "running": None,
         "stopped": None,
     }
+    attached = None
     if observation.is_file():
         try:
             parsed = json.loads(observation.read_text(encoding="utf-8"))
@@ -484,6 +485,7 @@ def observe_side(
         if parsed is not None:
             proven = restart_evidence(parsed)
             observations = observation_evidence(parsed)
+            attached = parsed.get("attach", (parsed.get("stages") or {}).get("attach"))
     return {
         "label": label,
         "peer": plan["peer"],
@@ -501,6 +503,7 @@ def observe_side(
         },
         "restarts": proven,
         "observations": observations,
+        "attach": attached,
         "evidence": evidence,
         "streams": {
             "stdout": pair.tail_text(stdout),
@@ -557,14 +560,21 @@ def build_fixture(checkout: Path, work: Path) -> tuple[Path, dict[str, str]]:
 # ── summaries: a diagnostic with no receipt ──────────────────────────────
 
 
+def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == "attach":
+        return "separately owned running console, public attach and passive stop"
+    if hashes.get("journey") == "observations":
+        return "one owned lifetime: compatibility, freshness, activity and stop"
+    return SLICE
+
+
 def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
     complete = len(records) == len(SIDES) and all(
         record["outcome"]["passed"] for record in records.values()
     )
     return {
         "card": CARD,
-        "slice": "one owned lifetime: compatibility, freshness, activity and stop"
-        if hashes.get("journey") == "observations" else SLICE,
+        "slice": slice_description(hashes),
         "diagnostic": True,
         "platform": stamp["platform"],
         "sourceSha": stamp["sourceSha"],
@@ -592,6 +602,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "restarts": (record.get("restarts") or {}).get("restarts", []),
                 "refusedRestarts": (record.get("restarts") or {}).get("refusedRestarts", []),
                 "observations": observation_coverage(record.get("observations")),
+                "attach": record.get("attach"),
             }
             for label, record in records.items()
         },
@@ -643,7 +654,8 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         },
         "hashes": hashes,
         "protocol": "implicit route (2025-11-25); native host started with --legacy-compat",
-        "limits": list(LIMITS),
+        "limits": (["Attach and passive stop observations only. Linux outcomes remain separate by peer. No CLR detach confirmation or product receipt."]
+                   if hashes.get("journey") == "attach" else list(LIMITS)),
     }
 
 
@@ -651,8 +663,7 @@ def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
     """A run that stopped before observing still records what it reached and why."""
     return {
         "card": CARD,
-        "slice": "one owned lifetime: compatibility, freshness, activity and stop"
-        if hashes.get("journey") == "observations" else SLICE,
+        "slice": slice_description(hashes),
         "diagnostic": True,
         "platform": stamp["platform"],
         "sourceSha": stamp["sourceSha"],
@@ -779,7 +790,7 @@ def run_owned(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--journey", choices=("full", "observations"), default="full")
+    parser.add_argument("--journey", choices=("full", "observations", "attach"), default="full")
     parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)

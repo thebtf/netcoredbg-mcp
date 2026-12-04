@@ -1836,6 +1836,90 @@ async def quiet(peer: Peer, timeout: float = EXIT_TIMEOUT) -> dict[str, Any]:
     }
 
 
+def validate_attach_sample(record: dict[str, Any], sequence: int, incarnation: tuple[int, float]) -> None:
+    pid, birth = incarnation
+    require(type(record.get("sequence")) is int and record["sequence"] == sequence and
+            type(record.get("pid")) is int and record["pid"] == pid,
+            "Attach witness did not answer this request from the spawned process")
+    started = record.get("startedUnixMs")
+    require(type(started) is int and started > 0 and abs(started - birth * 1000) <= BIRTH_TOLERANCE_MS,
+            "Attach witness process birth disagrees with the independent operating system identity")
+
+
+async def attach_sibling(
+    inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any],
+) -> None:
+    dotnet = Path(need(shutil.which("dotnet"), "No SDK for the private console fixture")).resolve(strict=True)
+    directory = inputs.root / "attach-oracle"
+    directory.mkdir()
+    env = child_environment(inputs.root, dotnet, inputs.debugger, dotnet)
+    env["NCD037_ATTACH_ORACLE_DIR"] = str(directory)
+    result: dict[str, Any] = {}
+    stages["attach"] = result
+    target = await spawn(dotnet, [str(program)], cwd, env)
+    try:
+        incarnation = identity(need(live_pid_any(target.pid), "The independently launched fixture is not live"))
+        survivor = need(live(*incarnation), "The fixture exited before its owner could be verified")
+        require(survivor.ppid() == os.getpid() and owned.names_program(survivor, survivor.cmdline()) and
+                live(*incarnation) is not None, "Refusing attach to a PID not bound to the fixture we spawned")
+        result["target"] = {"pid": incarnation[0], "birth": incarnation[1], "parent": os.getpid()}
+
+        async def sample(number):
+            (directory / f"sample-{number}.request").touch(exist_ok=False)
+            path = directory / f"sample-{number}.json"
+            async with asyncio.timeout(12):
+                while not path.is_file():
+                    require(live(*incarnation) is not None, "The independently owned fixture exited during observation")
+                    await asyncio.sleep(.05)
+                reading = json.loads(path.read_bytes())
+                validate_attach_sample(reading, number, incarnation)
+                require(live(*incarnation) is not None, "The fixture exited before sample verification")
+                return reading
+
+        result["before"] = await sample(1)
+        attached = await peer.call("attach_debug", {"process_id": target.pid})
+        result["attachReply"] = attached[1]
+        refusal = refusal_of(*attached)
+        if refusal is not None:
+            result["route"] = "refused"
+            if inputs.platform == "windows-x64":
+                raise ValueError(f"Windows did not attach to the owned console: {refusal}")
+            if inputs.peer == "native":
+                require(refusal == "Safe process-bound attach is supported only on Windows.",
+                        "The native Linux response did not identify its platform boundary")
+            result["afterRefusal"] = await sample(2)
+            return
+
+        require(data_of(attached[1]) == {"success": True, "processId": target.pid},
+                "Attach did not identify the independently owned target")
+        owned.sample()
+        adapters = [row for row in owned.known.values() if row["role"] == "adapter" and live(row["pid"], row["birth"]) is not None]
+        require(len(adapters) == 1 and target.pid not in owned.known and same_path(adapters[0]["image"], inputs.debugger),
+                "The peer does not own exactly one stock adapter separate from the fixture")
+        result["adapter"] = adapters[0]
+        result["route"] = "attached"
+        stopped = await peer.call("stop_debug", {})
+        result["stopReply"] = stopped[1]
+        error = refusal_of(*stopped)
+        if inputs.peer == "native":
+            require(error is not None and error.startswith("CLR detach unconfirmed ("),
+                    "The native passive stop must not claim confirmed CLR detach")
+        result["afterPassiveStop"] = await sample(2)
+    finally:
+        (directory / "finish").touch()
+        forced = False
+        try:
+            code = await asyncio.wait_for(target.wait(), 10)
+        except asyncio.TimeoutError:
+            forced = True
+            try:
+                target.kill()
+            except ProcessLookupError:
+                pass
+            code = await asyncio.wait_for(target.wait(), 10)
+        result["targetExit"] = {"code": code, "forcedByObserver": forced}
+
+
 async def journey(
     inputs: Inputs,
     peer: Peer,
@@ -1847,6 +1931,15 @@ async def journey(
 ) -> dict[str, Any]:
     initialized = await peer.initialize()
     tools = await peer.catalog()
+    if inputs.journey == "attach":
+        require({"attach_debug", "stop_debug"} <= set(tools), "The installed peer lacks attach or stop")
+        await attach_sibling(inputs, peer, owned, program, cwd, stages)
+        require(stages["attach"]["targetExit"] == {"code": 0, "forcedByObserver": False},
+                "The independent target did not clean up naturally")
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), "attach": stages["attach"], "stops": [],
+                "provenance": {"entrySha256": sha256(inputs.entry), "programSha256": sha256(program),
+                               "debuggerSha256": sha256(inputs.debugger), "peerPid": owned.anchor[0], "sha": inputs.sha}}
     required = (name for name in REQUIRED_TOOLS if inputs.journey == "full"
                 or name not in ("restart_debug", "get_build_diagnostics"))
     missing = [name for name in required if name not in tools]
@@ -2050,7 +2143,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entry", required=True, type=Path)
     parser.add_argument("--debugger", required=True, type=Path)
     parser.add_argument("--program", required=True, type=Path)
-    parser.add_argument("--journey", choices=("full", "observations"), default="full")
+    parser.add_argument("--journey", choices=("full", "observations", "attach"), default="full")
     parser.add_argument("--sha", required=True)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
@@ -2058,7 +2151,10 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     inputs = prepare(arguments)
     outcome = asyncio.run(observe(inputs))
-    print("NCD037_LIFECYCLE_OBSERVED", json.dumps(outcome["stops"]), flush=True)
+    if inputs.journey == "attach":
+        print("NCD037_ATTACH_OBSERVED", outcome["peer"], outcome["attach"]["route"], flush=True)
+    else:
+        print("NCD037_LIFECYCLE_OBSERVED", json.dumps(outcome["stops"]), flush=True)
     return 0
 
 

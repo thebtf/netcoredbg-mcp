@@ -31,9 +31,9 @@ on:
         default: auto
         options: [auto, preflight, qualification]
       lifecycle_journey:
-        description: Run just one target lifetime for compatibility, freshness and activity
+        description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
-        options: [full, observations]
+        options: [full, observations, attach]
         default: full
       lifecycle_platform:
         description: Limit a lifecycle diagnostic to the affected system
@@ -611,7 +611,13 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyPublicProjectionTests|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchCompatibility_InspectsWithoutClaimingAShimSwap'
 
-      - name: Run the two-sided launch diagnostic
+      - name: Verify that concurrent stop and shutdown share one passive detach
+        if: matrix.platform == 'windows-x64' && inputs.lifecycle_journey == 'attach'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CancelledBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry'
+
+      - name: Run the two-sided lifecycle diagnostic
         env:
           LIFECYCLE_JOURNEY: ${{ inputs.lifecycle_journey || 'full' }}
         shell: pwsh
