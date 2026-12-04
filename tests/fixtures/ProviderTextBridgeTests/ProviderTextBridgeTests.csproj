@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="FlaUI.UIA3" Version="5.0.0" />
+    <Compile Include="../../../bridge/Commands/ProviderTextWire.cs" Link="ProviderTextWire.cs" />
     <Compile Include="../../../bridge/Commands/ProviderTextCommand.cs" Link="ProviderTextCommand.cs" />
   </ItemGroup>
 </Project>

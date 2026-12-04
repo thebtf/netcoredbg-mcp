@@ -16,6 +16,7 @@
     <PackageReference Include="Interop.UIAutomationClient" Version="10.19041.0" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../bridge/Commands/ProviderTextWire.cs" Link="NativeUi/ProviderTextWire.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />

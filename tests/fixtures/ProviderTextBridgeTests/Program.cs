@@ -61,6 +61,67 @@ void Blocked(FakeSession session, string reason)
     Require(result["reason"]!.GetValue<string>() == reason && session.Field.Value.SetCalls == 0);
 }
 
+Stream Bytes(string value, int chunk = 7) => new FragmentedBytes(System.Text.Encoding.UTF8.GetBytes(value), chunk);
+bool Ready(string content) => ProviderTextWire.ReadyAsync(Bytes(content), CancellationToken.None).GetAwaiter().GetResult();
+JsonObject Decode(string content) => ProviderTextWire.ResponseAsync(Bytes(content), "req", CancellationToken.None).GetAwaiter().GetResult();
+foreach (var literal in new[] { "", "α\r\n🚀^+%{ENTER}", new string('x', 100_000) })
+    Check($"native wire: exact provider readback for {literal.Length} chars", () =>
+    {
+        var bytes = ProviderTextWire.Encode("req", 42, 133700000000000000, new JsonObject { ["automation_id"] = "field" }, literal);
+        var input = System.Text.Encoding.UTF8.GetString(bytes);
+        var session = new FakeSession();
+        using var writer = new FlushProbeWriter();
+        ProviderTextCommand.RunStdio(new StringReader(input + "\n"), writer, (pid, birth) =>
+        {
+            Require(pid == 42 && birth == 133700000000000000UL);
+            return session;
+        });
+        var output = writer.ToString(); var split = output.IndexOf('\n') + 1;
+        Require(split > 0 && Ready(output[..split]));
+        Outcome(Decode(output[split..]), "PASS", "completed", true);
+        Require(session.Field.Value.SetCalls == 1 && session.Field.Value.Text == literal && session.Disposed);
+        session = new FakeSession();
+        using var abandoned = new FlushProbeWriter();
+        ProviderTextCommand.RunStdio(new StringReader(input), abandoned, (_, _) => session);
+        Require(session.Field.Value.SetCalls == 0 && Envelope(abandoned.ToString())["result"]!["reason"]!.GetValue<string>() == "invalid_request");
+    });
+const string banner = "{\"ready\":true,\"protocol\":\"netcoredbg.provider-text.v1\"}";
+Check("native wire: banner framing and byte budget", () =>
+{
+    Require(Ready(banner + "\r\n") && Ready(banner.PadRight(16383) + "\n"));
+    foreach (var wrong in new[] { banner, banner.PadRight(16384) + "\n", banner.Replace("true", "1") + "\n",
+        banner.Replace("v1", "v2") + "\n", banner.Replace("true", "true,\"ready\":true") + "\n" }) Require(!Ready(wrong));
+});
+const string verifiedReply = "{\"jsonrpc\":\"2.0\",\"id\":\"req\",\"result\":{\"status\":\"PASS\",\"effect_state\":\"completed\",\"verified\":true,\"reason\":\"verified\"}}";
+Check("native wire: uncorrelated, oversized or leaking result cannot claim success", () =>
+{
+    Outcome(Decode(verifiedReply.PadRight(16383) + "\n"), "PASS", "completed", true);
+    foreach (var wrong in new[] { verifiedReply, verifiedReply.PadRight(16384) + "\n", verifiedReply + "\n\n",
+        verifiedReply.Replace("req", "stale") + "\n", verifiedReply.Replace("\"req\"", "\"stale\",\"id\":\"req\"") + "\n",
+        verifiedReply.Replace("true", "true,\"verified\":true") + "\n", verifiedReply.Replace("completed", "unknown") + "\n",
+        verifiedReply.Replace("\"reason\":\"verified\"", "\"reason\":\"value_read_only\"") + "\n",
+        verifiedReply.Replace("true", "1") + "\n", verifiedReply.Replace("true", "true,\"text\":\"PRIVATE\"") + "\n",
+        verifiedReply.Replace("\"reason\":\"verified\"", "\"reason\":\"PRIVATE\"") + "\n" })
+    {
+        var r = Decode(wrong);
+        Outcome(r, "FAIL", "unknown", false);
+        Require((string?)r["reason"] == "provider_outcome_unknown");
+    }
+});
+Check("native wire: invalid text and selectors never serialize a substituted request", () =>
+{
+    var selector = new JsonObject { ["automation_id"] = "field" };
+    foreach (var text in new[] { "\u0000", "\ud800", "\udc00" })
+    {
+        try { _ = ProviderTextWire.Encode("req", 42, 1, selector, text); }
+        catch (ArgumentException e) when (e.Message == "invalid_text") { continue; }
+        throw new InvalidOperationException();
+    }
+    foreach (var bad in new JsonObject[] { new(), new() { ["xpath"] = "//*" }, new() { ["name"] = "\u001c" } })
+        Require(ProviderTextWire.Refusal(bad, "") == "invalid_selector");
+});
+if (args is ["--wire"]) { Console.WriteLine($"Native provider wire checks passed: {passed}"); return; }
+
 Check("ready banner flushed before first input read", () =>
 {
     var session = new FakeSession();
@@ -386,6 +447,12 @@ Check("cleanup exception remains sanitized", () =>
     Outcome(Run(Request(), session), "PASS", "completed", true);
 });
 Console.WriteLine($"Provider text behavior checks passed: {passed}");
+
+sealed class FragmentedBytes(byte[] bytes, int chunk) : MemoryStream(bytes, writable: false)
+{
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+        base.ReadAsync(buffer[..Math.Min(chunk, buffer.Length)], token);
+}
 
 sealed class FlushProbeWriter : StringWriter
 {

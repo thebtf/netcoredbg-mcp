@@ -36,10 +36,10 @@ internal static class ProviderTextCommand
     internal static void RunStdio(TextReader input, TextWriter output,
         Func<int, ulong, IProviderTextSession> openSession)
     {
-        output.Write("{\"protocol\":\"netcoredbg.provider-text.v1\",\"ready\":true}\n");
+        output.Write(ProviderTextWire.ReadyLine);
         output.Flush();
         string? id = null;
-        var result = Blocked("invalid_request");
+        var result = ProviderTextWire.Blocked("invalid_request");
         try
         {
             var line = new StringBuilder();
@@ -69,7 +69,7 @@ internal static class ProviderTextCommand
         if (!ExactObject(envelope, "jsonrpc", "id", "method", "params") ||
             !String(envelope, "jsonrpc", out var version) || version != "2.0" ||
             !String(envelope, "id", out _) ||
-            !String(envelope, "method", out var method) || method != "provider_text.set")
+            !String(envelope, "method", out var method) || method != ProviderTextWire.Method)
             return false;
         var parameters = envelope.GetProperty("params");
         if (!ExactObject(parameters, "pid", "creation_time", "selector", "text") ||
@@ -77,7 +77,7 @@ internal static class ProviderTextCommand
             !String(parameters, "creation_time", out var creationText) || creationText.Length == 0 ||
             creationText.Any(character => character is < '0' or > '9') ||
             !ulong.TryParse(creationText, NumberStyles.None, CultureInfo.InvariantCulture, out var creation) || creation == 0 ||
-            !String(parameters, "text", out var text) || !ValidLiteral(text))
+            !String(parameters, "text", out var text) || !ProviderTextWire.ValidLiteral(text))
             return false;
         var selector = parameters.GetProperty("selector");
         if (selector.ValueKind != JsonValueKind.Object)
@@ -88,7 +88,7 @@ internal static class ProviderTextCommand
         {
             if (!keys.Add(property.Name) || property.Name is not ("automation_id" or "name" or "control_type") ||
                 property.Value.ValueKind != JsonValueKind.String || property.Value.GetString() is not { } value ||
-                string.IsNullOrWhiteSpace(value) || !ValidLiteral(value))
+                string.IsNullOrWhiteSpace(value) || !ProviderTextWire.ValidLiteral(value))
                 return false;
             switch (property.Name)
             {
@@ -128,19 +128,6 @@ internal static class ProviderTextCommand
         return true;
     }
 
-    private static bool ValidLiteral(string value)
-    {
-        for (var index = 0; index < value.Length; index++)
-        {
-            var character = value[index];
-            if (character == '\0' || char.IsLowSurrogate(character))
-                return false;
-            if (char.IsHighSurrogate(character) &&
-                (++index == value.Length || !char.IsLowSurrogate(value[index])))
-                return false;
-        }
-        return true;
-    }
 
     private static JsonObject Execute(ProviderTextRequest request, Func<int, ulong, IProviderTextSession> openSession)
     {
@@ -180,18 +167,18 @@ internal static class ProviderTextCommand
             var actual = value.Read();
             EnsureCurrentTarget(session, request, target);
             return string.Equals(actual, request.Text, StringComparison.Ordinal)
-                ? Result("PASS", "completed", true, "verified")
-                : Result("FAIL", "completed", false, "readback_mismatch");
+                ? ProviderTextWire.Result("PASS", "completed", true, "verified")
+                : ProviderTextWire.Result("FAIL", "completed", false, "readback_mismatch");
         }
         catch (ProviderTextRefusal refusal) when (!effectStarted)
         {
-            return Blocked(refusal.Reason);
+            return ProviderTextWire.Blocked(refusal.Reason);
         }
         catch (Exception)
         {
             return effectStarted
-                ? Result("FAIL", "unknown", false, setterReturned ? "readback_unavailable" : "setter_failed")
-                : Blocked("target_unreadable");
+                ? ProviderTextWire.Result("FAIL", "unknown", false, setterReturned ? "readback_unavailable" : "setter_failed")
+                : ProviderTextWire.Blocked("target_unreadable");
         }
         finally
         {
@@ -315,14 +302,6 @@ internal static class ProviderTextCommand
             throw new ProviderTextRefusal("target_disabled");
     }
 
-    private static JsonObject Blocked(string reason) => Result("BLOCKED", "not_started", false, reason);
-    private static JsonObject Result(string status, string effect, bool verified, string reason) => new()
-    {
-        ["status"] = status,
-        ["effect_state"] = effect,
-        ["verified"] = verified,
-        ["reason"] = reason,
-    };
 
     private sealed record ProviderTextRequest(int Pid, ulong CreationTime, ProviderTextSelector Selector, string Text);
     private sealed record ProviderTextSelector(string? AutomationId, string? Name, string? ControlType);

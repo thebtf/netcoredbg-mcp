@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: Run the installed Python comparison or only the native target lifetime tests
+        description: Installed comparison or narrow native lifetime and wire checks
         type: choice
-        options: [installed, native-target]
+        options: [installed, native-target, provider-wire]
         default: installed
 
 permissions:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   native-target:
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.scope == 'native-target'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.scope == 'native-target' || inputs.scope == 'provider-wire')
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -29,11 +29,15 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+      - name: Exercise the native client codec against the maintained helper without a desktop
+        if: inputs.scope == 'provider-wire'
+        run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire
       - name: Check exact target lifetime without using the desktop or clipboard
+        if: inputs.scope == 'native-target'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter FullyQualifiedName~ProviderTextTarget_
 
   launch:
-    if: inputs.scope != 'native-target'
+    if: inputs.scope == '' || inputs.scope == 'installed'
     uses: ./.github/workflows/installed-provider-attach.yml
     with:
       verify_launch: true
