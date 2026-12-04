@@ -14,12 +14,17 @@ public class LegacyResultEncodingTests
     [InlineData("find_code_symbol", "{}", "name")]
     [InlineData("find_code_references", "{}", "name")]
     [InlineData("search_source", "{}", "pattern")]
-    public void MissingReleasedSearchInputIsAToolErrorThatDoesNotEchoValues(string name, string args, string missing)
+    [InlineData("read_memory", "{}", "memory_reference")]
+    [InlineData("write_memory", "{\"data\":\"private-name\"}", "memory_reference")]
+    [InlineData("write_memory", "{\"memory_reference\":\"private-name\"}", "data")]
+    [InlineData("apply_code_change", "{\"edits\":[]}", "file")]
+    [InlineData("apply_code_change", "{\"file\":\"private-name.cs\"}", "edits")]
+    public void MissingReleasedTypedInputIsAToolErrorThatDoesNotEchoValues(string name, string args, string missing)
     {
         var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
             Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
         var validate = host.GetType("NetCoreDbg.Mcp.Stateless.Program+ToolCatalog", true)!.GetMethod(
-            "CheckSearchInput", BindingFlags.Static | BindingFlags.NonPublic)!;
+            "CheckReleasedRequiredInput", BindingFlags.Static | BindingFlags.NonPublic)!;
         var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(args)!;
         var error = Assert.IsType<CallToolResult>(validate.Invoke(null, [name, arguments]));
         Assert.True(error.IsError);

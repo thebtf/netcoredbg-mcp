@@ -9,17 +9,26 @@ MODERN = '2026-07-28'
 META = {'io.modelcontextprotocol/protocolVersion': MODERN,
         'io.modelcontextprotocol/clientInfo': {'name': 'encoding-consumer', 'version': '1'},
         'io.modelcontextprotocol/clientCapabilities': {}}
+REQUIRED_FIELD_ERRORS = (
+    ('missing-argument', 'get_source_context', {'file': 'caller-input-marker.cs'}, 'line'),
+    ('missing-file-argument', 'get_source_context', {'line': 1}, 'file'),
+    ('missing-symbol-name', 'find_code_symbol', {}, 'name'),
+    ('missing-reference-name', 'find_code_references', {}, 'name'),
+    ('missing-search-pattern', 'search_source', {}, 'pattern'),
+    ('missing-read-reference', 'read_memory', {}, 'memory_reference'),
+    ('missing-write-reference', 'write_memory', {'data': 'caller-input-marker'}, 'memory_reference'),
+    ('missing-write-data', 'write_memory', {'memory_reference': 'caller-input-marker'}, 'data'),
+    ('missing-edit-file', 'apply_code_change', {'edits': []}, 'file'),
+    ('missing-edit-list', 'apply_code_change', {'file': 'caller-input-marker.cs'}, 'edits'),
+)
+REQUIRED_FIELDS = {label: field for label, _, _, field in REQUIRED_FIELD_ERRORS}
 PROBES = (
     ('untyped', 'get_debug_state', {}),
     ('no-session', 'get_threads', {}),
     ('typed', 'get_source_context', {'file': 'Marker.cs', 'line': 1, 'radius': 0}),
     ('missing-file', 'get_source_context', {'file': 'Absent.cs', 'line': 1, 'radius': 0}),
     ('idle-typed', 'read_memory', {'memory_reference': '0', 'count': 0}),
-    ('missing-argument', 'get_source_context', {'file': 'Marker.cs'}),
-    ('missing-file-argument', 'get_source_context', {'line': 1}),
-    ('missing-symbol-name', 'find_code_symbol', {}),
-    ('missing-reference-name', 'find_code_references', {}),
-    ('missing-search-pattern', 'search_source', {}),
+    *((label, name, args) for label, name, args, _ in REQUIRED_FIELD_ERRORS),
     ('unknown-tool', 'encoding_unknown_tool', {}),
 )
 
@@ -180,12 +189,12 @@ def compare(peers):
             for got in (left, right, current):
                 lines = got['decoded'].get('data', {}).get('lines') if isinstance(got.get('decoded'), dict) else None
                 require(lines and lines[0]['text'] == 'public class ContentMarker {}', 'typed success did not read the marker')
-        missing = {'missing-argument':'line', 'missing-file-argument':'file', 'missing-symbol-name':'name',
-                   'missing-reference-name':'name', 'missing-search-pattern':'pattern'}.get(label)
+        missing = REQUIRED_FIELDS.get(label)
         if missing:
             for got in (left, right):
                 require(got['channel'] == 'tool-error' and missing in got.get('decoded', ''),
                         f'{label}: the released validation failure did not name the missing field')
+            require('caller-input-marker' not in right['decoded'], f'{label}: native error echoed supplied values')
         if label == 'unknown-method':
             require(all(x['channel'] == 'protocol-error' for x in (left, right, current)), 'unknown method became a tool result')
         rows[label] = {s: {k:v for k,v in value.items() if k not in ('decoded','error')} for s,value in

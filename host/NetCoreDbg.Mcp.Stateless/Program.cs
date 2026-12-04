@@ -121,10 +121,8 @@ internal static partial class Program
                     var name = context.Params.Name;
                     var version = context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion;
                     var search = NativeCodeSearch.IsNativeTool(name) || name == "search_source";
-                    // The four project-search descriptors are the published input schemas. Validate required inputs
-                    // before root discovery, keeping a missing field distinct from a valid search that fails.
-                    var invalid = search && ToolCatalog.IsReleasedEncoding(version)
-                        ? ToolCatalog.CheckSearchInput(name, context.Params.Arguments) : null;
+                    var invalid = ToolCatalog.IsReleasedEncoding(version)
+                        ? ToolCatalog.CheckReleasedRequiredInput(name, context.Params.Arguments) : null;
                     var legacyResult = invalid ?? (search
                         ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
                         : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false));
@@ -9726,9 +9724,10 @@ internal static partial class Program
         internal static bool IsReleasedEncoding(string? version) =>
             version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
 
-        internal static CallToolResult? CheckSearchInput(string name, IDictionary<string, JsonElement>? arguments)
+        internal static CallToolResult? CheckReleasedRequiredInput(string name, IDictionary<string, JsonElement>? arguments)
         {
-            foreach (var key in ReleasedCatalog.TypedInputs[name])
+            if (!ReleasedCatalog.TypedInputs.TryGetValue(name, out var fields)) return null;
+            foreach (var key in fields)
                 if (arguments?.ContainsKey(key) != true)
                     return new CallToolResult
                     {
