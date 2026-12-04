@@ -86,9 +86,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     projects = {"wpf": "ProviderAttachFixture", "winforms": "SmokeTestApp", "avalonia": "AvaloniaSmokeApp"}
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks), "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
-    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss"),
+    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss", "invoke-cancel"),
             "unknown candidate-only slice")
-    if candidate_slice == "invoke-reply-loss":
+    if candidate_slice in ("invoke-reply-loss", "invoke-cancel"):
         require(card == "NCD-030" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_invoke",),
                 "reply loss requires one native primary WPF invoke")
     if reference_frameworks is None:
@@ -108,7 +108,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     )
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
-    stamp["journey"] = "invoke-reply-loss" if candidate_slice == "invoke-reply-loss" else env.get("PARITY_STATE_CASE")
+    stamp["journey"] = candidate_slice if candidate_slice in ("invoke-reply-loss", "invoke-cancel") else env.get("PARITY_STATE_CASE")
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
     if previous_bridge is not None:
         stamp["priorBridgeSha256"] = sha256(previous_bridge)

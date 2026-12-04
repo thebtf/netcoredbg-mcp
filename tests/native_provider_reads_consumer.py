@@ -689,7 +689,8 @@ async def journey(
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
     if held_invoke:
-        await patterns.observe_invoke_reply_loss(wire, recorder, oracle_dir, main_state, decoy, held_invoke)
+        await patterns.observe_invoke_reply_loss(wire, recorder, oracle_dir, main_state, decoy, held_invoke,
+                                                 cancel=invoke_reply_loss == "invoke-cancel")
         return recorder
     if wpf_gaps:
         await patterns.observe_wpf_pattern_gaps(wire, recorder, oracle_dir, main_state, decoy,
@@ -966,14 +967,14 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins")
     controls_only = scope == "winforms-controls"
     idless = scope if scope in ("named-no-id", "named-scope") else None
-    chosen = partial(journey, wpf_gaps=scope == "wpf-pattern-gaps", invoke_reply_loss=scope == "invoke-reply-loss", duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read", "provider-read-gaps", "provider-read-repair") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
+    chosen = partial(journey, wpf_gaps=scope == "wpf-pattern-gaps", invoke_reply_loss=scope if scope in ("invoke-reply-loss", "invoke-cancel") else None, duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read", "provider-read-gaps", "provider-read-repair") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
-    if scope == "invoke-reply-loss":
+    if scope in ("invoke-reply-loss", "invoke-cancel"):
         tools = ("ui_invoke",)
     elif scope == "read-selectors":
         tools = ("ui_property", "ui_read_text", "ui_get_selected_item")
@@ -987,7 +988,7 @@ if __name__ == "__main__":
         tools = (*patterns.PATTERNS, "ui_set_value", "ui_select_items")
     elif scope == "selected-read":
         tools = ("ui_get_selected_item",)
-    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
+    run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=FRAMEWORKS if scope in ("pattern-edges", "edge-repair") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),
-        candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss") else None,
+        candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss", "invoke-cancel") else None,
         reference_frameworks=("avalonia",) if scope == "edge-repair" else None)

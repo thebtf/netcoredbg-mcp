@@ -538,16 +538,20 @@ HELD_INVOKE_UNKNOWN = ("InvokePattern on the runtime-ID-selected element may hav
                        "Its result was not confirmed; do not automatically retry. Inspect the application and debugger state.")
 
 
-def require_held_invoke_effect(before, after, envelope, effect, expected, returned):
+def require_held_invoke_effect(before, after, envelope, effect, expected, returned, *, cancelled=False):
     require(all(effect.get(key) == value for key, value in expected.items()) and effect.get("automationId") == HELD_INVOKE
             and all(isinstance(effect.get(key), str) and effect[key] for key in ("runtime", "wpf"))
             and returned == {"released": True}, "the original fixture did not hold the completed action")
-    require(envelope.get("error") == HELD_INVOKE_UNKNOWN and envelope.get("message") == "Error: " + HELD_INVOKE_UNKNOWN
-            and "data" not in envelope and "invoked" not in envelope, "the caller did not receive an honest unknown result")
+    if cancelled:
+        require(type(envelope.get("code")) is int and envelope["code"] == 0 and envelope.get("message") == HELD_INVOKE_UNKNOWN,
+                "the cancellation reply hid the possible action effect")
+    else:
+        require(envelope.get("error") == HELD_INVOKE_UNKNOWN and envelope.get("message") == "Error: " + HELD_INVOKE_UNKNOWN
+                and "data" not in envelope and "invoked" not in envelope, "the caller did not receive an honest unknown result")
     require_effect(before, after, "ui_invoke")
 
 
-async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, token):
+async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, token, *, cancel=False):
     require(recorder.side == "candidate" and recorder.framework == "wpf" and recorder.cell == "primary",
             "reply-loss capture admits only the native primary WPF receiver")
     oracle = PatternOracle(directory, recorder.framework, edges=True)
@@ -561,6 +565,7 @@ async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, tok
     returned_path = directory / "invoke-return-1.json"
     release_path = directory / "invoke-release"
     require(not any(directory.glob("invoke-*")), "invoke barrier evidence is not fresh")
+    request_id = wire.next_id
     pending = asyncio.create_task(call(wire, "ui_invoke", {"automation_id": HELD_INVOKE}))
     try:
         async with asyncio.timeout(13):
@@ -569,6 +574,8 @@ async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, tok
                 await asyncio.sleep(.02)
         require(not pending.done() and not returned_path.exists(), "provider was not held after the effect")
         effect = json.loads(effect_path.read_text(encoding="utf-8"))
+        if cancel:
+            await wire.send(method="notifications/cancelled", params={"requestId": request_id})
         answer = await pending
         require(not returned_path.exists(), "provider returned before the MCP client observed the lost reply")
     finally:
@@ -578,11 +585,14 @@ async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, tok
         await asyncio.gather(pending, return_exceptions=True)
     after = await oracle.sample(bound, wire.next_id)
     returned = json.loads(returned_path.read_text(encoding="utf-8"))
-    require_held_invoke_effect(before, after, answer.envelope, effect, {"token": token, "pid": bound["pid"], "ordinal": 1}, returned)
+    envelope = answer.response.get("error", {}) if cancel else answer.envelope
+    require_held_invoke_effect(before, after, envelope, effect, {"token": token, "pid": bound["pid"], "ordinal": 1}, returned,
+                               cancelled=cancel)
     require(sorted(p.name for p in directory.glob("invoke-effect-*.json")) == [effect_path.name], "the provider was invoked again")
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-invoke-reply-loss", foreign, next_request=wire.next_id)
-    recorder.record("tool:ui_invoke", "real button activation before the owned helper reply deadline",
+    recorder.record("tool:ui_invoke", "real button activation before the caller cancelled" if cancel
+                    else "real button activation before the owned helper reply deadline",
                     {"effect": effect, "afterClientReply": returned, "activations": after["invokeCount"] - before["invokeCount"]}, [answer])
 
 

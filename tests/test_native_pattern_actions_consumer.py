@@ -82,6 +82,19 @@ def test_held_invoke_requires_one_owned_click_and_an_unknown_reply(gap):
             require_held_invoke_effect(before, after, reply, effect, identity, returned)
 
 
+def test_cancellation_after_a_click_cannot_be_reported_as_ordinary_cancellation():
+    from .native_pattern_actions_consumer import HELD_INVOKE, HELD_INVOKE_UNKNOWN, require_held_invoke_effect
+
+    receipt = {"token": "case", "pid": 47, "ordinal": 1}
+    effect = {**receipt, "automationId": HELD_INVOKE, "runtime": "8.0.34", "wpf": "8.0.34+build"}
+    after = {**BASE, "invokeCount": 1}
+    require_held_invoke_effect(BASE, after, {"code": 0, "message": HELD_INVOKE_UNKNOWN}, effect, receipt,
+                               {"released": True}, cancelled=True)
+    with pytest.raises(ObservationError, match="hid the possible action effect"):
+        require_held_invoke_effect(BASE, after, {"code": 0, "message": "Request cancelled"}, effect, receipt,
+                                   {"released": True}, cancelled=True)
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)
