@@ -228,15 +228,10 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         {
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
             var primary = (string?)request["operation"] == "bind_window_state_primary";
-            // A snapshot read is an ordinary observation carried over a private, higher-ceiling
-            // frame, so it keeps the ordinary route's no-helper shape.
-            if (primary || snapshot != (helper is not null)) return InvalidObservation(null);
+            if ((primary && snapshot) || (primary || snapshot) != (helper is not null))
+                return InvalidObservation(null);
             await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
             if (helper is not null && !ConnectedTo(helper)) return InvalidObservation(null);
-            if (snapshot &&
-                (helper is null || !GetNamedPipeServerProcessId(_pipe.SafePipeHandle, out var snapshotPid) ||
-                 snapshotPid != helper.Id || helper.HasExited))
-                throw new InvalidDataException("The snapshot pipe is not served by the owned helper.");
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
             var maximum = snapshot ? DiscoveryResponseJson.MaximumSnapshotFrameBytes
                 : primary ? MaximumFrameBytes : NativeUiDiscoveryContract.MaximumHelperBytes;

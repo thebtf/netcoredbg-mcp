@@ -94,7 +94,7 @@ jobs:
       - name: Exercise named retention and monitor data without starting a GUI or debugger
         env:
           SNAPSHOT_PROVIDER_SAMPLE: ${{ runner.temp }}/monitor-provider-frame.json
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests|FullyQualifiedName~AuthenticatedObservationReturnsTheWindowFromItsOwnRoute'
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -564,7 +564,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-035' && env.PARITY_SNAPSHOT_CASE == 'normal'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests'
+          --filter 'FullyQualifiedName~LegacyUiEventEvidenceTests|FullyQualifiedName~LegacyUiSnapshotEvidenceTests|FullyQualifiedName~AuthenticatedObservationReturnsTheWindowFromItsOwnRoute'
 
       - name: Check both snapshot frame ceilings before opening the WPF fixture
         if: env.PARITY_CARD == 'NCD-035' && env.PARITY_SNAPSHOT_CASE == 'large'

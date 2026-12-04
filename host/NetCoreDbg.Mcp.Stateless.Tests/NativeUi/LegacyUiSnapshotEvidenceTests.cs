@@ -463,7 +463,7 @@ public sealed class LegacyUiSnapshotEvidenceTests
             value["text"] = text;
             Assert.Equal(bytes, JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId = correlation, response = observation }).Length);
             var wire = JsonNode.Parse(Encode())!.AsObject();
-            var result = Call(decoder, "ObservationResult", request, wire["response"]!.AsObject());
+            var result = Call(decoder, "ObservationResult", request, wire["response"]!.AsObject(), false);
             var reply = (CallToolResult)Method(Registry, "PublishLegacySnapshot").Invoke(null,
                 ["s", args, "running", scope, (Func<bool>)(() => true), result])!;
             var body = Envelope(reply);
