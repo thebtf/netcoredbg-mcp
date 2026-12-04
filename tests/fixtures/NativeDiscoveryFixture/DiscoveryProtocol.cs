@@ -58,6 +58,7 @@ public static class DiscoveryContract
     public const string PostEnter = "post-enter";
     public const string CloseChild = "close-child";
     public const string PatternSample = "pattern-sample";
+    public const string AddPatternDuplicate = "add-pattern-duplicate";
     public const string ReplacePatternButton = "replace-pattern-button";
     public const string OpenPatternDropdown = "open-pattern-dropdown";
     public const string HidePatternRoot = "hide-pattern-root";
@@ -575,6 +576,7 @@ public static class DiscoveryCommands
         DiscoveryContract.PostEnter,
         DiscoveryContract.CloseChild,
         DiscoveryContract.PatternSample,
+        DiscoveryContract.AddPatternDuplicate,
         DiscoveryContract.ReplacePatternButton,
         DiscoveryContract.OpenPatternDropdown,
         DiscoveryContract.HidePatternRoot,

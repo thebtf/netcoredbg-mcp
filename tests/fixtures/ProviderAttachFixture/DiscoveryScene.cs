@@ -120,11 +120,7 @@ internal sealed class DiscoveryScene
             _patterns = new PatternScene(_directory, heldInvoke);
             content.Children.Add(_patterns.Root);
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_DUPLICATES") == "1")
-            {
-                _otherPatterns = new PatternScene();
-                AutomationProperties.SetAutomationId(_otherPatterns.Root, "SecondPatternGroup");
-                content.Children.Add(_otherPatterns.Root);
-            }
+                AddDuplicatePatterns(content);
         }
         else if (role == "main")
         {
@@ -212,6 +208,13 @@ internal sealed class DiscoveryScene
     /// name="selectedIndex"/> -1 leaves the grid with no selection at all, so the two
     /// grids stay distinguishable without any input the fixture would have to send.
     /// </summary>
+    private void AddDuplicatePatterns(Panel panel)
+    {
+        _otherPatterns = new PatternScene();
+        AutomationProperties.SetAutomationId(_otherPatterns.Root, "SecondPatternGroup");
+        panel.Children.Add(_otherPatterns.Root);
+    }
+
     private static DataGrid CreateDiscoveryGrid(string automationId, int selectedIndex)
     {
         var grid = new DataGrid
@@ -406,6 +409,12 @@ internal sealed class DiscoveryScene
                 return true;
             case DiscoveryContract.PatternSample:
                 return _patterns is not null || Refuse("pattern controls are not enabled");
+            case DiscoveryContract.AddPatternDuplicate:
+                if (_otherPatterns is not null || _patterns?.Root.Parent is not Panel patternPanel)
+                    return Refuse("no original single pattern group");
+                AddDuplicatePatterns(patternPanel);
+                patternPanel.UpdateLayout();
+                return true;
             case DiscoveryContract.SnapshotSample:
                 return _snapshotScene is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:
@@ -631,7 +640,11 @@ internal sealed class DiscoveryScene
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
             _focus?.Snapshot());
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
-        if (_otherPatterns?.Root.IsLoaded == true) observation["otherPatternControls"] = _otherPatterns.Observe();
+        if (_otherPatterns is not null && !_exitRequested)
+        {
+            if (!_otherPatterns.Root.IsLoaded) return;
+            observation["otherPatternControls"] = _otherPatterns.Observe();
+        }
         if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
         if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
         if (_namedButton is { IsLoaded: true } button && System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(button) is { } peer)

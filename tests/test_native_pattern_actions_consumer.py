@@ -40,6 +40,28 @@ def test_duplicate_action_requires_the_ambiguity_error_and_both_unchanged_receiv
         require_duplicate_refusal(source, {"patternControls": BASE}, AMBIGUOUS)
 
 
+@pytest.mark.parametrize("gap", [None, "already-present", "reset", "input", "stale"])
+def test_adding_a_duplicate_preserves_the_original_lifetime_counters(gap):
+    from .native_pattern_actions_consumer import require_late_duplicate
+
+    original = {**BASE, "invokeCount": 3, "checkedCount": 1, "checked": True}
+    before = {"seq": 10, "patternControls": original, "input": {"mainPointer": 0}}
+    after = {**before, "seq": 11, "otherPatternControls": dict(BASE)}
+    if gap == "already-present":
+        before["otherPatternControls"] = dict(BASE)
+    elif gap == "reset":
+        after["patternControls"] = dict(BASE)
+    elif gap == "input":
+        after["input"] = {"mainPointer": 1}
+    elif gap == "stale":
+        after["seq"] = 10
+    if gap is None:
+        require_late_duplicate(before, after)
+    else:
+        with pytest.raises(ObservationError):
+            require_late_duplicate(before, after)
+
+
 def test_three_state_result_requires_one_real_transition_and_no_sibling_effect():
     from .native_pattern_actions_consumer import require_tri_transition
     old = {**BASE, "edges": {"triState": "On", "triTransitions": 0, "readOnlyValue": 4}}

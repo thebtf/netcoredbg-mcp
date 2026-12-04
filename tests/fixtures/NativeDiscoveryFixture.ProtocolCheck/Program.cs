@@ -132,6 +132,14 @@ try
         Run(() => File.WriteAllText(commandPath, """{"seq": 4, "action": "snapshot-restore"}""")) &&
         DiscoveryCommands.TryRead(directory, 3) is { Action: DiscoveryContract.SnapshotRestore },
         "snapshot-restore was not accepted");
+    Check("only the target fixture can add a duplicate group",
+        Run(() =>
+        {
+            File.WriteAllText(commandPath, """{"seq": 4, "action": "add-pattern-duplicate"}""");
+            File.WriteAllText(Path.Combine(directory, DiscoveryContract.DecoyCommandFileName),
+                """{"seq": 4, "action": "add-pattern-duplicate"}""");
+        }) && DiscoveryCommands.TryRead(directory, 3) is { Action: DiscoveryContract.AddPatternDuplicate, Sequence: 4 }
+           && DiscoveryCommands.TryRead(directory, 3, decoy: true) is null, "duplicate group admitted in the wrong fixture");
     Check("unknown action is refused",
         Run(() => File.WriteAllText(commandPath, """{"seq": 4, "action": "click"}""")) &&
         DiscoveryCommands.TryRead(directory, 3) is null, "accepted unknown action");

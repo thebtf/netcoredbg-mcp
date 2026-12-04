@@ -39,7 +39,7 @@ NO_XPATH = (
 
 
 class PatternOracle(Oracle):
-    commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root")
+    commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root", "add-pattern-duplicate")
 
     def __init__(self, directory, framework, *, edges=False):
         super().__init__(directory)
@@ -206,22 +206,36 @@ def require_duplicate_refusal(before, after, error):
                 f"missing or changed duplicate receiver {key}")
 
 
-async def observe_duplicate_actions(wire, recorder, directory, bound, decoy):
+def require_late_duplicate(before, after):
+    require("otherPatternControls" not in before and isinstance(after.get("otherPatternControls"), dict),
+            "the second pattern group was not introduced after the unique receiver")
+    require(after["seq"] == before["seq"] + 1 and after["input"] == before["input"]
+            and after["patternControls"] == before["patternControls"],
+            "introducing duplicates reset or changed the original receiver")
+
+
+async def observe_duplicate_actions(wire, recorder, directory, bound, decoy, *, late=False):
     require(recorder.framework == "wpf" and recorder.cell == "primary", "duplicate WPF primary fixtures required")
     oracle = PatternOracle(directory, recorder.framework)
     oracle.sequence = read_observation(directory)["seq"]
     before = await oracle.snapshot(bound, wire.next_id)
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-duplicate-actions", witness[1], next_request=wire.next_id)
+    prefix = "candidate-safety/" if late else ""
+    if late:
+        added = await oracle.snapshot(bound, wire.next_id, action="add-pattern-duplicate")
+        require_late_duplicate(before, added)
+        before = added
     require(isinstance(before.get("otherPatternControls"), dict), "second WPF receiver not loaded")
     scoped = []
     for root, own, other in (("PatternGroup", "patternControls", "otherPatternControls"),
                               ("SecondPatternGroup", "otherPatternControls", "patternControls")):
         reply = await call(wire, "ui_toggle", {"automation_id": TOGGLE, "root_id": root})
         after = await oracle.snapshot(bound, wire.next_id)
-        require(not reply.error and reply.body.get("newState") == "On" and after[other] == before[other],
+        require(not reply.error and after[other] == before[other],
                 f"scoped selector did not isolate {root}: {reply.error}")
         require_effect(before[own], after[own], "ui_toggle")
+        toggle_result(reply.body, after[own])
         scoped.append(reply)
         before = after
     for tool, args in (("ui_toggle", {"automation_id": TOGGLE}), ("ui_expand", {"automation_id": BRANCH}),
@@ -230,7 +244,7 @@ async def observe_duplicate_actions(wire, recorder, directory, bound, decoy):
         reply = await call(wire, tool, args)
         after = await oracle.snapshot(bound, wire.next_id)
         require_duplicate_refusal(before, after, reply.error)
-        recorder.record("tool:" + tool, "duplicate ID refused without altering either owned receiver",
+        recorder.record(prefix + "tool:" + tool, "duplicate ID refused without altering either owned receiver",
                         {"refusal": reply.error, "first": after["patternControls"], "second": after["otherPatternControls"]},
                         [*scoped, reply] if tool == "ui_toggle" else [reply])
         before = after

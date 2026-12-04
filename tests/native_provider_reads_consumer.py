@@ -957,6 +957,8 @@ async def journey(
     )
     await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
                            check_envelope=require_envelope, preselected=assembled)
+    if assembled and framework == "wpf" and side == "candidate" and not fallback:
+        await patterns.observe_duplicate_actions(wire, recorder, oracle_dir, main_state, decoy, late=True)
     return recorder
 
 

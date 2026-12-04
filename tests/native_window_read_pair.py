@@ -240,6 +240,14 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             require(row["facts"] == captured["facts"] and row["calls"] == captured["raw"],
                                     f"{label}: selected-row replay differs from the original journey")
                         save(output / f"{label}-selected-selectors.json", replay)
+                        if profile == "primary" and framework == "wpf" and side == "candidate":
+                            safety = {}
+                            for tool in ("ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_select_items"):
+                                key = "candidate-safety/tool:" + tool
+                                require(key in observed.rows, f"{label}: missing late duplicate refusal for {tool}")
+                                row = observed.rows.pop(key)
+                                safety[key] = {"facts": row["facts"], "calls": row["raw"]}
+                            save(output / f"{label}-duplicate-safety.json", safety)
                     if lifetime is not None:
                         lifetime_results[side] = verify_lifetime(lifetime.trace)
                     sides[side] = observed
