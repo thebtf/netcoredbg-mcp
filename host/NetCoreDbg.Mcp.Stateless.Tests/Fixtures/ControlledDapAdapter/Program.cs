@@ -877,6 +877,8 @@ internal sealed class ControlledDapAdapter
                     ["supportsConfigurationDoneRequest"] = supportsConfigurationDone,
                     ["supportsTerminateRequest"] = supportsTerminate,
                 };
+                if (_options.VariablesResponseMode == "paging")
+                    initializeCapabilities["supportsVariablePaging"] = true;
                 if (!_options.OmitDelayedStackTraceLoading)
                 {
                     initializeCapabilities["supportsDelayedStackTraceLoading"] = _options.SupportsDelayedStackTraceLoading;
@@ -3002,7 +3004,13 @@ internal sealed class ControlledDapAdapter
             ];
             object[] indexed = Enumerable.Range(0, 4)
                 .Select(static index => (object)new { name = $"[{index}]", value = index.ToString(CultureInfo.InvariantCulture), variablesReference = 0 }).ToArray();
-            entries = [.. named, .. indexed];
+            entries = (arguments.TryGetProperty("filter", out var filter) ? filter.GetString() : null) switch
+            {
+                "named" => named,
+                "indexed" => indexed,
+                null => [.. named, .. indexed],
+                _ => throw new InvalidDataException("Invalid variable fixture filter."),
+            };
             var start = arguments.TryGetProperty("start", out var startElement) ? startElement.GetInt32() : 0;
             var count = arguments.TryGetProperty("count", out var countElement) ? countElement.GetInt32() : 0;
             entries = count == 0 ? entries.Skip(start).ToArray() : entries.Skip(start).Take(count).ToArray();

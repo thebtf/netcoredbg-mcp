@@ -9,6 +9,7 @@ run-name: >-
       inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
@@ -28,7 +29,17 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-035, NCD-029, NCD-038, NCD-046]
+        options:
+          [
+            NCD-027,
+            NCD-028,
+            NCD-008,
+            NCD-035,
+            NCD-029,
+            NCD-038,
+            NCD-040,
+            NCD-046,
+          ]
         default: NCD-027
         required: true
       scope:
@@ -92,6 +103,24 @@ permissions:
   contents: read
 
 jobs:
+  value-preflight:
+    name: State contract preflight / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Observe released value defaults and filtered paging
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging|FullyQualifiedName~LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults'
+
   console-inspection:
     name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038'
