@@ -44,7 +44,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=("wpf",)):
+def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=("wpf",), candidate_pins=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -75,7 +75,7 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks),
             "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
-    reference_bridge = inside(scratch / "reference-bridge/FlaUIBridge.exe")
+    reference_bridge = None if candidate_pins else inside(scratch / "reference-bridge/FlaUIBridge.exe")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id)
     stamp.update(
         card=card,
@@ -83,7 +83,7 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
         requestedProfiles=["fallback"] if fallback_only else ["primary", "fallback"],
         productStatus="NOT_QUALIFIED",
         fixtureDigests={framework: sha256(fixture) for framework, fixture in fixtures.items()},
-        referenceBridgeSha256=sha256(reference_bridge),
+        referenceBridgeSha256=sha256(reference_bridge) if reference_bridge is not None else None,
         stockDebuggerSha256=sha256(adapter),
     )
     if frameworks == ("wpf",):
@@ -91,19 +91,19 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
     root, output = scratch / "installed-read", scratch / "read-diagnostic"
     root.mkdir()
     output.mkdir()
-    wheel = fetch_wheel(root)
-    compare(
-        REFERENCE,
-        install_and_capture(root / "released", wheel, release_dependencies(root), adapter),
-    )
-    reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
+    reference = None
+    if not candidate_pins:
+        wheel = fetch_wheel(root)
+        compare(REFERENCE, install_and_capture(root / "released", wheel, release_dependencies(root), adapter))
+        reference = (root / "released/env/Scripts/netcoredbg-mcp.exe").resolve(strict=True)
+        stamp["wheelSha256"] = DIGEST
     candidate = unpack(package, root / "candidate")
     bridge = (candidate.parent / "bridge/FlaUIBridge.exe").resolve(strict=True)
     require(
         sha256(candidate) == stamp["hostSha256"] and bridge != reference_bridge,
         "wrong installed product or bridge",
     )
-    stamp.update(wheelSha256=DIGEST, candidateBridgeSha256=sha256(bridge))
+    stamp.update(candidateBridgeSha256=sha256(bridge), candidatePinsOnly=candidate_pins)
     save(output / "identity.json", stamp)
     sdk = shutil.which("dotnet")
     if sdk is None:
@@ -134,6 +134,8 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
                 ("reference", reference, reference_bridge if selected else None),
                 ("candidate", host, selected),
             ):
+                if side == "reference" and candidate_pins:
+                    continue
                 label = ("fallback-" if profile == "fallback" else "") + framework + "-" + side
                 try:
                     sides[side] = asyncio.run(
@@ -157,6 +159,10 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
                     cleanup.is_file() and drained(load(cleanup)),
                     f"{label}: cleanup unconfirmed; no further fixture may start",
                 )
+            if candidate_pins and "candidate" in sides:
+                row = sides["candidate"].rows["tool:ui_invoke"]
+                save(output / f"{cell}-pins.json", {"framework": framework, "profile": profile,
+                                                  "calls": row["raw"], "facts": row["facts"]})
             if set(sides) == {"reference", "candidate"}:
                 try:
                     save(
@@ -178,3 +184,7 @@ def run(card, tools, journey, *, fallback=None, fallback_only=False, frameworks=
         },
     )
     require(not errors, f"installed read discrepancies: {errors}")
+    if candidate_pins:
+        require({p.name for p in output.glob("*-pins.json")} ==
+                {f"{profile}-{f}-pins.json" for profile in ("primary", "fallback") for f in frameworks},
+                "missing candidate replacement observations")

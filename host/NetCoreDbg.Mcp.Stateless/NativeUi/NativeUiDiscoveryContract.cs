@@ -96,8 +96,10 @@ internal static class NativeUiDiscoveryContract
 
     internal static bool IsLegacyObservation(JsonObject result, JsonObject request, string processIdentity, long mainHwnd)
     {
-        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "error" or "errorType")))
+        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "observedElement" or "error" or "errorType")))
             return false;
+        if (result.ContainsKey("observedElement") && (Text(request, "tool") != "ui_find_element" ||
+            result.ContainsKey("error") || result.ContainsKey("target") || !IsRuntimeId(result["observedElement"]))) return false;
         if (result.ContainsKey("errorType") && (!result.ContainsKey("error") || Text(request, "tool") != "ui_find_element" ||
             Text(result, "errorType") != "element_not_found")) return false;
         if (result.ContainsKey("error"))

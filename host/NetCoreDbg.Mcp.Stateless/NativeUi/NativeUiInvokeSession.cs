@@ -150,7 +150,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                             request["maxDepth"]!.GetValue<int>(), request["maxChildren"]!.GetValue<int>()))
                         result = Refused("UNREADABLE");
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
-                        ((fallback.HasValue && result.ContainsKey("target")) ||
+                        ((fallback.HasValue && result.ContainsKey("target")) || (!fallback.HasValue && result.ContainsKey("observedElement")) ||
                          !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd)))
                     {
                         FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(

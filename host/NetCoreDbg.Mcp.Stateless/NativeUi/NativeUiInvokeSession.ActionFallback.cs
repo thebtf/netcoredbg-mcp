@@ -9,7 +9,7 @@ internal sealed partial class NativeUiInvokeSession
 {
     internal Task<JsonObject> ActNativeAsync(
         NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, UiActionKind kind,
-        UiActionRequest selector, Func<bool> authorizeDispatch, CancellationToken cancellationToken, JsonObject? selectedWindow = null)
+        UiActionRequest selector, Func<bool> authorizeDispatch, CancellationToken cancellationToken, JsonObject? selectedWindow = null, int[]? observedElement = null)
     {
         var request = new JsonObject
         {
@@ -21,6 +21,7 @@ internal sealed partial class NativeUiInvokeSession
             ["selector"] = NativeUiActionContract.BridgeSelector(selector),
         };
         if (selectedWindow is not null) request["selectedWindow"] = selectedWindow.DeepClone();
+        if (observedElement is not null) request["observedElement"] = new JsonArray(observedElement.Select(i => (JsonNode)JsonValue.Create(i)!).ToArray());
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
         {
             return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedInvalidArguments));

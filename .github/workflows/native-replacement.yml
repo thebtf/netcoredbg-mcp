@@ -29,7 +29,15 @@ on:
         description: Installed provider diagnostic (selection omits unrelated UI calls)
         type: choice
         default: all
-        options: [all, selection, selection-fallback, winforms-avalonia, invoke]
+        options:
+          [
+            all,
+            selection,
+            selection-fallback,
+            winforms-avalonia,
+            invoke,
+            invoke-pins,
+          ]
       mode:
         type: choice
         description: Expression check mode (auto checks without starting installed peers)
@@ -481,12 +489,14 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'Window discovery requires an isolated interactive desktop.' }
           $scratch = $env:PARITY_SCRATCH
-          $archive = Join-Path $scratch 'reference-bridge-source.zip'
-          git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
-          $source = Join-Path $scratch 'reference-source'
-          Expand-Archive -LiteralPath $archive -DestinationPath $source
-          dotnet publish (Join-Path $source 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'reference-bridge')
-          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
+          if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -ne 'invoke-pins') {
+            $archive = Join-Path $scratch 'reference-bridge-source.zip'
+            git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
+            $source = Join-Path $scratch 'reference-source'
+            Expand-Archive -LiteralPath $archive -DestinationPath $source
+            dotnet publish (Join-Path $source 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'reference-bridge')
+          }
+          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
           if ($env:PARITY_MODE -eq 'qualification') {
             dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
             $fixtures += 'SmokeTestApp', 'AvaloniaSmokeApp'
@@ -499,7 +509,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput'
+          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind'
 
       - name: Compare installed provider reads and actions on the selected owned fixtures
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'

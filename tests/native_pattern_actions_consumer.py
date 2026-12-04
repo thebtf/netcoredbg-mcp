@@ -205,7 +205,7 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         previous = current
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False):
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False):
     oracle = PatternOracle(directory)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
@@ -217,7 +217,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     tools = ("ui_invoke",) if invoke_only else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     calls = {tool: [] for tool in tools}
     facts = {tool: [] for tool in tools}
-    if not selection_only:
+    if not selection_only and not pins_only:
         cases = [{"automation_id": "PatternInvoke"}]
         if invoke_only:
             cases += [{"name": "Pattern action"},
@@ -254,27 +254,34 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     if invoke_only and recorder.side == "candidate":
         marker = {"automation_id": "PatternInvoke"}
         found = await call(wire, "ui_find_element", marker)
-        require(found.error is None and found.body.get("automationId") == "PatternInvoke", "original button was not observed")
-        if not fallback:
-            pinned = await call(wire, "ui_invoke", marker)
-            current = await oracle.sample(bound, wire.next_id)
-            require(pinned.error is None and pinned.body.get("method") == "InvokePattern", "initial pin did not work")
-            require_effect(previous, current, "ui_invoke")
-            previous = current
+        initial = await oracle.sample(bound, wire.next_id)
+        require(found.error is None and found.body.get("automationId") == "PatternInvoke" and initial == previous,
+                "finding the original button failed or changed the receiver")
+        pinned = await call(wire, "ui_invoke", marker)
+        current = await oracle.sample(bound, wire.next_id)
+        require(pinned.error is None and pinned.body.get("method") == "InvokePattern", "initial pin did not work")
+        require_effect(initial, current, "ui_invoke")
         replaced = await oracle.sample(bound, wire.next_id, action="replace-pattern-button")
-        require(replaced == previous, "replacing the button dispatched an action")
+        require(replaced == current, "replacing the button dispatched an action")
         stale = await call(wire, "ui_invoke", marker)
         current = await oracle.sample(bound, wire.next_id)
-        require(bool(stale.error), "an old find authorized invoking a replacement")
+        require(stale.error == ("The session, process, main window, or the element resolved for this action changed before dispatch."
+                                if fallback else "The invocation target changed since the previous find."),
+                f"the stale identity was not the reason for refusal: {stale.envelope}")
         require_effect(replaced, current, "ui_invoke", refused=True)
         replacement = await call(wire, "ui_find_element", marker)
-        require(replacement.error is None and replacement.body.get("automationId") == "PatternInvoke", "no replacement button")
-        if not fallback:
-            fresh = await call(wire, "ui_invoke", marker)
-            current = await oracle.sample(bound, wire.next_id)
-            require(fresh.error is None and fresh.body.get("method") == "InvokePattern"
-                    and current == {**replaced, "replacementInvokeCount": replaced["replacementInvokeCount"] + 1},
-                    "freshly selected replacement did not receive exactly one invocation")
+        after_find = await oracle.sample(bound, wire.next_id)
+        require(replacement.error is None and replacement.body.get("automationId") == "PatternInvoke" and after_find == current,
+                "fresh replacement lookup failed or changed its receiver")
+        fresh = await call(wire, "ui_invoke", marker)
+        newest = await oracle.sample(bound, wire.next_id)
+        require(fresh.error is None and fresh.body.get("method") == "InvokePattern"
+                and newest == {**replaced, "replacementInvokeCount": replaced["replacementInvokeCount"] + 1},
+                "freshly selected replacement did not receive exactly one invocation")
+        if pins_only:
+            calls["ui_invoke"].extend([found, pinned, stale, replacement, fresh])
+            facts["ui_invoke"].append({"originalBefore": initial, "afterOriginal": replaced, "staleRefusal": stale.error,
+                                       "afterStale": current, "afterFreshFind": after_find, "afterFreshInvoke": newest})
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
     for tool in tools:

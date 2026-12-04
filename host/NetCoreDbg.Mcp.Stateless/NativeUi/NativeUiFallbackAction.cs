@@ -130,10 +130,17 @@ internal static class NativeUiFallbackAction
                 }
                 window = NativeUiFallbackDiscovery.WindowIdentity(hwnd, id);
             }
+            var observedElement = request.ContainsKey("observedElement")
+                ? NativeUiActionContract.ReadPreparedRuntimeId(request["observedElement"]) : null;
+            if (observedElement is not null && (kind != UiActionKind.Invoke || window is null || observedElement.Length == 0))
+            {
+                Write(pipe, launch, correlationId, Refused(NativeUiActionContract.RefusedInvalidArguments));
+                return 0;
+            }
             bool Current() => window is not null && NativeUiFallbackReader.Revalidate(automation, owner, launch, window);
             int[] elementRuntimeId;
             var prepared = kind == UiActionKind.Invoke
-                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, null, out elementRuntimeId)
+                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, observedElement, null, out elementRuntimeId)
                 : NativeUiFallbackReader.PrepareAction(automation, top, launch, actionSelector, kind, out _, out elementRuntimeId);
             Write(pipe, launch, correlationId, prepared);
             if (NativeUiActionContract.ReadStatus(prepared) != "ready")
@@ -150,7 +157,7 @@ internal static class NativeUiFallbackAction
             }
 
             var result = kind == UiActionKind.Invoke
-                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, elementRuntimeId, out _)
+                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, observedElement, elementRuntimeId, out _)
                 : NativeUiFallbackReader.ExecuteAction(automation, top, launch, actionSelector, kind, elementRuntimeId);
             Write(pipe, launch, correlationId, result);
             return 0;

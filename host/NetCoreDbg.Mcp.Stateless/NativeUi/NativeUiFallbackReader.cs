@@ -236,19 +236,27 @@ internal static partial class NativeUiFallbackReader
 
             scope = root.Element!;
             if (selector.Count == 0)
-                return NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(scope), null);
+                return ObservedFind(window, scope);
         }
 
         var found = Search(automation, scope, automationId, name, controlType, envelope.ProcessId, rootHwnd);
         return found.Outcome switch
         {
-            SearchOutcome.Unique => NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(found.Element!), null),
+            SearchOutcome.Unique => ObservedFind(window, found.Element!),
             SearchOutcome.Ambiguous => NativeUiFallbackDiscovery.Respond(window, null,
                 NativeUiFallbackDiscovery.AmbiguousReason(criteria, found.Matches)),
             // An in-scope element the provider could not read is not an absent element.
             SearchOutcome.Unobservable => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
             _ => NativeUiFallbackDiscovery.Missing(window, criteria),
         };
+    }
+
+    private static JsonObject ObservedFind(JsonObject window, IUIAutomationElement element)
+    {
+        var result = NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(element), null);
+        if (ReadRuntimeId(element) is { Length: > 0 } id)
+            result["observedElement"] = new JsonArray(id.Select(i => (JsonNode)JsonValue.Create(i)!).ToArray());
+        return result;
     }
 
     /// <summary>

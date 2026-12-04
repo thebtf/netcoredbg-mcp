@@ -27,7 +27,7 @@ internal sealed partial class NativeSceneSessionBinding
     /// </summary>
     internal Task<JsonObject> ActAsync(
         UiActionKind kind, UiActionRequest selector, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
-        JsonObject? selectedWindow = null)
+        JsonObject? selectedWindow = null, int[]? observedElement = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return Task.FromResult(NativeUiActionTransport.Refused("DEBUG_SESSION_NOT_FOUND"));
@@ -61,6 +61,6 @@ internal sealed partial class NativeSceneSessionBinding
             return Task.FromResult(Current() ? NativeUiActionContract.UnbridgedSelection(selector)
                 : NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE"));
 
-        return _uiInvoke.ActNativeAsync(launch, target, hwnd, kind, selector, Current, cancellationToken, selectedWindow);
+        return _uiInvoke.ActNativeAsync(launch, target, hwnd, kind, selector, Current, cancellationToken, selectedWindow, observedElement);
     }
 }

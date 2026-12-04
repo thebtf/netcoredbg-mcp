@@ -143,7 +143,7 @@ public sealed class NativeUiActionContractTests
             ("root_id", "Group"), ("xpath", null));
         Assert.True(Accepts("Invoke", issued));
         Assert.True(JsonNode.DeepEquals(Released("ui_invoke")["inputSchema"], JsonNode.Parse(Constant("SchemaInvoke"))));
-        foreach (var key in new[] { "expectedTarget", "processId", "selectedWindow", "elementRuntimeId", "allowPhysicalFallback" })
+        foreach (var key in new[] { "expectedTarget", "processId", "selectedWindow", "elementRuntimeId", "observedElement", "_uniqueForInvoke", "allowPhysicalFallback" })
             Assert.False(Accepts("Invoke", Arguments((key, "external"))));
     }
 

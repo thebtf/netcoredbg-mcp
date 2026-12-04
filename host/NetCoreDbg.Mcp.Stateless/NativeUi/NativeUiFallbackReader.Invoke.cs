@@ -9,7 +9,7 @@ internal static partial class NativeUiFallbackReader
     // Invoked only by the separately authorized action pipe, never by Observe().
     internal static JsonObject BoundInvoke(CUIAutomation8Class automation, IUIAutomationElement top,
         NativeUiFallbackLaunch launch, JsonObject window, JsonObject selector, Func<bool> current,
-        int[]? prepared, out int[] runtimeId)
+        int[]? observedElement, int[]? prepared, out int[] runtimeId)
     {
         runtimeId = [];
         if (!NativeUiActionContract.TryReadSelector(UiActionKind.Invoke, selector, out var request) ||
@@ -35,6 +35,7 @@ internal static partial class NativeUiFallbackReader
         var identity = ReadRuntimeId(element);
         if (unique.Outcome != SearchOutcome.Unique || unique.Element is null || identity is not { Length: >= 1 and <= 64 } ||
             ReadRuntimeId(unique.Element) is not { } exact || !identity.AsSpan().SequenceEqual(exact) ||
+            (observedElement is not null && !identity.AsSpan().SequenceEqual(observedElement)) ||
             (prepared is not null && !identity.AsSpan().SequenceEqual(prepared)) ||
             !InvokeBelongsToRoot(automation, element, launch, window))
             return RefusedAction(NativeUiActionContract.RefusedTargetChanged);
