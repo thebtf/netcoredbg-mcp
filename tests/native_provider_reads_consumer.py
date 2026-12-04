@@ -486,7 +486,7 @@ def selected_xpath_evidence(answer, before, after, framework, side, fallback):
 
 
 async def selected_xpath_reads(wire, recorder, directory, main, decoy, fallback):
-    controls = patterns.PatternOracle(directory, recorder.framework)
+    controls = patterns.PatternOracle(directory, recorder.framework, edges=True)
     controls.sequence = read_observation(directory)["seq"]
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-selected-selectors", witness[1], next_request=wire.next_id)
@@ -660,7 +660,8 @@ async def journey(
     """
     require(not invoke_reply_loss or (framework == "wpf" and side == "candidate" and not fallback),
             "held invoke requires the installed native primary WPF profile")
-    held_invoke = uuid4().hex if invoke_reply_loss else None
+    terminal_hold = assembled and framework == "wpf" and side == "candidate" and not fallback
+    held_invoke = uuid4().hex if invoke_reply_loss or terminal_hold else None
     oracle = Oracle(oracle_dir)
     recorder = Recorder(framework, side, "fallback" if fallback else "primary")
     require(oracle_dir != decoy_dir, "the oracle and the decoy must be different directories")
@@ -676,7 +677,7 @@ async def journey(
             "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1",
                     "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only or pattern_edges or assembled else "0",
                     "NATIVE_DISCOVERY_PATTERN_DUPLICATES": "1" if duplicate_ids else "0",
-                    "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke else "0",
+                    "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke or assembled else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
                     "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0",
                     "NATIVE_DISCOVERY_EMPTY_READ": "1" if selectors_only in ("provider-read-gaps", "provider-read-repair") else "0"},
@@ -708,7 +709,7 @@ async def journey(
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
-    if held_invoke:
+    if invoke_reply_loss:
         await patterns.observe_invoke_reply_loss(wire, recorder, oracle_dir, main_state, decoy, held_invoke,
                                                  cancel=invoke_reply_loss == "invoke-cancel")
         return recorder
@@ -955,10 +956,16 @@ async def journey(
         {"windows": sorted(after["windows"]), "input": after["input"]},
         [by_name, text],
     )
-    await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
-                           check_envelope=require_envelope, preselected=assembled)
-    if assembled and framework == "wpf" and side == "candidate" and not fallback:
+    owned_patterns = await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
+                                            check_envelope=require_envelope, assembled=assembled)
+    if assembled:
+        require(owned_patterns is not None, "no independent owned pattern witness")
+        await patterns.observe_pattern_edges(wire, recorder, oracle_dir, main_state, decoy, fallback,
+                                             owned_patterns=owned_patterns)
+    if terminal_hold:
         await patterns.observe_duplicate_actions(wire, recorder, oracle_dir, main_state, decoy, late=True)
+        await patterns.observe_invoke_reply_loss(wire, recorder, oracle_dir, main_state, decoy, held_invoke,
+                                                 cancel=True, assembled=True)
     return recorder
 
 

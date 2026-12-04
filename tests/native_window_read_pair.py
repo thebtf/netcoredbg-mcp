@@ -233,6 +233,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         at_idle=at_idle if first_provider else None,
                         after_stop=after_stop, reopen=lifetime.reopen if lifetime is not None else None,
                         configured_bridge=profile == "configured-prior",
+                        archive_held_invoke=first_provider and side == "candidate",
                     ))
                     if provider_idle:
                         from .native_provider_coverage import indexed_calls, replay_selected_xpath
@@ -247,6 +248,12 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             require(row["facts"] == captured["facts"] and row["calls"] == captured["raw"],
                                     f"{label}: selected-row replay differs from the original journey")
                         save(output / f"{label}-selected-selectors.json", replay)
+                        stages = {key: {"facts": row["facts"], "calls": row["raw"]}
+                                  for key, row in observed.rows.items() if not key.startswith("candidate-safety/") }
+                        save(output / f"{label}-provider-stages.json", stages)
+                        tri = stages["edges/tool:ui_toggle"]["facts"]["cases"]
+                        if any(case.get("cycleObserved") is False for case in tri):
+                            errors[label] = "the hosted provider did not establish the three-state cycle"
                         if profile == "primary" and framework == "wpf" and side == "candidate":
                             safety = {}
                             for tool in ("ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_select_items"):
@@ -254,7 +261,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                 require(key in observed.rows, f"{label}: missing late duplicate refusal for {tool}")
                                 row = observed.rows.pop(key)
                                 safety[key] = {"facts": row["facts"], "calls": row["raw"]}
-                            save(output / f"{label}-duplicate-safety.json", safety)
+                            held = observed.rows.pop("candidate-safety/held-invoke")
+                            safety["candidate-safety/held-invoke"] = {"facts": held["facts"], "calls": held["raw"]}
+                            save(output / f"{label}-provider-safety.json", safety)
                     if lifetime is not None:
                         lifetime_results[side] = verify_lifetime(lifetime.trace)
                     sides[side] = observed

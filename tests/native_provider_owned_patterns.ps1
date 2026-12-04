@@ -55,9 +55,10 @@ function Get-NamedReceiver([string]$Id, [string]$Name, [Windows.Automation.Autom
 }
 
 $button = Get-NamedReceiver 'PatternInvoke' 'Pattern action' ([Windows.Automation.InvokePattern]::Pattern)
+$tri = Get-NamedReceiver 'PatternTriState' 'Three states' ([Windows.Automation.TogglePattern]::Pattern)
 $process.Refresh()
 if ($process.HasExited -or $process.StartTime.ToUniversalTime().Ticks -ne $ExpectedStartTicks)
 {
     throw 'The target process retired during provider inspection.'
 }
-[ordered]@{ pid = $TargetPid; started = "$ExpectedStartTicks"; hwnd = "$WindowHandle"; button = $button } | ConvertTo-Json -Compress -Depth 5
+[ordered]@{ pid = $TargetPid; started = "$ExpectedStartTicks"; hwnd = "$WindowHandle"; button = $button; tri = $tri } | ConvertTo-Json -Compress -Depth 5

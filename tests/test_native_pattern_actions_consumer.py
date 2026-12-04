@@ -121,6 +121,20 @@ def test_held_invoke_requires_one_owned_click_and_an_unknown_reply(gap):
             require_held_invoke_effect(before, after, reply, effect, identity, returned)
 
 
+def test_terminal_hold_is_one_more_activation_without_resetting_running_counters():
+    from .native_pattern_actions_consumer import HELD_INVOKE, HELD_INVOKE_UNKNOWN, require_held_invoke_effect
+
+    identity = {"token": "case", "pid": 47, "ordinal": 1}
+    effect = {**identity, "automationId": HELD_INVOKE, "runtime": "8.0.34", "wpf": "8.0.34+build"}
+    before = {**BASE, "invokeCount": 4, "selectionChangedCount": 3, "selected": [1, 2]}
+    after = {**before, "invokeCount": 5}
+    error = {"code": 0, "message": HELD_INVOKE_UNKNOWN}
+    require_held_invoke_effect(before, after, error, effect, identity, {"released": True}, cancelled=True)
+    with pytest.raises(ObservationError, match="expected.*observed"):
+        require_held_invoke_effect(before, {**after, "invokeCount": 1}, error, effect, identity,
+                                   {"released": True}, cancelled=True)
+
+
 def test_cancellation_after_a_click_cannot_be_reported_as_ordinary_cancellation():
     from .native_pattern_actions_consumer import HELD_INVOKE, HELD_INVOKE_UNKNOWN, require_held_invoke_effect
 

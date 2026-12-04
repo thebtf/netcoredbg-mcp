@@ -261,7 +261,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
-                       journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False):
+                       journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
+                      archive_held_invoke=False):
     if journey is None:
         if cell == "fallback":
             from .native_window_fallback_consumer import fallback_journey as journey
@@ -283,6 +284,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [host, "--project", fixture.parent]
+    holds_reply = archive_held_invoke or os.environ.get("PROVIDER_SLICE") in ("invoke-reply-loss", "invoke-cancel")
     shares = {"peer": {}, "decoy": {}}
     frames = []
     try:
@@ -363,7 +365,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 not any(p.name.lower().startswith(("python", "pypy")) for p in images),
                 "candidate launched Python",
             )
-        if os.environ.get("PROVIDER_SLICE") in ("invoke-reply-loss", "invoke-cancel"):
+        if holds_reply:
             require(sorted(path.name for path in oracle.glob("invoke-effect-*.json")) == ["invoke-effect-1.json"],
                     "a further provider action was observed during teardown")
         if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("controls", "control-focus"):
@@ -392,7 +394,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 shutil.copyfile(
                     root / "witnesses.jsonl", output / f"{label}-{root.name}-witnesses.jsonl"
                 )
-        if os.environ.get("PROVIDER_SLICE") in ("invoke-reply-loss", "invoke-cancel"):
+        if holds_reply:
             for path in sorted(oracle.glob("invoke-*.json")):
                 shutil.copyfile(path, output / f"{label}-{path.name}")
         for peer in ("peer", "decoy"):

@@ -98,12 +98,14 @@ def require_tri_transition(before, after, reply):
             f"tri-state response does not match exactly one isolated transition: {actual}")
 
 
-async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback, *, repair=False):
+async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback, *, repair=False, owned_patterns=None):
+    assembled = owned_patterns is not None
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
     before = await oracle.sample(bound, wire.next_id)
     require(before["edges"] == {"triState": "On", "triTransitions": 0, "readOnlyValue": 4, "pointerDown": 0, "keyDown": 0} and
-            before["selected"] == [2] and before["value"] == 0, "fixture does not expose its initial edge states")
+            (assembled or (before["selected"] == [2] and before["value"] == 0)),
+            "fixture does not expose its initial edge states")
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-pattern-edges", witness[1], next_request=wire.next_id)
     rows, facts = {}, {}
@@ -125,7 +127,17 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
                 {"automationId": None, "name": None, "controlType": None} and data.get("requested", {}).get("automationId") == missing and
                 data.get("backend_result", {}).get("action") == "ui_toggle", "wrong exact-ID refusal or unintended effect")
         note("ui_toggle", refusal, {"blocked": data})
-    for _ in range(0 if repair else 3):
+    cycles = 0 if repair else 3
+    if assembled and recorder.framework == "avalonia" and not fallback:
+        exact, after = await checked("ui_find_element", {"automation_id": "PatternTriState"})
+        require(after == before, "read-only three-state identity lookup changed a receiver")
+        tri = owned_patterns["tri"]
+        found = not exact.error and exact.body.get("automationId") == "PatternTriState" and "Toggle" in (exact.body.get("patterns") or [])
+        if not (tri["ids"] == 1 and (tri["receiver"] or {}).get("hasPattern") is True and found):
+            note("ui_toggle", exact, {"cycleObserved": False, "provider": tri,
+                                     "read": {k: exact.body.get(k) for k in ("automationId", "patterns", "status")}})
+            cycles = 0
+    for _ in range(cycles):
         reply, after = await checked("ui_toggle", {"automation_id": "PatternTriState"})
         require(not reply.error, f"three-state provider refused: {reply.error}")
         if reply.body.get("status") == "BLOCKED":
@@ -196,7 +208,8 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-pattern-edges", foreign, next_request=wire.next_id)
     for tool, calls in rows.items():
-        recorder.record("tool:" + tool, "provider edge states checked against independent counters", {"cases": facts[tool]}, calls)
+        key = ("edges/" if assembled else "") + "tool:" + tool
+        recorder.record(key, "provider edge states checked against independent counters", {"cases": facts[tool]}, calls)
 
 
 AMBIGUOUS = "More than one element matches the requested selector in the bound window."
@@ -205,7 +218,8 @@ AMBIGUOUS = "More than one element matches the requested selector in the bound w
 def require_duplicate_refusal(before, after, error):
     require(error == AMBIGUOUS, f"wrong duplicate action response: {error!r}")
     for key in ("patternControls", "otherPatternControls"):
-        require(isinstance(before.get(key), dict) and set(before[key]) == FIELDS and after.get(key) == before[key],
+        require(isinstance(before.get(key), dict) and set(before[key]) in (FIELDS, FIELDS | {"edges"})
+                and after.get(key) == before[key],
                 f"missing or changed duplicate receiver {key}")
 
 
@@ -234,7 +248,7 @@ def require_late_duplicate(before, after):
 
 async def observe_duplicate_actions(wire, recorder, directory, bound, decoy, *, late=False):
     require(recorder.framework == "wpf" and recorder.cell == "primary", "duplicate WPF primary fixtures required")
-    oracle = PatternOracle(directory, recorder.framework)
+    oracle = PatternOracle(directory, recorder.framework, edges=late)
     oracle.sequence = read_observation(directory)["seq"]
     before = await oracle.snapshot(bound, wire.next_id)
     witness = await decoy.bracket()
@@ -615,14 +629,14 @@ def require_held_invoke_effect(before, after, envelope, effect, expected, return
     require_effect(before, after, "ui_invoke")
 
 
-async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, token, *, cancel=False):
+async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, token, *, cancel=False, assembled=False):
     require(recorder.side == "candidate" and recorder.framework == "wpf" and recorder.cell == "primary",
             "reply-loss capture admits only the native primary WPF receiver")
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
     before = await oracle.sample(bound, wire.next_id)
-    require(before["invokeCount"] == before["buttonPointerCount"] == before["edges"]["keyDown"] == 0,
-            "the fixture started with an input or activation")
+    require(before["buttonPointerCount"] == before["edges"]["pointerDown"] == before["edges"]["keyDown"] == 0
+            and (assembled or before["invokeCount"] == 0), "the fixture recorded unexpected input or activation")
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-invoke-reply-loss", witness[1], next_request=wire.next_id)
     effect_path = directory / "invoke-effect-1.json"
@@ -655,7 +669,8 @@ async def observe_invoke_reply_loss(wire, recorder, directory, bound, decoy, tok
     require(sorted(p.name for p in directory.glob("invoke-effect-*.json")) == [effect_path.name], "the provider was invoked again")
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-invoke-reply-loss", foreign, next_request=wire.next_id)
-    recorder.record("tool:ui_invoke", "real button activation before the caller cancelled" if cancel
+    key = "candidate-safety/held-invoke" if assembled else "tool:ui_invoke"
+    recorder.record(key, "real button activation before the caller cancelled" if cancel
                     else "real button activation before the owned helper reply deadline",
                     {"effect": effect, "afterClientReply": returned, "activations": after["invokeCount"] - before["invokeCount"]}, [answer])
 
@@ -731,25 +746,26 @@ async def inspect_owned_patterns(bound):
     return json.loads(result.stdout)
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, preselected=False):
-    oracle = PatternOracle(directory, recorder.framework)
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, assembled=False):
+    oracle = PatternOracle(directory, recorder.framework, edges=assembled)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
-    require(previous["selected"] == ([2] if fallback or preselected else [])
-            and not any(v for k, v in previous.items() if k != "selected"),
+    require(previous["selected"] == ([2] if fallback or assembled else [])
+            and not any(v for k, v in previous.items() if k not in ("selected", "edges")),
             f"pattern controls did not start in their fixture-owned state: {previous}")
     decoy_before = await decoy.bracket()
     witness_log(decoy.directory, "before-patterns", decoy_before[1], next_request=wire.next_id)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     calls = {tool: [] for tool in tools}
     facts = {tool: [] for tool in tools}
+    owned_patterns = None
     if not selection_only and not pins_only and not controls_only:
         cases = [{"automation_id": "PatternInvoke"}]
-        if preselected:
-            proof = await inspect_owned_patterns(bound)
-            witness_log(directory, "owned-provider-patterns", proof, next_request=wire.next_id)
-            require_invoke_witness(proof, bound)
-        if invoke_only or preselected:
+        if assembled:
+            owned_patterns = await inspect_owned_patterns(bound)
+            witness_log(directory, "owned-provider-patterns", owned_patterns, next_request=wire.next_id)
+            require_invoke_witness(owned_patterns, bound)
+        if invoke_only or assembled:
             cases += [{"name": "Pattern action"},
                       {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
                       {"xpath": "//*[@AutomationId='PatternInvoke']"}]
@@ -772,7 +788,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, recorder.framework)
     if not invoke_only and not controls_only:
         await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope,
-                                recorder.framework, assembled=preselected)
+                                recorder.framework, assembled=assembled)
     if invoke_only and recorder.side == "candidate":
         marker = {"automation_id": "PatternInvoke"}
         found = await call(wire, "ui_find_element", marker)
@@ -816,6 +832,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     for tool in tools:
         recorder.record("tool:" + tool, f"{tool}: compared the public reply with independent {recorder.framework} state",
                         {"observations": facts[tool]}, calls[tool])
+    return owned_patterns
 
 
 async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, *, expand_only=False):
