@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
@@ -7,16 +9,39 @@ namespace ProviderAttachFixture;
 
 internal sealed class SnapshotScene
 {
+    private const string LargeAutomationId = "SnapshotLargeText";
+    private const int LargeCharacterCount = 270_000;
+
     private readonly StackPanel _panel = new();
     private readonly Button _changed = Item("SnapshotChanged");
+    private string? _lastLargeText;
+    private string? _lastLargeDigest;
     internal GroupBox Root { get; } = new();
 
-    internal SnapshotScene()
+    internal TextBox? Large { get; }
+
+    internal SnapshotScene(bool large = false)
     {
         AutomationProperties.SetAutomationId(Root, "SnapshotGroup");
         Root.Content = _panel;
         _panel.Children.Add(_changed);
         _panel.Children.Add(Item("SnapshotKept"));
+
+        if (!large) return;
+        Large = new TextBox
+        {
+            Text = new string('L', LargeCharacterCount),
+            IsReadOnly = true,
+            AcceptsReturn = false,
+            TextWrapping = TextWrapping.NoWrap,
+            Width = 420,
+            Height = 96,
+            Margin = new Thickness(0, 8, 0, 0),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        AutomationProperties.SetAutomationId(Large, LargeAutomationId);
+        AutomationProperties.SetName(Large, LargeAutomationId);
     }
 
     private static Button Item(string id)
@@ -59,5 +84,17 @@ internal sealed class SnapshotScene
         foreach (UIElement element in _panel.Children)
             rows.Add(AutomationProperties.GetAutomationId(element), element.IsEnabled);
         return rows;
+    }
+
+    internal JsonObject? ObserveLarge()
+    {
+        if (Large is null) return null;
+        var text = Large.Text ?? string.Empty;
+        if (!ReferenceEquals(text, _lastLargeText))
+        {
+            _lastLargeDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+            _lastLargeText = text;
+        }
+        return new JsonObject { ["length"] = text.Length, ["sha256"] = _lastLargeDigest };
     }
 }

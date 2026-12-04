@@ -101,8 +101,12 @@ internal sealed class DiscoveryScene
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
             {
-                _snapshotScene = new SnapshotScene();
+                _snapshotScene = new SnapshotScene(
+                    Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOT_LARGE") == "1");
                 content.Children.Add(_snapshotScene.Root);
+                // Keep the large field outside the monitor group so its default rows stay unchanged.
+                if (_snapshotScene.Large is { } large)
+                    content.Children.Add(large);
             }
         }
 
@@ -516,6 +520,7 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
         if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
+        if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
         _writer.Write(observation, force);
     }
 }

@@ -38,7 +38,7 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
-def run(card, tools, journey, *, fallback=None, after_stop=None):
+def run(card, tools, journey, *, fallback=None, after_stop=None, primary_only=False):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -46,7 +46,8 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
     qualifying = card == "NCD-035" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
     require(
-        env["PARITY_CARD"] == card and (mode == "owned-reads" or qualifying or lifetime_only),
+        env["PARITY_CARD"] == card and (mode == "owned-reads" or qualifying or lifetime_only)
+        and (not primary_only or mode == 'owned-reads'),
         "wrong hosted read scope",
     )
     run_id, attempt, job_id = (
@@ -79,6 +80,8 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
         referenceBridgeSha256=sha256(reference_bridge),
         stockDebuggerSha256=sha256(adapter),
     )
+    if primary_only:
+        stamp["diagnostic"] = "large-snapshot-acquisition"
     root = scratch / "installed-read"
     output = scratch / ("evidence" if qualifying else "read-diagnostic")
     root.mkdir()
@@ -111,7 +114,7 @@ def run(card, tools, journey, *, fallback=None, after_stop=None):
 
     lifetime_results = {}
     for profile, callback in (("primary", journey), ("fallback", fallback or journey)):
-        if lifetime_only and profile != "primary":
+        if (lifetime_only or primary_only) and profile != "primary":
             continue
         host, selected = candidate, bridge
         if profile == "fallback":

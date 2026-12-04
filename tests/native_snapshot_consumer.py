@@ -8,12 +8,15 @@ the receipt admits exactly one trace file per key and refuses a profile outside 
 """
 
 import asyncio
+import os
+from hashlib import sha256
 
 from .native_window_discovery_consumer import (
     Call,
     DecoyOracle,
     ObservationError,
     Oracle,
+    Recorder,
     call,
     read_observation,
     require,
@@ -37,6 +40,8 @@ MUTABLE = "SnapshotChanged"
 KEPT = "SnapshotKept"
 ADDED = "SnapshotAdded"
 FIELDS = ["enabled"]
+LARGE_TEXT_LENGTH = 270_000
+LARGE_TEXT_SHA256 = sha256(b"L" * LARGE_TEXT_LENGTH).hexdigest()
 #: Every frozen selector property of <c>ui_snapshot</c> bound to the same named control,
 #: so the primary and fallback peers each answer it rather than sharing one query path.
 SNAPSHOT_SELECTORS = (
@@ -58,7 +63,7 @@ class SnapshotOracle(Oracle):
             self.sequence = latest
         return super().send(action)
 
-    async def observe(self, action, next_request):
+    async def observe(self, action, next_request, *, large=False):
         seq = self.send(action)
         async with asyncio.timeout(25):
             while True:
@@ -69,6 +74,12 @@ class SnapshotOracle(Oracle):
                         f"the fixture refused {action}",
                     )
                     fixture = state(raw, required=("main",))
+                    if large:
+                        observed = raw.get("snapshotLargeText")
+                        require(observed == {"length": LARGE_TEXT_LENGTH, "sha256": LARGE_TEXT_SHA256},
+                                "the owned UI field does not contain the expected text")
+                        witness_log(self.directory, action, raw, next_request=next_request)
+                        return fixture, observed
                     values = raw.get("snapshotControls")
                     if (
                         not isinstance(values, dict)
@@ -389,6 +400,63 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     return recorder
 
 
+async def large_snapshot_journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side):
+    require(framework == 'wpf' and oracle_dir != decoy_dir, 'expected a separate owned WPF fixture')
+    oracle = SnapshotOracle(oracle_dir)
+    decoy = DecoyOracle(decoy_dir)
+    launch = await call(wire, 'start_debug', {
+        'program': str(fixture_dll), 'cwd': str(fixture_dll.parent), 'pre_build': False,
+        'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), 'NATIVE_DISCOVERY_SNAPSHOTS': '1',
+                'NATIVE_DISCOVERY_SNAPSHOT_LARGE': '1'},
+    })
+    require(not launch.error and launch.body.get('success') is True, 'large snapshot fixture did not start')
+    await wait_for_phase(oracle, 'main', required=('main',))
+    before, fingerprint = await oracle.observe('snapshot-sample', wire.next_id, large=True)
+    owner = await call(wire, 'get_debug_state')
+    require(not owner.error and owner.body.get('debuggeePid') == before['pid'], 'peer does not own the sampled fixture')
+    foreign_before = await decoy.bracket()
+    witness_log(decoy_dir, 'before-large-snapshot', foreign_before[1], next_request=wire.next_id)
+
+    fields = ['text']
+    selector = {'automation_id': 'SnapshotLargeText'}
+    snapshot = await call(wire, 'ui_snapshot', {'snapshot': 'large', 'fields': fields, **selector})
+    unchanged = await call(wire, 'ui_diff', {'before': 'large', 'after': 'large', 'fields': fields})
+    after, actual = await oracle.observe('snapshot-sample', wire.next_id, large=True)
+    require(actual == fingerprint and (after['pid'], after['started'], after['windows']['main']['hwnd']) ==
+            (before['pid'], before['started'], before['windows']['main']['hwnd']), 'receiver changed during snapshot')
+    foreign_after = require_fresh_pair(foreign_before, await decoy.bracket(), after)
+    witness_log(decoy_dir, 'after-large-snapshot', foreign_after[1], next_request=wire.next_id)
+
+    capture = snapshot.body
+    result, observed = 'refused', None
+    if not snapshot.error and capture.get('status') == 'PASS':
+        require(capture.get('snapshot') == 'large' and capture.get('fields') == fields and
+                capture.get('selector') == selector, 'capture does not identify the requested field')
+        rows = capture.get('elements')
+        if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) and isinstance(rows[0].get('text'), str):
+            text = rows[0]['text']
+            observed = {'length': len(text), 'sha256': sha256(text.encode()).hexdigest()}
+        result = 'complete' if observed == fingerprint else 'incomplete'
+    else:
+        require(snapshot.error or capture.get('status') in ('FAIL', 'BLOCKED'), 'capture did not report a recognized outcome')
+    diff = unchanged.body
+    stored = not unchanged.error and diff.get('status') == 'PASS'
+    if stored:
+        require(diff.get('before') == diff.get('after') == 'large' and diff.get('fields') == fields and
+                all(diff.get(k) == [] for k in ('added', 'removed', 'changed')), 'same-name snapshot diff was not unchanged')
+    else:
+        require(not unchanged.error and diff.get('status') == 'FAIL' and diff.get('reason') == 'snapshot not found'
+                and diff.get('available_snapshots') == [], 'same-name diff did not establish the absence of the snapshot')
+
+    recorder = Recorder(framework, side, 'primary')
+    recorder.record('tool:ui_snapshot', 'one field observed independently in the original fixture', {
+        'status': result, 'observed': observed, 'expected': fingerprint,
+        'refusal': snapshot.error or capture.get('reason'),
+    }, [snapshot])
+    recorder.record('tool:ui_diff', 'stored name checked without recapture', {'stored': stored}, [unchanged])
+    return recorder
+
+
 async def after_stop(wire, recorder):
     recorder.collect(await Session.empty_store(wire, "after-stop"), effects=False)
     recorder.finish()
@@ -398,4 +466,9 @@ if __name__ == "__main__":
     from functools import partial
     from .native_window_read_pair import run
 
-    run("NCD-035", TOOLS, journey, fallback=partial(journey, fallback=True), after_stop=after_stop)
+    case = os.environ.get('PARITY_SNAPSHOT_CASE', 'normal')
+    require(case in ('normal', 'large'), 'unknown snapshot experiment case')
+    if case == 'large':
+        run('NCD-035', ('ui_snapshot', 'ui_diff'), large_snapshot_journey, primary_only=True)
+    else:
+        run("NCD-035", TOOLS, journey, fallback=partial(journey, fallback=True), after_stop=after_stop)
