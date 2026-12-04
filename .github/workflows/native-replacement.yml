@@ -75,6 +75,7 @@ jobs:
         platform: ${{ fromJSON((!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
     env:
       INSTALL_PLATFORM: ${{ matrix.platform }}
+      NCD_INTEL_RUNTIME_OBSERVE: ${{ inputs.install_platform == 'macos-x64' && '1' || '0' }}
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       DOTNET_NOLOGO: "1"
     steps:

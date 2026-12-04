@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import sys
+import tempfile
 import time
 import uuid
 from datetime import timedelta
@@ -19,6 +20,7 @@ import psutil
 
 from .native_install_preservation import bare_environment, environment, run
 from .native_install_runner import admit, require, save, sha256
+from .native_install_target_trace import TargetRuntimeTrace
 
 MARKER = 'InstallScopeMarker'
 PROFILE = 'NCD_INSTALL_PROFILE'
@@ -322,6 +324,9 @@ class Family:
                 'adapterSeenMs': seen(adapter), 'targetSeenMs': seen(target),
                 'adapterBirth': born(adapter), 'targetBirth': born(target)}
 
+    def current_targets(self):
+        return [key for key, row in self.seen.items() if row['target'] and self.state[key]['round'] > self.opened]
+
     def entry_identity(self, pid, birth):
         """Whether this request itself observed that exact (pid, birth), not a historical row."""
         key = (pid, birth)
@@ -406,6 +411,8 @@ def start_window(family, receipt, launch, failure, start, wall_requested, replie
     fields = family.timeline(replied, wall_requested, wall_replied, launch=launch, succeeded=succeeded)
     if receipt is not None:
         fields['entry'] = entry_observed(receipt, family)
+        if trace := receipt.get('runtimeTrace'):
+            fields['targetRuntime'] = trace.observe(family.current_targets())
     return fields
 
 
@@ -443,7 +450,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
     family = Family()
     callbacks = 0
 
-    with frames.open('x', encoding='utf-8') as trace, (output / f'{label}.stderr').open('x', encoding='utf-8') as diagnostics:
+    with contextlib.ExitStack() as scratch, frames.open('x', encoding='utf-8') as trace, (output / f'{label}.stderr').open('x', encoding='utf-8') as diagnostics:
         def event(**fields):
             trace.write(json.dumps(fields, ensure_ascii=True, allow_nan=False) + '\n')
             trace.flush()
@@ -494,6 +501,11 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                 receipt = entry_receipt(project.parent) if INTEL_MAC else None
                                 if receipt is not None:
                                     launch_env[ENTRY_RECEIPT] = receipt['token']
+                                    if not prebuild and os.environ.get('NCD_INTEL_RUNTIME_OBSERVE') == '1':
+                                        directory = scratch.enter_context(tempfile.TemporaryDirectory(prefix='.target-runtime-', dir=project.parent.parent))
+                                        runtime_trace = TargetRuntimeTrace(directory)
+                                        receipt['runtimeTrace'] = runtime_trace
+                                        launch_env.update(runtime_trace.environment())
                                 if launch_env:
                                     args['env'] = launch_env
                                 family.begin()
@@ -529,6 +541,9 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                             if receipt is not None:
                                                 event(kind='managed-entry', boundary='ready-output', launch=marker,
                                                       entry=entry_observed(receipt, family))
+                                                if rt := receipt.get('runtimeTrace'):
+                                                    event(kind='target-runtime', boundary='ready-output', launch=marker,
+                                                          **rt.observe(family.current_targets()))
                                             break
                                         require(time.monotonic() < until, f'{label}: target output did not confirm {marker}: {lines}')
                                         await asyncio.sleep(.25)
@@ -546,6 +561,9 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                 marker, receipt = failed_entry
                 event(kind='managed-entry', boundary='after-cleanup-observation', launch=marker,
                       entry=entry_observed(receipt, family))
+                if rt := receipt.get('runtimeTrace'):
+                    event(kind='target-runtime', boundary='after-cleanup-observation', launch=marker,
+                          **rt.observe(family.current_targets()))
             event(cleanup=cleanup)
         rows = cleanup['observed']
         # Partial or failed enumeration is not evidence that nothing is left running.
