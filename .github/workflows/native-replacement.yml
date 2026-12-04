@@ -4,6 +4,7 @@ run-name: >-
   ${{ inputs.card == 'NCD-038' && inputs.scope == 'inspection-cancellation' && 'Native inspection controlled cancellation / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'inspection-movement' && 'Native inspection movement and capabilities / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'inspection-source' && 'Native inspection bounded source / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-windows-path' && 'Native inspection Windows source casing / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
@@ -42,6 +43,7 @@ on:
             inspection-cancellation,
             inspection-movement,
             inspection-source,
+            inspection-windows-path,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -98,10 +100,10 @@ jobs:
         platform: ${{ fromJSON(inputs.scope == 'inspection-source' && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (inputs.scope == 'qualification' || inputs.scope == 'inspection-movement') && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
     steps:
       - name: Reject an unrelated inspection scope
-        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement' && inputs.scope != 'inspection-source'
+        if: inputs.scope != 'qualification' && inputs.scope != 'preflight' && inputs.scope != 'inspection-cancellation' && inputs.scope != 'inspection-movement' && inputs.scope != 'inspection-source' && inputs.scope != 'inspection-windows-path'
         shell: bash
         run: |
-          echo 'Use qualification, preflight, inspection-cancellation, inspection-movement or inspection-source for NCD-038.' >&2
+          echo 'Use qualification, preflight, inspection-cancellation, inspection-movement, inspection-source or inspection-windows-path for NCD-038.' >&2
           exit 1
       - uses: actions/checkout@v6
         with:
@@ -124,7 +126,10 @@ jobs:
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LegacyCompat_StepIntoOut_UsesCurrentThread|FullyQualifiedName~LegacyCompat_StepTargets_RequireOwner|FullyQualifiedName~LegacyCompat_InventoryAndTargets_UnsupportedOrRefused|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitions|FullyQualifiedName~LegacyCompat_MemoryInspection_MapsRequestsAndPythonFields|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~StepPair_AllStopWithoutStackCapabilitySendsExactlyOneTypedRequest'
       - name: Observe workspace source excerpts over MCP with a controlled console adapter
         if: inputs.scope == 'inspection-source'
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_FrameSource_|FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LinuxRegularJsonFileTests.ReadsOwnedRegularFileThroughHeldDescriptor|FullyQualifiedName~NativeShimStageTests.PrepareAndCleanup_SupportsLongOwnedStagePaths'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_FrameSource_UsesTheLaunchedWorkspace|FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession|FullyQualifiedName~LinuxRegularJsonFileTests.ReadsOwnedRegularFileThroughHeldDescriptor|FullyQualifiedName~NativeShimStageTests.PrepareAndCleanup_SupportsLongOwnedStagePaths'
+      - name: Observe an ordinary Windows workspace with mixed path casing
+        if: inputs.scope == 'inspection-windows-path'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory'
       - uses: actions/setup-python@v6
         if: inputs.scope == 'qualification'
         with:

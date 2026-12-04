@@ -1835,7 +1835,14 @@ public sealed class ModernProtocolContractTests
     [Theory]
     [InlineData(".cs", true)]
     [InlineData(".txt", false)]
-    public async Task LegacyCompat_FrameSource_UsesTheLaunchedWorkspace(string extension, bool admitted)
+    public Task LegacyCompat_FrameSource_UsesTheLaunchedWorkspace(string extension, bool admitted) =>
+        CheckLegacyFrameSourceAsync(extension, admitted, alternateWindowsCasing: false);
+
+    [Fact]
+    public Task LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory() =>
+        CheckLegacyFrameSourceAsync(".cs", admitted: true, alternateWindowsCasing: true);
+
+    private static async Task CheckLegacyFrameSourceAsync(string extension, bool admitted, bool alternateWindowsCasing)
     {
         var root = Path.Combine(RepositoryLayout.Root, ".work", $"frame-source-{Guid.NewGuid():N}");
         var nested = Directory.CreateDirectory(Path.Combine(root, "nested"));
@@ -1844,6 +1851,10 @@ public sealed class ModernProtocolContractTests
             var file = Path.Combine(nested.FullName, "Marker" + extension);
             string[] lines = ["// header", "  // current", "// next", "// four", "// five", "// six", "// seven", "// excluded"];
             await File.WriteAllTextAsync(file, string.Join("\r\n", lines));
+            var reported = alternateWindowsCasing
+                ? Path.Combine(Path.GetDirectoryName(root)!, Path.GetFileName(root).ToUpperInvariant(), "NESTED", "MARKER" + extension.ToUpperInvariant())
+                : file;
+            Assert.True(File.Exists(reported));
             await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
                 ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
                 FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
@@ -1851,7 +1862,7 @@ public sealed class ModernProtocolContractTests
                 {
                     ["NETCOREDBG_PROJECT_ROOT"] = root,
                     ["MCP_PROJECT_ROOT"] = null,
-                    ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = file,
+                    ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = reported,
                 }), startupTimeout: TimeSpan.FromSeconds(10));
             var owner = new JsonObject { ["muxSessionId"] = "frame-source" };
             var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
@@ -1870,7 +1881,7 @@ public sealed class ModernProtocolContractTests
                 var step = await LegacyConsoleCallAsync(driver, "step_over", new JsonObject(), owner);
                 var data = Assert.IsType<JsonObject>(stack["data"]);
                 var location = Assert.IsType<JsonObject>(step["location"]);
-                Assert.Equal(file, location["file"]?.GetValue<string>());
+                Assert.Equal(reported, location["file"]?.GetValue<string>());
                 Assert.Equal(2, location["line"]?.GetValue<int>());
                 if (admitted)
                 {
