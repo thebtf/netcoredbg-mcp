@@ -1,0 +1,82 @@
+import json
+from copy import deepcopy
+
+import pytest
+
+from .native_provider_evidence import bind_stage_rows, original_tool_pairs, require_single_lifetime
+
+
+def exchange(ident):
+    return {
+        "request": {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                    "params": {"name": "ui_set_value", "arguments": {"automation_id": "PatternRange", "value": 10}}},
+        "response": {"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": "10"}], "isError": False}},
+    }
+
+
+def bracket(label, seq, next_request):
+    return {"label": label, "nextRequest": next_request, "observation": {
+        "pid": 47, "processStartTicks": "400", "handle": "1020", "seq": seq, "sampledSeq": seq,
+        "events": {"mouse": 0}, "childEvents": {"focus": 0},
+    }}
+
+
+@pytest.mark.parametrize("gap", [None, "other-stage", "different-reply", "stale-decoy", "foreign-effects"])
+def test_an_identical_request_from_another_stage_cannot_replace_the_original(gap):
+    first, later = exchange(10), exchange(20)
+    frames = [{"direction": direction, "text": json.dumps(call[key])} for call in (first, later)
+              for direction, key in (("sent", "request"), ("received", "response"))]
+    originals = original_tool_pairs(frames)
+    marks = [bracket("before-patterns", 1, 10), bracket("after-patterns", 2, 11),
+             bracket("before-pattern-edges", 3, 20), bracket("after-pattern-edges", 4, 21)]
+    bound = {"pid": 49, "windows": {"main": {"hwnd": "2210"}}}
+    rows = {"tool:ui_set_value": {"calls": [first]}, "edges/tool:ui_set_value": {"calls": [later]}}
+    if gap == "other-stage":
+        rows["tool:ui_set_value"]["calls"] = [later]
+    elif gap == "different-reply":
+        rows = deepcopy(rows)
+        rows["tool:ui_set_value"]["calls"][0]["response"]["result"]["isError"] = True
+    elif gap == "stale-decoy":
+        marks[1]["observation"]["sampledSeq"] = 1
+    elif gap == "foreign-effects":
+        marks[1]["observation"]["events"]["mouse"] = 1
+    if gap is None:
+        origins = bind_stage_rows(rows, originals, marks, bound)
+        assert origins["tool:ui_set_value"] == {"requestIds": [10], "firstRequest": 10, "nextStageRequest": 11}
+        assert origins["edges/tool:ui_set_value"] == {"requestIds": [20], "firstRequest": 20, "nextStageRequest": 21}
+    else:
+        with pytest.raises(ValueError):
+            bind_stage_rows(rows, originals, marks, bound)
+
+
+@pytest.mark.parametrize("gap", [None, "reopened", "outside"])
+def test_only_one_bound_launch_and_stop_can_supply_a_provider_observation(gap):
+    start = exchange(5)
+    start["request"]["params"] = {"name": "start_debug", "arguments": {"pre_build": False}}
+    start["response"]["result"] = {"structuredContent": {"data": {"success": True}}}
+    stop = exchange(11)
+    stop["request"]["params"] = {"name": "stop_debug", "arguments": {}}
+    stop["response"]["result"] = {"structuredContent": {"state": "idle"}}
+    originals = {5: start, 10: exchange(10), 11: stop}
+    origins = {"tool:ui_set_value": {"requestIds": [10], "firstRequest": 10, "nextStageRequest": 11}}
+    if gap == "reopened":
+        originals[12] = deepcopy(start)
+        originals[12]["request"]["id"] = 12
+        originals[12]["response"]["id"] = 12
+    if gap == "outside":
+        origins["tool:ui_set_value"]["nextStageRequest"] = 12
+    if gap is None:
+        assert require_single_lifetime(originals, origins) == {"start_debug": 5, "stop_debug": 11}
+    else:
+        with pytest.raises(ValueError):
+            require_single_lifetime(originals, origins)
+
+
+def test_original_tool_pairs_retain_terminal_wire_errors_but_refuse_a_second_reply():
+    request = exchange(10)["request"]
+    error = {"jsonrpc": "2.0", "id": 10, "error": {"code": 0, "message": "Request cancelled"}}
+    frames = [{"direction": direction, "text": json.dumps(message)}
+              for direction, message in (("sent", request), ("received", error))]
+    assert original_tool_pairs(frames)[10] == {"request": request, "response": error}
+    with pytest.raises(ValueError, match="duplicate staged tool reply"):
+        original_tool_pairs([*frames, frames[-1]])

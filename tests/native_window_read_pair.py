@@ -238,12 +238,15 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     ))
                     if provider_idle:
                         from .native_provider_coverage import indexed_calls, replay_selected_xpath
+                        from .native_provider_evidence import bind_stage_rows, original_tool_pairs, require_single_lifetime
+                        from .native_window_discovery_consumer import state
 
                         frames = load(output / f"{label}-wire.json")
                         _, unanswered = indexed_calls(frames, tools, released_wire=True)
                         require(not unanswered, f"{label}: unanswered provider calls {unanswered}")
                         with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as samples:
-                            replay = replay_selected_xpath(frames, map(json.loads, samples), framework, side, profile)
+                            fixture_samples = [json.loads(line) for line in samples]
+                        replay = replay_selected_xpath(frames, fixture_samples, framework, side, profile)
                         for key, row in replay.items():
                             captured = observed.rows[key]
                             require(row["facts"] == captured["facts"] and row["calls"] == captured["raw"],
@@ -255,6 +258,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         tri = stages["edges/tool:ui_toggle"]["facts"]["cases"]
                         if any(case.get("cycleObserved") is False for case in tri):
                             errors[label] = "the hosted provider did not establish the three-state cycle"
+                        safety = {}
                         if side == "candidate":
                             keys = ["foreign-invoke", "wrong-root-invoke"]
                             if framework != "wpf":
@@ -264,13 +268,20 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             elif profile == "primary":
                                 keys.extend(("held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
                                              "tool:ui_set_value", "tool:ui_select_items"))
-                            safety = {}
                             for case in keys:
                                 key = "candidate-safety/" + case
                                 require(key in observed.rows, f"{label}: missing provider safety case {case}")
                                 row = observed.rows.pop(key)
                                 safety[key] = {"facts": row["facts"], "calls": row["raw"]}
                             save(output / f"{label}-provider-safety.json", safety)
+                        original_fixture = next(row["observation"] for row in fixture_samples
+                                                if row["label"] == "selected-selectors/xpath:before")
+                        originals = original_tool_pairs(frames)
+                        with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
+                            origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
+                                                      state(original_fixture, required=("main",)))
+                        lifetime_frames = require_single_lifetime(originals, origins)
+                        save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
                     if lifetime is not None:
                         lifetime_results[side] = verify_lifetime(lifetime.trace)
                     sides[side] = observed
