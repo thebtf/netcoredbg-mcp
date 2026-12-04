@@ -480,7 +480,7 @@ def test_a_present_receipt_names_the_owned_entry_process(tmp_path):
     receipt = journey.entry_receipt(tmp_path)
     receipt['token'], receipt['asked'] = 'abc123', 1_000.0
     (tmp_path / '.ncd-entry-abc123.json').write_text(
-        '{"token": "abc123", "pid": 12, "utcUnixMs": 1000123}', encoding='utf-8')
+        '{"token": "abc123", "pid": 12, "utcUnixMs": 1000123, "writerStartUnixTicks": 6000000000}', encoding='utf-8')
     tree = Tree()
     family = tree.family()
     program = fixture(tmp_path)
@@ -490,7 +490,7 @@ def test_a_present_receipt_names_the_owned_entry_process(tmp_path):
     family.sample(program)
     assert journey.entry_observed(receipt, family) == {
         'state': 'created', 'token': 'abc123', 'pid': 12, 'birth': 600,
-        'pidRelation': 'owned', 'entryMsAfterRequest': pytest.approx(123.0)}
+        'pidRelation': 'owned', 'writerStartUnixTicks': 6_000_000_000, 'entryMsAfterRequest': pytest.approx(123.0)}
 
 
 def test_an_absent_receipt_is_not_invented(tmp_path):
@@ -533,6 +533,32 @@ def test_cleanup_does_not_report_a_reused_pid_as_the_old_lifetime():
     closed = asyncio.run(family.closed())
     assert closed['remaining'] == []  # the 100 lifetime is gone
     assert closed['complete'] is True
+
+
+def test_missing_birth_during_final_read_is_not_a_proven_reuse_or_exit():
+    tree = Tree()
+    family = tree.family()
+    child = Fake(11, 100, image='/usr/bin/netcoredbg')
+    tree.born(0, child)
+    family.sample()
+    child.birth = None
+    closed = asyncio.run(family.closed())
+    assert closed['remaining'] == [] and not closed['complete']
+
+
+def test_new_unobserved_writer_cannot_borrow_an_old_observed_target(tmp_path):
+    receipt = journey.entry_receipt(tmp_path)
+    tree = Tree()
+    family = tree.family()
+    program = fixture(tmp_path)
+    tree.born(0, Fake(12, 1_700_000_000.125, image='/usr/bin/dotnet', command=[str(program)]))
+    family.sample(program)
+    path = tmp_path / f".ncd-entry-{receipt['token']}.json"
+    for writer in (None, 17_000_000_012_500_000):
+        path.write_text(json.dumps({'token': receipt['token'], 'pid': 12, 'utcUnixMs': 1_700_000_005_000,
+                                    'writerStartUnixTicks': writer}), encoding='utf-8')
+        facts = journey.entry_observed(receipt, family)
+        assert facts['pidRelation'] == 'unconfirmed' and facts['birth'] is None
 
 
 def test_unreadable_birth_never_turns_an_empty_cleanup_list_into_confirmed_exit():

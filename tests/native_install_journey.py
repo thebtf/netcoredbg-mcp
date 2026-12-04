@@ -355,7 +355,10 @@ class Family:
             for pid, birth in self.seen:
                 try:
                     p = self.process(pid)
-                    if p.create_time() == birth:
+                    fresh_birth = p.create_time()
+                    if fresh_birth is None:
+                        confirmed = False
+                    elif fresh_birth == birth:
                         if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
                             alive.append(pid)
                 except psutil.NoSuchProcess:
@@ -417,10 +420,14 @@ def entry_observed(receipt, family):
         written = body['utcUnixMs']
         if type(written) is not int:
             return {'state': 'unconfirmed', 'token': receipt['token']}
-        current = (birth is not None and birth * 1000 <= written and family.entry_identity(pid, birth) and
-                   sum(1 for target_pid, _ in family.current_targets() if target_pid == pid) == 1)
+        writer_ticks = body.get('writerStartUnixTicks')
+        # Darwin exposes the same kernel birth timestamp to .NET and psutil at microsecond resolution.
+        current = (type(writer_ticks) is int and writer_ticks >= 0 and birth is not None and
+                   (writer_ticks + 5) // 10 == round(birth * 1_000_000) and birth * 1000 <= written and
+                   family.entry_identity(pid, birth) and sum(1 for target_pid, _ in family.current_targets() if target_pid == pid) == 1)
         return {'state': 'created', 'token': receipt['token'], 'pid': pid, 'birth': birth if current else None,
                 'pidRelation': 'owned' if current else 'unconfirmed',
+                'writerStartUnixTicks': writer_ticks if type(writer_ticks) is int else None,
                 'entryMsAfterRequest': (None if receipt['asked'] is None else
                                         round(float(body['utcUnixMs']) - receipt['asked'] * 1000, 1))}
 
