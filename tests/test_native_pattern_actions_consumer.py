@@ -13,6 +13,19 @@ BASE = {
 }
 
 
+def test_idless_observation_requires_explicit_empty_id_and_independent_nonphysical_receiver():
+    from .native_pattern_actions_consumer import IDLESS_NAME, named_receiver
+    row = dict(name=IDLESS_NAME, automationId="", supportsInvoke=True, hitTestVisible=False, focusable=False,
+               activations=0, pointerDown=0, keyDown=0)
+    assert named_receiver({"namedButton": row})["automationId"] == ""
+    for key, value in (("automationId", None), ("automationId", "generated-id"), ("supportsInvoke", False),
+                       ("hitTestVisible", True), ("focusable", True), ("activations", True)):
+        with pytest.raises(ObservationError):
+            named_receiver({"namedButton": {**row, key: value}})
+    with pytest.raises(ObservationError):
+        named_receiver({"namedButton": {k: v for k, v in row.items() if k != "automationId"}})
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)

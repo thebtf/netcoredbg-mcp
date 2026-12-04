@@ -26,6 +26,8 @@ internal sealed class DiscoveryScene
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
     private PatternScene? _patterns;
+    private Button? _namedButton;
+    private int _namedInvocations, _namedPointerDown, _namedKeyDown;
 
     private string _rejectionReason = string.Empty;
 
@@ -106,6 +108,13 @@ internal sealed class DiscoveryScene
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
         }
 
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_IDLESS") == "1")
+        {
+            _namedButton = new Button { Content = "Activate named receiver", IsHitTestVisible = false, Focusable = false };
+            AutomationProperties.SetName(_namedButton, "Named receiver without ID");
+            _namedButton.Click += (_, _) => ++_namedInvocations;
+            content.Children.Add(_namedButton);
+        }
         var root = new GroupBox
         {
             Header = role,
@@ -128,6 +137,11 @@ internal sealed class DiscoveryScene
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
         AutomationProperties.SetName(window, title);
+        if (role == "main" && _namedButton is not null)
+        {
+            window.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler((_, _) => ++_namedPointerDown), true);
+            window.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, _) => ++_namedKeyDown), true);
+        }
         window.SourceInitialized += (_, _) => CaptureHandle(role, window);
         return window;
     }
@@ -512,6 +526,18 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
+        if (_namedButton is { IsLoaded: true } button && System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(button) is { } peer)
+            observation["namedButton"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["name"] = peer.GetName(),
+                ["automationId"] = peer.GetAutomationId(),
+                ["supportsInvoke"] = peer.GetPattern(System.Windows.Automation.Peers.PatternInterface.Invoke) is System.Windows.Automation.Provider.IInvokeProvider,
+                ["hitTestVisible"] = button.IsHitTestVisible,
+                ["focusable"] = button.Focusable,
+                ["activations"] = _namedInvocations,
+                ["pointerDown"] = _namedPointerDown,
+                ["keyDown"] = _namedKeyDown,
+            };
         _writer.Write(observation, force);
     }
 }

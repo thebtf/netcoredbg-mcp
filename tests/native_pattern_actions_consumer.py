@@ -41,6 +41,9 @@ class PatternOracle(Oracle):
         self.expected_fields = FIELDS | ({"unsupportedValue", "unsupportedChangedCount"} if framework == "winforms" else set())
 
     async def sample(self, bound, next_request, *, action="pattern-sample"):
+        return (await self.snapshot(bound, next_request, action=action))["patternControls"]
+
+    async def snapshot(self, bound, next_request, *, action="pattern-sample"):
         seq = self.send(action)
         async with asyncio.timeout(15):
             while True:
@@ -70,8 +73,55 @@ class PatternOracle(Oracle):
                         "fixture did not publish its real values and transition counts",
                     )
                     witness_log(self.directory, action, raw, next_request=next_request)
-                    return values
+                    return raw
                 await asyncio.sleep(0.08)
+
+
+IDLESS_NAME = "Named receiver without ID"
+
+
+def named_receiver(raw):
+    button = raw.get("namedButton", {})
+    require(button.get("name") == IDLESS_NAME and button.get("automationId") == "" and button.get("supportsInvoke") is True
+            and button.get("hitTestVisible") is False and button.get("focusable") is False,
+            "no stable ID-less InvokePattern receiver protected from pointer or keyboard activation")
+    require(all(type(button.get(k)) is int and button[k] >= 0 for k in ("activations", "pointerDown", "keyDown")),
+            "missing receiver counters")
+    return button
+
+
+async def observe_idless(wire, recorder, directory, bound, decoy):
+    require(recorder.framework == "wpf" and recorder.cell == "primary", "only the qualified primary WPF provider is admitted")
+    oracle = PatternOracle(directory, recorder.framework)
+    oracle.sequence = read_observation(directory)["seq"]
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-named", witness[1], next_request=wire.next_id)
+    first = await oracle.snapshot(bound, wire.next_id)
+    button = named_receiver(first)
+    require(all(button[k] == 0 for k in ("activations", "pointerDown", "keyDown")), "used receiver")
+    selector = {"name": IDLESS_NAME, "control_type": "Button"}
+    found = await call(wire, "ui_find_element", selector)
+    require(found.error is None and found.body.get("found") is True and found.body.get("automationId") == ""
+            and found.body.get("name") == IDLESS_NAME and found.body.get("controlType") == "Button"
+            and "Invoke" in (found.body.get("patterns") or []), "installed provider did not confirm the exact ID-less InvokePattern button")
+    # Re-select the same original main root so the public find cannot supply an action pin.
+    switched = await call(wire, "ui_switch_window", {"name": "Discovery Main"})
+    require(not switched.error and switched.body.get("switched") is True, "original main window was not selected")
+    before = await oracle.snapshot(bound, wire.next_id)
+    require(named_receiver(before) == button and before["patternControls"] == first["patternControls"], "the reads changed the fixture")
+    invoked = await call(wire, "ui_invoke", selector)
+    after = await oracle.snapshot(bound, wire.next_id)
+    observed = named_receiver(after)
+    require(after["patternControls"] == before["patternControls"] and observed == {**button, "activations": int(invoked.error is None)},
+            "unexpected receiver, activation count, pointer input or keyboard input")
+    if invoked.error is None:
+        require(invoked.body.get("method") == "InvokePattern" and invoked.body.get("invoked") is True
+                and invoked.body.get("name") == IDLESS_NAME and invoked.body.get("controlType") == "Button"
+                and invoked.body.get("automationId") == "", "reply does not identify the actual ID-less provider")
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-named", foreign, next_request=wire.next_id)
+    recorder.record("tool:ui_invoke", "name-only identity with an empty provider ID, checked against activation and input counters",
+                    {"error": invoked.error, "receiver": observed, "method": invoked.body.get("method")}, [found, switched, invoked])
 
 
 async def hidden_root_sample(oracle, action, bound, next_request):
