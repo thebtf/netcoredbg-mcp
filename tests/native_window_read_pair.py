@@ -174,6 +174,10 @@ def run(card, tools, journey, *, fallback=None, profiles=("primary", "fallback")
                     completed.add((profile, framework))
                 except ValueError as exc:
                     errors[cell] = str(exc)
+    if card == "NCD-030":
+        from .native_provider_coverage import request_coverage
+
+        save(output / "request-coverage.json", request_coverage(output, stamp))
     save(
         output / "summary.json",
         {
