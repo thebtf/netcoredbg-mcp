@@ -64,7 +64,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                 "processIdentity" or "hwnd" or "selector" or "expectedTarget")) ||
             ReadString(request, "operation") != NativeUiActionContract.OperationPrepare ||
             !NativeUiActionContract.TryParseKind(ReadString(request, "action"), out var kind) ||
-            (hasExpected && !IsExpectation(expectedNode)) ||
+            kind == UiActionKind.Invoke || (hasExpected && !IsExpectation(expectedNode)) ||
             request["processId"] is not JsonValue pidValue || !pidValue.TryGetValue<int>(out var pid) || pid != boundProcessId ||
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||

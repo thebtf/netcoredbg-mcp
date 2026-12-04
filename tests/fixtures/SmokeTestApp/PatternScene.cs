@@ -13,9 +13,11 @@ internal sealed class PatternScene
     private readonly ListBox _list = new() { Name = "PatternList", AccessibleName = "Pattern list", SelectionMode = SelectionMode.MultiSimple, Height = 64 };
     internal GroupBox Root { get; } = new() { Name = "PatternGroup", AccessibleName = "PatternGroup", Location = new(10, 52), Size = new(245, 250) };
 
+    private readonly Button _button = new() { Name = "PatternInvoke", Text = "Pattern action", AccessibleName = "Pattern action" };
+
     internal PatternScene()
     {
-        var button = new Button { Name = "PatternInvoke", Text = "Pattern action", AccessibleName = "Pattern action" };
+        var button = _button;
         _branch.Items.Add("Pattern leaf");
         for (var i = 0; i < 3; ++i) _list.Items.Add($"Pattern item {i}");
         if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_PRESELECT") == "1") _list.SetSelected(2, true);
@@ -29,6 +31,18 @@ internal sealed class PatternScene
         _branch.DropDownClosed += (_, _) => _events.ExpansionChanged(false);
         _range.ValueChanged += (_, _) => _events.ValueChanged();
         _list.SelectedIndexChanged += (_, _) => _events.SelectionChanged();
+    }
+
+    internal bool ReplaceButton()
+    {
+        if (_button.Name != "PatternInvoke" || _button.Parent is not { } panel) return false;
+        _button.Name = "RetiredPatternInvoke";
+        _button.Text = _button.AccessibleName = "Retired pattern action";
+        var replacement = new Button { Name = "PatternInvoke", Text = "Pattern action", AccessibleName = "Pattern action" };
+        replacement.Click += (_, _) => _events.ReplacementInvoked();
+        replacement.MouseDown += (_, _) => _events.PointerPressed();
+        panel.Controls.Add(replacement);
+        return true;
     }
 
     internal JsonObject Observe() => _events.Observe(_toggle.Checked, _branch.DroppedDown, _range.Value, _list.SelectedIndices.Cast<int>());

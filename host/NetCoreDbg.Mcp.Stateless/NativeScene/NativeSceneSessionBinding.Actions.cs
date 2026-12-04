@@ -26,7 +26,8 @@ internal sealed partial class NativeSceneSessionBinding
     /// <c>refused</c> with a code, or <c>unknown</c>.
     /// </summary>
     internal Task<JsonObject> ActAsync(
-        UiActionKind kind, UiActionRequest selector, Func<bool> isSessionCurrent, CancellationToken cancellationToken)
+        UiActionKind kind, UiActionRequest selector, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
+        JsonObject? selectedWindow = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return Task.FromResult(NativeUiActionTransport.Refused("DEBUG_SESSION_NOT_FOUND"));
@@ -43,7 +44,9 @@ internal sealed partial class NativeSceneSessionBinding
             TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
 
         if (TryGetBridgePath(out var bridgePath))
-            return _uiInvoke.ActAsync(bridgePath, target, hwnd, kind, selector, Current, cancellationToken);
+            return kind == UiActionKind.Invoke
+                ? Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED"))
+                : _uiInvoke.ActAsync(bridgePath, target, hwnd, kind, selector, Current, cancellationToken);
 
         var helper = NativeUiFallbackAction.ResolveLaunch();
         var route = NativeUiFallbackDiscovery.SelectRoute(_bridgePath, bridgePath, OperatingSystem.IsWindows(),
@@ -58,6 +61,6 @@ internal sealed partial class NativeSceneSessionBinding
             return Task.FromResult(Current() ? NativeUiActionContract.UnbridgedSelection(selector)
                 : NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE"));
 
-        return _uiInvoke.ActNativeAsync(launch, target, hwnd, kind, selector, Current, cancellationToken);
+        return _uiInvoke.ActNativeAsync(launch, target, hwnd, kind, selector, Current, cancellationToken, selectedWindow);
     }
 }

@@ -29,7 +29,7 @@ on:
         description: Installed provider diagnostic (selection omits unrelated UI calls)
         type: choice
         default: all
-        options: [all, selection, selection-fallback, winforms-avalonia]
+        options: [all, selection, selection-fallback, winforms-avalonia, invoke]
       mode:
         type: choice
         description: Expression check mode (auto checks without starting installed peers)
@@ -486,7 +486,7 @@ jobs:
           $source = Join-Path $scratch 'reference-source'
           Expand-Archive -LiteralPath $archive -DestinationPath $source
           dotnet publish (Join-Path $source 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'reference-bridge')
-          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -eq 'winforms-avalonia') { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
+          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
           if ($env:PARITY_MODE -eq 'qualification') {
             dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
             $fixtures += 'SmokeTestApp', 'AvaloniaSmokeApp'
@@ -499,7 +499,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure'
+          --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput'
 
       - name: Compare installed provider reads and actions on the selected owned fixtures
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads'

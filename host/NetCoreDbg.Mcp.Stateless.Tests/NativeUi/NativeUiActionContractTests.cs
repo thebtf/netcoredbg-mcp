@@ -137,6 +137,17 @@ public sealed class NativeUiActionContractTests
     }
 
     [Fact]
+    public void InvokeUsesOnlyTheReleasedSelectorsAndNeverAcceptsWireAuthorityFromPublicArguments()
+    {
+        var issued = Arguments(("automation_id", "Action"), ("name", "Action"), ("control_type", "Button"),
+            ("root_id", "Group"), ("xpath", null));
+        Assert.True(Accepts("Invoke", issued));
+        Assert.True(JsonNode.DeepEquals(Released("ui_invoke")["inputSchema"], JsonNode.Parse(Constant("SchemaInvoke"))));
+        foreach (var key in new[] { "expectedTarget", "processId", "selectedWindow", "elementRuntimeId", "allowPhysicalFallback" })
+            Assert.False(Accepts("Invoke", Arguments((key, "external"))));
+    }
+
+    [Fact]
     public void TheAutomationIdActionsPublishOnlyAutomationIdAndRequireIt()
     {
         foreach (var kind in new[] { "Expand", "Collapse" })

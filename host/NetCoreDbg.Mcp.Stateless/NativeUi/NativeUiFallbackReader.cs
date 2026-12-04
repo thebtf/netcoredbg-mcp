@@ -288,7 +288,7 @@ internal static partial class NativeUiFallbackReader
             : NativeUiFallbackDiscovery.Respond(window, null, NativeUiFallbackDiscovery.SwitchUnavailableReason);
     }
 
-    private static bool Revalidate(CUIAutomation8Class automation, Process process, NativeUiFallbackLaunch launch,
+    internal static bool Revalidate(CUIAutomation8Class automation, Process process, NativeUiFallbackLaunch launch,
         JsonObject window)
     {
         if (process.HasExited || !BirthIdentityHolds(process, launch.ProcessIdentity))

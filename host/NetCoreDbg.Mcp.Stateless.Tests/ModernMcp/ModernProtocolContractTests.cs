@@ -679,7 +679,7 @@ public sealed class ModernProtocolContractTests
         var released = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(RepositoryLayout.Root,
             "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!["catalog"]!["tools"]!;
         var listed = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("windows-list")));
-        foreach (var name in new[] { "ui_find_element", "ui_get_window_tree", "ui_query", "ui_switch_window", "ui_wait_for" })
+        foreach (var name in new[] { "ui_find_element", "ui_get_window_tree", "ui_query", "ui_switch_window", "ui_wait_for", "ui_invoke" })
         {
             var tool = Assert.Single(listed["tools"]!.AsArray(), entry => entry!["name"]!.GetValue<string>() == name)!;
             Assert.True(JsonNode.DeepEquals(released[name]!["inputSchema"], tool["inputSchema"]), name);
@@ -696,6 +696,7 @@ public sealed class ModernProtocolContractTests
         {
             ("ui_query", new() { ["fields"] = new JsonArray(7) }),
             ("ui_find_element", new() { ["hwnd"] = "1" }),
+            ("ui_invoke", new() { ["expectedTarget"] = new JsonObject(), ["name"] = "button" }),
             ("ui_wait_for", new() { ["timeout"] = "slow" }),
             ("ui_get_window_tree", new() { ["max_depth"] = 1.5 }),
         })

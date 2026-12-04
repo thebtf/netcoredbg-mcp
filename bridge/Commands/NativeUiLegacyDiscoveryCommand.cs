@@ -517,6 +517,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private static ToolOutcome ObserveFind(
         int pid, string identity, List<AutomationElement> windows, WindowScope scope, JsonObject arguments, bool originalWindow)
     {
+        var uniqueForInvoke = arguments["_uniqueForInvoke"] is JsonValue flag && flag.TryGetValue<bool>(out var strict) && strict;
+        if (uniqueForInvoke) arguments.Remove("_uniqueForInvoke");
         if (!TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath, out _, out _))
             return ToolOutcome.Refused(RefusedUnreadable);
         if (selector.Count == 0 && xpath is null)
@@ -542,12 +544,13 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             if (selector.Count != 0)
             {
                 element = FirstBoundMatch(searchRoot, AutomationIdOf(selector), NameOf(selector),
-                    ControlTypeOf(selector), pid, boundary, walk);
+                    ControlTypeOf(selector), pid, boundary, walk, requireUnique: uniqueForInvoke);
             }
             else
             {
                 var matches = ScopedDiscoveryXPath.Select(searchRoot, pid, xpath!, node => !boundary.IsContentOfRoot(node));
                 matchCount = matches.Count;
+                if (uniqueForInvoke && matches.Count > 1) return ToolOutcome.Failed("The invocation selector is ambiguous.");
                 element = matches.Count == 0 ? null : matches[0];
                 if (matches.Count > 1)
                 {
@@ -619,7 +622,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static AutomationElement? FirstBoundMatch(
         AutomationElement root, string? automationId, string? name, ControlType? controlType, int pid,
-        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null)
+        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false)
     {
         // Released search is FindFirstDescendant, so the root itself is traversed
         // but never returned as its own match.
@@ -630,17 +633,22 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         if (!walk.TryAdmit())
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
         PushBoundChildren(root, pending, pid, boundary, walk);
+        AutomationElement? found = null;
         while (pending.Count != 0)
         {
             var current = pending.Pop();
             if (MatchesBoundSelector(current, automationId, name, controlType))
-                return current;
-            onMiss?.Invoke(current);
+            {
+                if (!requireUnique) return current;
+                if (found is not null) throw new InvalidOperationException("The invocation selector is ambiguous.");
+                found = current;
+            }
+            else onMiss?.Invoke(current);
 
             PushBoundChildren(current, pending, pid, boundary, walk);
         }
 
-        return null;
+        return found;
     }
 
     /// <summary>

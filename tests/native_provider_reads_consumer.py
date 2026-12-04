@@ -463,7 +463,7 @@ def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -513,9 +513,9 @@ async def journey(
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
-    if selection_only:
+    if selection_only or invoke_only:
         await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
-                               check_envelope=require_envelope, selection_only=True)
+                               check_envelope=require_envelope, selection_only=selection_only, invoke_only=invoke_only)
         return recorder
     before_decoy = await decoy.bracket()
     witness_log(decoy_dir, "before-reads", before_decoy[1], next_request=wire.next_id)
@@ -769,9 +769,9 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke"), f"unknown provider diagnostic slice: {scope}")
     selection_only = scope in ("selection", "selection-fallback")
-    chosen = partial(journey, selection_only=selection_only)
-    tools = ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
+    chosen = partial(journey, selection_only=selection_only, invoke_only=scope == "invoke")
+    tools = ("ui_invoke",) if scope == "invoke" else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), fallback_only=scope == "selection-fallback",
-        frameworks=("winforms", "avalonia") if scope == "winforms-avalonia" else ("wpf",))
+        frameworks=("winforms", "avalonia") if scope in ("winforms-avalonia", "invoke") else ("wpf",))

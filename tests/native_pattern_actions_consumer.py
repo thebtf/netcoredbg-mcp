@@ -24,7 +24,7 @@ FIELDS = {
     "checkedCount",
     "uncheckedCount",
     "expandedCount",
-    "collapsedCount", "value", "valueChangedCount", "selected", "selectionChangedCount", "invokeCount", "buttonPointerCount",
+    "collapsedCount", "value", "valueChangedCount", "selected", "selectionChangedCount", "invokeCount", "buttonPointerCount", "replacementInvokeCount",
 }
 UNSUPPORTED = "FlaUI bridge required for ExpandCollapsePattern"
 NO_XPATH = (
@@ -34,10 +34,10 @@ NO_XPATH = (
 
 
 class PatternOracle(Oracle):
-    commands = ("pattern-sample",)
+    commands = ("pattern-sample", "replace-pattern-button")
 
-    async def sample(self, bound, next_request):
-        seq = self.send("pattern-sample")
+    async def sample(self, bound, next_request, *, action="pattern-sample"):
+        seq = self.send(action)
         async with asyncio.timeout(15):
             while True:
                 raw = read_observation(self.directory)
@@ -65,7 +65,7 @@ class PatternOracle(Oracle):
                         and values["selected"] == sorted(set(values["selected"])),
                         "fixture did not publish its real values and transition counts",
                     )
-                    witness_log(self.directory, "pattern-sample", raw, next_request=next_request)
+                    witness_log(self.directory, action, raw, next_request=next_request)
                     return values
                 await asyncio.sleep(0.08)
 
@@ -205,7 +205,7 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         previous = current
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False):
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False):
     oracle = PatternOracle(directory)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
@@ -214,29 +214,67 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
             f"pattern controls did not start in their fixture-owned state: {previous}")
     decoy_before = await decoy.bracket()
     witness_log(decoy.directory, "before-patterns", decoy_before[1], next_request=wire.next_id)
-    tools = ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
+    tools = ("ui_invoke",) if invoke_only else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     calls = {tool: [] for tool in tools}
     facts = {tool: [] for tool in tools}
     if not selection_only:
-        # Only the fixture's ordinary Button is invoked. Never probe an unsupported control by clicking it.
-        answer = await call(wire, "ui_invoke", {"automation_id": "PatternInvoke"})
-        current = await oracle.sample(bound, wire.next_id)
-        refusal = answer.error
-        check_envelope(answer, "running", error=refusal)
-        require_effect(previous, current, "ui_invoke", refused=refusal is not None)
-        if refusal is None:
-            require(answer.body.get("method") == "InvokePattern" and answer.body.get("invoked") is True
-                    and answer.body.get("automationId") == "PatternInvoke" and answer.body.get("name") == "Pattern action"
-                    and answer.body.get("controlType") == "Button", f"unexpected invoke result: {answer.body}")
-        else:
-            require(recorder.side == "candidate" and refusal == "Find the element in the original window first.",
-                    f"no supported button invocation or unconfirmed dispatch: {refusal}")
-        calls["ui_invoke"].append(answer)
-        facts["ui_invoke"].append({"error": refusal, "method": answer.body.get("method"),
-                                   "receiverInvocations": current["invokeCount"]})
-        previous = await observe_patterns(wire, oracle, bound, current, calls, facts, fallback, check_envelope)
+        cases = [{"automation_id": "PatternInvoke"}]
+        if invoke_only:
+            cases += [{"name": "Pattern action"},
+                      {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
+                      {"xpath": "//*[@AutomationId='PatternInvoke']"}]
+        for args in cases:
+            answer = await call(wire, "ui_invoke", args)
+            current = await oracle.sample(bound, wire.next_id)
+            xpath_refusal = fallback and "xpath" in args
+            expected_error = ("XPath search requires FlaUI backend. Use automationId/name/controlType for invoke on pywinauto."
+                              if xpath_refusal else None)
+            check_envelope(answer, "running", error=expected_error)
+            require(answer.error == expected_error, f"unexpected invocation response: {answer.envelope}")
+            require_effect(previous, current, "ui_invoke", refused=xpath_refusal)
+            if not xpath_refusal:
+                body = answer.body
+                fields = {"automationId", "name", "controlType", "invoked", "method"}
+                require(set(body) == (fields if fallback else fields | {"className", "rect", "found"}) and
+                        body["method"] == "InvokePattern" and body["invoked"] is True and
+                        body["automationId"] == "PatternInvoke" and body["name"] == "Pattern action" and
+                        body["controlType"] == "Button", f"unexpected invoke payload: {body}")
+                if not fallback:
+                    require(body["found"] is True and bool(body["className"]) and body["rect"]["width"] > 0
+                            and body["rect"]["height"] > 0, "missing original control details")
+            calls["ui_invoke"].append(answer)
+            facts["ui_invoke"].append({"selector": args, "error": answer.error, "method": answer.body.get("method"),
+                                       "receiverDelta": current["invokeCount"] - previous["invokeCount"]})
+            previous = current
+    if not selection_only and not invoke_only:
+        previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope)
         previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, recorder.framework)
-    await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope, recorder.framework)
+    if not invoke_only:
+        await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side, check_envelope, recorder.framework)
+    if invoke_only and recorder.side == "candidate":
+        marker = {"automation_id": "PatternInvoke"}
+        found = await call(wire, "ui_find_element", marker)
+        require(found.error is None and found.body.get("automationId") == "PatternInvoke", "original button was not observed")
+        if not fallback:
+            pinned = await call(wire, "ui_invoke", marker)
+            current = await oracle.sample(bound, wire.next_id)
+            require(pinned.error is None and pinned.body.get("method") == "InvokePattern", "initial pin did not work")
+            require_effect(previous, current, "ui_invoke")
+            previous = current
+        replaced = await oracle.sample(bound, wire.next_id, action="replace-pattern-button")
+        require(replaced == previous, "replacing the button dispatched an action")
+        stale = await call(wire, "ui_invoke", marker)
+        current = await oracle.sample(bound, wire.next_id)
+        require(bool(stale.error), "an old find authorized invoking a replacement")
+        require_effect(replaced, current, "ui_invoke", refused=True)
+        replacement = await call(wire, "ui_find_element", marker)
+        require(replacement.error is None and replacement.body.get("automationId") == "PatternInvoke", "no replacement button")
+        if not fallback:
+            fresh = await call(wire, "ui_invoke", marker)
+            current = await oracle.sample(bound, wire.next_id)
+            require(fresh.error is None and fresh.body.get("method") == "InvokePattern"
+                    and current == {**replaced, "replacementInvokeCount": replaced["replacementInvokeCount"] + 1},
+                    "freshly selected replacement did not receive exactly one invocation")
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-patterns", decoy_after, next_request=wire.next_id)
     for tool in tools:
@@ -314,6 +352,8 @@ async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback
                     f"{tool} reply differs from its receiver: {body}",
                 )
         calls[tool].append(answer)
-        facts[tool].append({"reply": data, "before": previous, "after": current})
+        # require_effect checked every sibling above; compare only this operation's effect across different installs.
+        field = "checked" if tool == "ui_toggle" else "expanded"
+        facts[tool].append({"reply": data, "before": previous[field], "after": current[field]})
         previous = current
     return previous

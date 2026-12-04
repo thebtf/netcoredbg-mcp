@@ -11,6 +11,7 @@ internal enum UiActionKind
     Collapse,
     SetValue,
     SelectItems,
+    Invoke,
 }
 
 /// <summary>
@@ -26,6 +27,8 @@ internal enum UiActionKind
 /// </summary>
 internal static class NativeUiActionContract
 {
+    internal const string ToolInvoke = "ui_invoke";
+    internal const string SchemaInvoke = """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_invokeArguments","type":"object"}""";
     internal const string ToolToggle = "ui_toggle";
     internal const string ToolExpand = "ui_expand";
     internal const string ToolCollapse = "ui_collapse";
@@ -228,6 +231,7 @@ internal static class NativeUiActionContract
 
     internal static string Tool(UiActionKind kind) => kind switch
     {
+        UiActionKind.Invoke => ToolInvoke,
         UiActionKind.Toggle => ToolToggle,
         UiActionKind.Expand => ToolExpand,
         UiActionKind.SetValue => ToolSetValue,
@@ -237,6 +241,7 @@ internal static class NativeUiActionContract
 
     internal static string Name(UiActionKind kind) => kind switch
     {
+        UiActionKind.Invoke => "invoke",
         UiActionKind.Toggle => "toggle",
         UiActionKind.Expand => "expand",
         UiActionKind.SetValue => "set_value",
@@ -248,6 +253,7 @@ internal static class NativeUiActionContract
     {
         switch (name)
         {
+            case "invoke": kind = UiActionKind.Invoke; return true;
             case "toggle": kind = UiActionKind.Toggle; return true;
             case "expand": kind = UiActionKind.Expand; return true;
             case "collapse": kind = UiActionKind.Collapse; return true;
@@ -265,7 +271,7 @@ internal static class NativeUiActionContract
     /// </summary>
     internal static bool Publishes(UiActionKind kind, string argument) => kind switch
     {
-        UiActionKind.Toggle => ToggleArguments.Contains(argument, StringComparer.Ordinal),
+        UiActionKind.Toggle or UiActionKind.Invoke => ToggleArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.SetValue => SetValueArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.SelectItems => SelectItemsArguments.Contains(argument, StringComparer.Ordinal),
         _ => AutomationIdArguments.Contains(argument, StringComparer.Ordinal),
@@ -309,7 +315,7 @@ internal static class NativeUiActionContract
             return true;
         }
 
-        if (kind != UiActionKind.Toggle)
+        if (kind is not (UiActionKind.Toggle or UiActionKind.Invoke))
         {
             if (!TryReadCriterion(selector, "automation_id", out var only) || string.IsNullOrWhiteSpace(only))
                 return false;
@@ -599,7 +605,7 @@ internal static class NativeUiActionContract
     {
         ["status"] = "BLOCKED",
         ["reason"] = "selector result did not match exact automation_id",
-        ["toggled"] = false,
+        [request.Kind == UiActionKind.Invoke ? "invoked" : "toggled"] = false,
         ["method"] = "ExactAutomationIdMismatch",
         ["requested"] = new JsonObject { ["automationId"] = request.AutomationId },
         ["candidate"] = new JsonObject

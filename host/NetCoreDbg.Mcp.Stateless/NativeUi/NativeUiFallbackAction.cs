@@ -115,8 +115,26 @@ internal static class NativeUiFallbackAction
                 return 0;
             }
 
-            var prepared = NativeUiFallbackReader.PrepareAction(automation, top, launch, actionSelector, kind,
-                out _, out var elementRuntimeId);
+            using var owner = System.Diagnostics.Process.GetProcessById(launch.ProcessId);
+            _ = owner.SafeHandle;
+            JsonObject? window = null;
+            if (kind == UiActionKind.Invoke)
+            {
+                var id = top.GetRuntimeId();
+                if (id is not { Length: >= 1 and <= 64 } ||
+                    (request.TryGetPropertyValue("selectedWindow", out var retained) &&
+                     (retained is not JsonObject selected || !NativeUiFallbackDiscovery.SelectedWindowHolds(selected, hwnd, id))))
+                {
+                    Write(pipe, launch, correlationId, Refused(NativeUiActionContract.RefusedTargetChanged));
+                    return 0;
+                }
+                window = NativeUiFallbackDiscovery.WindowIdentity(hwnd, id);
+            }
+            bool Current() => window is not null && NativeUiFallbackReader.Revalidate(automation, owner, launch, window);
+            int[] elementRuntimeId;
+            var prepared = kind == UiActionKind.Invoke
+                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, null, out elementRuntimeId)
+                : NativeUiFallbackReader.PrepareAction(automation, top, launch, actionSelector, kind, out _, out elementRuntimeId);
             Write(pipe, launch, correlationId, prepared);
             if (NativeUiActionContract.ReadStatus(prepared) != "ready")
                 return 0;
@@ -131,8 +149,10 @@ internal static class NativeUiFallbackAction
                 return 0;
             }
 
-            Write(pipe, launch, correlationId, NativeUiFallbackReader.ExecuteAction(
-                automation, top, launch, actionSelector, kind, elementRuntimeId));
+            var result = kind == UiActionKind.Invoke
+                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, elementRuntimeId, out _)
+                : NativeUiFallbackReader.ExecuteAction(automation, top, launch, actionSelector, kind, elementRuntimeId);
+            Write(pipe, launch, correlationId, result);
             return 0;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)

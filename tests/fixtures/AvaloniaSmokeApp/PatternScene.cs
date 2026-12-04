@@ -14,9 +14,12 @@ internal sealed class PatternScene
     private readonly ListBox _list = new() { SelectionMode = SelectionMode.Multiple, Height = 100 };
     internal Control Root { get; }
 
+    private readonly Button _button = new() { Content = "Pattern action" };
+    private readonly StackPanel _panel = new();
+
     internal PatternScene()
     {
-        var button = new Button { Content = "Pattern action" };
+        var button = _button;
         Identify(button, "PatternInvoke", "Pattern action");
         Identify(_toggle, "PatternToggle", "Pattern option");
         Identify(_branch, "PatternBranch", "Pattern branch");
@@ -30,7 +33,7 @@ internal sealed class PatternScene
             _list.Items.Add(item);
         }
         if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_PRESELECT") == "1") _list.SelectedIndex = 2;
-        var panel = new StackPanel();
+        var panel = _panel;
         panel.Children.Add(button);
         panel.Children.Add(_toggle);
         panel.Children.Add(_branch);
@@ -47,6 +50,20 @@ internal sealed class PatternScene
         _branch.DropDownClosed += (_, _) => _events.ExpansionChanged(false);
         _range.ValueChanged += (_, _) => _events.ValueChanged();
         _list.SelectionChanged += (_, _) => _events.SelectionChanged();
+    }
+
+    internal bool ReplaceButton()
+    {
+        if (AutomationProperties.GetAutomationId(_button) != "PatternInvoke") return false;
+        Identify(_button, "RetiredPatternInvoke", "Retired pattern action");
+        _button.Content = "Retired pattern action";
+        var replacement = new Button { Content = "Pattern action" };
+        Identify(replacement, "PatternInvoke", "Pattern action");
+        replacement.Click += (_, _) => _events.ReplacementInvoked();
+        replacement.AddHandler(Avalonia.Input.InputElement.PointerPressedEvent, (_, _) => _events.PointerPressed(),
+            Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
+        _panel.Children.Add(replacement);
+        return true;
     }
 
     private static void Identify(Control control, string id, string name)
