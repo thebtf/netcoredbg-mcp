@@ -1,6 +1,7 @@
 param([switch]$Worker, [switch]$Preflight, [string]$Manifest)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($Worker -and $Preflight) { throw 'Inspection and worker modes are mutually exclusive.' }
 
 function Get-IdentityFacts
 {
@@ -8,11 +9,18 @@ function Get-IdentityFacts
     try
     {
         $groups = @($identity.Groups | ForEach-Object Value)
-        $logons = @($groups | Where-Object { $_ -match '^S-1-5-5-\d+-\d+$' })
-        if ($logons.Count -ne 1)
-        { throw 'One original logon SID is required.' 
-        }
-        return @{ account = $identity.User.Value; logon = $logons[0]; batch = $groups -contains 'S-1-5-3'; interactive = $groups -contains 'S-1-5-4' }
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class ClipboardLogonProbe {
+  [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
+  [StructLayout(LayoutKind.Sequential)] struct Stats { public Luid Token, Authentication; public long Expiration; public uint Type, Level, Charged, Available, Groups, Privileges; public Luid Modified; }
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(SafeAccessTokenHandle token, int info, out Stats data, int size, out int needed);
+  public static string Station(SafeAccessTokenHandle token) { int size=Marshal.SizeOf<Stats>(); if(!GetTokenInformation(token,10,out var s,size,out int needed) || needed!=size) throw new InvalidOperationException("Logon identity unavailable.");return $"Service-0x{unchecked((uint)s.Authentication.High):x}-{s.Authentication.Low:x}$"; }
+}
+'@
+        return @{ account = $identity.User.Value; logon = [ClipboardLogonProbe]::Station($identity.AccessToken); batch = $groups -contains 'S-1-5-3'; interactive = $groups -contains 'S-1-5-4' }
     } finally
     { $identity.Dispose() 
     }
@@ -39,8 +47,7 @@ public static class ClipboardStationProbe {
   public static string Current() { var n=new StringBuilder(256); if(!GetUserObjectInformationW(GetProcessWindowStation(),2,n,512,out _)) throw new InvalidOperationException("Station unknown");return n.ToString(); }
 }
 '@
-    $parts = $f.logon.Split('-')
-    $expected = 'Service-0x{0:x}-{1:x}$' -f [uint32]$parts[-2],[uint32]$parts[-1]
+    $expected = $f.logon
     $actual = [ClipboardStationProbe]::Current()
     if ($actual -ine $expected)
     { throw 'Private default window station does not match this batch logon.' 
@@ -63,7 +70,8 @@ if ([IO.Path]::GetFullPath($env:PARITY_SCRATCH) -ine [IO.Path]::GetFullPath($scr
 }
 $out = Join-Path $scratch 'provider-fields'
 New-Item -ItemType Directory -Path $out | Out-Null
-$owner = Get-IdentityFacts
+$account = [Security.Principal.WindowsIdentity]::GetCurrent()
+try { $owner = @{ account = $account.User.Value } } finally { $account.Dispose() }
 $policy = Join-Path $scratch 'original-user-rights.inf'
 & secedit.exe /export /mergedpolicy /cfg $policy /areas USER_RIGHTS /quiet
 $lines = Get-Content -LiteralPath $policy
@@ -97,6 +105,7 @@ if ($Preflight) {
 if (!$hasDirectGrant -or $denyApplies)
 { throw 'CLIPBOARD_ISOLATION_UNAVAILABLE: no existing direct batch entitlement or a denial applies. No rights, task or clipboard changed.' 
 }
+$owner = Get-IdentityFacts
 $captured = @{}; foreach ($k in @('RUNNER_OS','RUNNER_ARCH','RUNNER_ENVIRONMENT','RUNNER_TEMP','GITHUB_ACTIONS','GITHUB_REPOSITORY','GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','PARITY_MODE','PARITY_SCRATCH','PARITY_PACKAGE','PARITY_DEBUGGER','PROVIDER_REFERENCE_WHEEL','PROVIDER_REFERENCE_SHA'))
 { $captured[$k] = [Environment]::GetEnvironmentVariable($k) 
 }
