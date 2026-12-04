@@ -608,16 +608,28 @@ internal static partial class Program
         {
             var start = Stopwatch.GetTimestamp();
             var budget = TimeSpan.FromSeconds(seconds);
+            var initialSetup = TimeSpan.Zero;
+            var searchStarted = false;
+            TimeSpan Elapsed() => Stopwatch.GetElapsedTime(start) - initialSetup;
             var lastError = string.Empty;
             while (true)
             {
-                var remaining = budget - Stopwatch.GetElapsedTime(start);
+                var remaining = budget - Elapsed();
                 if (remaining <= TimeSpan.Zero || !await scope.WindowSample.WaitAsync(remaining, token).ConfigureAwait(false)) break;
                 try
                 {
                     if (!current()) return LegacyError("The selected window is no longer observable.", state);
+                    if (Elapsed() >= budget) break;
+                    var setupStart = searchStarted ? 0 : Stopwatch.GetTimestamp();
                     await bindWindow().ConfigureAwait(false);
-                    var elapsed = Stopwatch.GetElapsedTime(start);
+                    if (!searchStarted)
+                    {
+                        // The released search clock excludes the initial provider connection, not queueing or later retries.
+                        initialSetup = Stopwatch.GetElapsedTime(setupStart);
+                        searchStarted = true;
+                    }
+                    if (!current()) return LegacyError("The selected window is no longer observable.", state);
+                    var elapsed = Elapsed();
                     if (elapsed >= budget) break;
                     var result = await find().ConfigureAwait(false);
                     if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
@@ -632,7 +644,7 @@ internal static partial class Program
                     else lastError = string.Empty;
                 }
                 finally { scope.WindowSample.Release(); }
-                remaining = budget - Stopwatch.GetElapsedTime(start);
+                remaining = budget - Elapsed();
                 if (remaining <= TimeSpan.Zero) break;
                 await Task.Delay(remaining.TotalMilliseconds <= 500 ? remaining : TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
             }
