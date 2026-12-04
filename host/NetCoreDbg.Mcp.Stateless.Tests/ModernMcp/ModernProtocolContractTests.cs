@@ -2907,6 +2907,13 @@ public sealed class ModernProtocolContractTests
             ["pre_build"] = false,
         }, owner, TimeSpan.FromSeconds(45));
         Assert.Equal("DAP_BREAKPOINTS_PROTOCOL_ERROR", result["error"]?.GetValue<string>());
+        // The returned code alone cannot show why the start failed, so the diagnostic the
+        // legacy route actually emitted is read too. A timeout must not be reported as a
+        // malformed result, and the reverse.
+        await driver.WaitForHostDiagnosticAsync(
+            phase: "set-function-breakpoints",
+            category: failure == "timeout" ? "timeout-or-cancellation" : "dap-protocol-shape",
+            timeout: TimeSpan.FromSeconds(30));
         var actions = await driver.ReadNativeActionsAsync();
         Assert.Single(actions, static action => action.Command == "setFunctionBreakpoints");
         Assert.DoesNotContain(actions, static action => action.Command == "launch");

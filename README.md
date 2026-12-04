@@ -97,10 +97,16 @@ updates use UTF-8 without BOM. Failures report recovery paths, and replacement
 is not crash-atomic. Without `--enc`, `--legacy-compat setup` (or `--setup`)
 prints a JSON MCP client configuration for this exact source-built apphost or
 `dotnet` and managed host. It reuses an existing debugger or downloads the
-latest matching Samsung GitHub release into the managed directory, verifying
-the release's published SHA-256 digest. Download supports Windows x64, Linux
-x64/arm64 and macOS arm64; a missing digest or an existing destination without
-a usable debugger fails without overwriting it. Acquisition has a 120-second
+stock Samsung archive pinned for the server architecture into the managed
+directory. Windows x64, Linux x64/arm64 and macOS arm64 use
+[3.2.0-1092](https://github.com/Samsung/netcoredbg/releases/tag/3.2.0-1092).
+Intel macOS uses [3.1.3-1062](https://github.com/Samsung/netcoredbg/releases/tag/3.1.3-1062),
+which includes the x64 adapter. The package contains the official asset metadata
+for those exact tags, checked against Samsung's release records before qualification.
+Cold setup fetches only the pinned archive; it needs neither a GitHub token nor a
+GitHub API quota. It verifies the release tag, asset URL, size and SHA-256 before
+publishing the installation. A mismatch or an occupied destination without a usable debugger
+fails without replacing an existing installation. Acquisition has a 120-second
 cancellation deadline, including response-body reads; blocked local filesystem
 operations may take longer. Linux and macOS require an available exclusive
 directory-rename primitive. Interrupted setup can leave a `.netcoredbg-stage-*`
@@ -108,8 +114,9 @@ directory; a cleanup failure reports its path. An invalid
 explicit debugger or `FLAUI_BRIDGE_PATH` fails without falling back. A valid
 explicit bridge takes precedence; on Windows setup then checks the managed
 bridge and finally `bridge/FlaUIBridge.exe` beside the native host. Setup does
-not build or start the bridge. Diagnostics go to stderr. On Windows, setup
-caches discovered runtime dbgshim files without overwriting a different existing cached file;
+not build or start the bridge. Diagnostics go to stderr. Setup caches discovered
+runtime `dbgshim.dll` files on Windows and `libdbgshim.so` files on Linux and
+macOS (the filename used by the released CLI). A different cached file is never overwritten;
 conflicts and partial failures are reported. Each file is limited to 32 MiB,
 and a run adds at most 256 MiB; this is not a lifetime cache quota. Existing
 reparse-point cache directories are refused, but the path checks do not pin
@@ -126,8 +133,9 @@ configured debugger in use without staging. During verification and while a
 private copy is owned, ancestor directory handles may prevent those directories
 from being renamed or removed until cleanup completes. The receipt records local
 consistency, not authenticity against a concurrent same-user writer.
-Linux and macOS shim caching remains unimplemented. Setup does not edit client
-configuration or modify PATH. File checks and release digests do not prove binary
+On Linux and macOS the cache scan checks `DOTNET_ROOT` first, then platform
+installations and `~/.dotnet`. Caching a file does not enable the Windows-only
+private shim staging feature. Setup does not edit client configuration or modify PATH. File checks and release digests do not prove binary
 compatibility. Python remains the installed default.
 
 For a Windows x64 source candidate, use the .NET 10 SDK to publish the host,

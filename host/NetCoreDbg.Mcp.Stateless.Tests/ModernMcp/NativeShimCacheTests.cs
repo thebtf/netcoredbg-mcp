@@ -166,7 +166,7 @@ public sealed class NativeShimCacheTests
     }
 
     [UnixShimFact]
-    public async Task Setup_UnixReportsUnavailableWithoutCaching()
+    public async Task Setup_UnixCachesTheReleasedShimNameAndPreservesAnExistingConflict()
     {
         await using var sandbox = await Sandbox.CreateAsync();
         await sandbox.RuntimeShimAsync(sandbox.DotnetRoot, FirstVersion, FirstBytes);
@@ -174,8 +174,12 @@ public sealed class NativeShimCacheTests
         var result = await sandbox.SetupAsync("--setup");
 
         AssertUsableConfig(result, sandbox);
-        Assert.Contains("dbgshim caching is unavailable", result.Error, StringComparison.OrdinalIgnoreCase);
-        Assert.False(File.Exists(sandbox.CachePath(FirstVersion)));
+        Assert.Equal(FirstBytes, await File.ReadAllBytesAsync(sandbox.CachePath(FirstVersion)));
+        await sandbox.RuntimeShimAsync(sandbox.DotnetRoot, FirstVersion, OtherBytes);
+        var second = await sandbox.SetupAsync("--setup");
+        AssertUsableConfig(second, sandbox);
+        Assert.Contains("conflict", second.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(FirstBytes, await File.ReadAllBytesAsync(sandbox.CachePath(FirstVersion)));
     }
 
     [Theory]
@@ -318,11 +322,18 @@ public sealed class NativeShimCacheTests
 
         internal async Task<SetupResult> SetupAsync(string command, string? invalid = null)
         {
-            using var process = new Process { StartInfo = new ProcessStartInfo(_dotnet)
+            using var process = new Process
             {
-                WorkingDirectory = Root, UseShellExecute = false, RedirectStandardInput = true,
-                RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
-            } };
+                StartInfo = new ProcessStartInfo(_dotnet)
+                {
+                    WorkingDirectory = Root,
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                }
+            };
             process.StartInfo.ArgumentList.Add(_hostAssembly);
             process.StartInfo.ArgumentList.Add("--legacy-compat");
             process.StartInfo.ArgumentList.Add(command);

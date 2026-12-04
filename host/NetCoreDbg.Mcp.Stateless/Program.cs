@@ -58,6 +58,21 @@ internal static partial class Program
             await LinuxFileObservationWire.RunAsync().ConfigureAwait(false);
             return;
         }
+
+        var legacyCompat = arguments.Contains("--legacy-compat", StringComparer.Ordinal);
+        NativeLegacyLogging? diagnostics;
+        try
+        {
+            diagnostics = legacyCompat ? new NativeLegacyLogging(Environment.GetEnvironmentVariable("LOG_LEVEL"),
+                Environment.GetEnvironmentVariable("LOG_FILE"), Console.Error) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            await Console.Error.WriteLineAsync("Cannot open LOG_FILE for appending.").ConfigureAwait(false);
+            Environment.ExitCode = 1;
+            return;
+        }
+        using var loggingLifetime = diagnostics;
         if (await NativeCommandLine.HandleAsync(arguments).ConfigureAwait(false))
             return;
 
@@ -74,7 +89,6 @@ internal static partial class Program
             return;
         }
 
-        var legacyCompat = arguments.Contains("--legacy-compat", StringComparer.Ordinal);
         var debuggerPath = Environment.GetEnvironmentVariable("NETCOREDBG_PATH");
         var sessions = new DebugSessionRegistry(
             legacyCompat ? LegacyDebuggerDiscovery.Resolve(debuggerPath) : debuggerPath,
@@ -84,15 +98,18 @@ internal static partial class Program
             ProjectRootResolver = ProjectRootResolver.FromHostArguments(arguments, Environment.CurrentDirectory),
             LegacyCompat = legacyCompat,
         };
-        var host = BuildHost(sessions);
+        var host = BuildHost(sessions, diagnostics);
         await host.RunAsync().ConfigureAwait(false);
     }
 
-    private static IHost BuildHost(DebugSessionRegistry sessions)
+    private static IHost BuildHost(DebugSessionRegistry sessions, ILoggerProvider? legacyLogging)
     {
         var builder = global::Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
-        builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+        if (legacyLogging is null)
+            builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+        else
+            builder.Logging.SetMinimumLevel(LogLevel.Trace).AddProvider(legacyLogging);
         builder.Services.AddSingleton(sessions);
         builder.Services.AddHostedService(_ => new SessionDisposer(sessions));
         var projectSearch = new NativeCodeSearch(sessions.ProjectRootResolver, sessions.ShutdownToken, useModernResultEnvelope: true);
@@ -5576,7 +5593,9 @@ internal static partial class Program
             try { _provisionDiagnostic(message); }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException)
             {
-                RecordStartCleanupFailure(exception);
+                // The diagnostic destination is not a cleanup resource: a failed write says
+                // nothing about the debugger or staging directory and must not make every
+                // later start report DEBUG_SESSION_CLEANUP_UNCONFIRMED.
             }
         }
 
@@ -5918,6 +5937,21 @@ internal static partial class Program
                         ReportProvisioningDiagnostic($"Debugger shim stage is owned at {JsonSerializer.Serialize(shimStage.RootPath)} until debugger cleanup is confirmed.");
                 }
                 var launchDebuggerPath = shimStage?.ExecutablePath ?? debuggerPath;
+                if (cleanupAuthority.IsLegacy && IntelNet8Debugger.IsPackaged)
+                {
+                    try
+                    {
+                        if (IntelNet8Debugger.Select(debuggerPath, program!, launchOptions?.Environment, startupCancellation.Token) is { } companion)
+                        {
+                            launchDebuggerPath = companion;
+                            ReportProvisioningDiagnostic("Using the packaged Intel debugger for the target's .NET 8 framework request.");
+                        }
+                    }
+                    catch (InvalidDataException)
+                    {
+                        return Error("debugger_package_invalid", "DEBUGGER_PACKAGE_INVALID");
+                    }
+                }
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
                 adapterStartAttempted?.Invoke();
@@ -6020,17 +6054,31 @@ internal static partial class Program
             catch (Exception exception)
             {
                 var cleanupComplete = true;
+                if (LegacyCompat)
+                    ReportProvisioningDiagnostic(NativeStartupDiagnostic.Describe(exception));
                 if (exception is NativeShimStageCleanupException stageFailure)
+                {
                     RetainShimStage(stageFailure.Stage, cleanupAuthority);
+                    cleanupComplete = false;
+                }
                 else if (exception is DapStartupCleanupException startupCleanup)
                 {
                     if (startupCleanup.RetainedSession is not null) shimStage = null;
                     RecordStartupCleanupException(startupCleanup, cleanupAuthority);
+                    // The typed failure exists precisely because the cleanup did not settle;
+                    // disposing a session that was never assigned cannot confirm otherwise.
+                    cleanupComplete = false;
+                }
+                else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchJobCleanupException launchJobCleanup)
+                {
+                    RecordStartCleanupFailure(launchJobCleanup.CleanupFailure);
+                    cleanupComplete = false;
                 }
                 else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException failedLaunch)
                 {
                     if (shimStage is not null) { failedLaunch.Owner.AttachStage(shimStage); shimStage = null; }
                     RecordFailedLaunchCleanup(failedLaunch, cleanupAuthority);
+                    cleanupComplete = false;
                 }
                 else if (exception is NetCoreDbgSession.FailedConstructedLaunchCleanupException failedConstructed)
                 {
@@ -6040,6 +6088,7 @@ internal static partial class Program
                         _failedConstructedOwners.Add(failedConstructed.Owner);
                         _failedConstructedAuthorities.Add(failedConstructed.Owner, cleanupAuthority);
                     }
+                    cleanupComplete = false;
                 }
 
                 if (registeredSlot is not null)
@@ -6076,11 +6125,19 @@ internal static partial class Program
                     throw;
                 }
 
-                return exception is DapLaunchRefusedException && cleanupComplete
+                if (!SettleRemainingShimStage()) cleanupComplete = false;
+                if (LegacyCompat && NativeStartupDiagnostic.LegacyRefusal(exception, cleanupComplete) is { } refusal)
+                    return Error("start_debug_dap_refused", refusal);
+                // The start was attempted and failed. Without confirmed cleanup the host still
+                // owns resources, so "no such session" would be a false statement about what
+                // happened; the cleanup outcome is reported instead.
+                if (!cleanupComplete)
+                    return Error("debug_session_cleanup_unconfirmed", "DEBUG_SESSION_CLEANUP_UNCONFIRMED");
+                return exception is DapLaunchRefusedException
                     ? Error("dap_launch_refused", "DAP_LAUNCH_REFUSED")
-                    : exception is DapBreakpointOptionsUnsupportedException && cleanupComplete
+                    : exception is DapBreakpointOptionsUnsupportedException
                     ? Error("dap_breakpoint_options_unsupported", "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED")
-                    : exception is DapBreakpointsException breakpointFailure && cleanupComplete
+                    : exception is DapBreakpointsException breakpointFailure
                     ? breakpointFailure.IsRefused
                         ? Error("dap_breakpoints_refused", "DAP_BREAKPOINTS_REFUSED")
                         : Error("dap_breakpoints_protocol_error", "DAP_BREAKPOINTS_PROTOCOL_ERROR")
@@ -6090,11 +6147,7 @@ internal static partial class Program
             {
                 try
                 {
-                    if (shimStage is not null)
-                    {
-                        try { shimStage.Cleanup(); }
-                        catch (Exception) { RetainShimStage(shimStage, cleanupAuthority); }
-                    }
+                    SettleRemainingShimStage();
                     startupCancellation?.Dispose();
                 }
                 finally
@@ -6108,6 +6161,14 @@ internal static partial class Program
                         }
                     }
                 }
+            }
+
+            bool SettleRemainingShimStage()
+            {
+                if (shimStage is not { } stage) return true;
+                shimStage = null;
+                try { stage.Cleanup(); return true; }
+                catch (Exception) { RetainShimStage(stage, cleanupAuthority); return false; }
             }
         }
 
@@ -9885,7 +9946,7 @@ internal static partial class Program
                 Tool("list_breakpoints", "List requested source breakpoints and observed verification and hit counts; global listing also includes function breakpoints.", """{"type":"object","properties":{"file":{"type":["string","null"]}},"additionalProperties":false}""", ClosedRead),
                 Tool("add_tracepoint", "Add an owner-guarded source tracepoint; ambiguous hits remain stopped and uncertain evaluations are not retried.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"expression":{"type":"string"}},"required":["file","line","expression"],"additionalProperties":false}"""),
                 Tool("remove_tracepoint", "Remove a tracepoint while preserving a coincident user breakpoint.", """{"type":"object","properties":{"tracepoint_id":{"type":"string"}},"required":["tracepoint_id"],"additionalProperties":false}""", ClosedChange),
-                Tool("instrumentation_group_create", "Create a named group of source breakpoints and tracepoints.", """{"type":"object","properties":{"name":{"type":"string"},"breakpoints":{"type":["array","null"],"items":{"type":"object"}},"tracepoints":{"type":["array","null"],"items":{"type":"object"}}},"required":["name"],"additionalProperties":false}"""),
+                Tool("instrumentation_group_create", "Create a named group of source breakpoints and tracepoints.", """{"type":"object","properties":{"name":{"type":"string"},"breakpoints":{"type":["array","null"],"items":{"type":"object"}},"tracepoints":{"type":["array","null"],"items":{"type":"object"}}},"required":["name"],"additionalProperties":false}""", ClosedDestructive),
                 Tool("instrumentation_group_inspect", "Inspect a named group's breakpoint hits and trace logs.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("instrumentation_group_clear", "Remove only the named group's instrumentation.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("get_trace_log", "Read bounded process-local trace entries; entries are retained across stop.", """{"type":"object","properties":{"since":{"type":["number","null"]},"tracepoint_id":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),

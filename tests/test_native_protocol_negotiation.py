@@ -223,7 +223,9 @@ def test_state_change_check_refuses_to_recommend_repeating_evaluation_or_clearin
     bad = set(state_change_differences(descriptors))
     assert {'remove_breakpoint', 'continue_execution', 'step_into'}.isdisjoint(bad)
     assert {'get_output', 'quick_evaluate', 'evaluate_expression', 'remove_function_breakpoint',
-            'step_over', 'step_out'} <= bad
+            'step_over', 'step_out', 'instrumentation_group_create'} <= bad
+    descriptors['instrumentation_group_create'] = {'openWorldHint': False}
+    assert 'instrumentation_group_create' not in state_change_differences(descriptors)
 
 
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):

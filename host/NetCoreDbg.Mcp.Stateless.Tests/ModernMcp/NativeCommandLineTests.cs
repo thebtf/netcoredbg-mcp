@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
 
@@ -46,7 +47,7 @@ public sealed class NativeCommandLineTests
     {
         var result = await RunAsync("--legacy-compat", "--project", ".", "--project-from-cwd");
 
-        Assert.NotEqual(0, result.ExitCode);
+        Assert.Equal(1, result.ExitCode);
         Assert.NotEmpty(result.StandardError);
         Assert.DoesNotContain("transport reading messages", result.StandardError, StringComparison.OrdinalIgnoreCase);
     }
@@ -65,12 +66,14 @@ public sealed class NativeCommandLineTests
     }
 
     [Fact]
-    public async Task EncSetupWithoutPowerShellFailsBeforeInstallation()
+    public async Task EncSetupReportsItsPlatformOrShellRequirementWithoutInstalling()
     {
         var result = await RunCoreAsync(true, ["--legacy-compat", "setup", "--enc"]);
 
         Assert.Equal(1, result.ExitCode);
-        Assert.Contains("PowerShell", result.StandardError, StringComparison.OrdinalIgnoreCase);
+        var requirement = OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64 ? "PowerShell" : "Windows x64";
+        Assert.Contains(requirement, result.StandardError, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(result.StandardOutput);
         Assert.DoesNotContain("transport reading messages", result.StandardError, StringComparison.OrdinalIgnoreCase);
     }
 
