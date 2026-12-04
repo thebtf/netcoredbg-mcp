@@ -194,6 +194,48 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         recorder.record("tool:" + tool, "provider edge states checked against independent counters", {"cases": facts[tool]}, calls)
 
 
+AMBIGUOUS = "More than one element matches the requested selector in the bound window."
+
+
+def require_duplicate_refusal(before, after, error):
+    require(error == AMBIGUOUS, f"wrong duplicate action response: {error!r}")
+    for key in ("patternControls", "otherPatternControls"):
+        require(isinstance(before.get(key), dict) and set(before[key]) == FIELDS and after.get(key) == before[key],
+                f"missing or changed duplicate receiver {key}")
+
+
+async def observe_duplicate_actions(wire, recorder, directory, bound, decoy):
+    require(recorder.framework == "wpf" and recorder.cell == "primary", "duplicate WPF primary fixtures required")
+    oracle = PatternOracle(directory, recorder.framework)
+    oracle.sequence = read_observation(directory)["seq"]
+    before = await oracle.snapshot(bound, wire.next_id)
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-duplicate-actions", witness[1], next_request=wire.next_id)
+    require(isinstance(before.get("otherPatternControls"), dict), "second WPF receiver not loaded")
+    scoped = []
+    for root, own, other in (("PatternGroup", "patternControls", "otherPatternControls"),
+                              ("SecondPatternGroup", "otherPatternControls", "patternControls")):
+        reply = await call(wire, "ui_toggle", {"automation_id": TOGGLE, "root_id": root})
+        after = await oracle.snapshot(bound, wire.next_id)
+        require(not reply.error and reply.body.get("newState") == "On" and after[other] == before[other],
+                f"scoped selector did not isolate {root}: {reply.error}")
+        require_effect(before[own], after[own], "ui_toggle")
+        scoped.append(reply)
+        before = after
+    for tool, args in (("ui_toggle", {"automation_id": TOGGLE}), ("ui_expand", {"automation_id": BRANCH}),
+                       ("ui_collapse", {"automation_id": BRANCH}), ("ui_set_value", {"automation_id": RANGE, "value": 3}),
+                       ("ui_select_items", {"automation_id": LIST, "indices": [1]})):
+        reply = await call(wire, tool, args)
+        after = await oracle.snapshot(bound, wire.next_id)
+        require_duplicate_refusal(before, after, reply.error)
+        recorder.record("tool:" + tool, "duplicate ID refused without altering either owned receiver",
+                        {"refusal": reply.error, "first": after["patternControls"], "second": after["otherPatternControls"]},
+                        [*scoped, reply] if tool == "ui_toggle" else [reply])
+        before = after
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-duplicate-actions", foreign, next_request=wire.next_id)
+
+
 IDLESS_NAME = "Named receiver without ID"
 
 

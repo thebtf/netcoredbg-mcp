@@ -217,6 +217,7 @@ internal static class NativeUiActionContract
     /// </summary>
     internal const string RefusedInvalidArguments = "INVALID_TOOL_ARGUMENTS";
     internal const string RefusedPatternUnsupported = "UI_ACTION_PATTERN_UNSUPPORTED";
+    internal const string RefusedAmbiguous = "UI_ACTION_AMBIGUOUS";
     internal const string RefusedTargetChanged = "UI_ACTION_TARGET_CHANGED";
     internal const string RefusedSelectionUnreadable = "UI_ACTION_SELECTION_UNREADABLE";
 

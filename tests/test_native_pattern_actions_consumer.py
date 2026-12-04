@@ -26,6 +26,20 @@ def test_idless_observation_requires_explicit_empty_id_and_independent_nonphysic
         named_receiver({"namedButton": {k: v for k, v in row.items() if k != "automationId"}})
 
 
+def test_duplicate_action_requires_the_ambiguity_error_and_both_unchanged_receivers():
+    from .native_pattern_actions_consumer import AMBIGUOUS, require_duplicate_refusal
+    source = {"patternControls": BASE, "otherPatternControls": dict(BASE)}
+    require_duplicate_refusal(source, source, AMBIGUOUS)
+    for label in source:
+        with pytest.raises(ObservationError):
+            require_duplicate_refusal(source, {**source, label: {**BASE, "checkedCount": 1}}, AMBIGUOUS)
+    for error in (None, "not found", "result unknown"):
+        with pytest.raises(ObservationError):
+            require_duplicate_refusal(source, source, error)
+    with pytest.raises(ObservationError):
+        require_duplicate_refusal(source, {"patternControls": BASE}, AMBIGUOUS)
+
+
 def test_three_state_result_requires_one_real_transition_and_no_sibling_effect():
     from .native_pattern_actions_consumer import require_tri_transition
     old = {**BASE, "edges": {"triState": "On", "triTransitions": 0, "readOnlyValue": 4}}

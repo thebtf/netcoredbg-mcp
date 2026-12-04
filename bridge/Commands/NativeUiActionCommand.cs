@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
-using FlaUI.Core.Conditions;
 using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
 
@@ -102,8 +101,11 @@ internal sealed class NativeUiActionCommand : IDisposable
             {
                 case ResolutionStatus.Blocked:
                     return new JsonObject { ["status"] = "blocked", ["result"] = resolution.Payload };
+                case ResolutionStatus.Missing:
                 case ResolutionStatus.Raised:
                     return new JsonObject { ["status"] = "failed", ["message"] = resolution.Message };
+                case ResolutionStatus.Ambiguous:
+                    return Refused(NativeUiActionContract.RefusedAmbiguous);
                 case ResolutionStatus.Unreadable:
                     return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
             }
@@ -435,7 +437,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             if (kind == UiActionKind.Toggle)
                 return ResolveToggle(main, request, pid, hwnd, windows, automation);
-            return ResolveAutomationId(main, request, pid);
+            return ResolveAutomationId(main, main, request.AutomationId!, pid, windows);
         }
         catch (ExactAutomationIdMismatchException error)
         {
@@ -465,7 +467,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         var scope = main;
         if (!string.IsNullOrWhiteSpace(request.RootId))
         {
-            var root = ResolveScopedRoot(windows, request.RootId, pid, hwnd);
+            var root = ResolveScopedRoot(main, windows, request.RootId, pid, hwnd);
             if (root.Status != ResolutionStatus.Resolved)
                 return root;
             scope = root.Element!;
@@ -480,6 +482,13 @@ internal sealed class NativeUiActionCommand : IDisposable
         };
         // The released toggle runs its cascade in strict AutomationId mode, so an
         // automation_id that resolves nothing is the released BLOCKED payload.
+        if (!string.IsNullOrWhiteSpace(request.AutomationId))
+        {
+            var exact = ResolveAutomationId(main, scope, request.AutomationId, pid, windows);
+            if (exact.Status == ResolutionStatus.Missing)
+                throw new ExactAutomationIdMismatchException(ElementCommands.BuildExactAutomationIdMismatchPayload(paramsNode));
+            return exact;
+        }
         var element = ElementCommands.FindElementCascade(scope, paramsNode, automation, strictAutomationId: true);
         if (!HoldsBoundProcess(element, pid, hwnd))
             return Resolution.Unreadable();
@@ -491,18 +500,24 @@ internal sealed class NativeUiActionCommand : IDisposable
     /// looked up in the bound main window, and a miss is the released raised text for that
     /// action. The element must belong to the bound process and to the bound root window.
     /// </summary>
-    private static Resolution ResolveAutomationId(AutomationElement main, UiActionRequest request, int pid)
+    private static Resolution ResolveAutomationId(AutomationElement main, AutomationElement scope, string id, int pid,
+        List<AutomationElement> windows)
     {
-        var automationId = request.AutomationId ?? string.Empty;
-        var element = main.FindFirstDescendant(new ConditionFactory(main.Automation.PropertyLibrary)
-            .ByAutomationId(automationId));
-        if (element is null || !HoldsBoundProcess(element, pid, ElementCommands.SafeHandle(main)))
+        try
         {
-            // The released bridge raises this text for a miss and publishes no action.
-            return Resolution.Raised(NativeUiActionContract.MissingAutomationIdText(automationId));
+            var element = NativeUiLegacyDiscoveryCommand.UniqueActionIdDescendant(scope, id, pid,
+                new NativeRootBoundary(windows, main), windows.Count);
+            if (element is null) return new Resolution(ResolutionStatus.Missing, null, null, NativeUiActionContract.MissingAutomationIdText(id));
+            return HoldsBoundProcess(element, pid, ElementCommands.SafeHandle(main)) ? Resolution.Resolved(element) : Resolution.Unreadable();
         }
-
-        return Resolution.Resolved(element);
+        catch (System.Reflection.AmbiguousMatchException)
+        {
+            return new Resolution(ResolutionStatus.Ambiguous, null, null, null);
+        }
+        catch (Exception)
+        {
+            return Resolution.Unreadable();
+        }
     }
 
     /// <summary>
@@ -510,35 +525,20 @@ internal sealed class NativeUiActionCommand : IDisposable
     /// matches by AutomationId or name, else one descendant AutomationId unique across the
     /// bound windows. Ambiguity and absence are refusals, never a silent first match.
     /// </summary>
-    private static Resolution ResolveScopedRoot(List<AutomationElement> windows, string rootId, int pid, IntPtr hwnd)
+    private static Resolution ResolveScopedRoot(AutomationElement main, List<AutomationElement> windows, string rootId, int pid, IntPtr hwnd)
     {
         var windowMatches = windows.Where(window => MatchesWindowIdentity(window, rootId)).ToList();
         if (windowMatches.Count == 1)
-            return Resolution.Resolved(windowMatches[0]);
+            return ElementCommands.SafeHandle(windowMatches[0]) == hwnd ? Resolution.Resolved(windowMatches[0]) : Resolution.Unreadable();
         if (windowMatches.Count > 1)
             return Resolution.Raised($"Ambiguous root '{rootId}': {windowMatches.Count} top-level windows match. " +
                 "Use set_active_window with a more specific criterion, or pass rootAutomationId as the unique " +
                 "AutomationId.");
 
-        var conditions = new ConditionFactory(windows[0].Automation.PropertyLibrary).ByAutomationId(rootId);
-        var descendantMatches = new List<AutomationElement>();
-        foreach (var window in windows)
-        {
-            var descendant = window.FindFirstDescendant(conditions);
-            if (descendant is not null && HoldsBoundProcess(descendant, pid, hwnd))
-                descendantMatches.Add(descendant);
-        }
-
-        // The released scoped lookup raises for both an absent and an ambiguous root.
-        return descendantMatches.Count switch
-        {
-            1 => Resolution.Resolved(descendantMatches[0]),
-            0 => Resolution.Raised($"Root element not found: '{rootId}'. Use get_tree to verify the element " +
-                "exists or use set_active_window to target a top-level window by name."),
-            _ => Resolution.Raised($"Ambiguous rootAutomationId '{rootId}': found in {descendantMatches.Count} " +
-                "windows. Use set_active_window to target a specific top-level window first, " +
-                "then pass rootAutomationId without ambiguity."),
-        };
+        var descendant = ResolveAutomationId(main, main, rootId, pid, windows);
+        return descendant.Status != ResolutionStatus.Missing ? descendant :
+            Resolution.Raised($"Root element not found: '{rootId}'. Use get_tree to verify the element " +
+                "exists or use set_active_window to target a top-level window by name.");
     }
 
     private static bool MatchesWindowIdentity(AutomationElement window, string rootId)
@@ -674,6 +674,8 @@ internal sealed class NativeUiActionCommand : IDisposable
     private enum ResolutionStatus
     {
         Resolved,
+        Missing,
+        Ambiguous,
 
         /// <summary>The released cascade returned a data payload and ran nothing.</summary>
         Blocked,

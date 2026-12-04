@@ -88,7 +88,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks),
             "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
-    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read"), "unknown candidate-only slice")
+    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids"), "unknown candidate-only slice")
     if reference_frameworks is None:
         reference_frameworks = () if candidate_slice else frameworks
     require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
@@ -201,7 +201,11 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     cleanup.is_file() and drained(load(cleanup)),
                     f"{label}: cleanup unconfirmed; no further fixture may start",
                 )
-            if candidate_slice and "candidate" in sides:
+            if candidate_slice == "duplicate-ids" and "candidate" in sides:
+                captured = sides["candidate"].rows
+                require(set(captured) == {"tool:" + name for name in tools}, "incomplete duplicate-action observations")
+                save(output / f"{cell}-duplicate-ids.json", {key: {"calls": row["raw"], "facts": row["facts"]} for key, row in captured.items()})
+            elif candidate_slice and "candidate" in sides:
                 require(len(tools) == 1, "candidate-only diagnostic must identify one tool")
                 row = sides["candidate"].rows["tool:" + tools[0]]
                 suffix = "pins" if candidate_slice == "invoke-pins" else candidate_slice
@@ -235,7 +239,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         },
     )
     require(not errors, f"installed read discrepancies: {errors}")
-    if candidate_slice in ("named-no-id", "named-scope"):
+    if candidate_slice in ("named-no-id", "named-scope", "duplicate-ids"):
         require(profiles == ("primary",) and frameworks == ("wpf",) and
                 (output / f"primary-{candidate_slice}.json").is_file(), "missing primary WPF named receiver observation")
     if candidate_slice == "selected-read":

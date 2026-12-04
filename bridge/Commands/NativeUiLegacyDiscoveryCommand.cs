@@ -1376,6 +1376,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
     }
 
+    internal static AutomationElement? UniqueActionIdDescendant(AutomationElement scope, string id, int pid,
+        NativeRootBoundary boundary, int windowCount) =>
+        FirstBoundMatch(scope, id, null, null, pid, boundary, DiscoveryWalk.For(windowCount), requireUnique: true, requireReadable: true);
+
     // The private legacy named action resolves its own selector on both sides of the commit boundary.
     internal static AutomationElement? ResolveNamedInvoke(UIA3Automation automation, AutomationElement root, int pid,
         IntPtr hwnd, JsonObject args)

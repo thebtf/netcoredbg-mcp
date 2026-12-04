@@ -25,7 +25,7 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
-    private PatternScene? _patterns;
+    private PatternScene? _patterns, _otherPatterns;
     private Button? _namedButton;
     private int _namedInvocations, _replacementInvocations, _duplicateInvocations, _namedPointerDown, _namedKeyDown;
     private bool _replacedNamedButton;
@@ -116,6 +116,12 @@ internal sealed class DiscoveryScene
         {
             _patterns = new PatternScene();
             content.Children.Add(_patterns.Root);
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_DUPLICATES") == "1")
+            {
+                _otherPatterns = new PatternScene();
+                AutomationProperties.SetAutomationId(_otherPatterns.Root, "SecondPatternGroup");
+                content.Children.Add(_otherPatterns.Root);
+            }
         }
         else if (role == "main")
         {
@@ -607,6 +613,7 @@ internal sealed class DiscoveryScene
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
             _focus?.Snapshot());
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
+        if (_otherPatterns?.Root.IsLoaded == true) observation["otherPatternControls"] = _otherPatterns.Observe();
         if (_namedButton is { IsLoaded: true } button && System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(button) is { } peer)
             observation["namedButton"] = new System.Text.Json.Nodes.JsonObject
             {
