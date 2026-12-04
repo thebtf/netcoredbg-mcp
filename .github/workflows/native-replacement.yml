@@ -118,9 +118,9 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
-      - name: Check published inspection argument defaults without starting a debuggee
+      - name: Check the published inspection catalog and Windows casing guard
         if: inputs.scope == 'preflight' || inputs.scope == 'qualification'
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory'
       - name: Observe an admitted held step and cancellation over MCP with a controlled console adapter
         if: inputs.scope == 'inspection-cancellation'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep'

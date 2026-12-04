@@ -1839,8 +1839,12 @@ public sealed class ModernProtocolContractTests
         CheckLegacyFrameSourceAsync(extension, admitted, alternateWindowsCasing: false);
 
     [Fact]
-    public Task LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory() =>
-        CheckLegacyFrameSourceAsync(".cs", admitted: true, alternateWindowsCasing: true);
+    public async Task LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        await CheckLegacyFrameSourceAsync(".cs", admitted: true, alternateWindowsCasing: true);
+    }
 
     private static async Task CheckLegacyFrameSourceAsync(string extension, bool admitted, bool alternateWindowsCasing)
     {
