@@ -151,14 +151,16 @@ public sealed class NativeUiSelectionContractTests
     [Fact]
     public void DuplicateIndicesAreAppliedAsSentAndOrderIsKept()
     {
-        // The released bridge walks the list in order and never deduplicates, so the
-        // payload must report exactly the list the caller sent.
-        var applied = (int[])Method(ActionContract, "AppliedIndices", typeof(IReadOnlyList<int>))
-            .Invoke(null, [new List<int> { 3, 0, 3, 1 }])!;
-        Assert.Equal([3, 0, 3, 1], applied);
-
-        Assert.Empty((int[])Method(ActionContract, "AppliedIndices", typeof(IReadOnlyList<int>))
-            .Invoke(null, [Array.Empty<int>()])!);
+        // Parsing and the response must preserve caller order and repeats. The installed
+        // provider test independently observes the distinct rows actually selected.
+        var result = Selector("SelectItems", Arguments(("automation_id", "ItemsList"), ("indices", new JsonArray(3, 0, 3, 1))));
+        Assert.True(result.Result);
+        var indices = (int[])RequestType.GetProperty("Indices")!.GetValue(result.Request)!;
+        var payload = (JsonObject)Method(ActionContract, "SelectItemsPayload", typeof(string),
+                typeof(IReadOnlyList<int>), typeof(string), typeof(string))
+            .Invoke(null, ["ItemsList", indices, "replace", "SelectionItemPattern"])!;
+        Assert.Equal([3, 0, 3, 1], payload["indices"]!.AsArray().Select(index => index!.GetValue<int>()));
+        Assert.Equal(4, payload["selected"]!.GetValue<int>());
     }
 
     [Fact]

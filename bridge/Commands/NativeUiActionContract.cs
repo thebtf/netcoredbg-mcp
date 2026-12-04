@@ -519,14 +519,6 @@ internal static class NativeUiActionContract
         : new JsonObject { ["status"] = "failed", ["message"] = "List selection requires the FlaUI bridge. No items were changed." };
 
     /// <summary>
-    /// The indices one call selects, exactly as the request carried them. The released
-    /// bridge walks the list in order, so a repeated index is asked for twice and counts
-    /// twice; nothing is deduplicated behind the caller's back, and the payload reports
-    /// exactly the list it applied.
-    /// </summary>
-    internal static int[] AppliedIndices(IReadOnlyList<int> indices) => [.. indices];
-
-    /// <summary>
     /// The released pywinauto toggle payload: five keys, because that backend's reader
     /// carries no class name or rectangle.
     /// </summary>

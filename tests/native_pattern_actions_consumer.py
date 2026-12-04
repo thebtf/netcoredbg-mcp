@@ -811,6 +811,61 @@ def can_invoke_released_button(report, selector):
                                       "type": "ControlType.Button", "enabled": True, "hasPattern": True})
 
 
+async def observe_action_repair(wire, recorder, directory, bound, decoy, check_envelope):
+    oracle = PatternOracle(directory, recorder.framework, edges=True)
+    oracle.sequence = read_observation(directory)["seq"]
+    previous = await oracle.sample(bound, wire.next_id)
+    require(previous["selected"] == [2] and previous["invokeCount"] == 0, "missing fresh preselected receiver")
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-patterns", witness[1], next_request=wire.next_id)
+    calls, cases = [], []
+    if recorder.framework == "winforms":
+        for indices, supplied_mode, expected in (([0], None, [0]), ([2], "add", [0, 2]),
+                                                  ([1], "replace", [1]), ([2, 0, 2], "RePlAcE", [0, 2])):
+            selector = {"automation_id": LIST, "indices": indices}
+            if supplied_mode is not None:
+                selector["mode"] = supplied_mode
+            answer = await call(wire, "ui_select_items", selector)
+            current = await oracle.sample(bound, wire.next_id)
+            check_envelope(answer, "running")
+            mode = (supplied_mode or "replace").lower()
+            require(not answer.error and answer.body == {"selected": len(indices), "selected_count": len(indices),
+                    "automationId": LIST, "indices": indices, "mode": mode, "method": "SelectionItemPattern"},
+                    f"list selection reported the wrong result: {answer.envelope}")
+            require_receiver(previous, current, "selected", "selectionChangedCount", expected)
+            calls.append(answer)
+            cases.append({"before": previous["selected"], "after": current["selected"], "request": selector})
+            previous = current
+        invalid = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [1, 99]})
+        same = await oracle.sample(bound, wire.next_id)
+        require(invalid.error and "Index 99 out of range (0..2)" in invalid.error and same == previous,
+                "invalid mixed selection was not rejected before any row changed")
+        recorder.record("tool:ui_select_items", "exact WinForms list replacement and untouched invalid batch",
+                        {"cases": cases, "invalidError": invalid.error}, [*calls, invalid])
+
+    report = await inspect_owned_patterns(bound)
+    require_invoke_window(report, bound)
+    witness_log(directory, "owned-provider-patterns", report, next_request=wire.next_id)
+    calls, cases = [], []
+    for args in ({"automation_id": "PatternInvoke"}, {"name": "Pattern action"},
+                 {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}):
+        require(can_invoke_released_button(report, args), "the controlled receiver did not expose a unique InvokePattern")
+        answer = await call(wire, "ui_invoke", args)
+        current = await oracle.sample(bound, wire.next_id)
+        check_envelope(answer, "running")
+        require(not answer.error, f"selector {args} declined: {answer.error}")
+        require_invoke_reply(answer.body, False)
+        require_effect(previous, current, "ui_invoke")
+        calls.append(answer)
+        cases.append({"selector": args, "method": answer.body["method"],
+                      "receiverDelta": current["invokeCount"] - previous["invokeCount"]})
+        previous = current
+    recorder.record("tool:ui_invoke", "exact ID, name and scoped name each fired one receiver without input",
+                    {"cases": cases}, calls)
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-patterns", foreign, next_request=wire.next_id)
+
+
 async def inspect_owned_patterns(bound):
     from .native_target_binding_consumer import require_runner
 

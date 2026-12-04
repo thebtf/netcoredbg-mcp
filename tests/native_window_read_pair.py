@@ -112,7 +112,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
     stamp["journey"] = ("assembled-provider-matrix" if provider_idle else candidate_slice
-                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel") else env.get("PARITY_STATE_CASE"))
+                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel") else
+                        "action-repair" if card == "NCD-030" and env.get("PROVIDER_SLICE") == "action-repair"
+                        else env.get("PARITY_STATE_CASE"))
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
     if previous_bridge is not None:
         stamp["priorBridgeSha256"] = sha256(previous_bridge)

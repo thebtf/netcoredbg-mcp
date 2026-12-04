@@ -734,12 +734,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             if (!element.Properties.ControlType.TryGetValue(out var observed)) return false;
             if (observed != type.Value) return false;
         }
-        if (name is not null)
-        {
-            if (!element.Properties.Name.TryGetValue(out var observed)) return false;
-            if (observed is null) throw new InvalidOperationException("Unreadable Name.");
-            if (name != observed) return false;
-        }
+        // An unlabeled element cannot match a nonempty name. UIA reports provider read failures
+        // separately; do not catch those here or a possibly matching element could be skipped.
+        if (name is not null && !string.Equals(name, element.Properties.Name.ValueOrDefault, StringComparison.Ordinal))
+            return false;
         if (id is null) return true;
         if (!element.Properties.AutomationId.TryGetValue(out var actual)) return false;
         if (actual is null) throw new InvalidOperationException("Unreadable AutomationId.");
