@@ -293,6 +293,10 @@ async def inspect(wire, journal, source, program, lines):
         pause_frames = data(await wire.tool(f"pause-stack-{ordinal}", "get_call_stack"), state="stopped")["frames"]
         require(bool(pause_frames), "Pause left no inspectable stack")
         compare_location(f"run-a-{ordinal}", resumed, pause_frames[0])
+        if ordinal == 2:
+            live = data(await wire.tool("default-pause-live-threads", "get_threads"), state="stopped")
+            require(any(thread["id"] == selected["threadId"] for thread in live),
+                    "Default pause did not select a thread in its current stop")
         journal.release(f"a-resume-{ordinal}")
 
     pending = await wire.request_tool("continue-to-b", "continue_execution", thread_id=thread_b)

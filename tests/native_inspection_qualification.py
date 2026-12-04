@@ -129,11 +129,13 @@ class Trial:
                     f"Wrong owner or fixture marker: {label}")
         for label in ("step-into-a", "step-over-inner", "step-out-inner"):
             require((calls[label].body.get("reason"), calls[label].body.get("thread_id")) == ("step", a), "Wrong stepped worker")
+        current_threads = calls["default-pause-live-threads"]
         for i in (1, 2):
             pause, resume = calls[f"pause-a-{i}"], calls[f"run-a-{i}"]
             selected = data(pause)["threadId"]
             require(resume.sent < pause.sent and data(pause)["success"] is True and resume.body.get("reason") == "pause"
-                    and resume.body["thread_id"] == selected and (selected == a if i == 1 else selected in inventory)
+                    and resume.body["thread_id"] == selected and (selected == a if i == 1 else
+                         current_threads.sent > resume.received and any(row["id"] == selected for row in data(current_threads)))
                     and args(pause) == ({"thread_id": a} if i == 1 else {}), "Wrong paused worker")
         shallow, deep = [data(calls[k])["frames"] for k in ("default-depth-b", "expanded-depth-b")]
         require(len(shallow) == 20 and 20 < len(deep) <= 40 and any("WorkerBAtDepth" in row["name"] for row in deep[20:])
