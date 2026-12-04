@@ -6,6 +6,8 @@ using System.Text.Json.Nodes;
 namespace FlaUIBridge.Commands;
 
 // This private stream can transfer text only. It has no selector, invocation, executable or fallback parameter.
+internal sealed class OwnedClipboardTargetLostException : Exception { }
+
 internal static class OwnedClipboardWire
 {
     internal const string Mode = "--owned-clipboard-stdio";
@@ -21,7 +23,9 @@ internal static class OwnedClipboardWire
         var banner = new byte[Ready.Length];
         await output.ReadExactlyAsync(banner, token).ConfigureAwait(false);
         if (!banner.AsSpan().SequenceEqual(Ready)) return ProviderTextWire.Blocked("provider_helper_unavailable");
-        var count = value is not null ? Utf8.GetByteCount(value) : 0;
+        int count;
+        try { count = value is null ? 0 : Utf8.GetByteCount(value); }
+        catch (EncoderFallbackException) { return ProviderTextWire.Blocked("invalid_text"); }
         if (count > MaxBytes) return ProviderTextWire.Blocked("clipboard_frame_too_large");
         var frame = new byte[RequestHeader + count];
         var nonce = Guid.NewGuid();
@@ -78,7 +82,7 @@ internal static class OwnedClipboardWire
         var value = op == Read ? null : Utf8.GetString(bytes);
         JsonObject result;
         try { result = clipboard(pid, birth, value); }
-        catch (InvalidDataException) { result = new JsonObject(); } // Identity refusal before touching the clipboard.
+        catch (OwnedClipboardTargetLostException) { result = new JsonObject(); } // Identity refusal before touching the clipboard.
         Span<byte> header = stackalloc byte[ReplyHeader];
         request[..16].CopyTo(header);
         byte kind; int length = 0;

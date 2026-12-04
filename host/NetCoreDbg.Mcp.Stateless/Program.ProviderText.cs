@@ -215,8 +215,8 @@ internal static partial class Program
                         if (!clipboard) return WindowStateReply(state, await _providerText.ReplaceAsync(target, selector!, text!, Admit, Current, cancel.Token).ConfigureAwait(false));
                         var reply = await _providerText.ClipboardAsync(target, text, Admit, Current, cancel.Token).ConfigureAwait(false);
                         if (reply["data"] is JsonObject data && Current() && !slot.IsClosing) return WindowStateReply(state, data);
-                        return LegacyError((string?)reply["effect_state"] == "unknown" && text is not null
-                            ? "Clipboard write outcome is unknown; do not retry automatically." : "The clipboard operation could not be confirmed.", state);
+                        return LegacyError(text is not null && (string?)reply["effect_state"] is "unknown" or "completed"
+                            ? "Clipboard write may have completed; do not retry automatically." : "The clipboard operation could not be confirmed.", state);
                     }
                     finally { _uiInvokeRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, cancel)); }
                 }

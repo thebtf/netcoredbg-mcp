@@ -84,13 +84,13 @@ public static class ClipboardCommands
     {
         Microsoft.Win32.SafeHandles.SafeProcessHandle process;
         try { process = NativeProviderTextSession.OpenBoundProcess(pid, checked((ulong)birth)); }
-        catch (ProviderTextRefusal) { throw new System.IO.InvalidDataException("The original process is unavailable."); }
+        catch (ProviderTextRefusal) { throw new OwnedClipboardTargetLostException(); }
         using (process)
         {
             void CheckTarget()
             {
                 if (!NativeProviderTextSession.IsProcessCurrent(process, pid, checked((ulong)birth)))
-                    throw new System.IO.InvalidDataException("The original process is no longer current.");
+                    throw new OwnedClipboardTargetLostException();
             }
             return value is null ? ReadText(CheckTarget) : WriteText(value, CheckTarget);
         }
