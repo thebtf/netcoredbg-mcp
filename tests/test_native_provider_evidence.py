@@ -89,6 +89,28 @@ def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(
         review_capture(tmp_path, "c" * 40)
 
 
+def test_review_checks_the_published_archive_digest_before_grading(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import sys
+    import zipfile
+
+    from .native_provider_evidence import main
+
+    archive = tmp_path / "assembled.zip"
+    source = "a" * 40
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("identity.json", json.dumps({"card": "NCD-030", "platform": "windows-x64", "sourceSha": source,
+                                                    "packageSha256": "b" * 64, "journey": "assembled-provider-matrix"}))
+    flags = ["native_provider_evidence", str(archive), "--source-sha", source, "--archive-sha256"]
+    monkeypatch.setattr(sys, "argv", [*flags, "c" * 64])
+    with pytest.raises(ValueError, match="provider archive digest mismatch"):
+        main()
+    monkeypatch.setattr(sys, "argv", [*flags, hashlib.sha256(archive.read_bytes()).hexdigest()])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["sourceSha"] == source and report["productStatus"] == "NOT_QUALIFIED"
+
+
 def test_original_tool_pairs_retain_terminal_wire_errors_but_refuse_a_second_reply():
     request = exchange(10)["request"]
     error = {"jsonrpc": "2.0", "id": 10, "error": {"code": 0, "message": "Request cancelled"}}
