@@ -660,7 +660,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             if (requireReadable ? MatchesActionSelector(current, automationId, name, controlType) : MatchesBoundSelector(current, automationId, name, controlType))
             {
                 if (!requireUnique) return current;
-                if (found is not null) throw new InvalidOperationException("The invocation selector is ambiguous.");
+                if (found is not null)
+                {
+                    if (requireReadable) throw new System.Reflection.AmbiguousMatchException("The invocation selector is ambiguous.");
+                    throw new InvalidOperationException("The invocation selector is ambiguous.");
+                }
                 found = current;
             }
             else onMiss?.Invoke(current);
@@ -718,16 +722,18 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     {
         if (type.HasValue)
         {
-            if (!element.Properties.ControlType.TryGetValue(out var observed)) throw new InvalidOperationException("Unreadable ControlType.");
+            if (!element.Properties.ControlType.TryGetValue(out var observed)) return false;
             if (observed != type.Value) return false;
         }
         if (name is not null)
         {
-            if (!element.Properties.Name.TryGetValue(out var observed) || observed is null) throw new InvalidOperationException("Unreadable Name.");
+            if (!element.Properties.Name.TryGetValue(out var observed)) return false;
+            if (observed is null) throw new InvalidOperationException("Unreadable Name.");
             if (name != observed) return false;
         }
         if (id is null) return true;
-        if (!element.Properties.AutomationId.TryGetValue(out var actual) || actual is null) throw new InvalidOperationException("Unreadable AutomationId.");
+        if (!element.Properties.AutomationId.TryGetValue(out var actual)) return false;
+        if (actual is null) throw new InvalidOperationException("Unreadable AutomationId.");
         return id == actual;
     }
 
@@ -1166,10 +1172,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         if (rootId is not null)
         {
             var descendant = FirstBoundMatch(root, rootId, null, null, pid, boundary, DiscoveryWalk.For(windows.Count), requireUnique: true, requireReadable: true);
-            if (!root.Properties.AutomationId.TryGetValue(out var rootAutomationId) || !root.Properties.Name.TryGetValue(out var rootName)) return null;
-            if (rootId == rootAutomationId || rootId == rootName)
+            if ((root.Properties.AutomationId.TryGetValue(out var rootAutomationId) && rootAutomationId == rootId) ||
+                (root.Properties.Name.TryGetValue(out var rootName) && rootName == rootId))
             {
-                if (descendant is not null) return null;
+                if (descendant is not null) throw new System.Reflection.AmbiguousMatchException("The search root is ambiguous.");
             }
             else if (descendant is not null) searchRoot = descendant;
             else return null;

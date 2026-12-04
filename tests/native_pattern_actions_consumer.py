@@ -90,7 +90,7 @@ def named_receiver(raw):
     return button
 
 
-async def observe_idless(wire, recorder, directory, bound, decoy):
+async def observe_idless(wire, recorder, directory, bound, decoy, *, scope_only=False):
     require(recorder.framework == "wpf" and recorder.cell == "primary", "only the qualified primary WPF provider is admitted")
     oracle = PatternOracle(directory, recorder.framework)
     oracle.sequence = read_observation(directory)["seq"]
@@ -99,6 +99,18 @@ async def observe_idless(wire, recorder, directory, bound, decoy):
     first = await oracle.snapshot(bound, wire.next_id)
     button = named_receiver(first)
     require(not button["replaced"] and all(button[k] == 0 for k in ("activations", "replacementActivations", "duplicateActivations", "pointerDown", "keyDown")), "used receiver")
+    if scope_only:
+        rejected = await call(wire, "ui_invoke", {"name": IDLESS_NAME, "root_id": "Discovery Main", "control_type": "Button"})
+        sample = await oracle.snapshot(bound, wire.next_id)
+        require(rejected.error and "ambiguous" in rejected.error.lower() and named_receiver(sample) == button
+                and sample["patternControls"] == first["patternControls"], "colliding scope was not refused as ambiguous without an effect")
+        calls = [rejected]
+        await observe_scoped_button(wire, oracle, bound, button, first["patternControls"], calls)
+        foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+        witness_log(decoy.directory, "after-scoped", foreign, next_request=wire.next_id)
+        recorder.record("tool:ui_invoke", "ambiguous root refused, unique scoped receiver invoked once",
+                        {"collision": rejected.error, "method": calls[-1].body["method"]}, calls)
+        return
     selector = {"name": IDLESS_NAME, "control_type": "Button"}
     found = await call(wire, "ui_find_element", selector)
     require(found.error is None and found.body.get("found") is True and found.body.get("automationId") == ""
@@ -152,21 +164,25 @@ async def observe_idless(wire, recorder, directory, bound, decoy):
     success(invoked_fresh)
     final = {**replaced, "replacementActivations": 1}
     await account(final)
-    scoped = {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}
-    found_scoped = await call(wire, "ui_find_element", scoped)
-    require(not found_scoped.error and found_scoped.body.get("automationId") == "PatternInvoke", "scoped ID-bearing find failed")
-    await account(final)
-    invoke_scoped = await call(wire, "ui_invoke", scoped)
-    require(not invoke_scoped.error and invoke_scoped.body.get("method") == "InvokePattern" and
-            invoke_scoped.body.get("automationId") == "PatternInvoke", "scoped name no longer selects the ID-bearing receiver")
-    check = await oracle.snapshot(bound, wire.next_id)
-    require(named_receiver(check) == final, "the scoped request changed a different button")
-    require_effect(first["patternControls"], check["patternControls"], "ui_invoke")
-    calls.extend((found_scoped, invoke_scoped))
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-named", foreign, next_request=wire.next_id)
     recorder.record("tool:ui_invoke", "name-only identity with an empty provider ID, checked against activation and input counters",
                     {"receiver": final, "method": invoked.body["method"], "stale": stale.error}, calls)
+
+
+async def observe_scoped_button(wire, oracle, bound, button, controls, calls):
+    scoped = {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}
+    found_scoped = await call(wire, "ui_find_element", scoped)
+    require(not found_scoped.error and found_scoped.body.get("automationId") == "PatternInvoke", "scoped ID-bearing find failed")
+    sample = await oracle.snapshot(bound, wire.next_id)
+    require(named_receiver(sample) == button and sample["patternControls"] == controls, "scoped find changed a control")
+    invoke_scoped = await call(wire, "ui_invoke", scoped)
+    require(not invoke_scoped.error and invoke_scoped.body.get("method") == "InvokePattern" and
+            invoke_scoped.body.get("automationId") == "PatternInvoke", "scoped name no longer selects the ID-bearing receiver")
+    check = await oracle.snapshot(bound, wire.next_id)
+    require(named_receiver(check) == button, "the scoped request changed a different button")
+    require_effect(controls, check["patternControls"], "ui_invoke")
+    calls.extend((found_scoped, invoke_scoped))
 
 
 async def hidden_root_sample(oracle, action, bound, next_request):

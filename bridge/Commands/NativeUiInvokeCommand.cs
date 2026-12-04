@@ -116,6 +116,10 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             process = null;
             return new JsonObject { ["status"] = "ready" };
         }
+        catch (System.Reflection.AmbiguousMatchException)
+        {
+            return Refused("UI_INVOKE_NAMED_AMBIGUOUS");
+        }
         catch (Exception)
         {
             return Refused("UI_INVOKE_SELECTION_UNREADABLE");
@@ -168,6 +172,10 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             {
                 return new JsonObject { ["status"] = "unknown" };
             }
+        }
+        catch (System.Reflection.AmbiguousMatchException)
+        {
+            return Refused("UI_INVOKE_NAMED_AMBIGUOUS");
         }
         catch (Exception)
         {

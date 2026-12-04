@@ -515,7 +515,7 @@ async def journey(
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
     if idless:
-        await patterns.observe_idless(wire, recorder, oracle_dir, main_state, decoy)
+        await patterns.observe_idless(wire, recorder, oracle_dir, main_state, decoy, scope_only=idless == "named-scope")
         return recorder
     if selection_only or invoke_only or controls_only:
         await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
@@ -773,13 +773,13 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "winforms-controls", "named-no-id", "named-scope"), f"unknown provider diagnostic slice: {scope}")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins")
     controls_only = scope == "winforms-controls"
-    idless = scope == "named-no-id"
+    idless = scope if scope in ("named-no-id", "named-scope") else None
     chosen = partial(journey, selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope == "winforms-avalonia" else ("wpf",),
-        candidate_slice=scope if scope in ("invoke-pins", "named-no-id") else None)
+        candidate_slice=scope if scope in ("invoke-pins", "named-no-id", "named-scope") else None)

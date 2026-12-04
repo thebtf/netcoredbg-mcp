@@ -187,7 +187,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             return false;
         var code = ReadString(response, "code");
         if (code is not ("INVALID_TOOL_ARGUMENTS" or "UI_INVOKE_TARGET_UNAVAILABLE" or "UI_INVOKE_TARGET_CHANGED" or
-            "ELEMENT_NOT_FOUND" or "ELEMENT_AMBIGUOUS" or "UI_INVOKE_SELECTION_UNREADABLE" or "UI_INVOKE_PATTERN_UNSUPPORTED"))
+            "ELEMENT_NOT_FOUND" or "ELEMENT_AMBIGUOUS" or "UI_INVOKE_NAMED_AMBIGUOUS" or "UI_INVOKE_SELECTION_UNREADABLE" or "UI_INVOKE_PATTERN_UNSUPPORTED"))
         {
             throw new InvalidDataException("The invoke helper returned an unknown refusal.");
         }
@@ -233,6 +233,7 @@ internal static class NativeUiInvokeResult
             "ELEMENT_NOT_FOUND" => observed
                 ? "No element matches the observed runtime ID in the bound window."
                 : "No element matches the exact AutomationId in the bound window.",
+            "UI_INVOKE_NAMED_AMBIGUOUS" => "The invocation selector or its search root is ambiguous. No invocation was sent.",
             "ELEMENT_AMBIGUOUS" => observed
                 ? "More than one element matches the observed runtime ID in the bound window."
                 : "More than one element matches the exact AutomationId in the bound window.",
