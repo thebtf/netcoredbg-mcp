@@ -567,58 +567,75 @@ internal static partial class Program
             if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
             if (name == "ui_focus" && FocusInputResult(args, state) is { } focusInvalid) return focusInvalid;
-            var waiting = name == "ui_wait_for";
-            if (!waiting) await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
-            var seconds = waiting && args.TryGetValue("timeout", out var timeout) ? Math.Clamp(timeout.GetDouble(), 0.5, 30) : 5;
             arguments.Remove("timeout");
+            if (name == "ui_wait_for")
+            {
+                var seconds = args.TryGetValue("timeout", out var timeout) ? Math.Clamp(timeout.GetDouble(), 0.5, 30) : 5;
+                return await WaitLegacyDiscoveryAsync(scope, seconds, state,
+                    () => BindInitialWindowOnceAsync(scope, binding, current, token),
+                    () => binding.ObserveLegacyDiscoveryAsync("ui_find_element", arguments, scope.Window,
+                        scope.InitialStateWindow, current, token), current, token).ConfigureAwait(false);
+            }
+
+            await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
+            if (!current()) return LegacyError("The selected window is no longer observable.", state);
+            // An implicit focus observation must neither inherit a discovery selection nor create one.
+            var implicitFocus = name is "ui_focus" or "ui_get_focused_element" && !scope.WindowExplicitlySelected;
+            var result = await binding.ObserveLegacyDiscoveryAsync(name, arguments, implicitFocus ? null : scope.Window,
+                scope.InitialStateWindow, current, token).ConfigureAwait(false);
+            if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
+                return RefuseLegacyDiscovery(scope, state, result);
+            if (result["data"] is not JsonObject data)
+                return LegacyError(result["error"]?.GetValue<string>() ?? "No observation was returned.", state);
+            if (name == "ui_switch_window" || scope.Window is null && !implicitFocus)
+                scope.Window = result["window"]!.DeepClone().AsObject();
+            if (name == "ui_switch_window") scope.WindowExplicitlySelected = true;
+            if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
+                data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
+                scope.Selection = new(id, target, data);
+            if (name == "ui_focus") return LegacyResponse(FocusResponse(data, args), state);
+            return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
+        }
+
+        private static CallToolResult RefuseLegacyDiscovery(LegacyWpfScope scope, string state, JsonObject result)
+        {
+            scope.Selection = null;
+            return LegacyError(result["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
+        }
+
+        private static async Task<CallToolResult> WaitLegacyDiscoveryAsync(LegacyWpfScope scope, double seconds, string state,
+            Func<Task> bindWindow, Func<Task<JsonObject>> find, Func<bool> current, CancellationToken token)
+        {
             var start = Stopwatch.GetTimestamp();
             var budget = TimeSpan.FromSeconds(seconds);
             var lastError = string.Empty;
-            do
+            while (true)
             {
-                if (waiting)
-                {
-                    var queueBudget = budget - Stopwatch.GetElapsedTime(start);
-                    if (queueBudget <= TimeSpan.Zero ||
-                        !await scope.WindowSample.WaitAsync(queueBudget, token).ConfigureAwait(false)) break;
-                }
+                var remaining = budget - Stopwatch.GetElapsedTime(start);
+                if (remaining <= TimeSpan.Zero || !await scope.WindowSample.WaitAsync(remaining, token).ConfigureAwait(false)) break;
                 try
                 {
                     if (!current()) return LegacyError("The selected window is no longer observable.", state);
-                    if (waiting) await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
-                    // An implicit focus observation must neither inherit a discovery selection nor create one.
-                    var implicitFocus = name is "ui_focus" or "ui_get_focused_element" && !scope.WindowExplicitlySelected;
+                    await bindWindow().ConfigureAwait(false);
                     var elapsed = Stopwatch.GetElapsedTime(start);
-                    if (waiting && elapsed >= budget) break;
-                    var result = await binding.ObserveLegacyDiscoveryAsync(waiting ? "ui_find_element" : name, arguments,
-                        implicitFocus ? null : scope.Window, scope.InitialStateWindow, current, token).ConfigureAwait(false);
+                    if (elapsed >= budget) break;
+                    var result = await find().ConfigureAwait(false);
                     if (!current() || result["kind"]?.GetValue<string>() != "legacy_discovery")
-                    {
-                        scope.Selection = null;
-                        return LegacyError(result["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
-                    }
+                        return RefuseLegacyDiscovery(scope, state, result);
                     if (result["data"] is JsonObject data)
                     {
-                        if (name == "ui_switch_window" || scope.Window is null && !implicitFocus)
-                            scope.Window = result["window"]!.DeepClone().AsObject();
-                        if (name == "ui_switch_window") scope.WindowExplicitlySelected = true;
-                        if (waiting) return LegacyResponse(new { found = true, elapsed = Math.Round(elapsed.TotalSeconds, 2), element = data }, state);
-                        if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
-                            data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
-                            scope.Selection = new(id, target, data);
-                        if (name == "ui_focus")
-                            return LegacyResponse(FocusResponse(data, args), state);
-                        return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
+                        scope.Window ??= result["window"]!.DeepClone().AsObject();
+                        return LegacyResponse(new { found = true, elapsed = Math.Round(elapsed.TotalSeconds, 2), element = data }, state);
                     }
-                    lastError = result["error"]?.GetValue<string>() ?? "No observation was returned.";
-                    if (!waiting) return LegacyError(lastError, state);
-                    if (result["errorType"]?.GetValue<string>() == "element_not_found") lastError = string.Empty;
+                    if (result["errorType"]?.GetValue<string>() != "element_not_found")
+                        lastError = result["error"]?.GetValue<string>() ?? "No observation was returned.";
+                    else lastError = string.Empty;
                 }
-                finally { if (waiting) scope.WindowSample.Release(); }
-                var remaining = budget - Stopwatch.GetElapsedTime(start);
+                finally { scope.WindowSample.Release(); }
+                remaining = budget - Stopwatch.GetElapsedTime(start);
                 if (remaining <= TimeSpan.Zero) break;
                 await Task.Delay(remaining.TotalMilliseconds <= 500 ? remaining : TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
-            } while (Stopwatch.GetElapsedTime(start) < budget);
+            }
             return LegacyError($"Element not found within {seconds.ToString("0.0################", CultureInfo.InvariantCulture)}s. Last error: {lastError}", state);
         }
 

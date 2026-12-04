@@ -388,6 +388,51 @@ public sealed class LegacyUiEventEvidenceTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DiscoveryWait_InitialSetupIsOutsideTheSearchBudgetButLaterAttemptsAreNot(bool slowInitialSetup)
+    {
+        var scope = NewScope();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var binds = 0;
+        var lookups = 0;
+        Task Bind() => (++binds == 1) == slowInitialSetup
+            ? Task.Delay(TimeSpan.FromMilliseconds(850), deadline.Token)
+            : Task.CompletedTask;
+        Task<JsonObject> Find() => Task.FromResult(++lookups == 1 && !slowInitialSetup
+            ? new JsonObject { ["kind"] = "legacy_discovery", ["errorType"] = "element_not_found" }
+            : new JsonObject
+            {
+                ["kind"] = "legacy_discovery",
+                ["window"] = new JsonObject { ["hwnd"] = "31" },
+                ["data"] = new JsonObject { ["found"] = true, ["automationId"] = "Target" },
+            });
+        try
+        {
+            var pending = (Task<CallToolResult>)RegistryMethod("WaitLegacyDiscoveryAsync").Invoke(null,
+                [scope, slowInitialSetup ? 0.5 : 1.0, "running", (Func<Task>)Bind,
+                    (Func<Task<JsonObject>>)Find, (Func<bool>)(() => true), deadline.Token])!;
+            var reply = Envelope(await pending.WaitAsync(deadline.Token));
+            if (slowInitialSetup)
+            {
+                Assert.True((bool?)reply["data"]?["found"]);
+                Assert.Equal("Target", (string?)reply["data"]?["element"]?["automationId"]);
+                Assert.Equal(1, binds);
+            }
+            else
+            {
+                Assert.Equal("Element not found within 1.0s. Last error: ", (string?)reply["error"]);
+                Assert.Equal(2, binds);
+            }
+            Assert.Equal(1, lookups);
+        }
+        finally
+        {
+            scope.GetType().GetMethod("Retire", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(scope, null);
+        }
+    }
+
     [Fact]
     public void Host_RefusesUnknownFieldsBeforeAnyWindowForBothStartTools()
     {
