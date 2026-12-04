@@ -463,22 +463,6 @@ def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict
     return facts
 
 
-def selected_row_evidence(body, ordered_indices, fallback, framework):
-    require(ordered_indices, "no independently observed selected row")
-    first = ordered_indices[0]
-    expected = {"index": first, "name": f"Pattern item {first}",
-                "automationId": patterns.item_automation_id(framework, first), "controlType": "ListItem"}
-    require(type(body.get("index")) is int and all(body.get(k) == v for k, v in expected.items()),
-            f"wrong first selected receiver: {body!r}, expected {expected!r}")
-    if fallback:
-        require(set(body) == set(expected), "unexpected optional selection fields")
-    else:
-        require(body.get("selected") is True and type(body.get("selected_count")) is int and
-                body["selected_count"] == len(ordered_indices) and body.get("method") in ("SelectionPattern", "SelectionItemPatternScan"),
-                "missing primary selection evidence")
-    return {k: v for k, v in body.items() if k != "rect"}
-
-
 async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False, cross_framework=False, repair_only=False):
     """Cover the previously unobserved selector options without dispatching any UI action."""
     controls = patterns.PatternOracle(directory, recorder.framework)
@@ -616,10 +600,10 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         await record("ui_read_text", missing, missing_text, "missing-text-target", text_miss=True)
     if not (conflicts_only or repair_only or (cross_framework and fallback and recorder.framework == "avalonia")):
         await record("ui_get_selected_item", {"automation_id": patterns.LIST, "root_id": "PatternGroup", "xpath": "//*[@AutomationId='AbsentList']"},
-                     lambda a: selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), "xpath")
+                     lambda a: patterns.selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), "xpath")
         if not fallback:
             await record("ui_get_selected_item", {"automation_id": "AbsentList", "root_id": "PatternGroup", "xpath": f"//*[@AutomationId='{patterns.LIST}']"},
-                         lambda a: selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), "xpath-backstop")
+                         lambda a: patterns.selected_row_evidence(a.body, initial["selected"], fallback, recorder.framework), "xpath-backstop")
     final = require_fresh_pair(witness, await decoy.bracket(), main)
     witness_log(decoy.directory, "after-selector-reads", final, next_request=wire.next_id)
     for tool, samples in calls.items():

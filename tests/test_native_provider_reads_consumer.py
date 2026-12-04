@@ -82,7 +82,7 @@ def marker_observation(text="Main marker"):
 @pytest.mark.parametrize("fallback", [True, False])
 @pytest.mark.parametrize("framework,automation_id", [("wpf", "PatternItem1"), ("winforms", "")])
 def test_first_selected_row_must_identify_the_fixture_row_not_just_a_selected_index(fallback, framework, automation_id):
-    from .native_provider_reads_consumer import selected_row_evidence
+    from .native_pattern_actions_consumer import selected_row_evidence
     row = {"index": 1, "name": "Pattern item 1", "automationId": automation_id, "controlType": "ListItem"}
     if not fallback:
         row.update(selected=True, selected_count=2, method="SelectionPattern")

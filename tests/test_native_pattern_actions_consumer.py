@@ -95,6 +95,45 @@ def test_cancellation_after_a_click_cannot_be_reported_as_ordinary_cancellation(
                                    {"released": True}, cancelled=True)
 
 
+@pytest.mark.parametrize("framework,fallback", [("wpf", False), ("winforms", True)])
+def test_ordinary_selection_journey_refuses_a_self_consistent_second_selected_row(monkeypatch, framework, fallback):
+    import asyncio
+    from types import SimpleNamespace
+
+    from . import native_pattern_actions_consumer as patterns
+
+    receiver = {**BASE, "selected": [0, 2]}
+    second = {"index": 2, "automationId": "" if framework == "winforms" else "PatternItem2",
+              "controlType": "ListItem", "name": "Pattern item 2"}
+    if not fallback:
+        second.update(selected=True, selected_count=2, method="SelectionPattern")
+
+    async def call(_wire, name, _arguments):
+        assert name == "ui_get_selected_item", "the journey continued after observing the wrong receiver"
+        return SimpleNamespace(body=second, error=None)
+
+    async def sample(_bound, _next_request):
+        return receiver
+
+    monkeypatch.setattr(patterns, "call", call)
+    wire, oracle = SimpleNamespace(next_id=7), SimpleNamespace(sample=sample)
+    with pytest.raises(ObservationError, match="wrong first selected receiver"):
+        asyncio.run(patterns.observe_selection(wire, oracle, {}, receiver, {"ui_get_selected_item": []},
+                                               {"ui_get_selected_item": []}, fallback, "candidate", lambda *_: None, framework))
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_selected_row_refuses_false_empty_on_either_backend(fallback):
+    from .native_pattern_actions_consumer import selected_row_evidence
+
+    reply = {"index": -1, "name": "", "automationId": "", "controlType": ""}
+    if not fallback:
+        reply.update(selected=False, selected_count=0, method="SelectionItemPatternScan")
+    assert selected_row_evidence(reply, [], fallback, "avalonia") == reply
+    with pytest.raises(ObservationError, match="wrong first selected receiver"):
+        selected_row_evidence(reply, [2], fallback, "avalonia")
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)

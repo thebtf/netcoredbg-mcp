@@ -450,32 +450,35 @@ def item_automation_id(framework, index):
     return "" if framework == "winforms" else f"PatternItem{index}"
 
 
+def selected_row_evidence(body, ordered_indices, fallback, framework):
+    if ordered_indices:
+        first = ordered_indices[0]
+        expected = {"index": first, "name": f"Pattern item {first}",
+                    "automationId": item_automation_id(framework, first), "controlType": "ListItem"}
+    else:
+        expected = {"index": -1, "name": "", "automationId": "", "controlType": ""}
+    require(type(body.get("index")) is int and all(body.get(key) == value for key, value in expected.items()),
+            f"wrong first selected receiver: {body!r}, expected {expected!r}")
+    if fallback:
+        require(body.keys() == expected.keys(), "unexpected optional selection fields")
+    else:
+        methods = ("SelectionPattern", "SelectionItemPatternScan") if ordered_indices else ("SelectionItemPatternScan",)
+        require(body.get("selected") is bool(ordered_indices) and type(body.get("selected_count")) is int
+                and body["selected_count"] == len(ordered_indices) and body.get("method") in methods,
+                "missing primary selection evidence")
+    return {key: value for key, value in body.items() if key != "rect"}
+
+
 async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope, framework):
     async def read_selection(sample):
         response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
         check_envelope(response, "running")
         after = await oracle.sample(bound, wire.next_id)
         require(after == sample and response.error is None, "selection read refused or changed its receiver")
-        body = response.body
         indices = sample["selected"]
-        if indices:
-            index = body.get("index")
-            require(type(index) is int and index in indices
-                    and body.get("automationId") == item_automation_id(framework, index)
-                    and body.get("name") == f"Pattern item {index}" and body.get("controlType") == "ListItem",
-                    f"selected item disagrees with the receiver: {body}, indices={indices}")
-        else:
-            require(body.get("index") == -1 and all(body.get(k) == "" for k in ("name", "controlType", "automationId")),
-                    f"expected empty selection, got {body}")
-        if fallback:
-            require(set(body) == {"index", "automationId", "controlType", "name"}, f"fallback item: {body}")
-        else:
-            require(body.get("selected") is bool(indices) and body.get("selected_count") == len(indices)
-                    and body.get("method") in (("SelectionPattern", "SelectionItemPatternScan") if indices
-                                               else ("SelectionItemPatternScan",)), f"primary item: {body}")
+        body = selected_row_evidence(response.body, indices, fallback, framework)
         calls["ui_get_selected_item"].append(response)
-        facts["ui_get_selected_item"].append({"reply": {k: v for k, v in body.items() if k != "rect"},
-                                               "receiver": indices})
+        facts["ui_get_selected_item"].append({"reply": body, "receiver": indices})
 
     await read_selection(previous)
     if fallback:
