@@ -66,6 +66,23 @@ internal static class ProviderTextExchangeChecks
                 require(target.Released && replacement is not null);
                 replacement!.Finish(ProviderTextWire.Blocked("test"), () => true);
             });
+        check("caller cancellation while waiting at the final target gate sends no marker", () =>
+        {
+            using var table = new ProviderTextReservations();
+            using var caller = new CancellationTokenSource();
+            var entry = table.Reserve(new Target { BeforeMark = caller.Cancel })!;
+            var markers = 0;
+            require(!entry.TryCommit(() => true, () => ++markers, CancellationToken.None, caller.Token));
+            require(markers == 0 && (string?)entry.Finish(entry.Interrupted("provider_unavailable"), () => true)["effect_state"] == "not_started");
+        });
+        check("failed startup closes independent streams and retries only the unclosed stream", () =>
+        {
+            var first = new CloseProbe(true);
+            var sibling = new CloseProbe(false);
+            var resources = new NetCoreDbg.Mcp.Stateless.DebugAdapter.FailedLaunchResources([first, null, sibling]);
+            require(resources.DisposeRemaining() is [IOException] && first.Attempts == 1 && sibling.Attempts == 1);
+            require(resources.DisposeRemaining() is null && first.Attempts == 2 && sibling.Attempts == 1);
+        });
         check("late cancelled receiver cannot release a newer writer", () =>
         {
             using var table = new ProviderTextReservations();
@@ -82,6 +99,12 @@ internal static class ProviderTextExchangeChecks
         });
     }
 
+    private sealed class CloseProbe(bool failFirst) : IDisposable
+    {
+        internal int Attempts;
+        public void Dispose() { if (++Attempts == 1 && failFirst) throw new IOException(); }
+    }
+
     private sealed class Target : IProviderTextTarget
     {
         public int ProcessId => 42;
@@ -89,7 +112,8 @@ internal static class ProviderTextExchangeChecks
         public bool IsCurrent => !Observing && !Released && !Exited;
         public bool HasExited => Exited;
         internal bool Released, Observing, Exited;
-        public bool TryMark(Action marker) { if (!IsCurrent) return false; marker(); return true; }
+        internal Action? BeforeMark;
+        public bool TryMark(Func<bool> marker) { BeforeMark?.Invoke(); return IsCurrent && marker(); }
         public void ObserveExitOnly() => Observing = true;
         public void Dispose() => Released = true;
     }

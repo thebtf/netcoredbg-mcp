@@ -47,7 +47,7 @@ internal sealed partial class NetCoreDbgSession
             !_held.IsClosed && ReferenceEquals(source, session.ProviderTextSource(out var pid)) &&
             pid == ProcessId && WindowsNativeSceneProcess.IsAlive(_held);
 
-        public bool TryMark(Action marker)
+        public bool TryMark(Func<bool> marker)
         {
             if (Volatile.Read(ref _session) is not { } session) return false;
             lock (session._providerGrantGate)
@@ -56,8 +56,7 @@ internal sealed partial class NetCoreDbgSession
                 // paths close the grant before retiring their original identity.
                 if (session._providerGrantsClosed || !ReferenceEquals(Volatile.Read(ref _session), session) ||
                     !session.IsUsable || !WindowsNativeSceneProcess.IsAlive(_held)) return false;
-                marker();
-                return true;
+                return marker();
             }
         }
 

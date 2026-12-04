@@ -9,7 +9,7 @@ internal interface IProviderTextTarget : IDisposable
     long CreationFileTime { get; }
     bool IsCurrent { get; }
     bool HasExited { get; }
-    bool TryMark(Action marker);
+    bool TryMark(Func<bool> marker);
     void ObserveExitOnly();
 }
 
@@ -28,7 +28,7 @@ internal sealed class ProviderTextReservations : IDisposable
 
         // The caller holds the registry admission gate while checking the session and authorizing
         // the final marker. No helper launch, unbounded write, wait or read belongs in this callback.
-        internal bool TryCommit(Func<bool> current, Action commitMarker, CancellationToken token)
+        internal bool TryCommit(Func<bool> current, Action commitMarker, CancellationToken token, CancellationToken caller = default)
         {
             lock (owner._gate)
             {
@@ -36,8 +36,10 @@ internal sealed class ProviderTextReservations : IDisposable
                     !owner.Contains(this) || !current()) return false;
                 return Target.TryMark(() =>
                 {
+                    if (caller.IsCancellationRequested || token.IsCancellationRequested) return false;
                     _dispatched = true; // A lost acknowledgement can no longer be reported as not started.
                     commitMarker();
+                    return true;
                 });
             }
         }

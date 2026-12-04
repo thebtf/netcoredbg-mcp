@@ -5867,6 +5867,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                             atomicJobAssignment || jobAssigned, launchTerminateForTest, launchWaitForTest);
                         processHandle = IntPtr.Zero;
                         job = null;
+                        if (retainAtomicFailure)
+                        {
+                            owner.TakeFailedHelperStreams(input, output, error, process);
+                            input = output = error = null;
+                            process = null;
+                        }
                         try { owner.Cleanup(); }
                         catch (Exception exception)
                         {
@@ -5922,6 +5928,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             private bool _cleaned;
             private NativeShimStage? _shimStage;
             private readonly object _cleanupGate = new();
+            private FailedLaunchResources? _failedStreams;
+
+            // Called only before this owner is published to recovery.
+            internal void TakeFailedHelperStreams(params IDisposable?[] resources) => _failedStreams = new(resources);
 
             internal void AttachStage(NativeShimStage stage)
             {
@@ -5936,9 +5946,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 lock (_cleanupGate)
                 {
-                    if (_cleaned) return;
-                    CleanupCore();
-                    _cleaned = true;
+                    var failures = _failedStreams?.DisposeRemaining();
+                    if (failures is null) _failedStreams = null;
+                    if (!_cleaned)
+                    {
+                        try { CleanupCore(); _cleaned = true; }
+                        catch (Exception failure) when (failures is not null) { failures.Add(failure); }
+                    }
+                    if (failures is not null) throw new AggregateException("Failed launch resources are still retained.", failures);
                 }
             }
 

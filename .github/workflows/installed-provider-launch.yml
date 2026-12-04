@@ -37,7 +37,7 @@ jobs:
       - name: Check exact target lifetime without using the desktop or clipboard
         env:
           NCD_REQUIRE_PROVIDER_HELPER: "1"
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter FullyQualifiedName~ProviderTextTarget_
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter "FullyQualifiedName~ProviderTextTarget_|FullyQualifiedName~FailedWindowsLaunch_"
 
   launch:
     if: inputs.scope == '' || inputs.scope == 'installed'

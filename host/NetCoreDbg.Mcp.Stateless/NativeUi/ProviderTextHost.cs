@@ -30,6 +30,7 @@ internal sealed class ProviderTextHost
                 caller.ThrowIfCancellationRequested();
                 if (_closed || !current()) return ProviderTextWire.Blocked("no_active_session");
                 if (!target.IsCurrent) return ProviderTextWire.Blocked("process_identity_unavailable");
+                if (_pendingCleanup.Count != 0) return ProviderTextWire.Blocked("provider_operation_unresolved");
                 entry = _writes.Reserve(target);
                 if (entry is null) return ProviderTextWire.Blocked("provider_operation_unresolved");
                 stop = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
@@ -39,7 +40,7 @@ internal sealed class ProviderTextHost
                     try
                     {
                         result = await ProviderTextProcess.RunAsync(entry, selector, text,
-                            (marker, token) => admit(() => entry.TryCommit(current, marker, token), token), Retain, stop.Token).ConfigureAwait(false);
+                            (marker, token) => admit(() => entry.TryCommit(current, marker, token, caller), token), Retain, stop.Token).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -81,7 +82,7 @@ internal sealed class ProviderTextHost
             foreach (var cleanup in pending)
             {
                 try { await cleanup().ConfigureAwait(false); }
-                catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException or TimeoutException or InvalidOperationException) { continue; }
+                catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException or TimeoutException or InvalidOperationException or AggregateException) { continue; }
                 lock (_gate) _pendingCleanup.Remove(cleanup);
             }
             lock (_gate) return _pendingCleanup.Count == 0;
