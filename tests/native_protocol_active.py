@@ -41,7 +41,7 @@ from pathlib import Path
 import psutil
 
 from .native_protocol_content import encoded, require
-from .native_protocol_subscriptions import UPDATED
+from .native_protocol_subscriptions import UPDATED, URI as BREAKPOINTS, resource as breakpoint_resource
 
 CARD = "NCD-043"
 SLICE = "owned active console session (AC-043-2 live state, output and thread reads)"
@@ -680,7 +680,56 @@ def peer_process(wire):
         return None
 
 
-async def observe(wire, prepared: dict) -> dict:
+def live_breakpoint_evidence(frames: list[dict], calls: dict, prepared: dict) -> dict:
+    source, line = prepared["source"], prepared["breakpointLine"]
+    normalize = ntpath.normcase if ntpath.splitdrive(source)[0] else lambda path: path
+
+    def entries(label):
+        return breakpoint_resource(calls[label]["response"])
+
+    def shows_fixture(label):
+        observed = entries(label)
+        if not isinstance(observed, dict) or len(observed) != 1:
+            return False
+        path, rows = next(iter(observed.items()))
+        return (normalize(path) == normalize(source) and isinstance(rows, list) and len(rows) == 1
+                and isinstance(rows[0], dict) and rows[0].get("line") == line)
+
+    def deliveries_between(change, next_change):
+        left = window(frames, calls[change])[0]
+        right = window(frames, calls[next_change])[0]
+        require(left < right, "breakpoint mutation windows overlap or run backwards")
+        return sum(row.get("uri") == BREAKPOINTS for row in updates(frames, left + 1, right))
+
+    drain = window(frames, calls["drain"])[1]
+    require(window(frames, calls["unsubscribe-breakpoints"])[1] < drain
+            < window(frames, calls["breakpoint-silent"])[0], "missing unsubscribe barrier before new mutation")
+    return {
+        "initiallyEmpty": entries("breakpoints-initial") == {},
+        "observedAdded": shows_fixture("breakpoints-added"),
+        "observedCleared": entries("breakpoints-cleared") == {},
+        "observedAfterUnsubscribe": shows_fixture("breakpoints-after-unsubscribe"),
+        "addDeliveries": deliveries_between("breakpoint-added", "breakpoint-cleared"),
+        "clearDeliveries": deliveries_between("breakpoint-cleared", "unsubscribe-breakpoints"),
+        "deliveriesAfterDrain": sum(row.get("uri") == BREAKPOINTS for row in updates(frames, drain + 1, len(frames))),
+    }
+
+
+async def wait_breakpoint_update(wire, start: int, change: str) -> None:
+    if any(row.get("uri") == BREAKPOINTS for row in updates(wire.frames, start, len(wire.frames))):
+        return
+    try:
+        async with asyncio.timeout(3):
+            while True:
+                message = await wire.receive()
+                require("id" not in message and "method" in message, "unexpected message awaiting breakpoint update")
+                if message["method"] == UPDATED and (message.get("params") or {}).get("uri") == BREAKPOINTS:
+                    return
+    except TimeoutError as error:
+        raise ValueError(f"no breakpoint resource update after {change}") from error
+
+
+async def observe(wire, prepared: dict, *, breakpoints_only: bool = False) -> dict:
     """Drive the owned fixture over one peer's own wire and record what it did.
 
     Every exchange is kept as the peer recorded it, so a refusal or a partial run
@@ -802,13 +851,14 @@ async def observe(wire, prepared: dict) -> dict:
 
     started = False
     try:
-        await read("state-idle", STATE)
-        await read("threads-idle", THREADS)
-        await read("output-idle", OUTPUT)
-        for uri in STAGE_URIS:
-            slug = uri.rsplit("/", 1)[1]
-            await method(f"subscribe-{slug}", "resources/subscribe", {"uri": uri})
-            await method(f"subscribe-{slug}-again", "resources/subscribe", {"uri": uri})
+        if not breakpoints_only:
+            await read("state-idle", STATE)
+            await read("threads-idle", THREADS)
+            await read("output-idle", OUTPUT)
+            for uri in STAGE_URIS:
+                slug = uri.rsplit("/", 1)[1]
+                await method(f"subscribe-{slug}", "resources/subscribe", {"uri": uri})
+                await method(f"subscribe-{slug}-again", "resources/subscribe", {"uri": uri})
         launched_at = time.time()
         project_file = prepared.get("buildProject")
         args = {"program": prepared["program"], "cwd": str(Path(project_file or prepared["program"]).parent),
@@ -820,36 +870,59 @@ async def observe(wire, prepared: dict) -> dict:
         if project_file is not None:
             record["builtProgramSha256"] = sha256(Path(prepared["program"]))
         await until("state-running", STATE, state_is("running"), "the target running")
-        await until("output-ready", OUTPUT, lambda facts: facts["ready"], "the fixture's own ready line")
-        await call(
-            "breakpoint",
-            "add_breakpoint",
-            {"file": prepared["source"], "line": prepared["breakpointLine"]},
-        )
-        await until("state-breakpoint", STATE, state_is("stopped"), "the breakpoint stop")
-        stopped_threads = await read("threads-live", THREADS)
-        require(
-            (stopped_threads["facts"] or {}).get("countNonZero") is True,
-            "the stopped session reported no live thread",
-        )
-        live = await read("output-live", OUTPUT)
-        stopped_at = (live["facts"] or {}).get("latest") or 0
-        await call("continue", "continue_execution", {})
-        await until(
-            "output-heartbeat",
-            OUTPUT,
-            lambda facts: (facts["latest"] or 0) > stopped_at,
-            "the fixture advance past the stop it was resumed from",
-        )
-        await read("threads-heartbeat", THREADS)
-        for uri in STAGE_URIS:
-            await method(f"unsubscribe-{uri.rsplit('/', 1)[1]}", "resources/unsubscribe", {"uri": uri})
-        await method("drain", "ping", {})
+        if breakpoints_only:
+            identity = record["identity"] or {}
+            require(identity.get("createTime") is not None and not identity.get("error"),
+                    "the live breakpoint observer did not bind the owned console")
+            uri = {"uri": BREAKPOINTS}
+            target = {"file": prepared["source"], "line": prepared["breakpointLine"]}
+            await method("breakpoints-initial", "resources/read", uri)
+            await method("subscribe-breakpoints", "resources/subscribe", uri)
+            start = len(wire.frames)
+            await call("breakpoint-added", "add_breakpoint", target)
+            await method("breakpoints-added", "resources/read", uri)
+            await wait_breakpoint_update(wire, start, "add")
+            await method("breakpoint-add-barrier", "ping", {})
+            start = len(wire.frames)
+            await call("breakpoint-cleared", "clear_breakpoints", {"file": prepared["source"]})
+            await method("breakpoints-cleared", "resources/read", uri)
+            await wait_breakpoint_update(wire, start, "clear")
+            await method("unsubscribe-breakpoints", "resources/unsubscribe", uri)
+            await method("drain", "ping", {})
+            await call("breakpoint-silent", "add_breakpoint", target)
+            await method("breakpoints-after-unsubscribe", "resources/read", uri)
+        else:
+            await until("output-ready", OUTPUT, lambda facts: facts["ready"], "the fixture's own ready line")
+            await call(
+                "breakpoint",
+                "add_breakpoint",
+                {"file": prepared["source"], "line": prepared["breakpointLine"]},
+            )
+            await until("state-breakpoint", STATE, state_is("stopped"), "the breakpoint stop")
+            stopped_threads = await read("threads-live", THREADS)
+            require(
+                (stopped_threads["facts"] or {}).get("countNonZero") is True,
+                "the stopped session reported no live thread",
+            )
+            live = await read("output-live", OUTPUT)
+            stopped_at = (live["facts"] or {}).get("latest") or 0
+            await call("continue", "continue_execution", {})
+            await until(
+                "output-heartbeat",
+                OUTPUT,
+                lambda facts: (facts["latest"] or 0) > stopped_at,
+                "the fixture advance past the stop it was resumed from",
+            )
+            await read("threads-heartbeat", THREADS)
+            for uri in STAGE_URIS:
+                await method(f"unsubscribe-{uri.rsplit('/', 1)[1]}", "resources/unsubscribe", {"uri": uri})
+            await method("drain", "ping", {})
         await call("stop", "stop_debug", {})
         started = False
         await until("state-idle-after", STATE, state_is("idle", "terminated"), "the target gone")
-        await read("threads-idle-after", THREADS)
-        await read("output-idle-after", OUTPUT)
+        if not breakpoints_only:
+            await read("threads-idle-after", THREADS)
+            await read("output-idle-after", OUTPUT)
         await method("barrier", "ping", {})
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
@@ -877,6 +950,8 @@ async def observe(wire, prepared: dict) -> dict:
                 record["deliveryError"] = f"{type(error).__name__}: {error}"
             try:
                 record["binding"] = verify(record, list(getattr(wire, "exchanges", [])))
+                if breakpoints_only and record["error"] is None:
+                    record["breakpoints"] = live_breakpoint_evidence(frames, calls, prepared)
             except Exception as error:
                 record["bindingError"] = f"{type(error).__name__}: {error}"
         record["cleanup"] = await termination(record["identity"])

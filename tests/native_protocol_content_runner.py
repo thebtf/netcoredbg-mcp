@@ -97,6 +97,8 @@ async def capture(
     stderr: Path,
     evidence: Path,
     active: dict | None = None,
+    *,
+    breakpoints_only: bool = False,
 ) -> dict:
     """Record a whole content capture from one installed peer over its own frames.
 
@@ -140,30 +142,32 @@ async def capture(
                     f"protocol negotiation returned {init.get('protocolVersion')!r}",
                 )
                 await wire.send(method="notifications/initialized", params={})
-                live = await subscriptions.capture(wire, fixture / "Marker.cs")
-                idle = subscriptions.summarize(live, wire.frames, fixture / "Marker.cs")
-                pair.save(evidence.with_name(executable.name + "-subscriptions.json"), {
-                    "capture": live, "frames": wire.frames, "observed": idle,
-                })
-                catalog = {"initialize": init, "order": {}, "pages": {}}
-                for method, field, key in content.FAMILIES:
-                    (
-                        catalog[field],
-                        catalog["order"][field],
-                        catalog["pages"][field],
-                    ) = await wire.catalog(method, field, key)
-                supplied = {
-                    "prompts": catalog["prompts"],
-                    "resources": catalog["resources"],
-                    "resourceTemplates": {uri: {"uriTemplate": uri} for uri in catalog["order"]["resourceTemplates"]},
-                    "tools": catalog["tools"],
-                }
-                record = await content.capture(wire, supplied)
-                binding = content.verify_capture(record, wire.exchanges)
+                catalog, idle, record, binding = {}, None, None, None
+                if not breakpoints_only:
+                    live = await subscriptions.capture(wire, fixture / "Marker.cs")
+                    idle = subscriptions.summarize(live, wire.frames, fixture / "Marker.cs")
+                    pair.save(evidence.with_name(executable.name + "-subscriptions.json"), {
+                        "capture": live, "frames": wire.frames, "observed": idle,
+                    })
+                    catalog = {"initialize": init, "order": {}, "pages": {}}
+                    for method, field, key in content.FAMILIES:
+                        (
+                            catalog[field],
+                            catalog["order"][field],
+                            catalog["pages"][field],
+                        ) = await wire.catalog(method, field, key)
+                    supplied = {
+                        "prompts": catalog["prompts"],
+                        "resources": catalog["resources"],
+                        "resourceTemplates": {uri: {"uriTemplate": uri} for uri in catalog["order"]["resourceTemplates"]},
+                        "tools": catalog["tools"],
+                    }
+                    record = await content.capture(wire, supplied)
+                    binding = content.verify_capture(record, wire.exchanges)
                 idle_children = sorted(child.name() for child in owner.children(recursive=True))
                 stage = None
                 if active is not None:
-                    stage = await active_stage.observe(wire, active)
+                    stage = await active_stage.observe(wire, active, breakpoints_only=breakpoints_only)
                     pair.save(evidence.with_name(executable.name + "-active.json"), {
                         "capture": stage,
                         "deliveries": stage.get("deliveries"),
@@ -485,7 +489,8 @@ def run_owned(args, checkout, scratch, output):
     (fixture / "Marker.cs").write_bytes(FIXTURE)
     (work / "logs").mkdir()
     full = args.journey == "full"
-    active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES} if full else {}
+    breakpoints_only = args.journey == "breakpoints"
+    active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES} if full or breakpoints_only else {}
 
     hashes = {
         "sourceSha": args.source_sha,
@@ -499,7 +504,7 @@ def run_owned(args, checkout, scratch, output):
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
         "stockAdapterSha256": pair.sha256(adapter),
         "activeFixtures": {side: row["sources"] for side, row in active.items()},
-        "activeBreakpointLine": active["reference"]["breakpointLine"] if full else None,
+        "activeBreakpointLine": active["reference"]["breakpointLine"] if active else None,
     }
     require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
 
@@ -522,15 +527,23 @@ def run_owned(args, checkout, scratch, output):
                       "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", result)
             return result
-        if full:
-            recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active)
+        if full or breakpoints_only:
+            recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active,
+                                             breakpoints_only=breakpoints_only)
+        if breakpoints_only:
+            observations = {side: breakpoint_observation(row) for side, row in recorded.items()}
+            summary = {**args.stamp, "slice": "live-breakpoint-resource", "hashes": hashes,
+                       "breakpoints": observations, "frames": frames, "ownedChildren": len(recorded),
+                       "productStatus": "NOT_QUALIFIED", "receipt": None}
+            pair.save(output / "summary.json", summary)
+            return summary
         mux_results = capture_mux(args.platform, sides, adapter, work, output)
         hashes["mux"] = mux_results["staged"]
     except Exception as error:
         try:
             gap = gap_summary(args.stamp, hashes, error)
             if not full:
-                gap.update(slice="mux-only" if args.journey == "mux" else "encoding", contentComplete=None)
+                gap.update(slice=args.journey, contentComplete=None)
             pair.save(output / "summary.json", gap)
         except ValueError:
             pass
@@ -633,7 +646,22 @@ def capture_mux(platform, sides, adapter, work, output):
     return {"staged": plan["staged"], "sides": results}
 
 
-def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
+def breakpoint_observation(side: dict) -> dict:
+    record = side["active"]
+    row = record.get("breakpoints") or {}
+    cleanup = record["cleanup"]
+    error = record.get("error") or record.get("bindingError")
+    complete = (
+        error is None and bool(record["binding"]) and cleanup.get("terminated") is True
+        and "state-idle-after" in record["settled"] and side["eof"]["natural"] is True
+        and all(row.get(key) is True for key in (
+            "initiallyEmpty", "observedAdded", "observedCleared", "observedAfterUnsubscribe"))
+        and row["addDeliveries"] > 0 and row["clearDeliveries"] > 0 and row["deliveriesAfterDrain"] == 0
+    )
+    return {"complete": complete, "error": error, "resource": row, "cleanup": cleanup, "eof": side["eof"]}
+
+
+def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, *, breakpoints_only=False):
     """Drive both installed peers; a failure leaves its own gap archive and re-raises."""
     recorded, frames = {}, {}
     for label, (peer, arguments, workspace) in sides.items():
@@ -653,22 +681,25 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None):
         else:
             path = env["PATH"].split(os.pathsep)
         stderr = work / "logs" / f"{label}.stderr"
-        probe = work / "negotiation" / label
-        neg = asyncio.run(
-            negotiation.capture(
-                peer, arguments, probe, pair.environment(probe, peer, adapter)
+        neg = []
+        if not breakpoints_only:
+            probe = work / "negotiation" / label
+            neg = asyncio.run(
+                negotiation.capture(
+                    peer, arguments, probe, pair.environment(probe, peer, adapter)
+                )
             )
-        )
-        pair.save(output / "raw" / f"{label}-negotiation.json", neg)
-        require(
-            len(neg) == NEGOTIATION_DIALECTS,
-            f"the negotiation stage ran {len(neg)} processes on {label}; "
-            f"this run declares {NEGOTIATION_DIALECTS} and must be updated to match",
-        )
+            pair.save(output / "raw" / f"{label}-negotiation.json", neg)
+            require(
+                len(neg) == NEGOTIATION_DIALECTS,
+                f"the negotiation stage ran {len(neg)} processes on {label}; "
+                f"this run declares {NEGOTIATION_DIALECTS} and must be updated to match",
+            )
         recorded[label] = asyncio.run(
             capture(
                 peer, arguments, fixture, workspace, env, stderr,
                 output / "raw" / f"{label}-failure.json", active[label] if active else None,
+                breakpoints_only=breakpoints_only,
             )
         )
         recorded[label]["peerProcesses"] = CAPTURE_PROCESSES + len(neg)
@@ -724,7 +755,7 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
-    parser.add_argument("--journey", choices=("full", "mux", "encoding"), default="full")
+    parser.add_argument("--journey", choices=("full", "mux", "encoding", "breakpoints"), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
@@ -747,10 +778,16 @@ def main() -> None:
         run_id=args.run_id,
         attempt=args.attempt,
         owned_children={"full": OWNED_CHILDREN, "mux": len(SIDES) * sum(mux.OWNED_PER_SIDE.values()),
-                        "encoding": len(SIDES) * NEGOTIATION_DIALECTS}[args.journey],
+                        "encoding": len(SIDES) * NEGOTIATION_DIALECTS,
+                        "breakpoints": len(SIDES) * CAPTURE_PROCESSES}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)
+    if args.journey == "breakpoints":
+        print("NCD-043 LIVE BREAKPOINTS " + json.dumps(summary["breakpoints"], separators=(",", ":")))
+        require(all(side["complete"] for side in summary["breakpoints"].values()),
+                "the installed breakpoint subscriptions or owned cleanup did not agree")
+        return
     if args.journey == "encoding":
         print("NCD-043 ENCODING DIAGNOSTIC " + json.dumps(summary["encoding"], separators=(",", ":")))
         require(not summary["encoding"]["stateChangeDifferences"],

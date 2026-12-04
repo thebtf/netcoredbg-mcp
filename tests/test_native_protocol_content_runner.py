@@ -140,6 +140,28 @@ def test_both_sided_refusals_are_named_apart_from_one_sided_ones():
     assert found["resourcesValueDiffering"] == [], "a refusal carries no value claim"
 
 
+@pytest.mark.parametrize("termination, natural_eof, updates_after_drain, complete", [
+    (True, True, 0, True),
+    (False, True, 0, False),
+    (True, False, 0, False),
+    (True, True, 1, False),
+])
+def test_live_breakpoint_observation_requires_silence_and_owned_cleanup(
+    termination, natural_eof, updates_after_drain, complete,
+):
+    live = {"active": {
+        "binding": {"calls": 12},
+        "cleanup": {"terminated": termination},
+        "settled": {"state-idle-after": "state-idle-after-1"},
+        "breakpoints": {
+            "initiallyEmpty": True, "observedAdded": True, "observedCleared": True,
+            "observedAfterUnsubscribe": True, "addDeliveries": 1, "clearDeliveries": 1,
+            "deliveriesAfterDrain": updates_after_drain,
+        },
+    }, "eof": {"natural": natural_eof}}
+    assert runner.breakpoint_observation(live)["complete"] is complete
+
+
 def test_the_summary_never_issues_a_product_receipt():
     stamp = {"platform": "linux-x64", "sourceSha": "a" * 40, "runnerImage": "img", "runId": 1, "attempt": 1}
     report = {

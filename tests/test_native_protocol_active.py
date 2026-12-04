@@ -128,6 +128,49 @@ def wire(calls, deliveries, *, late=(), phantom=()):
     return frames, exchanges, table
 
 
+@pytest.mark.parametrize("clear_delivery, silent_delivery, observed_path, add_seen, clear_seen, late", [
+    (True, False, r"c:\owned\program.cs", True, 1, 0),
+    (False, False, r"c:\owned\program.cs", True, 0, 0),
+    (True, True, r"c:\owned\program.cs", True, 1, 1),
+    (True, False, r"c:\other\program.cs", False, 1, 0),
+])
+def test_live_breakpoint_subscription_attributes_changes_on_the_receiving_wire(
+    clear_delivery, silent_delivery, observed_path, add_seen, clear_seen, late,
+):
+    uri = active.BREAKPOINTS
+    args = {"uri": uri}
+    fixture = {"source": r"C:\Owned\Program.cs", "breakpointLine": 19}
+    point = {"file": fixture["source"], "line": fixture["breakpointLine"]}
+
+    def read(value):
+        return ("resources/read", args, {"result": {"contents": [{"uri": uri, "text": json.dumps(value)}]}})
+
+    rows = {observed_path: [{"line": point["line"]}]}
+    calls = {
+        "breakpoints-initial": read({}),
+        "subscribe-breakpoints": ("resources/subscribe", args, {"result": {}}),
+        "breakpoint-added": ("tools/call", {"name": "add_breakpoint", "arguments": point}, {"result": {}}),
+        "breakpoints-added": read(rows),
+        "breakpoint-cleared": ("tools/call", {"name": "clear_breakpoints"}, {"result": {}}),
+        "breakpoints-cleared": read({}),
+        "unsubscribe-breakpoints": ("resources/unsubscribe", args, {"result": {}}),
+        "drain": ("ping", {}, {"result": {}}),
+        "breakpoint-silent": ("tools/call", {"name": "add_breakpoint", "arguments": point}, {"result": {}}),
+        "breakpoints-after-unsubscribe": read(rows),
+    }
+    deliveries = {
+        "breakpoints-added": [uri],
+        "breakpoint-cleared": [uri if clear_delivery else active.STATE],
+        "breakpoints-after-unsubscribe": [uri] if silent_delivery else [],
+    }
+    frames, _, table = wire(calls, deliveries)
+    assert active.live_breakpoint_evidence(frames, table, fixture) == {
+        "initiallyEmpty": True, "observedAdded": add_seen, "observedCleared": True,
+        "observedAfterUnsubscribe": add_seen, "addDeliveries": 1,
+        "clearDeliveries": clear_seen, "deliveriesAfterDrain": late,
+    }
+
+
 CALLS = {
     "start": ("tools/call", {"name": "start_debug"}, {"result": {"structuredContent": {"kind": "start_debug_success"}}}),
     "breakpoint": ("tools/call", {"name": "add_breakpoint"}, {"result": {"structuredContent": {"verified": True}}}),
