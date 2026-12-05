@@ -70,27 +70,38 @@ function Get-NamedReceiver([string]$Id, [string]$Name, [Windows.Automation.Autom
 $report = [ordered]@{ pid = $TargetPid; started = "$ExpectedStartTicks"; hwnd = "$WindowHandle" }
 if ($SelectorFault)
 {
-    $byName = [Windows.Automation.AutomationElement]::NameProperty
     $byId = [Windows.Automation.AutomationElement]::AutomationIdProperty
     $scope = [Windows.Automation.TreeScope]::Descendants
-    $fault = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($byName, 'Unreadable selector witness'))
-    $toggle = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($byName, 'Pattern option'))
+    $fault = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($byId, 'ArmableSelectorWitness'))
+    $toggle = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($byId, 'PatternToggle'))
     if ($fault.Count -ne 1 -or $toggle.Count -ne 1 -or $fault[0].Current.ProcessId -ne $TargetPid -or
         $toggle[0].Current.ProcessId -ne $TargetPid)
     {
-        throw 'The selector fault and live control are not uniquely owned by this fixture.'
+        throw "Expected unique owned IDs before arming; fault matches: $($fault.Count), toggle matches: $($toggle.Count)."
     }
-    $report['runtimeId'] = $fault[0].GetRuntimeId()
-    try
+    while ($null -ne ($command = [Console]::ReadLine()))
     {
-        $report['property'] = $fault[0].GetCurrentPropertyValue($byId, $true)
+        if ($command -cne 'read') { throw 'Unknown selector observation command.' }
+        $process.Refresh()
+        if ($process.HasExited -or $process.StartTime.ToUniversalTime().Ticks -ne $ExpectedStartTicks)
+        {
+            throw 'The target process retired during selector inspection.'
+        }
+        $report = [ordered]@{ pid = $TargetPid; started = "$ExpectedStartTicks"; hwnd = "$WindowHandle";
+                             readerPid = $PID; runtimeId = $fault[0].GetRuntimeId() }
+        try
+        {
+            $report['property'] = $fault[0].GetCurrentPropertyValue($byId, $true)
+        }
+        catch
+        {
+            $failure = $_.Exception.GetBaseException()
+            $report['propertyError'] = [ordered]@{ type = $failure.GetType().FullName; hresult = $failure.HResult }
+        }
+        $report['unaffectedId'] = $toggle[0].GetCurrentPropertyValue($byId, $true)
+        [Console]::WriteLine(($report | ConvertTo-Json -Compress -Depth 5))
     }
-    catch
-    {
-        $failure = $_.Exception.GetBaseException()
-        $report['propertyError'] = [ordered]@{ type = $failure.GetType().FullName; hresult = $failure.HResult }
-    }
-    $report['unaffectedId'] = $toggle[0].GetCurrentPropertyValue($byId, $true)
+    return
 }
 elseif ($ReadMatches)
 {

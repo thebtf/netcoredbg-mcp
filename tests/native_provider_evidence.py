@@ -504,24 +504,26 @@ def replay_provider_boundary(case, row, journal):
         require_first_match_witness(order[1]["observation"], bound)
     if case == "unreadable":
         reading = [(idx, mark) for idx, mark in enumerate(samples) if mark["label"].startswith(label + "/")]
-        phases = ("before", "armed", "observed", "disarmed", "restored")
+        phases = ("before", "armed", "observed", "disarmed", "restored", "observer-exit")
         require([mark["label"] for _, mark in reading] == [label + "/" + phase for phase in phases] and
-                [mark["nextRequest"] for _, mark in reading] == [ids[0]] * 3 + [ids[0] + 1] * 2,
+                [mark["nextRequest"] for _, mark in reading] == [ids[0]] * 3 + [ids[0] + 1] * 3,
                 "provider property failure was not observed on the exact action boundary")
-        pre, armed, observed, disarmed, restored = (index for index, _ in reading)
+        pre, armed, observed, disarmed, restored, exited = (index for index, _ in reading)
         first = next(index for index, mark in enumerate(samples) if mark is marks[0])
         last = next(index for index, mark in enumerate(samples) if mark is marks[-1])
         confirmed, released = (reading[index][1]["observation"] for index in (2, 3))
-        require(pre < first < armed < observed < last < disarmed < restored and
+        require(pre < first < armed < observed < last < disarmed < restored < exited and
                 observations[0]["seq"] < confirmed["seq"] < observations[-1]["seq"] < released["seq"] and
                 released.get("selectorFaultArmed") is False, "provider selector fault was not armed and restored in order")
         for extra in (confirmed, released):
             actual = state(extra, required=("main",))
             require(all(actual[key] == bound[key] for key in ("pid", "started", "windows", "input")),
                     "provider selector fault sample belongs to another receiver")
-        runtime_ids = [require_selector_fault_witness(reading[index][1]["observation"], bound, armed=is_armed)
-                       for index, is_armed in ((0, False), (1, True), (4, False))]
-        require(runtime_ids[0] == runtime_ids[1] == runtime_ids[2], "selector fault was rebound to another automation element")
+        identities = [require_selector_fault_witness(reading[index][1]["observation"], bound, armed=is_armed)
+                      for index, is_armed in ((0, False), (1, True), (4, False))]
+        require(identities[0] == identities[1] == identities[2], "selector fault changed its observer or automation element")
+        require(exact_json(reading[5][1]["observation"], {"readerPid": identities[0][0], "exitCode": 0, "stdoutEof": True}),
+                "original independent selector observer did not exit cleanly")
         require_armed_getter(observations[0], confirmed)
         require_armed_getter(confirmed, observations[-1])
     facts = [provider_boundary_observation(case, released_provider_call(pair), observations[index], observations[index + 1])

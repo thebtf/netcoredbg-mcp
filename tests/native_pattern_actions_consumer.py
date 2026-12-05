@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .native_window_discovery_consumer import (
@@ -336,7 +337,9 @@ def require_selector_fault_witness(observed, bound, *, armed):
     else:
         require("propertyError" not in observed and observed.get("property") == "ArmableSelectorWitness",
                 "independent UIA client did not resolve the original readable property")
-    return runtime_id
+    reader_pid = observed.get("readerPid")
+    require(type(reader_pid) is int and reader_pid > 0, "independent selector observer has no process identity")
+    return reader_pid, runtime_id
 
 
 def require_armed_getter(before, confirmed):
@@ -353,24 +356,14 @@ async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *
     oracle.sequence = read_observation(directory)["seq"]
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-provider-boundaries", witness[1], next_request=wire.next_id)
-    async def fault_witness(phase, armed):
-        observed = await inspect_owned_patterns(bound, proof="SelectorFault")
-        runtime_id = require_selector_fault_witness(observed, bound, armed=armed)
-        witness_log(directory, "provider-boundaries/unreadable/" + phase, observed, next_request=wire.next_id)
-        return runtime_id
-
     for name, requests in PROVIDER_BOUNDARY_REQUESTS.items():
+        if name == "unreadable":
+            if recorder.side == "candidate":
+                await observe_unreadable_selector(wire, recorder, oracle, bound)
+            continue
         key = "provider-boundaries/" + name
-        if name == "unreadable":
-            if recorder.side == "reference":
-                continue
-            fault_runtime_id = await fault_witness("before", False)
-        action = {"first-match": "add-ambiguous-read", "unreadable": "arm-selector-fault"}.get(name, "pattern-sample")
+        action = "add-ambiguous-read" if name == "first-match" else "pattern-sample"
         before = await oracle.snapshot(bound, wire.next_id, label=key, action=action)
-        if name == "unreadable":
-            require(await fault_witness("armed", True) == fault_runtime_id, "selector fault changed its runtime identity")
-            confirmed = await oracle.snapshot(bound, wire.next_id, label=key + "/observed")
-            require_armed_getter(before, confirmed)
         if name == "first-match":
             matches = await inspect_owned_patterns(bound, proof="ReadMatches")
             require_first_match_witness(matches, bound)
@@ -379,19 +372,39 @@ async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *
         for tool, args in requests:
             reply = await call(wire, tool, args)
             after = await oracle.snapshot(bound, wire.next_id, label=key)
-            if name == "unreadable":
-                require_armed_getter(confirmed, after)
             facts.append(provider_boundary_observation(name, reply, before, after))
             calls.append(reply)
             before = after
-        if name == "unreadable":
-            await oracle.snapshot(bound, wire.next_id, label=key + "/disarmed", action="disarm-selector-fault")
-            require(await fault_witness("restored", False) == fault_runtime_id,
-                    "disarming the fault replaced the original automation element")
-        record_key = "candidate-safety/unreadable-selector" if name == "unreadable" else key
-        recorder.record(record_key, "exact request and unchanged independent boundary receiver", {"cases": facts}, calls)
+        recorder.record(key, "exact request and unchanged independent boundary receiver", {"cases": facts}, calls)
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-provider-boundaries", foreign, next_request=wire.next_id)
+
+
+async def observe_unreadable_selector(wire, recorder, oracle, bound):
+    key = "provider-boundaries/unreadable"
+    async with retained_selector_observer(bound) as read:
+        async def witness(phase, armed):
+            observed = await read()
+            identity = require_selector_fault_witness(observed, bound, armed=armed)
+            witness_log(oracle.directory, key + "/" + phase, observed, next_request=wire.next_id)
+            return identity
+
+        original = await witness("before", False)
+        before = await oracle.snapshot(bound, wire.next_id, label=key, action="arm-selector-fault")
+        require(await witness("armed", True) == original, "selector fault changed its runtime identity")
+        confirmed = await oracle.snapshot(bound, wire.next_id, label=key + "/observed")
+        require_armed_getter(before, confirmed)
+        (tool, args), = PROVIDER_BOUNDARY_REQUESTS["unreadable"]
+        reply = await call(wire, tool, args)
+        after = await oracle.snapshot(bound, wire.next_id, label=key)
+        require_armed_getter(confirmed, after)
+        facts = provider_boundary_observation("unreadable", reply, before, after)
+        await oracle.snapshot(bound, wire.next_id, label=key + "/disarmed", action="disarm-selector-fault")
+        require(await witness("restored", False) == original, "disarming the fault replaced the original automation element")
+    witness_log(oracle.directory, key + "/observer-exit", {"readerPid": original[0], "exitCode": 0, "stdoutEof": True},
+                next_request=wire.next_id)
+    recorder.record("candidate-safety/unreadable-selector", "original faulting getter and unchanged action receiver",
+                    {"cases": [facts]}, [reply])
 
 
 AMBIGUOUS = "More than one element matches the requested selector in the bound window."
@@ -1186,17 +1199,52 @@ async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previ
                      "cases": cases, "invalidError": invalid.error}, [*calls, invalid])
 
 
-async def inspect_owned_patterns(bound, *, proof=None):
+def owned_pattern_command(bound, proof):
     from .native_target_binding_consumer import require_runner
 
     require_runner(os.environ["GITHUB_SHA"])
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     inspect = Path(__file__).with_name("native_provider_owned_patterns.ps1")
+    return [str(shell), "-NonInteractive", "-NoProfile", "-File", str(inspect), "-TargetPid", str(bound["pid"]),
+            "-ExpectedStartTicks", bound["started"], "-WindowHandle", bound["windows"]["main"]["hwnd"],
+            *(["-" + proof] if proof else [])]
+
+
+@asynccontextmanager
+async def retained_selector_observer(bound):
+    process = await asyncio.create_subprocess_exec(*owned_pattern_command(bound, "SelectorFault"),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+
+    async def read():
+        async with asyncio.timeout(12):
+            process.stdin.write(b"read\n")
+            await process.stdin.drain()
+            line = await process.stdout.readline()
+            if not line:
+                require(False, f"owned selector inspection failed: {(await process.stderr.read())[:512]!r}")
+            result = json.loads(line)
+            require(result.get("readerPid") == process.pid, "selector evidence is not from the retained observer process")
+            return result
+
+    try:
+        yield read
+    finally:
+        process.stdin.close()
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 12)
+        except TimeoutError:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            raise
+    require(process.returncode == 0 and not stdout, f"owned selector observer did not close naturally: {stderr[:512]!r}")
+
+
+async def inspect_owned_patterns(bound, *, proof=None):
     result = await asyncio.to_thread(
         subprocess.run,
-        [str(shell), "-NonInteractive", "-NoProfile", "-File", str(inspect), "-TargetPid", str(bound["pid"]),
-         "-ExpectedStartTicks", bound["started"], "-WindowHandle", bound["windows"]["main"]["hwnd"],
-         *(["-" + proof] if proof else [])],
+        owned_pattern_command(bound, proof),
         capture_output=True, timeout=12, encoding="ascii", errors="replace",
     )
     require(result.returncode == 0, f"owned pattern inspection failed: {result.stderr[:512]}")
