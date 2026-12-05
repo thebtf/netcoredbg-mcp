@@ -3525,11 +3525,19 @@ public sealed class RegistryShutdownContractTests
             var token = harness.LegacySessionId;
             var slot = harness.OwnedSlot(token);
             Assert.NotNull(slot);
-            await FixtureProcess.StopOwnedTargetAsync(target);
-            var first = await Record.ExceptionAsync(() => harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout));
+            using var observation = new CancellationTokenSource(ObservationTimeout);
+            var shutdown = harness.StopAsync(CancellationToken.None);
+            try
+            {
+                await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
+                Assert.False(target.HasExited);
+            }
+            finally { await FixtureProcess.StopOwnedTargetAsync(target); }
+            var first = await Record.ExceptionAsync(() => shutdown.WaitAsync(ObservationTimeout));
             Assert.NotNull(first);
             harness.AcceptObservedShutdownFailure(first);
-            Assert.Contains("Controlled attach job drain refusal.", first.ToString(), StringComparison.Ordinal);
+            if (!first.ToString().Contains("Controlled attach job drain refusal.", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Shutdown failed before the injected drain boundary; job observations: {observations.Count}.", first);
             Assert.Same(slot, harness.OwnedSlot(token));
             var job = Assert.Single(observations);
             Assert.False(JobHandle(job).IsClosed);
