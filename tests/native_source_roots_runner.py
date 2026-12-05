@@ -73,10 +73,20 @@ async def exercise(wire, fixtures):
                 {"name": SYMBOL},
                 [dict(r, name=SYMBOL, kind="class") for r in rows],
             ),
+            (
+                "find_code_symbol",
+                {"name": SYMBOL, "kind": "class"},
+                [dict(r, name=SYMBOL, kind="class") for r in rows],
+            ),
+            ("find_code_symbol", {"name": SYMBOL, "kind": "method"}, []),
             ("find_code_references", {"name": SYMBOL}, rows),
             ("find_code_references", {"name": SYMBOL, "max_results": 1}, rows[:1]),
             ("search_source", {"pattern": rf"{SYMBOL}\s*\{{", "file_glob": "*.cs"}, rows),
-            ("search_source", {"pattern": rf"{SYMBOL}\s*\{{", "max_results": 1}, rows[:1]),
+            (
+                "search_source",
+                {"pattern": rf"{SYMBOL}\s*\{{", "max_results": 1, "timeout_seconds": 4.0},
+                rows[:1],
+            ),
             ("search_source", {"pattern": rf"^{SYMBOL}\s*$"}, []),
         ):
             body = await source_call(wire, root, tool, **arguments)
@@ -404,7 +414,10 @@ async def observe(side, entry, env, directory, output, fixtures, *, profile):
 
 async def capture(platform, *, profile):
     root, inputs = prepare(platform, fixture=None)
-    output = root / "evidence"
+    await observe_project_profile(platform, root, inputs, root / "evidence", profile=profile)
+
+
+async def observe_project_profile(platform, root, inputs, output, *, profile):
     sdk = Path(inputs["buildSdk"])
     fixtures = []
     if profile != "diagnostics":

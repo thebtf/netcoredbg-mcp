@@ -13,6 +13,7 @@ run-name: >-
       inputs.card == 'NCD-041' && inputs.scope == 'source-live-edit' && 'Installed live edit / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'source-diagnostics' && 'Installed build diagnostics / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'source-boundary' && 'Installed source access boundary / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -69,6 +70,7 @@ on:
             source-live-edit,
             source-diagnostics,
             source-boundary,
+            source-wheel-compiler,
             values-stock,
             values-buffer,
             values-controls,
@@ -153,13 +155,13 @@ jobs:
 
   source-live-edit:
     name: Installed live edit / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-041' && inputs.scope == 'source-live-edit'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-041' && (inputs.scope == 'source-live-edit' || inputs.scope == 'source-wheel-compiler')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-x64, linux-x64]
+        platform: ${{ fromJSON(inputs.scope == 'source-wheel-compiler' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -177,7 +179,7 @@ jobs:
       - name: Install external observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe same-birth live edit recovery or the declared platform refusal
-        run: python -m tests.native_live_edit_runner ${{ matrix.platform }}
+        run: python -m tests.native_live_edit_runner ${{ matrix.platform }} ${{ inputs.scope == 'source-wheel-compiler' && '--reference-only' || '' }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:

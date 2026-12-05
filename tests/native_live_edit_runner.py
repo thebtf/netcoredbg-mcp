@@ -11,6 +11,7 @@ from pathlib import Path
 from shutil import copytree, which
 from typing import cast
 from uuid import uuid4
+from zipfile import ZipFile
 
 import psutil
 
@@ -279,9 +280,56 @@ async def observe(side, entry, adapter, environment, cwd, out, source, program):
         )
 
 
-async def capture(platform):
-    root, inputs = prepare(platform, fixture=None)
-    evidence = root / "evidence"
+async def installed_reference_compiler(wheel, source_archive, sdk, environment, cwd, evidence):
+    member_root = "netcoredbg_mcp/tools/enc_compiler/"
+    source = wheel.parent.parent / "Lib/site-packages" / member_root / "EncCompiler.csproj"
+    with ZipFile(source_archive) as bundle:
+        members = {
+            member
+            for member in bundle.namelist()
+            if member.startswith(member_root) and member.endswith((".cs", ".csproj"))
+        }
+        require(
+            member_root + "EncCompiler.csproj" in members, "Released wheel has no compiler project"
+        )
+        for member in members:
+            installed = source.parent / Path(member).name
+            require(
+                installed.read_bytes() == bundle.read(member),
+                "Installed compiler source differs from the wheel",
+            )
+    output = cwd / "wheel-compiler"
+    built = await run(
+        sdk,
+        ["build", str(source), "-c", "Debug", "--disable-build-servers", "-o", str(output)],
+        cwd=cwd,
+        env=environment,
+        timeout=300,
+    )
+    save(evidence / "wheel-compiler-build.json", built)
+    compiler = output / "enc_compiler.dll"
+    require(
+        built["code"] == 0 and compiler.is_file(),
+        "The published wheel compiler could not build in isolation",
+    )
+    save(
+        evidence / "wheel-compiler.json",
+        {
+            "sourceFiles": sorted(members),
+            "sha256": sha256(compiler),
+            "path": str(compiler),
+            "configuration": "NETCOREDBG_MCP_ENC_COMPILER",
+        },
+    )
+    return compiler
+
+
+async def capture(platform, *, prepared=None, reference_only=False):
+    if prepared is None:
+        root, inputs = prepare(platform, fixture=None)
+        evidence = root / "evidence"
+    else:
+        root, inputs, evidence = prepared
     native, wheel, sdk = (Path(inputs[k]) for k in ("host", "reference", "buildSdk"))
     store = root / "enc-setup"
     store.mkdir()
@@ -339,7 +387,10 @@ async def capture(platform):
     )
     (evidence / "Original.cs").write_bytes((sample / "Program.cs").read_bytes())
     failures = []
-    for side, entry in (("candidate", native), ("reference", wheel)):
+    peers = (
+        (("reference", wheel),) if reference_only else (("candidate", native), ("reference", wheel))
+    )
+    for side, entry in peers:
         cwd = root / side
         cwd.mkdir()
         env = private_env(cwd, platform, sdk, entry, side == "candidate")
@@ -356,6 +407,12 @@ async def capture(platform):
         save(evidence / f"{side}-build.json", built)
         try:
             require(built["code"] == 0, "Live-edit fixture compilation failed before any debugging")
+            if side == "reference":
+                env["NETCOREDBG_MCP_ENC_COMPILER"] = str(
+                    await installed_reference_compiler(
+                        entry, Path(inputs["wheel"]), sdk, env, cwd, evidence
+                    )
+                )
             program = project / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
             await observe(side, entry, adapter, env, cwd, evidence / side, source, program)
         except (ValueError, OSError) as exc:
@@ -370,4 +427,8 @@ async def capture(platform):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    asyncio.run(capture(parser.parse_args().platform))
+    parser.add_argument(
+        "--reference-only", action="store_true", help="run only the installed historical wheel"
+    )
+    options = parser.parse_args()
+    asyncio.run(capture(options.platform, reference_only=options.reference_only))
