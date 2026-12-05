@@ -671,7 +671,7 @@ async def journey(
     """
     require(not invoke_reply_loss or (framework == "wpf" and side == "candidate" and not fallback),
             "held invoke requires the installed native primary WPF profile")
-    paired_winforms = framework == "winforms" and os.environ.get("PROVIDER_SLICE") == "selection-removal"
+    paired_winforms = framework == "winforms" and patterns.stock_winforms_removal()
     require(not action_repair or (not fallback and (side == "candidate" or paired_winforms)),
             "only the primary stock WinForms removal can compare both installed peers")
     terminal_hold = assembled and framework == "wpf" and side == "candidate" and not fallback

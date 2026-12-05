@@ -392,6 +392,64 @@ def test_partial_provider_scope_cannot_produce_an_official_receipt(tmp_path, gap
         assembled_report(tmp_path, stamp)
 
 
+@pytest.mark.parametrize("gap", [None, "changed-birth", "other-decoy", "unobserved-fixture"])
+def test_provider_cleanup_belongs_to_the_same_fixture_and_decoy(gap):
+    from .native_provider_evidence import require_receiver_cleanup
+
+    fixture = {"pid": 47, "started": "638355968000000000"}
+    decoy = {"pid": 51, "processStartTicks": "638355968010000000"}
+    exit_report = {"exit_code": 0, "forced": False, "remaining_observed_processes": 0}
+    processes = {"peer": {**exit_report, "pid": 44, "inventory": [{"pid": 47, "birth": 1700000000.0}]},
+                 "decoy": {**exit_report, "pid": 51, "inventory": [{"pid": 51, "birth": 1700000001.0}]}}
+    samples = [{"observation": decoy.copy()}]
+    if gap == "changed-birth":
+        processes["peer"]["inventory"][0]["birth"] += 1
+    elif gap == "other-decoy":
+        samples[0]["observation"]["pid"] = 52
+    elif gap == "unobserved-fixture":
+        processes["peer"]["inventory"].clear()
+    if gap is None:
+        require_receiver_cleanup(processes, fixture, decoy, samples)
+    else:
+        with pytest.raises(ValueError):
+            require_receiver_cleanup(processes, fixture, decoy, samples)
+
+
+def test_provider_anchor_cannot_be_borrowed_from_another_cell():
+    from .native_provider_qualification_matrix import FRAMEWORKS, PROFILES, cell_locators
+
+    anchor = "tool:ui_get_selected_item/xpath"
+    cells = {f"{framework}/{profile}": {"matchedLocators": {anchor: {"candidateRequestId": 5}},
+                                       "verifiedDifferenceLocators": {}} for framework in FRAMEWORKS for profile in PROFILES}
+    cells["avalonia/fallback"]["matchedLocators"] = {}
+    with pytest.raises(ValueError, match="avalonia/fallback: unproved provider anchors"):
+        cell_locators(cells, {anchor})
+    cells["avalonia/fallback"]["verifiedDifferenceLocators"][anchor] = {"candidateRequestId": 7}
+    assert cell_locators(cells, {anchor})["avalonia/fallback"][anchor]["candidateRequestId"] == 7
+
+
+@pytest.mark.parametrize("gap", ["old-run", "open-disposition"])
+def test_qualification_refuses_a_borrowed_variant_or_an_open_product_difference(tmp_path, monkeypatch, gap):
+    from . import native_provider_qualification_matrix as matrix
+    from .native_replacement_verify import save
+
+    stamp = {"sourceSha": "a" * 40, "packageSha256": "b" * 64, "runId": 17,
+             "winforms10FixtureSha256": "c" * 64}
+    variant = {**stamp, "journey": "selection-removal", "requestedProfiles": ["primary"],
+               "requestedReferenceFrameworks": ["winforms"], "fixtureDigests": {"winforms": "c" * 64}}
+    if gap == "old-run":
+        variant["runId"] = 16
+    (tmp_path / "winforms10").mkdir()
+    save(tmp_path / "winforms10" / "identity.json", variant)
+    monkeypatch.setattr(matrix, "replay_winforms10_replacement", lambda _path: {})
+    report = {"cells": {"winforms/primary": {"verifiedCorrections": {}, "verifiedBoundaries": {
+        "tool:ui_select_items": {"kind": "winforms8-selection-limited-to-provider-effects"}}}}}
+    match = "run or product identity differs" if gap == "old-run" else "approved compatibility disposition"
+    with pytest.raises(ValueError, match=match):
+        matrix.write_evidence(tmp_path, stamp, report)
+    assert not (tmp_path / "traces").exists()
+
+
 def test_review_checks_the_published_archive_digest_before_grading(tmp_path, monkeypatch, capsys):
     import hashlib
     import sys

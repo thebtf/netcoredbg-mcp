@@ -60,13 +60,22 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     return reference_frameworks
 
 
-async def capture_winforms10(peers, fixture, adapter, runtime, root, output):
+async def capture_winforms10(peers, fixture, adapter, runtime, root, output, stamp):
     from functools import partial
 
     from .native_provider_reads_consumer import journey
 
     output.mkdir()
+    require(sha256(fixture) == stamp["winforms10FixtureSha256"] and sha256(adapter) == stamp["stockDebuggerSha256"],
+            "WinForms ten fixture or stock adapter changed after staging")
+    save(output / "identity.json", {**stamp, "journey": "selection-removal", "requestedProfiles": ["primary"],
+                                    "requestedReferenceFrameworks": ["winforms"],
+                                    "fixtureDigests": {"winforms": sha256(fixture)}})
     for side, entry, helper in peers:
+        expected_bridge = stamp[f"{side}BridgeSha256"]
+        require(sha256(helper) == expected_bridge, f"{side}: different WinForms ten bridge")
+        if side == "candidate":
+            require(sha256(entry) == stamp["hostSha256"], "different native WinForms ten host")
         paths = (fixture, entry, helper, adapter, runtime)
         observed = await capture_side(side, "winforms", paths, root / ("winforms10-" + side), output, {},
                                       journey=partial(journey, action_repair=True), tools=("ui_select_items",))
@@ -402,7 +411,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         report = assembled_report(output, stamp)
         runtime10 = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime10", major=10)
         asyncio.run(capture_winforms10((("reference", reference, reference_bridge), ("candidate", candidate, bridge)),
-                                      winforms10, adapter, runtime10, root, output / "winforms10"))
+                                      winforms10, adapter, runtime10, root, output / "winforms10", stamp))
         write_evidence(output, stamp, report)
     if candidate_slice in ("named-no-id", "named-scope", "duplicate-ids"):
         require(profiles == ("primary",) and frameworks == ("wpf",) and (output / f"primary-{candidate_slice}.json").is_file(),

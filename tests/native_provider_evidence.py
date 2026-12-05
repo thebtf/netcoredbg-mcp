@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import re
 import zipfile
 from pathlib import Path
@@ -336,10 +337,31 @@ def winforms8_selection_boundary(key, reference, candidate, journals):
     return {"kind": "winforms8-selection-limited-to-provider-effects", "requestIds": locators}
 
 
+def require_receiver_cleanup(processes, fixture, decoy, decoy_samples):
+    from .native_window_read_pair import drained
+
+    require(drained(processes), "fixture or decoy did not exit naturally")
+    fixture_pid, decoy_pid = fixture["pid"], decoy["pid"]
+    decoy_birth = str(decoy["processStartTicks"])
+    require(fixture_pid != decoy_pid and fixture_pid != processes["peer"]["pid"]
+            and decoy_pid == processes["decoy"]["pid"] and decoy_samples
+            and all(sample["observation"]["pid"] == decoy_pid
+                    and str(sample["observation"]["processStartTicks"]) == decoy_birth for sample in decoy_samples),
+            "cleanup is not for the original fixture and decoy")
+    unix_epoch_ticks, ticks_per_second = 621355968000000000, 10_000_000
+    for owner, pid, started in (("peer", fixture_pid, fixture["started"]), ("decoy", decoy_pid, decoy_birth)):
+        rows = [row for row in processes[owner]["inventory"] if row["pid"] == pid]
+        require(len(rows) == 1, f"{owner}: no unique receiver in cleanup inventory")
+        birth = rows[0]["birth"]
+        require(isinstance(birth, (int, float)) and math.isfinite(birth) and birth > 0 and started.isdecimal(),
+                f"{owner}: invalid observed process birth")
+        difference = abs(round(birth * ticks_per_second) - (int(started) - unix_epoch_ticks))
+        require(difference <= math.ceil(2 * math.ulp(birth) * ticks_per_second), f"{owner}: different receiver lifetime exited")
+
+
 def replay_winforms10_replacement(output):
     from .native_pattern_actions_consumer import LIST, primary_selection_observation
     from .native_provider_reads_consumer import require_envelope
-    from .native_window_read_pair import drained
 
     batches = (([0], None), ([2], "add"), ([2, 0, 2], "RePlAcE"), ([1], "replace"), ([1, 99], None))
     paths = {"reference": [[2], [0, 2], [0, 2], [0, 2], [0, 1, 2], [0, 1, 2]],
@@ -349,7 +371,7 @@ def replay_winforms10_replacement(output):
     result = {}
     for side, path in paths.items():
         label = "winforms-" + side
-        require(drained(load(output / f"{label}-processes.json")), "WinForms ten teardown not proven")
+        processes = load(output / f"{label}-processes.json")
         row = load(output / f"{label}-selection-removal.json")
         originals = original_tool_pairs(load(output / f"{label}-wire.json"))
         with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as raw:
@@ -357,7 +379,9 @@ def replay_winforms10_replacement(output):
         initial = next((sample["observation"] for sample in samples if sample["label"] == "main"), None)
         bound = state(initial, required=("main",))
         with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as raw:
-            origins = bind_stage_rows({"tool:ui_select_items": row}, originals, map(json.loads, raw), bound)
+            decoy_samples = [json.loads(line) for line in raw]
+        require_receiver_cleanup(processes, bound, load(output / f"{label}-decoy.json"), decoy_samples)
+        origins = bind_stage_rows({"tool:ui_select_items": row}, originals, decoy_samples, bound)
         lifetime = require_single_lifetime(originals, origins)
         require(len(row["calls"]) == len(batches), "wrong WinForms ten selection request count")
         cases = []
@@ -424,6 +448,21 @@ def fallback_conflict_boundary(reference, candidate):
     return {"kind": "fallback-conflicting-selector-refused", "requestIds": locators}
 
 
+def collect_profile_locators(destination, tools, key, reference, candidate, *, basis):
+    for left, right in zip(reference, candidate, strict=True):
+        params = right["request"]["params"]
+        name = params["name"]
+        if name not in tools:
+            continue
+        location = {"stage": key, "basis": basis, "referenceRequestId": left["request"]["id"],
+                    "candidateRequestId": right["request"]["id"]}
+        anchor = "tool:" + name
+        destination.setdefault(anchor, location)
+        for field in tools[name]:
+            if params["arguments"].get(field) is not None:
+                destination.setdefault(anchor + "/" + field, location)
+
+
 def review_capture(output, source):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
     from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
@@ -483,8 +522,10 @@ def review_capture(output, source):
                     originals = original_tool_pairs(wire)
                     bound = state(fixture, required=("main",))
                     with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
-                        origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
-                                                  bound, fixture_journal=fixture_samples)
+                        decoy_samples = [json.loads(line) for line in samples]
+                    require_receiver_cleanup(load(processes), bound, load(output / f"{label}-decoy.json"), decoy_samples)
+                    origins = bind_stage_rows({**stages, **safety}, originals, decoy_samples,
+                                              bound, fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
@@ -506,7 +547,7 @@ def review_capture(output, source):
             differences = {}
             corrections = {}
             boundaries = {}
-            matched = {}
+            matched, verified = {}, {}
             if set(observations) == set(SIDES):
                 left, right = (observations[side] for side in SIDES)
                 for key in sorted(left.keys() | right.keys()):
@@ -553,17 +594,7 @@ def review_capture(output, source):
                             else:
                                 del differences[key]
                         continue
-                    for reference, native in zip(left[key]["calls"], right[key]["calls"], strict=True):
-                        params = native["request"]["params"]
-                        tool = params["name"]
-                        if tool in tools:
-                            anchor = "tool:" + tool
-                            locator = {"stage": key, "referenceRequestId": reference["request"]["id"],
-                                       "candidateRequestId": native["request"]["id"]}
-                            matched.setdefault(anchor, locator)
-                            for field in tools[tool]:
-                                if params["arguments"].get(field) is not None:
-                                    matched.setdefault(anchor + "/" + field, locator)
+                    collect_profile_locators(matched, tools, key, left[key]["calls"], right[key]["calls"], basis="matched")
                 property_rows = {"selectors/tool:ui_property", "selectors/tool:ui_property/conflicting-name"}
                 if profile == "fallback" and property_rows <= differences.keys():
                     try:
@@ -573,9 +604,14 @@ def review_capture(output, source):
                     else:
                         for key in property_rows:
                             del differences[key]
+                for observed in (corrections, boundaries):
+                    for key, explanation in observed.items():
+                        collect_profile_locators(verified, tools, key, left[key]["calls"], right[key]["calls"],
+                                                 basis=explanation["kind"])
             result[name] = {"sides": sides, "differences": differences, "verifiedCorrections": corrections,
                             "verifiedBoundaries": boundaries, "missingInputAnchors": input_coverage[name]["missingAnchors"],
-                            "missingMatchedAnchors": sorted(expected - matched.keys()), "matchedLocators": matched}
+                            "missingMatchedAnchors": sorted(expected - matched.keys()), "matchedLocators": matched,
+                            "verifiedDifferenceLocators": verified}
     return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "cells": result}
 
 

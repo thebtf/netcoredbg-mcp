@@ -18,6 +18,7 @@ FRAMEWORKS = ("wpf", "winforms", "avalonia")
 PROFILES = ("primary", "fallback")
 SIDES = ("reference", "candidate")
 RETIRED = ["ui_read_text", "ui_get_selected_item"]
+OPEN_PRODUCT_DISPOSITIONS = {"winforms8-selection-limited-to-provider-effects"}
 
 
 def label(cell, side):
@@ -58,8 +59,28 @@ def assembled_report(output, stamp):
     return report
 
 
+def cell_locators(cells, anchors):
+    require(set(cells) == {f"{framework}/{profile}" for framework in FRAMEWORKS for profile in PROFILES},
+            "qualification does not cover all six provider cells")
+    result = {}
+    for cell, entry in cells.items():
+        selected = {**entry["verifiedDifferenceLocators"], **entry["matchedLocators"]}
+        require(set(selected) == anchors, f"{cell}: unproved provider anchors: {sorted(anchors - selected.keys())}")
+        result[cell] = selected
+    return result
+
+
 def write_evidence(output, stamp, report, *, store=True):
-    winforms10 = replay_winforms10_replacement(output / "winforms10")
+    winforms10_root = output / "winforms10"
+    expected_variant = {**stamp, "journey": "selection-removal", "requestedProfiles": ["primary"],
+                        "requestedReferenceFrameworks": ["winforms"],
+                        "fixtureDigests": {"winforms": stamp["winforms10FixtureSha256"]}}
+    require(load(winforms10_root / "identity.json") == expected_variant, "WinForms ten run or product identity differs")
+    winforms10 = replay_winforms10_replacement(winforms10_root)
+    pending = {entry["kind"] for cell in report["cells"].values()
+               for section in ("verifiedCorrections", "verifiedBoundaries") for entry in cell[section].values()
+               if entry["kind"] in OPEN_PRODUCT_DISPOSITIONS}
+    require(not pending, f"provider behavior still needs an approved compatibility disposition: {sorted(pending)}")
     header = {key: stamp[key] for key in ("card", "platform", "sourceSha", "packageSha256", "hostSha256")}
     tools = definitions()
     anchors = {"tool:" + name + ("/" + field if field else "") for name, fields in tools.items() for field in ("", *fields)}
@@ -74,24 +95,24 @@ def write_evidence(output, stamp, report, *, store=True):
         else:
             require(load(output / path) == obj, f"{path}: qualification index is not derived from the raw trace")
 
-    locators = {}
-    for cell, entry in report["cells"].items():
-        for anchor, location in entry["matchedLocators"].items():
-            locators.setdefault(anchor, (cell, location))
-    require(set(locators) == anchors, f"unproved provider argument anchors: {sorted(anchors - locators.keys())}")
-    wires = {}
-    for anchor, (cell, location) in sorted(locators.items()):
-        for side in SIDES:
-            source = cell, side
-            if source not in wires:
-                wires[source] = original_tool_pairs(load(output / f"{label(*source)}-wire.json"))
-        released = wires[cell, "reference"][location["referenceRequestId"]]
-        actual = wires[cell, "candidate"][location["candidateRequestId"]]
-        require(released["request"]["params"] == actual["request"]["params"], f"{anchor}: different observed requests")
-        observed = f"{cell}: {location['stage']} matched the original receiver and reply"
+    locators = cell_locators(report["cells"], anchors)
+    wires = {(cell, side): original_tool_pairs(load(output / f"{label(cell, side)}-wire.json"))
+             for cell in locators for side in SIDES}
+    for anchor in sorted(anchors):
+        requests, reference_replies, candidate_replies = {}, {}, {}
+        for cell, locations in locators.items():
+            location = locations[anchor]
+            released = wires[cell, "reference"][location["referenceRequestId"]]
+            actual = wires[cell, "candidate"][location["candidateRequestId"]]
+            require(released["request"]["params"] == actual["request"]["params"],
+                    f"{cell}/{anchor}: different observed requests")
+            requests[cell] = {"request": actual["request"], "stage": location["stage"], "basis": location["basis"]}
+            reference_replies[cell] = released["response"]
+            candidate_replies[cell] = actual["response"]
+        observed = "Six cell-specific request and receiver observations"
         profiles.append({"id": anchor, "status": "PRODUCT_WORKS", "observed": observed, "source": "traces/options.json"})
-        observations.append({"id": anchor, "observed": observed, "request": actual["request"],
-                             "reference": released["response"], "actual": actual["response"]})
+        observations.append({"id": anchor, "observed": observed, "request": requests,
+                             "reference": reference_replies, "actual": candidate_replies})
     retain("traces/options.json", {**header, "records": observations})
     retain("profiles.json", {**header, "rows": profiles})
 
