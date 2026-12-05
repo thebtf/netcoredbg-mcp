@@ -146,6 +146,11 @@ class Journey:
         reply = await self.wire.tool(
             f"{next(self.ordinal)}:continue-{expected[1]}", "continue_execution"
         )
+        location = reply.get("location") or {}
+        require(
+            location.get("line") in (None, expected[3]),
+            f"Unexpected stop before {expected[1]}: {location.get('file')}:{location.get('line')}",
+        )
         rows = await self.stop_at(*expected)
         require(
             reply.get("state") == "stopped"
@@ -158,13 +163,6 @@ class Journey:
             "The client received an error or a stop outside the witnessed next user breakpoint",
         )
         return rows
-
-    async def completed(self, phase):
-        async with asyncio.timeout(14):
-            while not any(
-                (row["phase"], row["site"]) == (phase, "completed") for row in self.rows()
-            ):
-                await asyncio.sleep(0.035)
 
     async def exercise(self):
         src = self.source
@@ -216,6 +214,7 @@ class Journey:
         await self.stop_at("first", "after-function", other, other_line, "OtherFile")
         removed = await self.call("clear_breakpoints", file=str(other))
         require(removed["removed"] == 1, "File clear did not select only the secondary file")
+        await self.call("list_breakpoints", "readback-after-file-clear", file=str(other))
         rows = await self.continue_to("first", "before-group-point", src, group_line, "RunPass")
         inspected = await self.call("instrumentation_group_inspect", name=GROUP)
         require(
@@ -267,15 +266,25 @@ class Journey:
             "Global clear did not select the remaining point",
         )
         self.release("second")
-        await self.wire.tool(f"{next(self.ordinal)}:continue-after-clear", "continue_execution")
-        await self.completed("second")
+        self.release("exit")
         async with self.family.monitor_shutdown():
-            require(
-                (await self.call("stop_debug"))["success"] is True,
-                "Final owned stop was not confirmed",
+            reply = await self.wire.tool(
+                f"{next(self.ordinal)}:continue-through-natural-exit", "continue_execution"
             )
+            require(
+                reply.get("state") == "terminated"
+                and "error" not in reply
+                and "protocolError" not in reply
+                and not reply.get("timed_out"),
+                f"The globally cleared fixture did not run through to its terminal event: {reply}",
+            )
+            identity, path = self.generations[-1]
+            async with asyncio.timeout(8):
+                while self.live(identity):
+                    await asyncio.sleep(0.035)
+        rows = witness(path.read_bytes(), self.nonce, identity, closed=True)
         require(
-            not self.live(self.generations[-1][0]), "Final stop left the replacement process alive"
+            rows and rows[-1]["site"] == "exit", "Missing independent second-pass and exit evidence"
         )
 
 
