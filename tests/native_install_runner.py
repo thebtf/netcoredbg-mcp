@@ -96,7 +96,7 @@ def admit(label):
     return Path(env['RUNNER_TEMP']).resolve(strict=True) / f"install-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
 
 
-def prepare(label, fixture: str = 'NativePauseApp'):
+def prepare(label, fixture: str | None = 'NativePauseApp'):
     root = admit(label)
     root.mkdir()
     evidence = root / 'evidence'
@@ -142,19 +142,21 @@ def prepare(label, fixture: str = 'NativePauseApp'):
     wheel = fetch_wheel(root)
     _, reference = install_reference(root / 'oracle', wheel, requirements)
     require(reference.is_file(), 'released console script missing')
-    sample = TESTS / 'fixtures' / fixture
-    project_dir = root / 'project'
-    shutil.copytree(sample, project_dir, ignore=shutil.ignore_patterns('bin', 'obj'))
-    project = project_dir / f'{fixture}.csproj'
-    run(sdk, 'build', project, '-c', 'Debug', '--disable-build-servers', cwd=project_dir)
     settings = release_settings(wheel)
     (evidence / 'released-settings.json').write_text(json.dumps(settings, indent=2), encoding='utf-8')
     receipt = {'sourceSha': os.environ['GITHUB_SHA'], 'platform': label, 'rid': rid, 'buildSdk': sdk,
                'runnerImage': f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}",
                'package': str(archive), 'packageSha256': sha256(archive), 'host': str(host), 'hostSha256': sha256(host),
                'server': str(server), 'serverSha256': server_digest,
-               'wheel': str(wheel), 'wheelSha256': DIGEST, 'reference': str(reference), 'project': str(project),
+               'wheel': str(wheel), 'wheelSha256': DIGEST, 'reference': str(reference),
                'runtimeLibrary': clr, 'runtimeSha256': sha256(installed / clr), 'releasedReadmeSha256': hashlib.sha256(readme).hexdigest()}
+    if fixture is not None:
+        sample = TESTS / 'fixtures' / fixture
+        project_dir = root / 'project'
+        shutil.copytree(sample, project_dir, ignore=shutil.ignore_patterns('bin', 'obj'))
+        project = project_dir / f'{fixture}.csproj'
+        run(sdk, 'build', project, '-c', 'Debug', '--disable-build-servers', cwd=project_dir)
+        receipt['project'] = str(project)
     (evidence / 'inputs.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
     return root, receipt
 
