@@ -221,7 +221,7 @@ on:
             linux-clr-transport,
             linux-clr-detach,
           ]
-        default: full
+        default: qualification
       lifecycle_platform:
         description: Limit a lifecycle diagnostic to the affected system
         type: choice
@@ -1907,7 +1907,7 @@ jobs:
         if: matrix.platform == 'windows-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed' || env.LIFECYCLE_JOURNEY == 'compound')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect|FullyQualifiedName~LegacyAttach_JobDrainRetryDoesNotReplayDisconnect|FullyQualifiedName~LegacyAttach_TargetExitDuringPendingHandshakeDoesNotForceAdapter|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry|FullyQualifiedName~PassiveStockAdapterStageTests'
+          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect|FullyQualifiedName~LegacyAttach_JobDrainRetryDoesNotReplayDisconnect|FullyQualifiedName~LegacyAttach_TargetExitDuringPendingHandshakeDoesNotForceAdapter|FullyQualifiedName~LegacyAttach_ConfigurationRefusedWithoutAttachReply_SendsOnePassiveDisconnect|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry|FullyQualifiedName~PassiveStockAdapterStageTests'
           --logger 'console;verbosity=normal' --logger 'trx;LogFileName=attach.trx'
           --results-directory "${{ runner.temp }}/ncd-037-managed"
 
@@ -1973,6 +1973,11 @@ jobs:
           if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong lifecycle run/job identity.' }
           "NCD037_LIFECYCLE_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
 
+      - name: Bind managed retry observations to this job
+        if: env.LIFECYCLE_JOURNEY == 'compound'
+        shell: pwsh
+        run: python -m tests.native_lifecycle_managed_evidence ${{ matrix.platform }} $env:NCD037_LIFECYCLE_JOB_ID
+
       - name: Run the two-sided lifecycle diagnostic
         if: ${{ !cancelled() && inputs.lifecycle_journey != 'attach-managed' && (success() || env.LIFECYCLE_JOURNEY == 'compound') }}
         env:
@@ -2015,11 +2020,23 @@ jobs:
           if-no-files-found: error
           overwrite: false
 
+      - name: Retain the mandatory exact candidate package before issuing its receipt
+        id: lifecycle-package
+        if: inputs.lifecycle_journey == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+
       - name: Print the qualified lifecycle receipt
         if: inputs.lifecycle_journey == 'qualification'
         shell: pwsh
         env:
           NCD037_ARCHIVE_DIGEST: ${{ steps.lifecycle-evidence.outputs.artifact-digest }}
+          NCD037_PACKAGE_ARCHIVE_DIGEST: ${{ steps.lifecycle-package.outputs.artifact-digest }}
         run: python -m tests.native_lifecycle_qualification receipt ${{ matrix.platform }} $env:NCD037_LIFECYCLE_JOB_ID
 
       - name: Retain the diagnostic archive, including whatever one side reached
@@ -2033,8 +2050,8 @@ jobs:
           if-no-files-found: warn
           overwrite: false
 
-      - name: Retain the exact candidate package this run built
-        if: always()
+      - name: Retain the diagnostic candidate package this run built
+        if: always() && (inputs.lifecycle_journey != 'qualification' || (failure() && steps.lifecycle-package.outcome != 'success'))
         uses: actions/upload-artifact@v7
         with:
           name: package-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

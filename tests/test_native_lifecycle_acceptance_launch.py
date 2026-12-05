@@ -199,23 +199,97 @@ def test_paired_full_originals_keep_other_scope_gaps_explicit(originals, system)
     output = originals / "47572948015-1" / system / "original"
     result = replay.prove_launch(output, _load(output / "identity.json"))
     gaps = ["missing-same-install-launch-options"]
+    assert all(result[side]["full"]["inheritedEnvironmentRemoval"] is None for side in ("reference", "actual"))
     if system == "windows":
         gaps.append("missing-same-install-shim-alternate")
-    else:
+    gaps.append("missing-inherited-environment-removal-proof")
+    if system == "linux":
         gaps.append("missing-linux-explicit-console-stealth")
     assert result["gaps"] == gaps and all(len(result[side]["full"]["launches"]) == 3 for side in ("reference", "actual"))
 
 
-def test_linux_current_scope_requires_an_explicit_true_console_request(originals):
-    output = originals / "47572948015-1" / "linux" / "original"
+def test_current_full_rejects_missing_inherited_environment_probe(originals):
+    output = originals / "47572948015-1" / "windows" / "original"
     identity = _load(output / "identity.json")
     capture = _Capture(output, "full", "candidate", identity)
     current = {**identity, "runId": identity["runId"] + 1}
-    with pytest.raises(ValueError, match="wrong MCP operands for start_debug"):
+    with pytest.raises(ValueError, match="peer environment sample"):
         replay._full(capture, current)
-    _, start, _ = capture.tools("start_debug")[1:]
-    start[1]["params"]["arguments"]["stealth_mode"] = True
-    assert replay._full(capture, current)["consoleStealth"] is True
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("valid", None), ("peer-absent", "peer environment sample"), ("wrong-peer", "peer environment sample"),
+    ("outer-null", "wrong MCP operands for start_debug"), ("omitted-stealth", "wrong MCP operands for start_debug"),
+    ("fixture-present", "inherited variable was absent"), ("restart-omitted", "inherited variable was absent"),
+    ("canary-leak", "unexpected facts fields"),
+])
+def test_current_full_replays_peer_value_and_fixture_absence(tmp_path, originals, case, message):
+    original = originals / "47572948015-1" / "linux" / "original"
+    scope = tmp_path / "scopes" / "full"
+    shutil.copytree(original / "scopes" / "full", scope)
+    side_file = scope / "sides" / "candidate.json"
+    raw = scope / "raw" / "candidate"
+    side = _load(side_file)
+    side["identity"]["runId"] += 1
+    cleanup = _load(raw / "cleanup.json")
+    observation = _load(raw / "observation.json")
+    frames = _load(raw / "frames.json")
+    stages = cleanup["stages"]
+    starts = [index for index, frame in enumerate(frames) if frame.get("method") == "tools/call" and
+              frame["params"]["name"] == "start_debug"]
+    start = starts[2]
+    args = frames[start]["params"]["arguments"]
+    if case != "omitted-stealth":
+        args["stealth_mode"] = True
+    args["env"] = None if case == "outer-null" else {**args["env"], launch.INHERITED_ENV_NAME: None}
+    peer = cleanup["peerIdentity"]
+    sample = {"peer": [peer["pid"], peer["birth"] + (case == "wrong-peer")],
+              "name": launch.INHERITED_ENV_NAME, "requestId": frames[start]["id"],
+              "expectedValuePresent": case != "peer-absent"}
+    stages["peerEnvironmentBeforeLaunch"] = sample
+
+    def extend_metadata(body):
+        metadata = launch.launch_metadata(body)
+        names_key = "variable_names" if "variable_names" in metadata else "variableNames"
+        count_key = "applied_count" if "applied_count" in metadata else "appliedCount"
+        metadata[names_key] = sorted([*metadata[names_key], launch.INHERITED_ENV_NAME])
+        metadata[count_key] += 1
+
+    records = [*stages["launches"], *stages["restarts"]]
+    restarts = [index for index, frame in enumerate(frames) if frame.get("method") == "tools/call" and
+                frame["params"]["name"] == "restart_debug"]
+    replacements = {}
+    for index, (record, request) in enumerate(zip(records, [start, *restarts], strict=True)):
+        if record["metadata"]["available"]:
+            _reply(frames, request, extend_metadata)
+            record["metadata"]["names"] = sorted([*record["metadata"]["names"], launch.INHERITED_ENV_NAME])
+            record["metadata"]["count"] += 1
+        line = record["factsLine"]
+        facts = json.loads(line.removeprefix(launch.FACTS_PREFIX))
+        if not (index == 1 and case == "restart-omitted"):
+            facts["inheritedEnvironmentAbsent"] = not (index == 0 and case == "fixture-present")
+        if index == 0 and case == "canary-leak":
+            facts[launch.CANARY_VARIABLE] = launch.CANARY_VALUE
+        record["factsLine"] = replacements[line] = launch.FACTS_PREFIX + json.dumps(facts)
+
+    def extend_facts(body):
+        data = launch.data_of(body)
+        for old, new in replacements.items():
+            data["output"] = data["output"].replace(old, new)
+
+    for index, frame in enumerate(frames):
+        if frame.get("method") == "tools/call" and frame["params"]["name"] == "get_output":
+            _reply(frames, index, extend_facts)
+    for name, record in (("frames.json", frames), ("cleanup.json", cleanup), ("observation.json", observation | stages)):
+        side["evidence"][name] = _write(raw / name, record)
+    _write(side_file, side)
+    identity = side["identity"]
+    capture = _Capture(tmp_path, "full", "candidate", identity)
+    if message:
+        with pytest.raises(ValueError, match=message):
+            replay._full(capture, identity)
+    else:
+        assert replay._full(capture, identity)["inheritedEnvironmentRemoval"] == sample
 
 
 @pytest.mark.parametrize("case, message", [

@@ -27,6 +27,7 @@ OLD_ABORT = "ValueError: Terminate must report a terminal state and prove exit o
 EXTERNAL_TERMINATE = "Cannot terminate an externally owned process. Use stop_debug for passive detach."
 WINDOWS_ATTACH = {
     "LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach": 1,
+    "LegacyAttach_ConfigurationRefusedWithoutAttachReply_SendsOnePassiveDisconnect": 1,
     "LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater": 2,
     "LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect": 2,
     "LegacyAttach_JobDrainRetryDoesNotReplayDisconnect": 2,
@@ -420,10 +421,14 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
                 f"live hygiene completion {sequence} did not come from the original fixture generation")
         return agrees(key, sample)
 
-    def breakpoints(label):
+    def breakpoints(label, expected):
         points = read(label, "list_breakpoints", source_arg)
-        return [point["line"] for path, entries in points.items() if c.path_type(path) == source
-                for point in entries]
+        message = f"Wrong live hygiene breakpoint projection for {label}"
+        require(len(points) <= 1 and all(c.path_type(path) == source and isinstance(entries, list)
+                                         for path, entries in points.items()), message)
+        lines = [point["line"] for entries in points.values() for point in entries]
+        require(all(type(line) is int for line in lines) and len(lines) == len(expected) and
+                set(lines) == expected, message)
 
     def iterations(log):
         entries = log["entries"]
@@ -462,7 +467,7 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
     before_frame = frame("beforeStack", "beforeFrame", barrier_line, "RunLoop")
     require(before["currentThreadId"] == exception["currentThreadId"], "live hygiene catch moved to another fixture thread")
     first = completion(1, "firstCompletion")
-    require(breakpoints("beforeBreakpoints") == [barrier_line], "live hygiene did not seed the scoped breakpoint")
+    breakpoints("beforeBreakpoints", {barrier_line} if c.native else {barrier_line, trace_line})
     logged = iterations(agrees("beforeTraceLog", read("beforeTrace", "get_trace_log", {})))
     require(logged[:len(waited[-1])] == waited[-1], "live hygiene did not retain the real seeded trace before clearing")
     before_heartbeat = _heartbeat(read("beforeOutput", "get_output", {}))
@@ -479,7 +484,7 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
     after_frame = frame("afterStack", "afterFrame", barrier_line, "RunLoop")
     require(after == before and after_frame["name"] == before_frame["name"],
             "live hygiene changed the original selected stop")
-    require(breakpoints("afterBreakpoints") == [], "live hygiene left a breakpoint in the original source")
+    breakpoints("afterBreakpoints", set())
     require(not iterations(agrees("afterTraceLog", read("afterTrace", "get_trace_log", {}))),
             "live hygiene left the seeded trace log")
     agrees("resumeAfterClear", read("resumeAfterClear", "continue_execution", {}))
@@ -643,6 +648,23 @@ def _overlap(c):
     rows = c.transcript("controlled-dap.jsonl")
     entered, spawned = only_entry(rows, "startup"), only_entry(rows, "descendant")
     adapter, child = _lifetime(stage["adapter"]), _lifetime(stage["child"])
+    sample = stage.get("stopReplySample")
+    release_count = stage.get("releaseFrameCount")
+    if release_count is not None:
+        require(type(release_count) is int and cancel_pos < release_count <= len(c.frames),
+                "The stop release boundary does not follow the matching cancellation")
+    sampled_reply = (isinstance(sample, dict) and
+                     set(sample) == {"requestId", "frameIndex", "child", "childGone", "releaseObserved"} and
+                     type(sample["requestId"]) is int and sample["requestId"] == stop_id and
+                     type(sample["frameIndex"]) is int and stop_id in c.replies and
+                     sample["frameIndex"] == c.replies[stop_id][0] and _lifetime(sample["child"]) == child and
+                     type(sample["childGone"]) is bool and release_count is not None and
+                     sample["releaseObserved"] is (sample["frameIndex"] >= release_count))
+    if result["kind"] == "success":
+        require(sampled_reply and sample["childGone"] is True and sample["releaseObserved"] is True,
+                "The stop success lacks the exact child exit sample at reply receipt after release")
+    elif sample is not None:
+        require(sampled_reply, "The stop reply sample does not match the exact request and child")
     outer, inner = _controlled(c, entered, adapter), _controlled(c, spawned, child)
     require(entered["simpleControlledTree"] is True and _lifetime(inner["parent"]) == adapter and
             c.path_type(outer["image"]) == c.path_type(inner["image"]), "wrong controlled adapter/child tree")
@@ -666,7 +688,8 @@ def _overlap(c):
             before["debuggerAttached"] is after["debuggerAttached"] is False and
             stage["decoyExit"] == {"exitCode": 0, "forced": False},
             "the same detached decoy did not answer after teardown and exit naturally")
-    return c.trace(calls, adapter=adapter, child=child, cancellation=cancel, stop=result, dapSequence=seq,
+    return c.trace(calls, adapter=adapter, child=child, cancellation=cancel, stop=result,
+                   stopReplySample=sample, releaseFrameCount=release_count, dapSequence=seq,
                    disconnect=disconnect, dapAcknowledgement=response, writerClosedBeforeRelease=True,
                    ownedTerminated=True, decoySamples=samples, decoyExit=stage["decoyExit"])
 

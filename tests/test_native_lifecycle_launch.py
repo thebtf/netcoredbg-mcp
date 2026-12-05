@@ -308,6 +308,38 @@ def test_stop_terminal_reply_refuses_wrong_or_contradictory_evidence(frames):
         observer.stop_overlap_reply(frames, 9)
 
 
+@pytest.mark.parametrize("before_release", [True, False])
+def test_stop_samples_child_at_reply_not_at_stdout_eof(monkeypatch, before_release):
+    from types import SimpleNamespace
+
+    child = (37, 1700000000.0)
+    proof = {} if before_release else {"releaseFrameCount": 1}
+    state = {"childLive": True}
+    reply = stop_result(success=True, state="idle")
+
+    class Output:
+        ready = True
+
+        async def readline(self):
+            if self.ready:
+                self.ready = False
+                return (json.dumps(reply) + "\n").encode()
+            if before_release:
+                proof["releaseFrameCount"] = len(peer.frames)
+            state["childLive"] = False
+            return b""
+
+    def live(*incarnation):
+        assert incarnation == child
+        return object() if state["childLive"] else None
+
+    monkeypatch.setattr(observer, "live", live)
+    peer = cast(observer.Peer, SimpleNamespace(stdout=Output(), frames=[{"direction": "sent", "id": 9}]))
+    asyncio.run(observer.drain_stop_frames(peer, 9, child, proof))
+    assert proof["stopReplySample"] == {"requestId": 9, "frameIndex": 1, "child": child,
+                                        "childGone": False, "releaseObserved": not before_release}
+
+
 @pytest.mark.parametrize(("remaining", "repeated", "count", "error"), [
     ([], False, 1, None),
     ([], True, 0, None),

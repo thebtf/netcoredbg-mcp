@@ -181,6 +181,38 @@ def test_rehashed_stop_cancellation_must_acknowledge_the_held_request(monkeypatc
         ownership.prove_ownership(original, identity)
 
 
+@pytest.mark.parametrize("case", ["missing", "child-live", "wrong-birth", "wrong-reply", "before-release", "settled"])
+def test_stop_success_requires_contemporaneous_exit_of_exact_child(monkeypatch, case):
+    original, identity = _original("linux")
+    mutation = _Mutation(monkeypatch, original, "stop-overlap", "reference")
+    frames = json.loads((mutation.raw / "frames.json").read_bytes())
+    index, reply = next((i, row) for i, row in enumerate(frames)
+                        if row.get("id") == frames[-1]["id"] and row["direction"] == "received")
+    reply.pop("error", None)
+    reply["result"] = {"isError": False, "content": [{"type": "text", "text": json.dumps(
+        {"data": {"success": True}, "state": "idle"})}]}
+    mutation.replace("frames.json", frames)
+
+    def change(stage):
+        stage["stop"] = {"kind": "success", "reply": reply}
+        stage["releaseFrameCount"] = index + (case == "before-release")
+        if case != "missing":
+            child = list(stage["child"])
+            if case == "wrong-birth":
+                child[1] += 1
+            stage["stopReplySample"] = {"requestId": reply["id"] + (case == "wrong-reply"),
+                                        "frameIndex": index, "child": child,
+                                        "childGone": case != "child-live", "releaseObserved": case != "before-release"}
+
+    mutation.replace_stage("stopOverlap", change)
+    if case == "settled":
+        trace = ownership._overlap(ownership._Capture(original, "stop-overlap", "reference", identity))
+        assert trace["stopReplySample"]["childGone"] is True
+    else:
+        with pytest.raises(ValueError, match="stop success lacks"):
+            ownership._overlap(ownership._Capture(original, "stop-overlap", "reference", identity))
+
+
 def test_rehashed_decoy_reply_from_replacement_lifetime_is_rejected(monkeypatch):
     original, identity = _original("linux")
     mutation = _Mutation(monkeypatch, original, "stop-overlap", "reference")
@@ -191,6 +223,57 @@ def test_rehashed_decoy_reply_from_replacement_lifetime_is_rejected(monkeypatch)
     mutation.replace_stage("stopOverlap", lambda stage: stage.update(decoyAfter=replacement))
     with pytest.raises(ValueError, match="same detached decoy"):
         ownership.prove_ownership(original, identity)
+
+
+def _hosted_hygiene(platform):
+    previous, _ = _original(platform)
+    original = previous.parents[2] / "47578083225-1" / platform / "original"
+    if not original.is_dir():
+        pytest.skip(f"The hosted 47578083225-1/{platform} capture is not present")
+    return original, json.loads((original / "summary.json").read_bytes())["identity"]
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+@pytest.mark.parametrize("side", ["reference", "candidate"])
+def test_hosted_live_hygiene_replays_peer_specific_breakpoint_projection(platform, side):
+    original, identity = _hosted_hygiene(platform)
+    capture = ownership._Capture(original, "owner-tools", side, identity)
+    assert ownership._owner_tools(capture)["hygieneExplicit"]["completions"][1]["sequence"] == 2
+
+
+@pytest.mark.parametrize("case", ["trace-omitted", "foreign-line", "foreign-source", "duplicate", "native-extra"])
+def test_hosted_live_hygiene_rejects_wrong_breakpoint_projection(monkeypatch, case):
+    original, identity = _hosted_hygiene("linux")
+    side = "candidate" if case == "native-extra" else "reference"
+    mutation = _Mutation(monkeypatch, original, "owner-tools", side)
+    capture = ownership._Capture(original, "owner-tools", side, identity)
+    request_id, = capture.stage["hygieneExplicit"]["requestIds"]["beforeBreakpoints"]
+
+    def change(frames):
+        reply = next(row["result"] for row in frames
+                     if row.get("id") == request_id and row["direction"] == "received")
+        item = reply["content"][0]
+        body = json.loads(item["text"])
+        points = body.get("data", body)
+        source, = points
+        entries = points[source]
+        if case == "trace-omitted":
+            entries.pop(0)
+        elif case == "foreign-source":
+            points[source.replace("Program.cs", "Sibling.cs")] = [entries[-1]]
+        elif case == "foreign-line":
+            entries.append({"line": 1})
+        elif case == "native-extra":
+            entries.append({"line": entries[0]["line"] + 5})
+        else:
+            entries.append(entries[-1])
+        item["text"] = json.dumps(body)
+        if "structuredContent" in reply:
+            reply["structuredContent"] = body
+
+    mutation.edit("frames.json", change)
+    with pytest.raises(ValueError, match="breakpoint projection"):
+        ownership._owner_tools(ownership._Capture(original, "owner-tools", side, identity))
 
 
 def _append_exchange(frames, request_id, name, arguments, body):

@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -77,6 +78,9 @@ FACT_ENVIRONMENT = ("NCD037_ENV_A", "NCD037_ENV_B", "NCD037_ENV_C")
 GENERATION_VARIABLE = "NCD037_FACTS"
 CANARY_VARIABLE = "NCD037_CANARY"
 CANARY_VALUE = "ncd037-ambient-canary"
+INHERITED_ENV_NAME = "NCD037_INHERITED_ENV"
+INHERITED_ENV_VALUE = "ncd037-private-inherited-value"
+INHERITED_ENV_REMOVAL = {INHERITED_ENV_NAME: None}
 
 # The staged fixture project. A rebuild is only observable where the peer's own build
 # writes, so the assembly lives at the path `dotnet build -c Debug` emits for this project
@@ -238,10 +242,13 @@ def parse_facts(text: str, generation: str) -> list[dict[str, Any]]:
 def validate_facts(facts: Any) -> dict[str, Any]:
     """Reject facts that do not describe a process identity and the fixed three names."""
     require(isinstance(facts, dict), f"Facts are not an object: {facts!r}")
+    fields = set(facts) - {"inheritedEnvironmentAbsent"}
     require(
-        set(facts) == {"generation", "pid", "startedUnixMs", "cwd", "argv", "env"},
+        fields == {"generation", "pid", "startedUnixMs", "cwd", "argv", "env"},
         f"Unexpected facts fields: {sorted(facts)}",
     )
+    if "inheritedEnvironmentAbsent" in facts:
+        require(type(facts["inheritedEnvironmentAbsent"]) is bool, "Invalid inherited environment absence marker")
     require(isinstance(facts["generation"], str) and facts["generation"], "Empty generation")
     require(
         type(facts["pid"]) is int and facts["pid"] > 0,
@@ -342,16 +349,19 @@ def metadata_count(metadata: dict[str, Any] | None) -> int | None:
 
 def redaction_problems(
     reply: dict[str, Any], metadata: dict[str, Any] | None, observed: dict[str, Any], *,
-    fixture_environment: dict[str, str] | None = None,
+    fixture_environment: Mapping[str, str | None] | None = None,
 ) -> list[str]:
     """Environment values must never be quoted by the start reply or the fixture facts."""
     problems: list[str] = []
     serialized = json.dumps(reply, ensure_ascii=False)
     extra = fixture_environment or {}
     for value in (*SECRET_VALUES, *extra.values()):
-        if json.dumps(value, ensure_ascii=False)[1:-1] in serialized:
+        if value is not None and json.dumps(value, ensure_ascii=False)[1:-1] in serialized:
             problems.append(f"The start reply quotes the environment value {value!r}")
-    if CANARY_VALUE in json.dumps(observed, ensure_ascii=False):
+    observed_env = json.dumps(observed, ensure_ascii=False)
+    if INHERITED_ENV_VALUE in serialized or INHERITED_ENV_VALUE in observed_env:
+        problems.append("The launch reply or fixture facts leaked the private inherited value")
+    if CANARY_VALUE in observed_env:
         problems.append("The fixture reported a variable outside the fixed three-name contract")
     if metadata is None:
         return problems
@@ -441,7 +451,7 @@ def launch_request(
     generation: str,
     project: Path | None = None,
     stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
-    fixture_environment: dict[str, str] | None = None, pre_build: bool = False,
+    fixture_environment: Mapping[str, str | None] | None = None, pre_build: bool = False,
 ) -> dict[str, Any]:
     """The snake_case launch both released peers accept on the implicit route.
 
@@ -1177,7 +1187,7 @@ async def await_running(peer: Peer, generation: str, timeout: float = STATE_TIME
 async def start_session(
     peer: Peer, program: Path, cwd: Path, generation: str, project: Path | None = None,
     stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
-    fixture_environment: dict[str, str] | None = None, pre_build: bool = False,
+    fixture_environment: Mapping[str, str | None] | None = None, pre_build: bool = False,
 ) -> dict[str, Any]:
     """Issue one launch and admit the processes it creates while they are alive."""
     is_error, body = await peer.call(
@@ -1300,10 +1310,12 @@ async def finish_launch(
     generation: str,
     collected: dict[str, Any],
     body: dict[str, Any],
-    *, fixture_environment: dict[str, str] | None = None,
+    *, fixture_environment: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Retain the proven lifetime and record the launch both routes return."""
     facts, text = collected["facts"], collected["text"]
+    if fixture_environment == INHERITED_ENV_REMOVAL:
+        require(facts.get("inheritedEnvironmentAbsent") is True, "The launch fixture retained the inherited value")
     row = owned.retain(facts, generation)
     process = need(live(row["pid"], row["birth"]), "The retained fixture identity is not live")
 
@@ -1370,7 +1382,7 @@ async def launch_and_observe(
     program: Path,
     cwd: Path,
     generation: str,
-    project: Path | None = None, *, fixture_environment: dict[str, str] | None = None,
+    project: Path | None = None, *, fixture_environment: Mapping[str, str | None] | None = None,
     pre_build: bool = False,
 ) -> dict[str, Any]:
     """Start, wait for fixture facts, then prove the original process lifetime."""
@@ -1443,6 +1455,7 @@ async def restart_and_observe(
     stages: dict[str, Any],
     *,
     stop_at_entry: bool = False,
+    remove_inherited: bool = False,
 ) -> dict[str, Any]:
     """Restart the saved launch and prove both what persisted and what was replaced.
 
@@ -1548,7 +1561,10 @@ async def restart_and_observe(
     )
 
     metadata = launch_metadata(body)
-    problems = redaction_problems(body, metadata, facts["env"])
+    if remove_inherited:
+        require(facts.get("inheritedEnvironmentAbsent") is True, "The restarted fixture retained the inherited value")
+    problems = redaction_problems(body, metadata, facts["env"],
+                                  fixture_environment=INHERITED_ENV_REMOVAL if remove_inherited else None)
     require(not problems, "; ".join(problems))
 
     state = await await_running(peer, previous["generation"])
@@ -2286,16 +2302,18 @@ def controlled_identity(row: dict, owned: Owned, parent: tuple[int, float] | Non
     return actual
 
 
-async def drain_stop_frames(peer: Peer, request_id: int, child: tuple[int, float]) -> bool:
-    replied_while_child_live = False
+async def drain_stop_frames(
+    peer: Peer, request_id: int, child: tuple[int, float], proof: dict[str, Any],
+) -> None:
     while line := await peer.stdout.readline():
         require(line.endswith(b"\n"), "Partial stop reply on stdout")
         message = json.loads(line)
         require(isinstance(message, dict), "MCP stdout must carry a message object")
         peer.frames.append({"direction": "received", **message})
-        if message.get("id") == request_id:
-            replied_while_child_live |= live(*child) is not None
-    return replied_while_child_live
+        if message.get("id") == request_id and "stopReplySample" not in proof:
+            proof["stopReplySample"] = {"requestId": request_id, "frameIndex": len(peer.frames) - 1, "child": child,
+                                        "childGone": live(*child) is None,
+                                        "releaseObserved": "releaseFrameCount" in proof}
 
 
 async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict) -> None:
@@ -2333,7 +2351,7 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
         require(not release.exists(), "Disconnect is already released")
         stop_id = await peer.begin_tool("stop_debug", {})
         frame_start = len(peer.frames)
-        reader = asyncio.create_task(drain_stop_frames(peer, stop_id, child))
+        reader = asyncio.create_task(drain_stop_frames(peer, stop_id, child, proof))
         async with asyncio.timeout(12):
             while not any(row.get("kind") == "request" and row.get("command") == "disconnect"
                           for row in adapter_transcript(transcript)):
@@ -2353,14 +2371,17 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
                 and not any(row.get("kind") == "disconnect-response" for row in held),
                 "A held process exited or replied before its release")
         release.touch(exist_ok=False)
+        proof["releaseFrameCount"] = len(peer.frames)
         async with asyncio.timeout(EXIT_TIMEOUT):
-            replied_while_child_live = await reader
+            await reader
             require(await peer.process.wait() == 0, "Peer did not exit naturally with code zero after EOF")
         proof["stop"] = stop_overlap_reply(
             [row for row in peer.frames[frame_start:] if row["direction"] == "received"], stop_id
         )
-        require(proof["stop"]["kind"] != "success" or not replied_while_child_live,
-                "The peer claimed stop succeeded while the exact owned target was still live")
+        if proof["stop"]["kind"] == "success":
+            sample = proof["stopReplySample"]
+            require(sample["releaseObserved"] and sample["childGone"],
+                    "The peer claimed stop succeeded before release or while the exact owned child was live")
         rows = adapter_transcript(transcript)
         require(only_entry(rows, "request", "disconnect") == disconnect and
                 only_entry(rows, "disconnect-response").get("sequence") == disconnect["sequence"],
@@ -2645,17 +2666,19 @@ async def observe_mux(
 
 
 async def observe_restarts(peer: Peer, owned: Owned, initial: dict[str, Any], project: Path,
-                           stages: dict[str, Any], *, stop_at_entry: bool = False) -> dict[str, Any]:
+                           stages: dict[str, Any], *, stop_at_entry: bool = False, remove_inherited: bool = False) -> dict[str, Any]:
     require(same_path(initial["program"], build_output(project)),
             "The restartable launch did not use the staged build output")
     project_file = project / PROJECT_FILE
     kept = await restart_and_observe(peer, owned, initial, project_file, rebuild=False,
-                                     label=f"{initial['label']}-kept", stages=stages, stop_at_entry=stop_at_entry)
+                                     label=f"{initial['label']}-kept", stages=stages, stop_at_entry=stop_at_entry,
+                                     remove_inherited=remove_inherited)
     stages["restarts"].append(kept)
     # Rebuilding unchanged bytes cannot prove that the saved project was rebuilt.
     mark_project_revision(project, PROJECT_VERSION)
     rebuilt = await restart_and_observe(peer, owned, kept, project_file, rebuild=True,
-                                        label=f"{initial['label']}-built", stages=stages, stop_at_entry=stop_at_entry)
+                                        label=f"{initial['label']}-built", stages=stages, stop_at_entry=stop_at_entry,
+                                        remove_inherited=remove_inherited)
     stages["restarts"].append(rebuilt)
     return rebuilt
 
@@ -2758,7 +2781,7 @@ async def journey(
         )
         stages["refusals"].append(await corrupt_profile_case(peer, owned, profile, program, target_cwd))
         initial = await observe_launch_boundary(inputs, peer, owned, program, target_cwd, nonce, stages, project=cwd)
-        final = await observe_restarts(peer, owned, initial, cwd, stages, stop_at_entry=True)
+        final = await observe_restarts(peer, owned, initial, cwd, stages, stop_at_entry=True, remove_inherited=True)
         owned.sample()
         adapters = [row for row in owned.known.values() if row["role"] == "adapter" and
                     live(row["pid"], row["birth"]) is not None]
@@ -2816,12 +2839,20 @@ async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, prog
     start_id = peer.next_id
     # A console launch exercises `true` without opening an extra GUI or starting another peer.
     stealth_mode = True if inputs.journey == "full" and inputs.platform == "linux-x64" else None
+    removal = None
+    if inputs.journey == "full":
+        process = need(live(*owned.anchor), "The installed peer exited before its environment sample")
+        present = process.environ().get(INHERITED_ENV_NAME) == INHERITED_ENV_VALUE
+        stages["peerEnvironmentBeforeLaunch"] = {"peer": owned.anchor, "name": INHERITED_ENV_NAME,
+                                                  "expectedValuePresent": present, "requestId": start_id}
+        require(present and live(*owned.anchor) is not None, "The exact peer did not have the fixed inherited value")
+        removal = INHERITED_ENV_REMOVAL
     body = await start_session(peer, program, cwd, generation, project=project, stop_at_entry=True,
-                               stealth_mode=stealth_mode)
+                               stealth_mode=stealth_mode, fixture_environment=removal)
     at_entry = stages["entry"] = await entry_stop(peer, owned, program)
     stages["resume"] = await resume_to_running(peer, program, at_entry)
     collected = await collect_lifetime(peer, owned, program, generation, at_entry)
-    first = await finish_launch(peer, owned, program, cwd, generation, collected, body)
+    first = await finish_launch(peer, owned, program, cwd, generation, collected, body, fixture_environment=removal)
     stages["launches"].append(first)
     if stock is not None:
         stages["shimSelection"] = {"startRequestId": start_id, **observe_stock_shim(inputs, owned, first, stock)}
@@ -2846,6 +2877,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         stock, alternate = inputs.shim_inputs
         shim = alternate_shim.prepare(inputs, env, stock_archive=stock, alternate_package=alternate,
                                       trusted_adapter_sha256=sha256(inputs.debugger))
+    if inputs.journey == "full":
+        env[INHERITED_ENV_NAME] = INHERITED_ENV_VALUE
     if inputs.journey == "stop-overlap":
         env.update(CONTROLLED_DAP_OPTIONS="--spawn-descendant;--block-graceful-shutdown;--lifecycle-mode=all-stop",
                    CONTROLLED_DAP_TRANSCRIPT=str(inputs.output / "controlled-dap.jsonl"),

@@ -9,12 +9,14 @@ import re
 from pathlib import Path
 
 from . import native_installed_pair as pair
+from . import native_lifecycle_managed_evidence as managed_evidence
 from .installed_python_reference import DIGEST
 from .native_lifecycle_driver import CARD, LABEL, SIDES, compound_scopes
 from .native_lifecycle_launch import SHIM_ALTERNATE
-from .native_replacement_verify import frozen, require
+from .native_replacement_verify import encoded, frozen, require
 
 CASE_IDS = ("AC-037-1", "AC-037-2")
+MAX_INDEXED_MEMBER = 4 * 1024 * 1024
 TOOL_SCOPES = {
     "start_debug": ("full", "launch-options", "startup-failure", SHIM_ALTERNATE, "stealth"),
     "attach_debug": ("attach", "mux"),
@@ -134,6 +136,7 @@ def assemble(output: Path, identity: dict, *, store: bool) -> dict:
         and summary["receipt"] is None,
         "The diagnostic inventory is missing or incomplete",
     )
+    managed_evidence.verify(output / "managed", identity)
     launch = prove_launch(output, identity)
     ownership = prove_ownership(output, identity)
     gaps = launch["gaps"] + ownership["gaps"]
@@ -149,6 +152,7 @@ def assemble(output: Path, identity: dict, *, store: bool) -> dict:
     def retain(name: str, records: list[dict]) -> list[dict]:
         path = output / name
         content = {**header, "records": records}
+        require(len(encoded(content)) <= MAX_INDEXED_MEMBER, f"Oversized indexed trace: {name}")
         if store:
             pair.save(path, content)
         else:
@@ -196,6 +200,7 @@ def assemble(output: Path, identity: dict, *, store: bool) -> dict:
         for row in retain(f"traces/{tool}.json", records)
     ]
     index = {**header, "rows": profiles}
+    require(len(encoded(index)) <= MAX_INDEXED_MEMBER, "Oversized per-option profile index")
     if store:
         pair.save(output / "profiles.json", index)
     else:
@@ -208,6 +213,8 @@ def assemble(output: Path, identity: dict, *, store: bool) -> dict:
         **{field: identity[field] for field in ("runId", "attempt", "jobId", "hostSha256")},
         "coverage": {"tools": list(TOOL_SCOPES), "prompts": [], "resources": []},
         "artifact": f"{CARD}-{identity['platform']}-{identity['runId']}-{identity['attempt']}",
+        "packageFile": identity["package"],
+        "packageArtifact": f"package-{CARD}-{identity['platform']}-{identity['runId']}-{identity['attempt']}",
         "ownedCleanup": True,
         "cases": cases,
     }
@@ -262,12 +269,15 @@ def main() -> None:
     result = assemble(output, identity, store=args.phase == "assemble")
     if args.phase == "receipt":
         digest = os.environ.get("NCD037_ARCHIVE_DIGEST", "").removeprefix("sha256:")
+        package_digest = os.environ.get("NCD037_PACKAGE_ARCHIVE_DIGEST", "").removeprefix("sha256:")
+        require(re.fullmatch(r"[0-9a-f]{64}", package_digest) is not None,
+                "Missing uploaded candidate package digest")
         require(
             re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "Missing uploaded artifact digest"
         )
         print(
             "NATIVE_REPLACEMENT_EVIDENCE "
-            + json.dumps({**result, "archiveSha256": digest}, separators=(",", ":"))
+            + json.dumps({**result, "archiveSha256": digest, "packageArchiveSha256": package_digest}, separators=(",", ":"))
         )
 
 

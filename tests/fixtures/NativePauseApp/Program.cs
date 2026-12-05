@@ -95,6 +95,7 @@ internal static class Program
             startedUnixMs = StartUnixMs(),
             cwd = Environment.CurrentDirectory,
             argv = Environment.GetCommandLineArgs(),
+            inheritedEnvironmentAbsent = Environment.GetEnvironmentVariable("NCD037_INHERITED_ENV") is null,
             env = environment,
         };
         Console.WriteLine(FactsPrefix + JsonSerializer.Serialize(facts));

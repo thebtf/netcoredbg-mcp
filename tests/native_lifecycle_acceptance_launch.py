@@ -65,6 +65,10 @@ def _facts(c, first, last, line, program, cwd, argv, environment, generation, ta
     require(line.startswith(launch.FACTS_PREFIX) and any(line in text.splitlines() for text in output),
             "The independent fixture facts did not appear in the original MCP output")
     facts = json.loads(line[len(launch.FACTS_PREFIX):])
+    require(isinstance(facts, dict) and set(facts) - {"inheritedEnvironmentAbsent"} ==
+            {"generation", "pid", "startedUnixMs", "cwd", "argv", "env"} and
+            ("inheritedEnvironmentAbsent" not in facts or type(facts["inheritedEnvironmentAbsent"]) is bool),
+            "The fixture output reported unexpected facts fields")
     pid, birth = target
     stamp = facts["startedUnixMs"]
     require(type(stamp) is int and stamp > 0 and (started is None or stamp == started) and
@@ -90,7 +94,7 @@ def _process(c, sample, target, program, cwd, argv, *, full):
     return row
 
 
-def _launch_lifetime(c, start, end, record, entry, resumed, program, cwd, reply, *, restart=False):
+def _launch_lifetime(c, start, end, record, entry, resumed, program, cwd, reply, *, restart=False, removal=None):
     target = _lifetime(record)
     pid, _ = target
     argv = list(launch.ARGUMENTS)
@@ -117,8 +121,11 @@ def _launch_lifetime(c, start, end, record, entry, resumed, program, cwd, reply,
     facts = _facts(c, resume, end, record["factsLine"], program, cwd, argv, PROFILE_ENV,
                    record["generation"], target, record["startedUnixMs"])
     require(facts["argv"] == record["argv"], "Archived argv does not match fixture output")
+    if removal is not None:
+        require(facts.get("inheritedEnvironmentAbsent") is True,
+                "Fixture output does not prove the inherited variable was absent")
     metadata = launch.launch_metadata(reply)
-    require(not launch.redaction_problems(reply, metadata, facts["env"]) and
+    require(not launch.redaction_problems(reply, metadata, facts["env"], fixture_environment=removal) and
             record["generation"] not in json.dumps(reply), "Launch reply leaked or misreported profile variables")
     collected = {"available": False, "reason": "this peer returns no launch metadata on a restart reply"}
     if metadata is not None:
@@ -268,9 +275,20 @@ def _full(c, identity):
     require(re.fullmatch(r"[0-9a-f]{12}-g1", generation) is not None and initial["label"] == generation,
             "Initial launch fixture generation is malformed")
     console_stealth = True if identity["platform"] == "linux-x64" and not _archived_stock(identity) else None
-    operands = launch.launch_request(program, cwd, generation, project, True, stealth_mode=console_stealth)
+    peer_sample = stages.get("peerEnvironmentBeforeLaunch")
+    removal = None
+    if peer_sample is not None or not _archived_stock(identity):
+        require(isinstance(peer_sample, dict) and set(peer_sample) == {
+                    "peer", "name", "requestId", "expectedValuePresent"} and
+                _lifetime(peer_sample["peer"]) == c.anchor and peer_sample["name"] == launch.INHERITED_ENV_NAME and
+                type(peer_sample["requestId"]) is int and peer_sample["requestId"] == _id(start) and
+                peer_sample["expectedValuePresent"] is True,
+                "Missing or invalid peer environment sample before the full launch")
+        removal = launch.INHERITED_ENV_REMOVAL
+    operands = launch.launch_request(program, cwd, generation, project, True, stealth_mode=console_stealth,
+                                     fixture_environment=removal)
     _launch_lifetime(c, start, good, initial, stages["entry"], stages["resume"], program, cwd,
-                     _healthy_reply(c, start, operands))
+                     _healthy_reply(c, start, operands), removal=removal)
     running = _running_observations(c, (good, bad, before_out, window, after_out), program, project, initial)
     previous = initial
     previous_artifact = stages["artifactBeforeLaunch"]
@@ -284,7 +302,7 @@ def _full(c, identity):
                 row["birth"] > previous["birth"] and row["startedUnixMs"] > previous["startedUnixMs"],
                 "Restart did not replace the prior fixture lifetime with the saved settings")
         _launch_lifetime(c, call, after, row, attempt["entry"], attempt["resume"], program, cwd,
-                         _healthy_reply(c, call, launch.restart_request(rebuild)), restart=True)
+                         _healthy_reply(c, call, launch.restart_request(rebuild)), restart=True, removal=removal)
         diagnostics_before, diagnostics_after = (launch.build_report(c.success(exchange, {})) for exchange in (before, after))
         require(row["build"] == {"before": diagnostics_before, "after": diagnostics_after} and
                 diagnostics_before["available"] is False and row["artifact"]["before"] == previous_artifact,
@@ -344,7 +362,8 @@ def _full(c, identity):
             previous_artifact["sha256"] == provenance["programSha256"], "Failed prebuild changed the assembly or lacked its original results")
     observe.require_not_live(c.success(idle, {}, failure["stateAfter"]))
     return c.trace(c.calls, launches=[initial, kept, rebuilt], stockShim=stock, running=running,
-                   terminalStop=terminal, failedStartup=failure, consoleStealth=console_stealth)
+                   terminalStop=terminal, failedStartup=failure, consoleStealth=console_stealth,
+                   inheritedEnvironmentRemoval=peer_sample)
 
 
 def _launch_options(c, identity, full):
@@ -545,6 +564,8 @@ def prove_launch(output: Path, identity: dict) -> dict:
                 require(_archived_stock(identity) and (scope != launch.SHIM_ALTERNATE or "alternateShim" not in identity),
                         f"The install omitted the required same-install raw scope: {scope}")
                 gaps.append(f"missing-same-install-{scope}")
+    if any(side["full"]["inheritedEnvironmentRemoval"] is None for side in side_evidence.values()):
+        gaps.append("missing-inherited-environment-removal-proof")
     if not windows and side_evidence["candidate"]["full"]["consoleStealth"] is None:
         gaps.append("missing-linux-explicit-console-stealth")
     require(side_evidence["reference"]["full"]["stockShim"]["stock"] ==
