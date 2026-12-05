@@ -874,19 +874,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             return;
         }
         var target = _attachTarget ?? throw new InvalidOperationException("The attach target is unavailable.");
-        if (WindowsNativeSceneProcess.IsExited(target)) return;
-        try
-        {
-            // The retained target handle prevents this PID from being reused while opening the wait handle.
-            using var process = Process.GetProcessById(_attachProcessId);
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or Win32Exception)
-        {
-            if (!WindowsNativeSceneProcess.IsExited(target)) throw;
-        }
-        if (!WindowsNativeSceneProcess.IsExited(target))
-            throw new InvalidOperationException("Attached target exit is unconfirmed.");
+        if (WindowsNativeSceneProcess.PollExit(target)) return;
+        // The original handle remains valid after the PID disappears from enumeration.
+        using var windowsObservation = new PeriodicTimer(TimeSpan.FromMilliseconds(50));
+        do { await windowsObservation.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false); }
+        while (!WindowsNativeSceneProcess.PollExit(target));
     }
 
     internal Task AttachPreparedAsync(IReadOnlyList<DapSourceBreakpoint> breakpoints,
@@ -4650,6 +4642,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
         public static bool IsExited(SafeProcessHandle process) =>
             !process.IsInvalid && !process.IsClosed && WaitForSingleObject(process, 0) == 0;
+
+        internal static bool PollExit(SafeProcessHandle process) => WaitForSingleObject(process, 0) switch
+        {
+            0 => true,
+            WaitTimeout => false,
+            uint.MaxValue => throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not wait for the original attach target."),
+            _ => throw new InvalidOperationException("The original attach target returned an unexpected wait result."),
+        };
 
         internal static bool TryReadCreationFileTime(SafeProcessHandle process, out long fileTime)
         {
