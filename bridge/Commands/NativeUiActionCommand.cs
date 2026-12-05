@@ -393,8 +393,8 @@ internal sealed class NativeUiActionCommand : IDisposable
             var key = SelectionRuntimeKey(targets[i]);
             if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out var selected))
                 return SelectionRefusal("row-read");
-            if (expected[i] && !BelongsToContainer(targets[i], pattern, enumerated: true))
-                return SelectionRefusal("row-container");
+            if (expected[i] && RowOwnerRefusal(targets[i], pattern, enumerated: true) is { } ownerRefusal)
+                return SelectionRefusal("row-container-" + ownerRefusal);
             hasSelectionToClear |= selected && !expected[i];
             before[i] = new(key, pattern, selected);
         }
@@ -417,7 +417,7 @@ internal sealed class NativeUiActionCommand : IDisposable
             {
                 if (hasUnlistedSelection) return Failed(NativeUiActionContract.StockListReplacementUnsupported);
                 for (int i = 0; i < before.Length; ++i)
-                    if (before[i].WasSelected && !expected[i] && !BelongsToContainer(targets[i], before[i].Pattern, enumerated: true))
+                    if (before[i].WasSelected && !expected[i] && RowOwnerRefusal(targets[i], before[i].Pattern, enumerated: true) is not null)
                         return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
             }
         }
@@ -464,7 +464,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                     !current[i].Patterns.SelectionItem.TryGetPattern(out var pattern) ||
                     !pattern.IsSelected.TryGetValue(out var selected) ||
                     selected != (original ? before[i].WasSelected : expected[i]) ||
-                    (selected && !BelongsToContainer(current[i], pattern, enumerated: true))) return false;
+                    (selected && RowOwnerRefusal(current[i], pattern, enumerated: true) is not null)) return false;
             }
             return CheckAggregate(beforeDispatch: false, original: original) && ContainerCurrent();
         }
@@ -472,27 +472,43 @@ internal sealed class NativeUiActionCommand : IDisposable
         bool ContainerCurrent() => ElementHolds(main, container, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId, windows) &&
             NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd);
 
-        bool BelongsToContainer(AutomationElement row, ISelectionItemPattern pattern, bool enumerated)
+        string? RowOwnerRefusal(AutomationElement row, ISelectionItemPattern pattern, bool enumerated)
         {
-            if (pattern is not FlaUI.UIA3.Patterns.SelectionItemPattern current) return false;
+            if (pattern is not FlaUI.UIA3.Patterns.SelectionItemPattern current) return "pattern";
             if (_automation.WrapNativeElement(current.NativePattern.CurrentSelectionContainer) is { } owner)
-                return owner.Properties.ProcessId.TryGetValue(out var pid) && pid == _process.Id &&
-                    NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId);
-            if (!enumerated) return false;
+            {
+                if (!owner.Properties.ProcessId.TryGetValue(out var pid)) return "provider-pid-unreadable";
+                if (pid != _process.Id) return "provider-other-process";
+                return NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId) ? null : "provider-other-element";
+            }
+            if (!enumerated) return "provider-absent";
 
             // A missing owner is only resolvable for an enumerated row under the nearest
             // selection-capable ancestor. An explicit different owner is never overridden.
             var boundary = new NativeRootBoundary(windows, main);
-            return NativeSelectionTargets.HasNearestOwner(row, static element => element.Parent, parent =>
+            var refusal = "ancestor-unresolved";
+            var belongs = NativeSelectionTargets.HasNearestOwner(row, static element => element.Parent, parent =>
             {
                 if (!parent.Properties.ProcessId.TryGetValue(out var parentPid) || parentPid != _process.Id ||
-                    !boundary.IsContentOfRoot(parent)) return NativeSelectionTargets.Ancestor.Refused;
+                    !boundary.IsContentOfRoot(parent))
+                {
+                    refusal = "ancestor-outside-root";
+                    return NativeSelectionTargets.Ancestor.Refused;
+                }
                 var selection = parent.Patterns.Selection.TryGetPattern(out _);
                 if (NativeUiInvokeCommand.ReadRuntimeId(parent).AsSpan().SequenceEqual(_elementRuntimeId))
+                {
+                    refusal = "ancestor-missing-selection";
                     return selection ? NativeSelectionTargets.Ancestor.RequestedContainer : NativeSelectionTargets.Ancestor.Refused;
-                return selection || parent.ControlType is ControlType.List or ControlType.DataGrid or ControlType.Tree or ControlType.ComboBox or ControlType.Tab
-                    ? NativeSelectionTargets.Ancestor.Refused : NativeSelectionTargets.Ancestor.Intermediate;
+                }
+                if (selection || parent.ControlType is ControlType.List or ControlType.DataGrid or ControlType.Tree or ControlType.ComboBox or ControlType.Tab)
+                {
+                    refusal = "ancestor-nested-selection";
+                    return NativeSelectionTargets.Ancestor.Refused;
+                }
+                return NativeSelectionTargets.Ancestor.Intermediate;
             });
+            return belongs ? null : refusal;
         }
 
         bool CheckAggregate(bool beforeDispatch, bool original = false)
@@ -512,7 +528,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                 else
                 {
                     if (!beforeDispatch || !row.Patterns.SelectionItem.TryGetPattern(out var pattern) ||
-                        !BelongsToContainer(row, pattern, enumerated: false)) return false;
+                        RowOwnerRefusal(row, pattern, enumerated: false) is not null) return false;
                     hasUnlistedSelection = true;
                 }
                 hasSelectionToClear = true;
