@@ -12,7 +12,15 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from .installed_python_reference import DIGEST
 from .native_inspection_wire_replay import bind_calls
 from .native_install_runner import admit, archive_member, sha256
-from .native_output_parity import AFTER, BEFORE, data, require_bound_status, require_limited_search
+from .native_output_parity import (
+    AFTER,
+    BEFORE,
+    data,
+    require_bound_status,
+    require_full_clear,
+    require_limited_search,
+    require_retired_checkpoint,
+)
 from .native_replacement_verify import frozen, load, require, save
 
 CARD = "NCD-042"
@@ -27,6 +35,7 @@ PROFILES = {
         "after-required",
         "after-forbidden",
         "assertion-cap",
+        "retired-range-empty-assertion",
         "stale-after-clear",
     ),
 }
@@ -56,9 +65,19 @@ def controls(path: Path) -> dict[str, list[str]]:
     )
     observed = {}
     for key, names in CONTROL_CASES.items():
-        rows = [test for test, _ in results if any(name in test for name in names)]
+
+        def defined_name(method):
+            owner = (
+                "RegistryShutdownContractTests"
+                if method.startswith("LegacyRuntimeSmoke_")
+                else "ModernProtocolContractTests"
+            )
+            return f"NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.{owner}.{method}"
+
+        expected = set(map(defined_name, names))
+        rows = [test for test, _ in results if test.partition("(")[0] in expected]
         require(
-            all(any(name in test for test in rows) for name in names),
+            {test.partition("(")[0] for test in rows} == expected,
             f"Missing managed evidence for {key}",
         )
         observed[key] = rows
@@ -94,13 +113,18 @@ def replay_side(path, inputs, side):
         path_type(host) in images and not python if side == "candidate" else python,
         f"{side}: wrong observed installed runtime",
     )
+    debugger = observation["adapter"]
+    expected_adapter = (
+        path_type(inputs["host"]).parent.parent
+        / side
+        / "stock"
+        / ("netcoredbg.exe" if inputs["platform"] == "windows-x64" else "netcoredbg")
+    )
     require(
-        sum(
-            bool(row["image"] and path_type(row["image"]).stem.lower() == "netcoredbg")
-            for row in rows
-        )
-        == 1,
-        f"{side}: missing original stock adapter",
+        path_type(debugger["path"]) == expected_adapter
+        and debugger["sha256"] == inputs["stockSha256"]
+        and [path for path in images if path.stem.lower() == "netcoredbg"] == [expected_adapter],
+        f"{side}: observed adapter was not the verified stock copy",
     )
     nonce = fixture["nonce"]
     require(re.fullmatch(r"[0-9a-f]{32}", nonce), "Invalid fixture nonce")
@@ -109,7 +133,8 @@ def replay_side(path, inputs, side):
         int(pid) == fixture["pid"]
         and int(ticks) == fixture["fixtureTicks"]
         and abs(int(ticks) / 10_000_000 - fixture["birth"]) < 1
-        and [(r["pid"], r["birth"]) for r in rows if r["target"]] == [(int(pid), fixture["birth"])],
+        and [(r["pid"], r["birth"]) for r in rows if r["target"]] == [(int(pid), fixture["birth"])]
+        and fixture["liveBeforeStop"] == [int(pid), fixture["birth"]],
         "Fixture process identity differs from its independent file",
     )
     calls = bind_calls(load(path / "frames.json"), observation["calls"])
@@ -154,6 +179,7 @@ def replay_side(path, inputs, side):
             },
             "Wrong tail profile or result",
         )
+    verify_observed_arguments(named)
     require_limited_search(data(named["unicode-search"].body), stdout)
     invalid = named["invalid-expression"].body
     require(
@@ -164,6 +190,7 @@ def replay_side(path, inputs, side):
         require_bound_status(named[key].body, "PASS")
     require_bound_status(named["after-forbidden"].body, "FAIL", BEFORE)
     require_bound_status(named["stale-after-clear"].body, "FAIL")
+    require_retired_checkpoint(named["retired-range-empty-assertion"].body, side)
     for key in PROFILES["output_assert_since"]:
         require(
             arguments(named[key])["checkpoint"] == arguments(named["mark-middle"])["name"],
@@ -186,19 +213,48 @@ def replay_side(path, inputs, side):
             data(named[key].body)["output"].splitlines() == stderr,
             "Filtered clear consumed diagnostic output",
         )
-    all_output = data(named["whole-clear"].body)["output"].splitlines()
+    require_full_clear(
+        data(named["whole-clear"].body)["output"],
+        data(named["empty-after-clear"].body)["output"],
+        stdout,
+        stderr,
+    )
     require(
-        all_output.count(BEFORE) == 2
-        and AFTER in all_output
-        and not data(named["empty-after-clear"].body)["output"]
-        and named["whole-clear"].received < named["stale-after-clear"].sent,
-        "Wrong whole-buffer clear",
+        named["whole-clear"].received
+        < named["retired-range-empty-assertion"].sent
+        < named["stale-after-clear"].sent,
+        "Checkpoint requests did not follow whole-buffer clear",
     )
     return named, {
         "identityFile": f"{side}/{nonce}.identity",
         "fixture": fixture,
         "cleanup": cleanup,
     }
+
+
+def verify_observed_arguments(named):
+    expected = {
+        "unicode-search": {"pattern": r"sample-\d+ σ$", "category": "stdout", "context_lines": 0},
+        "invalid-expression": {"pattern": "["},
+        "filtered-clear": {"category": "stderr", "clear": True},
+        "filtered-readback": {"category": "stderr"},
+        "whole-clear": {"category": None, "clear": True},
+        "empty-after-clear": {"category": None},
+        "mark-middle": {"name": "middle"},
+        "before-forbidden": {"checkpoint": "middle", "forbidden": [BEFORE], "regex": False},
+        "after-forbidden": {"checkpoint": "middle", "forbidden": [BEFORE], "regex": False},
+        "after-required": {"checkpoint": "middle", "required": [re.escape(AFTER)]},
+        "retired-range-empty-assertion": {"checkpoint": "middle"},
+        "stale-after-clear": {"checkpoint": "middle", "required": [re.escape(AFTER)]},
+        "assertion-cap": {
+            "checkpoint": "middle",
+            "required": ["NCD042 sample-"],
+            "regex": False,
+            "max_matches": 1,
+        },
+    }
+    for label, params in expected.items():
+        require(arguments(named[label]) == params, f"Wrong observed arguments for {label}")
 
 
 def assemble(output, *, store, run, attempt, job):
@@ -211,7 +267,7 @@ def assemble(output, *, store, run, attempt, job):
         "Wrong packaged inputs or fixture source",
     )
     header = {"card": CARD, **{k: inputs[k] for k in ("sourceSha", "platform", "packageSha256")}}
-    peers = {side: replay_side(output / side, inputs, side) for side in SIDES}
+    peers = {side: replay_side(output / side, identity, side) for side in SIDES}
     exercised = controls(output / "managed" / "output.trx")
 
     def retain(relative, value):
@@ -289,6 +345,7 @@ def assemble(output, *, store, run, attempt, job):
                 "invalid-expression",
                 "tail--1000",
                 "empty-after-clear",
+                "retired-range-empty-assertion",
                 "stale-after-clear",
                 "stop_debug",
             ),

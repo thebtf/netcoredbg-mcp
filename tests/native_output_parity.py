@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import re
+from collections import Counter
 from itertools import count
 from pathlib import Path
 from shutil import copytree
@@ -53,7 +54,30 @@ def require_bound_status(body: dict, status: str, forbidden: str | None = None):
         )
 
 
-async def exercise(wire, family, workspace: Path, program: Path):
+def require_full_clear(consumed, following, stdout, stderr):
+    require(
+        Counter(consumed.splitlines()) == Counter([*stdout, *stderr]) and following == "",
+        "Clear did not return and consume the complete buffer",
+    )
+
+
+def require_retired_checkpoint(body, side):
+    record = data(body)
+    if side == "candidate":
+        require(
+            record.get("status") == "FAIL"
+            and record.get("reason") == "output checkpoint range trimmed",
+            "The cleared native range was not explicitly retired",
+        )
+    else:
+        require(
+            record.get("status") == "PASS"
+            and record.get("searched_range", {}).get("line_count") == 0,
+            "The released wheel did not preserve its observed empty-range behavior",
+        )
+
+
+async def exercise(wire, family, workspace: Path, program: Path, side):
     ids = count(1)
     nonce = uuid4().hex
     identity = workspace / f"{nonce}.identity"
@@ -189,9 +213,10 @@ async def exercise(wire, family, workspace: Path, program: Path):
         "Filtered reads must not consume output",
     )
     consumed = await read(clear=True, label="whole-clear")
-    require(
-        BEFORE in consumed and AFTER in consumed and not await read(label="empty-after-clear"),
-        "Clear did not consume the whole snapshot",
+    require_full_clear(consumed, await read(label="empty-after-clear"), stdout, stderr)
+    require_retired_checkpoint(
+        await call("output_assert_since", "retired-range-empty-assertion", checkpoint="middle"),
+        side,
     )
     require_bound_status(
         await call(
@@ -203,6 +228,13 @@ async def exercise(wire, family, workspace: Path, program: Path):
         "FAIL",
     )
     async with family.monitor_shutdown():
+        live = family.process(pid)
+        require(
+            live.create_time() == target[1]
+            and live.is_running()
+            and live.status() != psutil.STATUS_ZOMBIE,
+            "The original output fixture exited before stop_debug",
+        )
         require(
             data(await call("stop_debug")).get("success") is True,
             "Original owned stop did not settle",
@@ -217,7 +249,13 @@ async def exercise(wire, family, workspace: Path, program: Path):
         )
     except psutil.NoSuchProcess:
         pass
-    return {"pid": pid, "birth": target[1], "fixtureTicks": ticks, "nonce": nonce}
+    return {
+        "pid": pid,
+        "birth": target[1],
+        "fixtureTicks": ticks,
+        "nonce": nonce,
+        "liveBeforeStop": list(target),
+    }
 
 
 async def observe(side, entry, adapter, environment, cwd, out, program):
@@ -245,7 +283,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program):
             require(init.get("protocolVersion") == PROTOCOL, "Wrong output MCP dialect")
             await wire.send(method="notifications/initialized", params={})
             family.sample()
-            fixture = await exercise(wire, family, cwd, program)
+            fixture = await exercise(wire, family, cwd, program, side)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -272,6 +310,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program):
                 {
                     "side": side,
                     "command": command,
+                    "adapter": {"path": str(adapter.resolve()), "sha256": sha256(adapter)},
                     "calls": wire.calls,
                     "fixture": fixture,
                     "exit": peer.returncode,
