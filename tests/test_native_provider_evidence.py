@@ -519,8 +519,9 @@ def test_qualification_checks_operand_types_and_read_only_range(gap):
                             "wpf", "primary", "candidate", qualifying=True)
 
 
+@pytest.mark.parametrize("framework", ["wpf", "avalonia"])
 @pytest.mark.parametrize("gap", [None, "missing", "selector", "receiver", "pattern", "moved", "late-reply", "changed"])
-def test_read_only_refusal_needs_the_original_adjacent_capability_probe(gap):
+def test_read_only_refusal_needs_the_original_adjacent_capability_probe(gap, framework):
     from .native_provider_evidence import require_read_only_range_probe
     from .native_provider_reads_consumer import released_envelope
     from .native_window_discovery_consumer import state
@@ -534,8 +535,9 @@ def test_read_only_refusal_needs_the_original_adjacent_capability_probe(gap):
     expected = "PatternReadOnlyRange"
     probe = 8 if gap == "moved" else 10
     reply = exchange(probe)
+    scope = {"root_id": "PatternGroup"} if framework == "avalonia" else {}
     reply["request"]["params"] = {"name": "ui_find_element", "arguments": {
-        "automation_id": "OtherRange" if gap == "selector" else expected}}
+        "automation_id": "OtherRange" if gap == "selector" else expected, **scope}}
     reply["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
         "found": True, "automationId": "OtherRange" if gap == "receiver" else expected,
         "controlType": "ProgressBar", "patterns": ["Value" if gap == "pattern" else "RangeValue"]}})
@@ -546,7 +548,7 @@ def test_read_only_refusal_needs_the_original_adjacent_capability_probe(gap):
         middle.reverse()
     wire = [{"direction": direction, "text": json.dumps(message)} for direction, message in
             [("sent", reply["request"]), *middle, ("received", write["response"])]]
-    args = (wire, originals, {"requestIds": [9, 11], "firstRequest": 8, "nextStageRequest": 12}, (samples, bound))
+    args = (wire, originals, {"requestIds": [9, 11], "firstRequest": 8, "nextStageRequest": 12}, (samples, bound), framework)
     if gap is None:
         require_read_only_range_probe(*args)
     else:

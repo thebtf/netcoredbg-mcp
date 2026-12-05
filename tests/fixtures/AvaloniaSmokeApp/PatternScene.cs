@@ -36,15 +36,14 @@ internal sealed class PatternScene
         if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_PRESELECT") == "1") _list.SelectedIndex = 2;
         var panel = _panel;
         panel.Children.Add(button);
-        panel.Children.Add(_toggle);
+        panel.Children.Add(new DiscoveryRoot("pattern-toggle", _toggle, "PatternToggleScope"));
         panel.Children.Add(_branch);
         panel.Children.Add(_range);
-        panel.Children.Add(_list);
         if (PatternCounters.EdgeSceneEnabled)
         {
             var tri = new CheckBox { Content = "Three states", IsThreeState = true, IsChecked = true };
             Identify(tri, "PatternTriState", "Three states");
-            var progress = new ProgressBar { Minimum = 0, Maximum = 10, Value = 4 };
+            var progress = new ProgressBar { Minimum = 0, Maximum = 10, Value = 4, Height = 12 };
             Identify(progress, "PatternReadOnlyRange", "Read-only range");
             int changes = 0, pointerDown = 0, keyDown = 0;
             panel.AddHandler(Avalonia.Input.InputElement.PointerPressedEvent, (_, _) => ++pointerDown,
@@ -56,6 +55,7 @@ internal sealed class PatternScene
             panel.Children.Add(progress);
             _edges = () => PatternCounters.EdgeState(tri.IsChecked, changes, progress.Value, pointerDown, keyDown);
         }
+        panel.Children.Add(_list);
         var group = new DiscoveryRoot("patterns", panel);
         Identify(group, "PatternGroup", "PatternGroup");
         Root = group;

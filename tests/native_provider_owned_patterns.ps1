@@ -140,6 +140,28 @@ if ($SelectorFault)
     $report['rootId'] = $roots[0].Current.AutomationId
     $report['readMatches'] = $names
     $report['windowMatches'] = $all
+} elseif ($ReadOnlyRange)
+{
+    $element = [Windows.Automation.AutomationElement]
+    $scope = [Windows.Automation.TreeScope]::Descendants
+    $rootId = [Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, 'PatternGroup')
+    $rangeId = [Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, 'PatternReadOnlyRange')
+    $roots = $window.FindAll($scope, $rootId)
+    $matches = $window.FindAll($scope, $rangeId)
+    $scoped = if ($roots.Count -eq 1 -and $roots[0].Current.ProcessId -eq $TargetPid) { $roots[0].FindAll($scope, $rangeId).Count } else { $null }
+    $range = $null
+    $receiver = $null
+    if ($matches.Count -eq 1 -and $matches[0].Current.ProcessId -eq $TargetPid)
+    {
+        $current = $matches[0].Current
+        $hasRange = $matches[0].TryGetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern, [ref]$range)
+        $receiver = [ordered]@{ type = $current.ControlType.ProgrammaticName; offscreen = $current.IsOffscreen;
+            enabled = $current.IsEnabled; readOnly = $(if ($hasRange) { $range.Current.IsReadOnly });
+            value = $(if ($hasRange) { $range.Current.Value }) }
+    }
+    $report['readerPid'] = $PID
+    $report['rangeLookup'] = [ordered]@{ windowMatches = $matches.Count; scopeRoots = $roots.Count;
+                                        scopedMatches = $scoped; receiver = $receiver }
 } elseif ($ToggleNames)
 {
     $element = [Windows.Automation.AutomationElement]

@@ -129,6 +129,12 @@ READ_ONLY_RANGE_EDGE = {**READ_ONLY_RANGE_SELECTOR, "value": 6}
 READ_ONLY_RANGE_REFUSAL = "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object."
 
 
+def read_only_range_probe(framework):
+    if framework == "avalonia":
+        return {**READ_ONLY_RANGE_SELECTOR, "root_id": "PatternGroup"}
+    return READ_ONLY_RANGE_SELECTOR
+
+
 def has_read_only_range(reply):
     body = reply.body
     return (not reply.error and body.get("found") is True and
@@ -251,11 +257,15 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
             require_receiver(before, after, "value", "valueChangedCount", before["value"] if value < 0 else value)
             note("ui_set_value", reply, {"reply": reply.body, "value": after["value"]})
             before = after
-        progress, after = await checked("ui_find_element", READ_ONLY_RANGE_SELECTOR)
+        probe = read_only_range_probe(recorder.framework) if assembled else READ_ONLY_RANGE_SELECTOR
+        progress, after = await checked("ui_find_element", probe)
         require(after == before, "range capability read changed the receiver")
         read_only_proven = has_read_only_range(progress)
         if not read_only_proven:
             require(assembled and recorder.framework == "avalonia", "no independent read-only range capability")
+            range_observation = await inspect_owned_patterns(bound, proof="ReadOnlyRange")
+            require_invoke_window(range_observation, bound)
+            witness_log(directory, "pattern-edges/read-only-range-miss", range_observation, next_request=wire.next_id)
             note("ui_set_value", progress, {"patternObserved": False, "providerFound": progress.body.get("found")})
     if fallback or read_only_proven:
         reply, after = await checked("ui_set_value", READ_ONLY_RANGE_EDGE)
@@ -283,6 +293,15 @@ INVALID_SELECTION_MODE_ERROR = "FlaUI bridge error: Internal error: Unknown mult
 AMBIGUOUS_READ = {"automation_id": "AmbiguousReadMarker", "root_id": "AmbiguousReadScope"}
 FIRST_MATCH_NAMES = ("First scoped match", "Second scoped match")
 NAMED_TOGGLE_SELECTOR = {"name": "Pattern option", "control_type": "CheckBox"}
+AVALONIA_FALLBACK_TOGGLE_SCOPE = "PatternToggleScope"
+
+
+def named_toggle_selector(framework, fallback):
+    if framework == "avalonia" and fallback:
+        return {**NAMED_TOGGLE_SELECTOR, "root_id": AVALONIA_FALLBACK_TOGGLE_SCOPE}
+    return NAMED_TOGGLE_SELECTOR
+
+
 SCOPED_NAMED_TOGGLE_SELECTOR = {**NAMED_TOGGLE_SELECTOR, "root_id": "PatternGroup"}
 NAMED_TOGGLE_STAGE = "tool:ui_toggle/named-first"
 EMPTY_SELECTION_ID = "PatternEmptyList"
@@ -1579,15 +1598,16 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
 
 
 async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, *, expand_only=False, named_toggle=False):
+    selector = named_toggle_selector(oracle.framework, fallback)
     actions = [] if expand_only else [
-        *([("ui_toggle", NAMED_TOGGLE_SELECTOR, None)] if named_toggle else []),
+        *([("ui_toggle", selector, None)] if named_toggle else []),
         (
             "ui_toggle",
             {
                 "automation_id": TOGGLE,
                 "name": "Pattern option",
                 "control_type": "CheckBox",
-                "root_id": "PatternGroup",
+                "root_id": selector.get("root_id", "PatternGroup"),
             },
             None,
         ),

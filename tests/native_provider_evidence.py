@@ -691,13 +691,14 @@ def require_provider_cycle_order(wire, originals, row, origin, journal, *, avalo
         require(has_tri_state_pattern(answer), "three-state capability probe did not confirm the exact CheckBox and Toggle")
 
 
-def require_read_only_range_probe(wire, originals, origin, journal):
-    from .native_pattern_actions_consumer import READ_ONLY_RANGE_SELECTOR, has_read_only_range
+def require_read_only_range_probe(wire, originals, origin, journal, framework):
+    from .native_pattern_actions_consumer import has_read_only_range, read_only_range_probe
 
     *prior, refusal = origin["requestIds"]
     require(prior and origin["firstRequest"] <= prior[-1] < refusal - 1 < refusal < origin["nextStageRequest"],
             "read-only range capability probe is outside the staged actions")
-    answer = preceding_provider_find(wire, originals, refusal, journal, READ_ONLY_RANGE_SELECTOR, "read-only range capability probe")
+    answer = preceding_provider_find(wire, originals, refusal, journal, read_only_range_probe(framework),
+                                     "read-only range capability probe")
     require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
 
 
@@ -747,7 +748,7 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
             require(exact_json([pair["request"]["params"] for pair in row["calls"]], expected),
                     f"missing or reordered {group} edge requests, or incorrect JSON operand types")
         if qualifying and not edge and name == "ui_toggle":
-            require(any(pair["request"]["params"] == {"name": name, "arguments": patterns.NAMED_TOGGLE_SELECTOR}
+            require(any(pair["request"]["params"] == {"name": name, "arguments": patterns.named_toggle_selector(framework, fallback)}
                         for pair in row["calls"]), "no effective name-and-type Toggle without an ID or XPath")
         reconstructed = []
         for pair in row["calls"]:
@@ -766,7 +767,7 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
                     reconstructed.append({"cycleObserved": False,
                                           "read": {k: answer.body.get(k) for k in ("automationId", "patterns", "status")}})
                 else:
-                    require(name == "ui_set_value" and args == patterns.READ_ONLY_RANGE_SELECTOR and
+                    require(name == "ui_set_value" and args == patterns.read_only_range_probe(framework) and
                             not patterns.has_read_only_range(answer),
                             "available read-only range operation replaced with a read")
                     reconstructed.append({"patternObserved": False, "providerFound": answer.body.get("found")})
@@ -1305,7 +1306,7 @@ def review_capture(output, source):
                                                  qualifying=stamp.get("scope") == "qualification", boundary_interval=boundary_interval))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     if stamp.get("scope") == "qualification" and profile == "primary":
-                        require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal)
+                        require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal, framework)
                     inspect_avalonia = framework == "avalonia" and (stamp.get("scope") == "qualification" or
                                                                             journey == "assembled-avalonia-diagnostic")
                     cycle = "edges/tool:ui_toggle"
