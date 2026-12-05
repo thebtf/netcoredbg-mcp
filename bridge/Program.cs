@@ -15,6 +15,15 @@ public static class Program
 
     public static async Task Main(string[] args)
     {
+        if (Array.IndexOf(args, OwnedClipboardWire.Mode) >= 0)
+        {
+            if (args.Length == 1)
+            {
+                try { OwnedClipboardWire.Serve(Console.OpenStandardInput(), Console.OpenStandardOutput(), ClipboardCommands.OnOwnedTarget); }
+                catch (Exception) { /* EOF is the only unconfirmed outcome. Never log clipboard text. */ }
+            }
+            return;
+        }
         if (Array.IndexOf(args, "--provider-text-stdio") >= 0)
         {
             if (args.Length == 1)

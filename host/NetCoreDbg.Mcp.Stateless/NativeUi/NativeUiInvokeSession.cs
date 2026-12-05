@@ -71,7 +71,20 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
         NativeUiHelperLaunch? fallback, bool snapshot)
     {
-        if (!NativeUiReadContract.Supports(tool) ||
+        return ObserveReadOnlyAsync(bridgePath, target, hwnd, tool, arguments, selectedWindow, authorizeDispatch, cancellationToken, fallback, snapshot);
+    }
+
+    internal Task<JsonObject> ReadAttachedTextAsync(string bridgePath, NetCoreDbgSession.ProviderTextTargetLease target, long hwnd,
+        string tool, JsonObject selector, JsonObject? window, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback) =>
+        tool is NativeTextObservation.Extract or NativeTextObservation.State
+            ? ObserveReadOnlyAsync(bridgePath, target, hwnd, tool, selector, window, current, token, fallback)
+            : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
+
+    private Task<JsonObject> ObserveReadOnlyAsync(string bridgePath, INativeUiProcessIdentity target, long hwnd, string tool,
+        JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
+        NativeUiHelperLaunch? fallback, bool snapshot = false)
+    {
+        if (!NativeUiReadContract.SupportsObservation(tool) ||
             (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
         var request = TargetRequest("legacy_discovery", target, hwnd);
@@ -83,6 +96,10 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken,
             fallback: fallback, snapshot: snapshot && !fallback.HasValue);
     }
+
+    internal Task<JsonObject> ReadAttachedTextRootAsync(string bridge, NetCoreDbgSession.ProviderTextTargetLease lease, long hwnd,
+        Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback) => RunAsync(bridge, lease, hwnd,
+            TargetRequest("bind_window_state_primary", lease, hwnd), observation: true, current, token, fallback: fallback);
 
     internal Task<JsonObject> ReadInitialStateWindowAsync(string bridge, NativeSceneTargetIdentity target, long anchor,
         bool packaged, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback = null) => RunAsync(bridge, target, anchor,
@@ -127,7 +144,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     private async Task<JsonObject> RunAsync(
-        string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
+        string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false, bool packagedObserver = false)
     {
@@ -365,7 +382,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     /// alternate root.
     /// </summary>
     private static long? AttestedOwnedWindow(JsonObject request, JsonObject result,
-        NativeSceneTargetIdentity target, long boundHwnd)
+        INativeUiProcessIdentity target, long boundHwnd)
     {
         if (!NativeUiDiscoveryContract.TryReadAlternateRoot(request, result, boundHwnd, out var hwnd))
             return null;
@@ -397,11 +414,6 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     /// <summary>
-    /// A refusal from the shared helper slot, in the action transport's own shape. The
-    /// action route has no invoked/observed vocabulary: it answers a status, and a slot
-    /// failure is the released "helper unavailable" refusal.
-    /// </summary>
-    /// <summary>
     /// A slot-level refusal of the action route. The slot speaks in its own suffixes; each
     /// keeps its own meaning rather than collapsing into "the target moved".
     /// </summary>
@@ -418,7 +430,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         },
     };
 
-    private static JsonObject TargetRequest(string operation, NativeSceneTargetIdentity target, long hwnd) => new()
+    private static JsonObject TargetRequest(string operation, INativeUiProcessIdentity target, long hwnd) => new()
     {
         ["operation"] = operation,
         ["processId"] = target.ProcessId,

@@ -919,6 +919,8 @@ internal static partial class Program
         internal async ValueTask<CallToolResult> CallLegacyAsync(RequestContext<CallToolRequestParams> context, CancellationToken cancellationToken)
         {
             var name = context.Params.Name;
+            var providerWrite = name == "ui_text" && context.Params.Arguments is { } input &&
+                input.TryGetValue("action", out var textAction) && textAction.ValueKind == JsonValueKind.String && textAction.GetString() == "set_text";
             if (name is not (StartDebug or AttachDebug or GetDebugState or GetThreads or GetCallStack or StepOver or StepInto or StepOut
                 or PauseExecution or ContinueExecution or StopDebug or CleanupProcesses or RestartDebug or TerminateDebug or GetOutput or GetOutputTail or GetBuildDiagnostics or SearchOutput or DebuggeeActivity or VerifyDebugFreshness or "output_checkpoint" or "output_assert_since"
                 or AddBreakpoint or RemoveBreakpoint or AddFunctionBreakpoint or RemoveFunctionBreakpoint or ListBreakpoints or ClearBreakpoints or HygienePreflight or AddTracepoint or RemoveTracepoint or GroupCreate or GroupInspect or GroupClear or GetTraceLog or ClearTraceLog or MarkTraceCursor or GetTraceDelta or GetScopes or GetVariables or EvaluateExpression or QuickEvaluate
@@ -1083,9 +1085,20 @@ internal static partial class Program
                 }
                 if (name is StartDebug or StopDebug or TerminateDebug or AttachDebug)
                     RetireLegacyWpfScope();
+                if (providerWrite || name is "ui_clipboard_read" or "ui_clipboard_write")
+                {
+                    var response = providerWrite ? BeginProviderWrite(arguments, muxId, context.JsonRpcRequest.Id, cancellationToken) :
+                        BeginOwnedProvider(null, name == "ui_clipboard_write" ? arguments["text"].GetString() : null,
+                            muxId, context.JsonRpcRequest.Id, cancellationToken, LegacySnapshot().State);
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    return await response.ConfigureAwait(false);
+                }
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
+                    if (name == "ui_text" && InvalidTextRead(arguments, state) is { } invalidText) return invalidText;
+                    if (name == "ui_text" && _legacySessionId is null) return LegacyError("No debug session is active. Start debugging first.", state);
                     if (name == "ui_diff")
                     {
                         // The released diff reads only this session's saved captures: it never opens
@@ -1099,7 +1112,7 @@ internal static partial class Program
                     if (InvalidResize(name, arguments, state) is { } invalidSize) return invalidSize;
                     if ((IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front") && state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                         return WindowStateReply(state, null, "No debug session is active. Start debugging first.");
-                    if (_legacyAttachSession is not null || _legacySessionId is not { } id ||
+                    if ((_legacyAttachSession is not null && name != "ui_text") || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
                     {
                         // A bad field list or an existing name is answered from data alone; only a
@@ -8277,7 +8290,7 @@ internal static partial class Program
             var closes = slots.ToDictionary(static slot => slot, slot => slot.CloseAndDrainAsync(shutdownToken));
             foreach (var entry in owned)
                 _ = CompleteRetirementAsync(entry.Key, entry.Value.Session, entry.Value.Slot, entry.Value.Output, closes[entry.Value.Slot]);
-            var smokeCleanup = _legacySmoke.CloseAsync(shutdownToken);
+            var smokeCleanup = Task.WhenAll(_legacySmoke.CloseAsync(shutdownToken), CloseProviderTextAsync());
             _ = DisposeCoreAsync(closes.Values, outputCleanup, startsDrained, smokeCleanup, provisionCancellation, shutdownToken, completion);
             return new ValueTask(completion.Task);
         }
@@ -8762,6 +8775,11 @@ internal static partial class Program
             internal bool IsClosing { get { lock (_gate) return _closed; } }
             internal bool IsAttached => _attachDrain is not null;
             internal PinnedFrameSourceRoot? FrameSource { get; init; }
+
+            internal bool TryGrantProviderWrite(Func<bool> grant)
+            {
+                lock (_gate) return !_closed && grant();
+            }
 
             internal SessionLease? TryAcquire()
             {
@@ -10027,6 +10045,9 @@ internal static partial class Program
             [
                 Tool("ui_get_window_tree", "Read the top-level windows and bounded UI trees of the original debuggee without taking focus.", """{"properties":{"max_children":{"default":50,"title":"Max Children","type":"integer"},"max_depth":{"default":3,"title":"Max Depth","type":"integer"}},"title":"ui_get_window_treeArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_switch_window", "Select an owned top-level window by AutomationId or name for subsequent discovery.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"}},"title":"ui_switch_windowArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
+                Tool("ui_clipboard_read", "Read Unicode text from the system clipboard.", """{"properties":{},"title":"ui_clipboard_readArguments","type":"object"}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("ui_clipboard_write", "Write Unicode text to the system clipboard and report its UTF-16 length.", """{"properties":{"text":{"title":"Text","type":"string"}},"required":["text"],"title":"ui_clipboard_writeArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_text", "Read one selected element, observe or assert its selection, or replace an exact provider value with verified readback. Replacement requires replacement_mode=provider_value; no keyboard or pointer input.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"replacement_mode":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Replacement Mode"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"selection_end":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Selection End"},"selection_start":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Selection Start"},"text":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Text"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action"],"title":"ui_textArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_query", "Read selected fields of matching elements in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["fields"],"title":"ui_queryArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_snapshot", "Capture a named field-limited UI snapshot.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"snapshot":{"title":"Snapshot","type":"string"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["snapshot","fields"],"title":"ui_snapshotArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_diff", "Diff two named UI snapshots.", """{"properties":{"after":{"title":"After","type":"string"},"before":{"title":"Before","type":"string"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"}},"required":["before","after","fields"],"title":"ui_diffArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),

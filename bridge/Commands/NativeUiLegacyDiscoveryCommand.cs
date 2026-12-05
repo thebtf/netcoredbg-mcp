@@ -37,7 +37,6 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private const int MaximumSelectorScalars = 256;
     private const int MaximumRuntimeIdLength = 64;
 
-
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
 
@@ -111,6 +110,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiPropertyContract.ToolText => ObserveText(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeTextObservation.Extract or NativeTextObservation.State => ObserveTextField(envelope.Tool, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
                 _ => ToolOutcome.Refused(RefusedUnreadable),
@@ -173,7 +173,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             !Integer(request["processId"], out var pid) || pid != boundProcessId ||
             Text(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd <= 0 ||
-            Text(request, "tool") is not { } tool || !NativeUiReadContract.Supports(tool) ||
+            Text(request, "tool") is not { } tool || !NativeUiReadContract.SupportsObservation(tool) ||
             request["arguments"] is not JsonObject arguments)
         {
             return false;
@@ -754,8 +754,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     {
         if (selector["controlType"] is not JsonValue value || !value.TryGetValue<string>(out var text))
             return null;
-        if (!Enum.TryParse<ControlType>(text, true, out var controlType) ||
-            !Enum.IsDefined(typeof(ControlType), controlType))
+        if (!TryControlType(text, out var controlType))
             throw new ArgumentException($"Unknown controlType: {text}");
         return controlType;
     }

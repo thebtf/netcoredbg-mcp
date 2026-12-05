@@ -17,13 +17,16 @@ public partial class MainWindow : Window
 
     private readonly string _root;
     private readonly DispatcherTimer _timer;
+    private readonly ClipboardWitness? _clipboard;
     private long _sequence;
     private readonly string _processStartTicks;
     private int _invokeCount;
+    private long _keyEvents, _textInputEvents, _siblingChanges;
     private readonly int? _exitedHelperPid;
     private readonly string? _role;
     private readonly bool _replacementHandled;
     private Border? _marker;
+    private TextBox? _readOnlyWitness;
     private bool _replacing;
 
     public MainWindow() : this(false)
@@ -38,6 +41,7 @@ public partial class MainWindow : Window
         _processStartTicks = process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
         _root = Environment.GetEnvironmentVariable("PROVIDER_ATTACH_ORACLE_DIR")
             ?? throw new InvalidOperationException("Missing fixture oracle directory.");
+        _clipboard = ClipboardWitness.Start(_root);
         if (!replacementHandled && File.Exists(Path.Combine(_root, "helper.request")))
         {
             var start = new System.Diagnostics.ProcessStartInfo(
@@ -54,12 +58,27 @@ public partial class MainWindow : Window
         _role = Environment.GetEnvironmentVariable("NATIVE_WPF_JOURNEY_ROLE");
         if (_role is "target" or "cover")
             PrepareJourneySurface();
+        if (Environment.GetEnvironmentVariable("PROVIDER_TEXT_FIELD_PROOF") == "1")
+        {
+            _readOnlyWitness = new TextBox { IsReadOnly = true, Text = "read-only witness" };
+            AutomationProperties.SetAutomationId(_readOnlyWitness, "providerReadOnlyTarget");
+            ((Panel)SiblingBox.Parent).Children.Add(_readOnlyWitness);
+        }
         TargetBox.Text = "initial target";
         SiblingBox.Text = "initial sibling";
+        PreviewKeyDown += (_, _) => _keyEvents++;
+        PreviewKeyUp += (_, _) => _keyEvents++;
+        PreviewTextInput += (_, _) => _textInputEvents++;
+        SiblingBox.TextChanged += (_, _) => _siblingChanges++;
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _timer.Tick += Observe;
-        Loaded += (_, _) => _timer.Start();
-        Closed += (_, _) => _timer.Stop();
+        Loaded += (_, _) =>
+        {
+            if (Environment.GetEnvironmentVariable("PROVIDER_TEXT_FIELD_PROOF") == "read")
+                TargetBox.Select(1, 4);
+            _timer.Start();
+        };
+        Closed += (_, _) => { _timer.Stop(); _clipboard?.Dispose(); };
     }
 
     private void PrepareJourneySurface()
@@ -161,22 +180,36 @@ public partial class MainWindow : Window
             hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle.ToInt64().ToString(CultureInfo.InvariantCulture),
             invokeCount = _invokeCount,
             sequence = ++_sequence,
-            target = TargetBox.Text,
-            sibling = SiblingBox.Text,
+            target = _clipboard is null || TargetBox.Text == "initial target" ? TargetBox.Text : "[unexpected field]",
+            selectionStart = TargetBox.SelectionStart,
+            selectionLength = TargetBox.SelectionLength,
+            selectedText = _clipboard is null ? TargetBox.SelectedText : TargetBox.SelectionLength == 0 ? "" : "[unexpected selection]",
+            clipboard = _clipboard?.Sample(new System.Windows.Interop.WindowInteropHelper(this).Handle),
+            fieldFocused = TargetBox.IsKeyboardFocused,
+            sibling = _clipboard is null || SiblingBox.Text == "initial sibling" ? SiblingBox.Text : "[unexpected field]",
+            keyEvents = _keyEvents,
+            textInputEvents = _textInputEvents,
+            siblingChanges = _siblingChanges,
+            readOnlyWitness = _readOnlyWitness?.Text,
+            headingWitness = _readOnlyWitness is null ? null : ((Panel)SiblingBox.Parent).Children.OfType<TextBlock>()
+                .Where(element => AutomationProperties.GetAutomationId(element) == "providerAttachHeading")
+                .Select(element => element.Text).ToArray(),
             exiting = exit,
             exitedHelperPid = _exitedHelperPid,
             lifecycle = File.Exists(Path.Combine(_root, "post-close.marker")) ? "post-close" :
                 File.Exists(Path.Combine(_root, "post-disconnect.marker")) ? "post-disconnect" : "active",
         });
         var temporary = Path.Combine(_root, "app.tmp");
+        var published = Path.Combine(_root, "app.json");
         File.WriteAllText(temporary, receipt);
         try
         {
-            File.Move(temporary, Path.Combine(_root, "app.json"), overwrite: true);
+            File.Move(temporary, published, overwrite: true);
         }
-        catch (IOException)
+        catch (Exception error) when (error is IOException ||
+            (error is UnauthorizedAccessException && File.Exists(published)))
         {
-            // The consumer may still hold the old snapshot open on Windows.
+            // Windows may report access denied while the reader holds the previous snapshot.
             return;
         }
         if (exit)
