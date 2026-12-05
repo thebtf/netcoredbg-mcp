@@ -6575,6 +6575,10 @@ public sealed class ModernProtocolContractTests
         "get_scopes", "get_variables", "set_variable", "evaluate_expression", "quick_evaluate", "summarize_object",
         "analyze_collection", "create_snapshot", "list_snapshots", "diff_snapshots", "read_memory", "write_memory", "disassemble");
 
+    [Fact]
+    public Task LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
+
     private static async Task AssertLegacyCatalogDefaultsAsync(params string[] names)
     {
         var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
