@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from . import native_protocol_content_runner as runner
 from . import native_protocol_prompt_examples as prompt_console
 from .installed_reference_consumer import PROTOCOL
 
@@ -144,17 +145,62 @@ def test_replay_binds_rendered_locations_to_the_consuming_requests(evidence):
     (GUIDE.replace("## The Inspect-Resume Cycle", "## Different section"),
      "missing or repeated Debug guide section"),
     (GUIDE + GUIDE.splitlines()[-1], "repeated.*tail"),
+    ("# Another guide\n\n" + GUIDE, "not the rendered Debug guide"),
+    (GUIDE + "\n# .NET Debugger Guide\n", "not the rendered Debug guide"),
 ])
 def test_invalid_prompt_is_refused_before_even_launching_the_fixture(rendered, expected):
     requests = []
 
-    async def call(method, _params):
+    async def call(method, params):
         requests.append(method)
-        return {"request": {"id": 2, "method": method}, "response": {"result": prompt_result(rendered)}}
+        return {"request": {"id": 2, "method": method, "params": params},
+                "response": {"id": 2, "result": prompt_result(rendered)}}
 
     with pytest.raises(ValueError, match=expected):
         asyncio.run(prompt_console.exercise(call, None, {}))
     assert requests == ["prompts/get"]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_archived_guide_envelope_keeps_original_line_and_argument_anchors(native):
+    # Selected lines of request 2 from both peers of run 47565616901/1.
+    lines = [""] * 94
+    preamble_lines = 2 if native else 0
+    if native:
+        lines[0] = ("Native legacy mode: some UI tools and other commands or arguments may not yet be available. "
+                    "Check tools/list schemas; Python and native sessions do not share debug state.")
+    lines[preamble_lines] = "# .NET Debugger Guide"
+    for number, text in (
+        (37, "## CRITICAL: Check State Before Asking User to Act"),
+        (40, "ALWAYS call `get_debug_state()` first. If state is STOPPED:"),
+        (42, "2. Call `continue_execution()` to resume the app FIRST"),
+        (65, "## The Inspect-Resume Cycle"),
+        (67, "**Quick path: use `get_stop_context()` — one call replaces steps 1-3.**"),
+        (91, "## Output Is Your Responsibility"),
+        (94, "- get_output_tail(lines=30) — check for errors, warnings, log messages"),
+    ):
+        lines[number - 3 + preamble_lines] = text
+    request = {"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "debug"}}
+    response = {"jsonrpc": "2.0", "id": 2, "result": {
+        "description": "Complete guide to debugging .NET apps. Start here before your first debug session. "
+                       "Covers state machine, tool usage, anti-patterns, workflows.",
+        **prompt_result("\n".join(lines)),
+    }}
+    assert {key: (row["line"], row["params"]) for key, row in
+            prompt_console.examples({"request": request, "response": response}).items()} == {
+        "state": (38 + preamble_lines, {"name": "get_debug_state", "arguments": {}}),
+        "resume": (40 + preamble_lines, {"name": "continue_execution", "arguments": {}}),
+        "context": (65 + preamble_lines, {"name": "get_stop_context", "arguments": {}}),
+        "tail": (92 + preamble_lines, {"name": "get_output_tail", "arguments": {"lines": 30}}),
+    }
+
+
+@pytest.mark.parametrize("select", [{"name": "other"}, {"name": "debug", "arguments": {"topic": "other"}}])
+def test_valid_guide_text_only_credits_the_selected_debug_request(evidence, select):
+    prompt = list(prompt_console.ordered_exchanges(evidence["frames"]))[1]
+    prompt["request"]["params"] = select
+    with pytest.raises(ValueError, match="expected Debug prompt request"):
+        prompt_console.examples(prompt)
 
 
 def test_split_messages_cannot_prove_a_single_rendered_guide(evidence):
@@ -222,6 +268,136 @@ def test_valid_examples_do_not_mask_unclean_eof(evidence, eof):
     evidence["eof"].update(eof)
     with pytest.raises(ValueError, match="clean EOF"):
         verify(evidence)
+
+
+@pytest.fixture
+def capture_case(monkeypatch, tmp_path):
+    class Pipe:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            assert self.closed
+
+        async def read(self, _size):
+            assert self.closed
+            return b""
+
+        def at_eof(self):
+            return self.closed
+
+    class Process:
+        pid = 100
+        stdin = stdout = Pipe()
+        returncode = None
+
+        async def wait(self):
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+        def kill(self):
+            self.returncode = 1
+
+    class Child:
+        pid = 200
+        gone = False
+
+        def name(self):
+            if self.gone:
+                raise runner.psutil.NoSuchProcess(self.pid)
+            return "netcoredbg"
+
+        def is_running(self):
+            return not self.gone
+
+        def kill(self):
+            self.gone = True
+
+    class Owner(Child):
+        pid = 100
+        children_now = []
+        inaccessible = False
+
+        def children(self, *, recursive):
+            assert recursive
+            if self.inaccessible:
+                raise runner.psutil.AccessDenied(self.pid)
+            return self.children_now
+
+        def is_running(self):
+            return process.returncode is None
+
+    process, owner, child = Process(), Owner(), Child()
+
+    async def spawn(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(runner.psutil, "Process", lambda _pid: owner)
+    monkeypatch.setattr(runner.psutil, "wait_procs", lambda processes, *, timeout: (
+        [], [p for p in processes if p.is_running()]))
+    failure = tmp_path / "reference-failure.json"
+
+    def capture():
+        return asyncio.run(runner.capture(Path("reference"), [], tmp_path, tmp_path / "home", {},
+                                          tmp_path / "stderr", failure, {}, prompt_examples_only=True))
+
+    return process, owner, child, failure, capture
+
+
+@pytest.mark.parametrize("exited", [True, False])
+def test_debugger_lifetime_controls_eof_after_the_name_is_sampled(monkeypatch, capture_case, exited):
+    _, owner, child, _, capture = capture_case
+
+    async def exercise(_call, bind, _prepared, *, live):
+        owner.children_now = [child]
+        bind({})
+        child.gone = exited
+        owner.children_now = []
+        return {}
+
+    monkeypatch.setattr(prompt_console, "exercise", exercise)
+    monkeypatch.setattr(prompt_console.active, "bind_identity", lambda *_args: {"error": None})
+
+    async def terminated(_identity):
+        return {"terminated": True}
+
+    monkeypatch.setattr(prompt_console.active, "termination", terminated)
+    monkeypatch.setattr(runner.subscriptions.NotificationWire, "request",
+                        async_request({"protocolVersion": PROTOCOL}))
+    monkeypatch.setattr(runner.subscriptions.NotificationWire, "send", async_request(None))
+    if exited:
+        side = capture()
+        assert (side["eof"]["natural"], side["children"]["names"]) == (True, ["netcoredbg"])
+    else:
+        with pytest.raises(ValueError, match="unclean EOF:.*alive=1"):
+            capture()
+
+
+def async_request(result):
+    async def reply(*_args, **_kwargs):
+        return result
+    return reply
+
+
+def test_failure_preserves_original_wire_when_cleanup_cannot_poll_the_peer(monkeypatch, capture_case):
+    _, owner, _, failure, capture = capture_case
+    first_frame = frame("sent", {"method": "initialize", "id": 1})
+
+    async def refuse(wire, *_args):
+        wire.frames.append(first_frame)
+        owner.inaccessible = True
+        raise ValueError("first wire failure")
+
+    monkeypatch.setattr(runner.subscriptions.NotificationWire, "request", refuse)
+    with pytest.raises(ValueError, match="first wire failure"):
+        capture()
+    saved = json.loads(failure.read_text(encoding="utf-8"))
+    assert (saved["error"], saved["frames"], saved["eof"]["natural"], saved["eof"]["remaining"]) == (
+        "ValueError: first wire failure", [first_frame], False, None)
 
 
 def test_copying_the_first_peers_lifetime_cannot_pass_for_both(evidence):

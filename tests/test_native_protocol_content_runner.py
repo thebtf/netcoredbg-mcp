@@ -370,20 +370,16 @@ def test_a_failed_side_keeps_the_wire_it_already_recorded(tmp_path):
     stderr = tmp_path / "candidate.stderr"
     stderr.write_bytes(b"boom\n")
 
-    class Owner:
-        def is_running(self):
-            return False
-
     wire = type("Wire", (), {"exchanges": [{"request": INIT, "response": INIT_RESULT}], "frames": [frame("sent", INIT)]})()
     record = runner.failure_record(
-        "host", ValueError("resources/templates/list returned no resourceTemplates list"), wire, stderr, set(), Owner()
+        "host", ValueError("resources/templates/list returned no resourceTemplates list"), wire, stderr, set(), 123
     )
     assert record["error"].startswith("ValueError: resources/templates/list")
     assert len(record["exchanges"]) == 1
     assert record["frames"] == [frame("sent", INIT)]
     assert record["streams"]["stderr"]["tail"] == "boom\n"
     assert record["eof"] == {"natural": False, "forced": None}
-    assert record["observedProcesses"] == []
+    assert record["observedProcesses"] == [123]
 
 
 def test_the_summary_reports_the_observed_child_count_not_the_declared_bound():

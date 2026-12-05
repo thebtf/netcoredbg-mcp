@@ -126,11 +126,28 @@ async def capture(
             limit=STREAM_LIMIT,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        owner = psutil.Process(process.pid)
-        observed = {owner}
-        failure = None
+        owner = None
+        observed = {}
+        prompt_record = None
         wire = subscriptions.NotificationWire(process)
+
+        def sample_children():
+            assert owner is not None
+            current = owner.children(recursive=True)
+            for child in current:
+                if child in observed:
+                    continue
+                # Retain the pinned lifetime for EOF even if its name becomes unavailable.
+                observed[child] = None
+                try:
+                    observed[child] = child.name()
+                except psutil.NoSuchProcess:
+                    if child.is_running():
+                        raise
+            return current
+
         try:
+            owner = psutil.Process(process.pid)
             async with asyncio.timeout(SESSION_TIMEOUT):
                 init = await wire.request(
                     "initialize",
@@ -167,13 +184,15 @@ async def capture(
                     }
                     record = await content.capture(wire, supplied)
                     binding = content.verify_capture(record, wire.exchanges)
-                idle_children = sorted(child.name() for child in owner.children(recursive=True))
-                stage = prompt_record = None
+                idle_names = [observed[child] for child in sample_children()]
+                require(all(name is not None for name in idle_names), "could not identify all idle descendants")
+                idle_children = sorted(name for name in idle_names if name is not None)
+                stage = None
                 if prompt_examples_only:
                     assert active is not None
                     require(not any(name.startswith("netcoredbg") for name in idle_children),
                             "the installed peer started a debugger before the prompt console journey")
-                    prompt_record = await prompt_examples.observe(wire, active, owner, observed)
+                    prompt_record = await prompt_examples.observe(wire, active, owner, sample_children)
                     pair.save(evidence.with_name(evidence.name.replace("-failure", "-observed")), prompt_record)
                 elif active is not None:
                     stage = await active_stage.observe(wire, active, breakpoints_only=breakpoints_only)
@@ -185,8 +204,9 @@ async def capture(
                         "binding": stage.get("binding"),
                         "cleanup": stage.get("cleanup"),
                     })
-                observed.update(owner.children(recursive=True))
-                children = sorted(child.name() for child in observed if child.pid != owner.pid)
+                sample_children()
+                children = sorted(name for name in observed.values() if name is not None)
+                unnamed_children = sorted(child.pid for child, name in observed.items() if name is None)
                 stdin, stdout = process.stdin, process.stdout
                 if stdin is None or stdout is None:
                     raise ValueError("missing stdio pipes")
@@ -204,26 +224,16 @@ async def capture(
                     f"unclean EOF: residue={residue[:200]!r} code={code} alive={len(alive)}",
                 )
         except BaseException as error:
-            failure = failure_record(executable.name, error, wire, stderr, observed, owner)
-            raise
-        finally:
-            if owner.is_running():
-                observed.update(owner.children(recursive=True))
-            killed = []
+            failure = failure_record(executable.name, error, wire, stderr, observed, process.pid)
+            if prompt_record is not None:
+                failure["promptExamples"] = prompt_record
             try:
-                for child in observed:
-                    try:
-                        if child.is_running():
-                            child.kill()
-                            killed.append(child.pid)
-                    except psutil.NoSuchProcess:
-                        pass
-                await asyncio.wait_for(process.wait(), EOF_TIMEOUT)
+                await cleanup_failure(process, owner, observed, failure["eof"])
+            except Exception as cleanup_error:
+                failure["eof"].update(remaining=None, cleanupErrors=[f"{type(cleanup_error).__name__}: {cleanup_error}"])
             finally:
-                if failure is not None:
-                    _, alive = await asyncio.to_thread(psutil.wait_procs, observed, timeout=5)
-                    failure["eof"].update(forced=bool(killed), signalled=killed, remaining=[p.pid for p in alive], exit_code=process.returncode)
-                    pair.save(evidence, failure)
+                pair.save(evidence, failure)
+            raise
     if not prompt_examples_only:
         require((fixture / "Marker.cs").read_bytes() == FIXTURE, "the owned fixture changed during the run")
     return {
@@ -250,26 +260,71 @@ async def capture(
             "debuggerStarted": any(name.startswith("netcoredbg") for name in idle_children),
         },
         "children": {
-            "count": len(children),
+            "count": len(observed),
             "names": children,
-            "debuggerStarted": any(name.startswith("netcoredbg") for name in children),
+            "unnamedPids": unnamed_children,
+            "debuggerStarted": True if any(name.startswith("netcoredbg") for name in children)
+                               else None if unnamed_children else False,
         },
     }
 
 
-def failure_record(label, error, wire, stderr, observed, owner) -> dict:
+def failure_record(label, error, wire, stderr, observed, peer_pid) -> dict:
     """Keep the wire a failed side already recorded, so a gap stays diagnosable."""
-    if owner.is_running():
-        observed.update(owner.children(recursive=True))
     return {
         "label": label,
         "error": f"{type(error).__name__}: {error}",
         "exchanges": list(getattr(wire, "exchanges", [])),
         "frames": list(getattr(wire, "frames", []) or []),
-        "observedProcesses": sorted(child.pid for child in observed),
+        "observedProcesses": sorted({peer_pid, *(child.pid for child in observed)}),
         "streams": {"stderr": pair.tail_text(stderr)},
         "eof": {"natural": False, "forced": None},
     }
+
+
+async def cleanup_failure(process, owner, observed, eof):
+    signalled, errors = [], []
+    children = set(observed)
+
+    def remember(error):
+        errors.append(f"{type(error).__name__}: {error}")
+
+    if owner is not None:
+        try:
+            if owner.is_running():
+                children.update(owner.children(recursive=True))
+        except psutil.Error as error:
+            remember(error)
+    for child in children:
+        try:
+            if child.is_running():
+                child.kill()
+                signalled.append(child.pid)
+        except psutil.NoSuchProcess:
+            pass
+        except (psutil.Error, OSError) as error:
+            remember(error)
+    try:
+        if process.returncode is None:
+            process.kill()
+            signalled.append(process.pid)
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        remember(error)
+    try:
+        await asyncio.wait_for(process.wait(), EOF_TIMEOUT)
+    except (TimeoutError, OSError) as error:
+        remember(error)
+    remaining = None
+    try:
+        _, alive = await asyncio.to_thread(psutil.wait_procs, children, timeout=5)
+        if owner is not None and not errors:
+            remaining = sorted(child.pid for child in alive)
+    except (psutil.Error, OSError) as error:
+        remember(error)
+    eof.update(forced=bool(signalled), signalled=signalled, remaining=remaining,
+               exit_code=process.returncode, cleanupErrors=errors)
 
 
 def verify_frames(side: dict, label: str) -> dict:

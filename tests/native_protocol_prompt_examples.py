@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import native_protocol_active as active
 from .installed_reference_consumer import PROTOCOL, require
-from .native_protocol_content import encoded
+from .native_protocol_content import NOTICE, encoded
 
 JOURNEY = "prompt-examples-console"
 PROMPT = {"name": "debug"}
@@ -39,6 +39,10 @@ def result(exchange):
 
 
 def examples(exchange):
+    request, reply = exchange["request"], exchange["response"]
+    require(request.get("method") == "prompts/get" and request.get("params") == PROMPT
+            and type(request.get("id")) is int and type(reply.get("id")) is int
+            and reply["id"] == request["id"], "wire does not contain the expected Debug prompt request and reply")
     messages = result(exchange).get("messages")
     require(isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict),
             "Debug prompt must render as one message; split examples are not supported")
@@ -47,8 +51,12 @@ def examples(exchange):
     require(message.get("role") == "user" and isinstance(content, dict)
             and content.get("type") == "text" and isinstance(content.get("text"), str),
             "Debug prompt did not return the expected user text")
-    lines = content["text"].splitlines()
-    require(lines and lines[0] == "# .NET Debugger Guide", "not the rendered Debug guide")
+    text = content["text"]
+    lines = text.splitlines()
+    title = "# .NET Debugger Guide"
+    title_index = NOTICE.count("\n") if text.startswith(NOTICE) else 0
+    require(title_index < len(lines) and lines[title_index] == title and lines.count(title) == 1,
+            "not the rendered Debug guide")
     found = {}
     for heading, patterns in SECTIONS:
         locations = [index for index, line in enumerate(lines) if line == heading]
@@ -175,7 +183,7 @@ async def exercise(call, bind_owner, prepared, *, live=False):
             "stopTimes": [first_stop, next_stop], "stopRequestId": stop_id}
 
 
-async def observe(wire, prepared, peer, observed_processes):
+async def observe(wire, prepared, peer, sample_children):
     record = {"prepared": prepared, "launchTime": None, "identity": None, "cleanup": None, "error": None}
     needs_stop = False
 
@@ -186,7 +194,7 @@ async def observe(wire, prepared, peer, observed_processes):
             record["launchTime"] = time.time()
             needs_stop = True
         elif name == "stop_debug":
-            observed_processes.update(peer.children(recursive=True))
+            sample_children()
             needs_stop = False
         exchange = await wire.call(method, params)
         if name == "start_debug":
@@ -196,7 +204,7 @@ async def observe(wire, prepared, peer, observed_processes):
         return exchange
 
     def bind(stopped):
-        observed_processes.update(peer.children(recursive=True))
+        sample_children()
         identity = active.bind_identity(stopped, peer, prepared, record["launchTime"])
         record["identity"] = identity
         require(identity["error"] is None, f"cannot bind the owned console: {identity['error']}")
@@ -209,7 +217,7 @@ async def observe(wire, prepared, peer, observed_processes):
     finally:
         if needs_stop:
             try:
-                reply = (await call("tools/call", {"name": "stop_debug", "arguments": {}}))["response"]
+                reply = (await wire.call("tools/call", {"name": "stop_debug", "arguments": {}}))["response"]
                 active.refusal(active.payload(reply), "cleanup stop_debug", reply)
             except Exception as error:
                 record["cleanupStopError"] = f"{type(error).__name__}: {error}"
