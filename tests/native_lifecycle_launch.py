@@ -2140,6 +2140,29 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
     require(proof["decoyExit"] == {"exitCode": 0, "forced": False}, "The decoy did not exit by its own request")
 
 
+def cleanup_process_scope(processes, peer, roots):
+    children = {}
+    for ident, row in processes.items():
+        children.setdefault(tuple(row["parent"]), []).append(ident)
+    scope = set(roots)
+    queue = list(roots)
+    for parent in queue:
+        for child in children.get(parent, ()):
+            if child not in scope:
+                scope.add(child)
+                queue.append(child)
+    for root in roots:
+        parent = tuple(processes[root]["parent"])
+        for _ in range(Owned.MAX_DEPTH):
+            if parent == peer:
+                break
+            require(parent in processes, "The cleanup owner has no recorded path to the MCP peer")
+            scope.add(parent)
+            parent = tuple(processes[parent]["parent"])
+        require(parent == peer, "The cleanup owner's parent chain did not reach the MCP peer")
+    return scope
+
+
 def require_owned_cleanup(reply, remaining, *, repeated=False):
     is_error, body = reply
     result = data_of(body)
@@ -2158,12 +2181,32 @@ async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, st
     stages["launches"].append(target)
     incarnation = (target["pid"], target["birth"])
     require(live(*incarnation) is not None, "The original fixture did not survive until cleanup")
-    report = stages["cleanup"] = {"target": {"pid": incarnation[0], "birth": incarnation[1]}, "attempts": []}
+    report = stages["cleanup"] = {"target": {"pid": incarnation[0], "birth": incarnation[1]},
+                                    "attempts": [], "processes": []}
+    recorded = {}
+
+    def sample():
+        owned.sample()
+        for row in owned.known.values():
+            ident = (row["pid"], row["birth"])
+            if ident not in recorded:
+                record = {key: row[key] for key in ("pid", "birth", "parent", "role", "image")}
+                recorded[ident] = record
+                report["processes"].append(record)
+
+    sample()
+    adapters = [ident for ident, row in recorded.items() if row["role"] == "adapter" and live(*ident) is not None]
+    require(adapters, "No live adapter identity was established before cleanup")
+    roots = (incarnation, *adapters)
+    report["adapters"] = [{"pid": pid, "birth": birth} for pid, birth in adapters]
     for repeated in (False, True):
         reply = await peer.call("cleanup_processes", {"force": True})
-        owned.sample()
-        remaining = [row for row in owned.remaining() if row["role"] != "peer"]
-        report["attempts"].append({"isError": reply[0], "reply": reply[1], "remainingDescendants": remaining})
+        sample()
+        scope = cleanup_process_scope(recorded, owned.anchor, roots)
+        descendants = [row for row in owned.remaining() if (row["pid"], row["birth"]) != owned.anchor]
+        remaining = [row for row in descendants if (row["pid"], row["birth"]) in scope]
+        report["attempts"].append({"isError": reply[0], "reply": reply[1], "remainingDescendants": descendants,
+                                   "remainingCleanupScope": remaining})
         require_owned_cleanup(reply, remaining, repeated=repeated)
         state = await state_body(peer)
         report["attempts"][-1]["state"] = state
