@@ -5,6 +5,19 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
 
 public sealed class NativeSelectionTargetsTests
 {
+    private sealed record Element(NativeSelectionTargets.Ancestor Kind, Element? Parent = null);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheRequestedContainerCannotOwnARowBehindAnotherBoundary(bool interveningContainer)
+    {
+        var container = new Element(NativeSelectionTargets.Ancestor.RequestedContainer);
+        var wrapper = interveningContainer ? NativeSelectionTargets.Ancestor.Refused : NativeSelectionTargets.Ancestor.Intermediate;
+        var row = new Element(NativeSelectionTargets.Ancestor.Intermediate, new Element(wrapper, container));
+        Assert.Equal(!interveningContainer, NativeSelectionTargets.HasNearestOwner(row, n => n.Parent, n => n.Kind));
+    }
+
     [Fact]
     public void DirectRowsWinWithoutReadingDescendantsOrSelectionPatterns()
     {
