@@ -173,20 +173,19 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
         bool unicode = false;
         for (uint format = NextFormat(0); format != 0; format = NextFormat(format))
         {
-            if (format is not (1 or 7 or UnicodeText or 16))
-            {
-                var code = "unexpected-clipboard-format";
-                if (format >= 0xc000)
-                {
-                    var name = new System.Text.StringBuilder(64);
-                    if (GetClipboardFormatNameW(format, name, name.Capacity) > 0 &&
-                        name.ToString() == "Ole Private Data") code = "ole-private-format";
-                }
-                throw new ClipboardObservationException(code);
-            }
+            if (format is not (1 or 7 or UnicodeText or 16) && !IsOleBookkeeping(format))
+                throw new ClipboardObservationException("unexpected-clipboard-format");
             unicode |= format == UnicodeText;
         }
         if (!unicode) throw new ClipboardObservationException("missing-explicit-unicode");
+    }
+
+    private static bool IsOleBookkeeping(uint format)
+    {
+        if (format < 0xc000) return false;
+        var name = new System.Text.StringBuilder(64);
+        return GetClipboardFormatNameW(format, name, name.Capacity) > 0 &&
+            name.ToString() is "DataObject" or "Ole Private Data";
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
