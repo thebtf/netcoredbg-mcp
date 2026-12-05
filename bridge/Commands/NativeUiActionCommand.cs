@@ -28,7 +28,7 @@ namespace FlaUIBridge.Commands;
 /// candidate is read only after its owning process and window are verified against the
 /// bound target, so no selector can reach another process's UI.
 /// </summary>
-internal sealed class NativeUiActionCommand : IDisposable
+internal sealed partial class NativeUiActionCommand : IDisposable
 {
     private const int MaximumNodes = 4_096;
     private readonly Process _process;
@@ -178,6 +178,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                 UiActionKind.Toggle => Toggle(element),
                 UiActionKind.SetValue => SetValue(element),
                 UiActionKind.SelectItems => SelectItems(element, windows, main),
+                UiActionKind.Realize => Realize(element, windows, main),
                 _ => ExpandCollapse(element),
             };
         }
@@ -677,7 +678,9 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             if (kind == UiActionKind.Toggle)
                 return ResolveToggle(main, request, pid, hwnd, windows, automation);
-            return ResolveAutomationId(main, main, request.AutomationId!, pid, windows);
+            var resolved = ResolveAutomationId(main, main, request.AutomationId!, pid, windows);
+            return kind == UiActionKind.Realize && resolved.Status == ResolutionStatus.Missing
+                ? Resolution.Raised($"Container not found: {request.AutomationId}") : resolved;
         }
         catch (ExactAutomationIdMismatchException error)
         {

@@ -103,7 +103,7 @@ async def capture_winforms10(peers, fixture, adapter, runtime, root, output, sta
 
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
         reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None,
-        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False):
+        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False, decoy_environment=None):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -322,6 +322,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
                         configured_bridge=profile == "configured-prior",
                         archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
+                        decoy_environment=decoy_environment,
                     ))
                     if provider_idle:
                         from .native_provider_coverage import indexed_calls, replay_selected_xpath

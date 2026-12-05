@@ -12,6 +12,7 @@ internal enum UiActionKind
     SetValue,
     SelectItems,
     Invoke,
+    Realize,
 }
 
 /// <summary>
@@ -21,9 +22,7 @@ internal enum UiActionKind
 /// Automation call, no window, no process — so this one file is compiled into the
 /// bridge, the standalone host and its contract checks.
 ///
-/// The vocabulary is a closed three-value enum. No member names a bridge method, a
-/// pattern interface or a type, so a request can select one of these three actions and
-/// nothing else.
+/// The enum is a closed set of typed provider actions, not a bridge method name.
 /// </summary>
 internal static class NativeUiActionContract
 {
@@ -34,6 +33,28 @@ internal static class NativeUiActionContract
     internal const string ToolCollapse = "ui_collapse";
     internal const string ToolSetValue = "ui_set_value";
     internal const string ToolSelectItems = "ui_select_items";
+    internal const string ToolRealize = "ui_realize_virtualized_item";
+    internal const string SchemaRealize =
+        """{"properties":{"container_automation_id":{"title":"Container Automation Id","type":"string"},"prop_name":{"title":"Prop Name","type":"string"},"value":{"title":"Value","type":"string"}},"required":["container_automation_id","prop_name","value"],"title":"ui_realize_virtualized_itemArguments","type":"object"}""";
+    internal const string DescriptionRealize =
+        "Realize a virtualized list or grid item so it enters the visual tree.\n\n" +
+        "        Virtualized lists (VirtualizingStackPanel with VirtualizationMode=Recycling)\n" +
+        "        only create UI elements for visible rows. Items outside the viewport are\n" +
+        "        \"virtualized\" — they exist in the data source but have no AutomationElement.\n" +
+        "        This tool forces the item into the visual tree so subsequent ui_click or\n" +
+        "        ui_find_element calls can reach it.\n\n" +
+        "        Operation is idempotent: re-realizing an already-realized item is safe\n" +
+        "        and returns {realized: true} without error.\n\n" +
+        "        Returns:\n" +
+        "            {realized: true, element_id: \"...\", bounding_rect: {x, y, width, height}} on success.\n" +
+        "            {realized: false, reason: \"item not found\"} if the item is not in the data source.\n" +
+        "            {realized: false, reason: \"container does not support ItemContainerPattern\"} if\n" +
+        "            the container is not a virtualizing list.\n\n" +
+        "        Args:\n" +
+        "            container_automation_id: AutomationId of the list/grid container.\n" +
+        "            prop_name: Property to search by. Supported: \"AutomationId\", \"Name\", \"ClassName\".\n" +
+        "            value: Value to match against the chosen property.\n        ";
+    internal const string RealizationUnsupportedReason = "FlaUI bridge required for VirtualizedItemPattern";
 
     /// <summary>The frozen <c>ui_toggleArguments</c> schema, byte for byte.</summary>
     internal const string SchemaToggle =
@@ -237,6 +258,7 @@ internal static class NativeUiActionContract
         UiActionKind.Expand => ToolExpand,
         UiActionKind.SetValue => ToolSetValue,
         UiActionKind.SelectItems => ToolSelectItems,
+        UiActionKind.Realize => ToolRealize,
         _ => ToolCollapse,
     };
 
@@ -247,6 +269,7 @@ internal static class NativeUiActionContract
         UiActionKind.Expand => "expand",
         UiActionKind.SetValue => "set_value",
         UiActionKind.SelectItems => "select_items",
+        UiActionKind.Realize => "realize_virtualized_item",
         _ => "collapse",
     };
 
@@ -260,6 +283,7 @@ internal static class NativeUiActionContract
             case "collapse": kind = UiActionKind.Collapse; return true;
             case "set_value": kind = UiActionKind.SetValue; return true;
             case "select_items": kind = UiActionKind.SelectItems; return true;
+            case "realize_virtualized_item": kind = UiActionKind.Realize; return true;
             default: kind = default; return false;
         }
     }
@@ -275,6 +299,7 @@ internal static class NativeUiActionContract
         UiActionKind.Toggle or UiActionKind.Invoke => ToggleArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.SetValue => SetValueArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.SelectItems => SelectItemsArguments.Contains(argument, StringComparer.Ordinal),
+        UiActionKind.Realize => argument is "container_automation_id" or "prop_name" or "value",
         _ => AutomationIdArguments.Contains(argument, StringComparer.Ordinal),
     };
 
@@ -287,6 +312,8 @@ internal static class NativeUiActionContract
     /// </summary>
     internal static bool TryReadSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
     {
+        if (kind == UiActionKind.Realize)
+            return TryReadRealization(selector, "property", out request) && RealizationInputError(request) is null;
         if (!TryReadPublicSelector(kind, selector, out request)) return false;
         if (kind != UiActionKind.SelectItems) return true;
         if (CanonicalSelectionMode(request.Mode) is not { } canonical) return false;
@@ -303,6 +330,9 @@ internal static class NativeUiActionContract
         request = default;
         if (selector.Any(argument => !Publishes(kind, argument.Key)))
             return false;
+
+        if (kind == UiActionKind.Realize)
+            return TryReadRealization(selector, "prop_name", out request);
 
         if (kind == UiActionKind.SetValue)
         {
@@ -346,6 +376,25 @@ internal static class NativeUiActionContract
         request = new UiActionRequest(kind, automationId, name, controlType, rootId, xpath);
         return true;
     }
+
+    private static bool TryReadRealization(JsonObject selector, string propertyKey, out UiActionRequest request)
+    {
+        request = default;
+        if (selector.Count != 3 ||
+            !TryReadCriterion(selector, "container_automation_id", out var container) || container is null ||
+            !TryReadCriterion(selector, propertyKey, out var property) || property is null ||
+            !TryReadCriterion(selector, "value", out var value) || value is null)
+            return false;
+        request = new UiActionRequest(UiActionKind.Realize, container, null, null, null, null,
+            ItemProperty: property, ItemValue: value);
+        return true;
+    }
+
+    internal static string? RealizationInputError(UiActionRequest request) =>
+        string.IsNullOrEmpty(request.AutomationId) ? "container_automation_id is required" :
+        string.IsNullOrEmpty(request.ItemValue) ? "value is required" :
+        request.ItemProperty is "AutomationId" or "Name" or "ClassName" ? null :
+        $"prop_name must be one of: AutomationId, ClassName, Name. Got: '{request.ItemProperty}'";
 
     internal const string ReplaceMode = "replace";
     internal const string AddMode = "add";
@@ -701,6 +750,13 @@ internal static class NativeUiActionContract
     /// <summary>Both native helpers decode this private selector with TryReadSelector.</summary>
     internal static JsonObject BridgeSelector(UiActionRequest request)
     {
+        if (request.Kind == UiActionKind.Realize)
+            return new JsonObject
+            {
+                ["container_automation_id"] = request.AutomationId,
+                ["property"] = request.ItemProperty,
+                ["value"] = request.ItemValue,
+            };
         var selector = new JsonObject();
         if (!string.IsNullOrEmpty(request.AutomationId))
             selector["automation_id"] = request.AutomationId;
@@ -746,7 +802,9 @@ internal readonly record struct UiActionRequest(
     string? XPath,
     double? Value = null,
     int[]? Indices = null,
-    string? Mode = null);
+    string? Mode = null,
+    string? ItemProperty = null,
+    string? ItemValue = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>
 internal readonly record struct UiActionIdentity(string? AutomationId, string? Name, string? ControlType);

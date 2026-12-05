@@ -10010,7 +10010,8 @@ internal static partial class Program
                 .Where(static tool => tool.OutputSchema.HasValue).Select(static tool => tool.Name).ToHashSet(StringComparer.Ordinal);
             internal static readonly Dictionary<string, string[]> RequiredInputs = Definitions.Tools
                 .Where(static tool => tool.OutputSchema.HasValue || tool.Name is "ui_collapse" or "ui_expand" or
-                    "ui_get_selected_item" or "ui_property" or "ui_select_items" or "ui_set_value")
+                    "ui_get_selected_item" or "ui_property" or "ui_select_items" or "ui_set_value" or
+                    FlaUIBridge.Commands.NativeUiActionContract.ToolRealize)
                 .Where(static tool => tool.InputSchema.TryGetProperty("required", out _))
                 .ToDictionary(static tool => tool.Name, static tool => tool.InputSchema.GetProperty("required")
                     .EnumerateArray().Select(static field => field.GetString()!).ToArray(), StringComparer.Ordinal);
@@ -10082,6 +10083,7 @@ internal static partial class Program
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolCollapse, FlaUIBridge.Commands.NativeUiActionContract.DescriptionCollapse, FlaUIBridge.Commands.NativeUiActionContract.SchemaCollapse, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSetValue, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSetValue, FlaUIBridge.Commands.NativeUiActionContract.SchemaSetValue, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSelectItems, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSelectItems, FlaUIBridge.Commands.NativeUiActionContract.SchemaSelectItems, new ToolAnnotations { OpenWorldHint = false }),
+                Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolRealize, FlaUIBridge.Commands.NativeUiActionContract.DescriptionRealize, FlaUIBridge.Commands.NativeUiActionContract.SchemaRealize, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
                 Tool("ui_invoke", "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.", FlaUIBridge.Commands.NativeUiActionContract.SchemaInvoke, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode true is unsupported.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"const":false}},"required":["program"],"additionalProperties":false}"""),

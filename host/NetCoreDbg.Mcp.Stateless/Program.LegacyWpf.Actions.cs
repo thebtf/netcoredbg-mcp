@@ -32,7 +32,7 @@ internal static partial class Program
         private static bool IsLegacyActionTool(string name) => name is
             NativeUiActionContract.ToolToggle or NativeUiActionContract.ToolExpand or
             NativeUiActionContract.ToolCollapse or NativeUiActionContract.ToolSetValue or
-            NativeUiActionContract.ToolSelectItems;
+            NativeUiActionContract.ToolSelectItems or NativeUiActionContract.ToolRealize;
 
         /// <summary>
         /// The released argument admission of one action. <c>ui_toggle</c> publishes five
@@ -53,7 +53,7 @@ internal static partial class Program
             // enforces the key set, and this is the released "automation_id is required".
             // ui_select_items names its container the same way, which TryReadSelector also
             // enforces, so neither needs the extra id check here.
-            return kind is UiActionKind.Toggle or UiActionKind.SetValue or UiActionKind.SelectItems ||
+            return kind is UiActionKind.Toggle or UiActionKind.SetValue or UiActionKind.SelectItems or UiActionKind.Realize ||
                 args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                 !string.IsNullOrWhiteSpace(id.GetString());
         }
@@ -64,6 +64,7 @@ internal static partial class Program
             NativeUiActionContract.ToolExpand => "expand",
             NativeUiActionContract.ToolSetValue => "set_value",
             NativeUiActionContract.ToolSelectItems => "select_items",
+            NativeUiActionContract.ToolRealize => "realize_virtualized_item",
             _ => "collapse",
         };
 
@@ -83,6 +84,13 @@ internal static partial class Program
             if (!NativeUiActionContract.TryReadPublicSelector(kind,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out var request))
                 return LegacyError("The action selector is invalid.", state);
+
+            if (kind == UiActionKind.Realize)
+            {
+                if (NativeUiActionContract.RealizationInputError(request) is { } error)
+                    return LegacyError(error, state);
+                return bridgeRoute ? null : LegacyError(NativeUiActionContract.RealizationUnsupportedReason, state);
+            }
 
             if (kind == UiActionKind.SelectItems && bridgeRoute && NativeUiActionContract.CanonicalSelectionMode(request.Mode) is null)
                 return LegacyError(NativeUiActionContract.BridgeRaisedPrefix + "Unknown multi_select mode. Use 'replace' or 'add'.", state);
@@ -201,6 +209,9 @@ internal static partial class Program
             UiActionKind.SetValue =>
                 "RangeValuePattern.SetValue may have run. Its result was not confirmed; do not automatically " +
                 "retry. Inspect the application and debugger state.",
+            UiActionKind.Realize =>
+                "VirtualizedItemPattern.Realize may have run. Its result was not confirmed; do not automatically retry. " +
+                "Inspect the application and debugger state.",
             UiActionKind.SelectItems =>
                 "The list selection action may have run. Its result was not confirmed; do not automatically retry. " +
                 "Inspect the application and debugger state.",

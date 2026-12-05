@@ -44,6 +44,8 @@ internal sealed class DiscoveryScene
 
     private DiscoveryPostResult? _post;
     private SnapshotScene? _snapshotScene;
+    private readonly bool _virtualGridEnabled;
+    private VirtualGridScene? _virtualGrid;
     private readonly FocusSceneState? _focus;
 
     private long _sequence;
@@ -58,6 +60,7 @@ internal sealed class DiscoveryScene
     private DiscoveryScene(string directory, bool decoy, bool focus)
     {
         _directory = directory;
+        _virtualGridEnabled = Environment.GetEnvironmentVariable(DiscoveryContract.VirtualGridVariable) == "1";
         if (decoy)
             _decoy = new DecoySceneState();
         else if (focus)
@@ -87,7 +90,7 @@ internal sealed class DiscoveryScene
         }
         else
         {
-            _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, 320);
+            _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, _virtualGridEnabled ? 520 : 320);
             if (HostedForegroundGuard.Enabled("background-target")) _main.ShowActivated = false;
             _main.Show();
             _main.UpdateLayout();
@@ -146,6 +149,8 @@ internal sealed class DiscoveryScene
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
         }
+        if (role == "main" && _virtualGridEnabled)
+            _virtualGrid = new VirtualGridScene(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
         {
             _snapshotScene = new SnapshotScene(
@@ -296,6 +301,8 @@ internal sealed class DiscoveryScene
         var stack = new StackPanel();
         stack.Children.Add(marker);
         stack.Children.Add(action);
+        if (_virtualGridEnabled)
+            _virtualGrid = new VirtualGridScene(stack);
 
         var root = new GroupBox
         {
@@ -311,7 +318,7 @@ internal sealed class DiscoveryScene
         {
             Title = DiscoveryContract.DecoyTitle,
             Width = 320,
-            Height = 200,
+            Height = _virtualGridEnabled ? 320 : 200,
             WindowStartupLocation = WindowStartupLocation.Manual,
             Left = 700,
             Top = 220,
@@ -460,6 +467,12 @@ internal sealed class DiscoveryScene
                     return Refuse("two pattern groups are required");
                 _patterns.ExpandBranch();
                 _otherPatterns.ExpandBranch();
+                return true;
+            case DiscoveryContract.VirtualGridSample:
+                return _virtualGrid is not null || Refuse("virtual grid scene not enabled");
+            case DiscoveryContract.ReplaceVirtualGrid:
+                if (_virtualGrid is null) return Refuse("virtual grid scene not enabled");
+                _virtualGrid.Replace(command.Sequence);
                 return true;
             case DiscoveryContract.SnapshotSample:
                 return _snapshotScene is not null || Refuse("snapshot scene not enabled");
@@ -693,6 +706,7 @@ internal sealed class DiscoveryScene
                 snapshot["dpi"] = FocusSceneState.DpiOf(window);
             }
             if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
+            if (_virtualGrid is not null) snapshot["virtualGrid"] = _virtualGrid.Observe();
             _writer.Write(snapshot, force);
             return;
         }
@@ -744,6 +758,12 @@ internal sealed class DiscoveryScene
         {
             if (!_otherPatterns.Root.IsLoaded) return;
             observation["otherPatternControls"] = _otherPatterns.Observe();
+        }
+        if (_virtualGrid is not null)
+        {
+            observation["virtualGrid"] = _virtualGrid.Observe();
+            if (_virtualGrid.Replacement is { } replacement)
+                observation["virtualGridReplacement"] = replacement.DeepClone();
         }
         if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
         if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
