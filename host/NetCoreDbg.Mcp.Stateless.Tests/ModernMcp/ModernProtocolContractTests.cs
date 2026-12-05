@@ -2426,7 +2426,7 @@ public sealed class ModernProtocolContractTests
         {
             ["launch"] = new JsonArray(
                 new JsonObject { ["category"] = "stdout", ["output"] = "ready [1]\nready [2]\n" },
-                new JsonObject { ["category"] = "stderr", ["output"] = "warning: slow\nfatal [x]\n" }),
+                new JsonObject { ["category"] = "stderr", ["output"] = "warning: slow\nfatal [x]\nΣ.*💡\n" }),
         };
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
@@ -2450,8 +2450,8 @@ public sealed class ModernProtocolContractTests
             var passed = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
             {
                 ["checkpoint"] = "before",
-                ["required"] = new JsonArray("ready [", "warning: slow"),
-                ["forbidden"] = new JsonArray("fatal [absent]"),
+                ["required"] = new JsonArray("ready [", "warning: slow", "Σ.*💡"),
+                ["forbidden"] = new JsonArray("fatal [absent]", "σ.*💡", "Σ.+💡"),
                 ["regex"] = false,
                 ["max_matches"] = 1,
             }, owner);
