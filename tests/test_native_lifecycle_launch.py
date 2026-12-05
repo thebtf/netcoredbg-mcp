@@ -1013,6 +1013,43 @@ def test_live_state_accepts_an_explicit_running_state() -> None:
     assert asyncio.run(observer.await_running(peer, "g1", timeout=0.5)) == "running"
 
 
+def startup_build_failure(project_file):
+    return {
+        "available": True, "state": "failed", "success": False, "command": "build",
+        "projectPath": str(project_file), "exitCode": 1, "stdout": observer.STARTUP_FAILURE_MARKER,
+    }
+
+
+@pytest.mark.parametrize(
+    ("reply", "change", "remaining", "message"),
+    [
+        ((False, {"success": True}), {}, [], "refused"),
+        ((True, {"error": "build failed"}), {"stdout": "unrelated build error"}, [], "injected"),
+        ((True, {"error": "build failed"}), {"command": "restore"}, [], "injected"),
+        ((True, {"error": "build failed"}), {}, [{"pid": 51}], "survived"),
+    ],
+)
+def test_failed_startup_requires_its_own_build_failure_and_no_survivor(
+    tmp_path, reply, change, remaining, message,
+):
+    project_file = tmp_path / observer.PROJECT_FILE
+    report = startup_build_failure(project_file)
+    with pytest.raises(ValueError, match=message):
+        observer.require_failed_startup(reply, {**report, **change}, project_file, remaining)
+
+
+def test_build_failure_control_accepts_a_matching_failed_compilation(tmp_path):
+    project_file = tmp_path / observer.PROJECT_FILE
+    observer.require_failed_startup(
+        (True, {"error": "START_DEBUG_BUILD_FAILED"}), startup_build_failure(project_file), project_file, [],
+    )
+
+
+def test_entry_continuity_rejects_same_pid_with_a_different_os_birth():
+    with pytest.raises(ValueError, match="entry-stopped lifetime"):
+        observer.require_entry_identity({"pid": 51, "birth": 100.0}, {"pid": 51, "birth": 101.0})
+
+
 # ------------------------------------------------------------ restart contract
 
 

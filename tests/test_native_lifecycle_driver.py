@@ -355,6 +355,7 @@ def restart(rebuild: bool, *, pid: int, replaced: int, build: bool, changed: boo
         "birth": float(pid),
         "startedUnixMs": pid * 1000,
         "replacedPid": replaced,
+        "replacedBirth": float(replaced),
         "build": {
             "before": {"available": False},
             "after": {"available": build, "projectPath": "/p/NativePauseApp.csproj"},
@@ -405,6 +406,21 @@ def test_a_no_rebuild_restart_that_built_is_not_coverage():
     )
     coverage = driver.restart_coverage(evidence)
     assert coverage["rebuild=false"] is False
+
+
+@pytest.mark.parametrize("after", [{"sha256": "c" * 64}, {}])
+def test_a_no_rebuild_restart_requires_observed_unchanged_bytes(after):
+    row = restart(False, pid=3, replaced=2, build=False, changed=False)
+    row["artifact"]["after"] = after
+    evidence = driver.restart_evidence({"restarts": [row]})
+    assert driver.restart_coverage(evidence)["rebuild=false"] is False
+
+
+def test_same_numeric_pid_with_an_observed_new_birth_can_prove_restart():
+    row = restart(False, pid=2, replaced=2, build=False, changed=False)
+    row["birth"] = 3.0
+    evidence = driver.restart_evidence({"restarts": [row]})
+    assert driver.restart_coverage(evidence)["rebuild=false"] is True
 
 
 def test_a_restart_that_reused_the_replaced_identity_is_not_coverage():

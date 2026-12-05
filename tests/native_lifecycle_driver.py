@@ -11,8 +11,8 @@ directory and calls the observer module CLI: the native stateless host after
 protocol slice is observed here.
 
 What this module is for: a deliberate diagnostic that records what each installed peer
-does with one owned launch, a refusal, a stop and a second generation, on Windows x64
-and Linux x64. It is not card acceptance. A side that never produces an observation
+does from cold idle through one owned launch, both restart modes and terminal stop,
+with negative startup controls, on Windows x64 and Linux x64. It is not card acceptance. A side that never produces an observation
 leaves its own gap archive, and the run as a whole stays ``NOT_QUALIFIED`` with no
 receipt: this module never prints or writes a ``PRODUCT_WORKS`` label.
 
@@ -47,11 +47,9 @@ from .installed_reference_consumer import require
 CARD = "NCD-037"
 LABEL = "037-lifecycle"
 SLICE = (
-    "owned fixture launch, refusal, stop and second generation, plus restart with and "
-    "without rebuild on the same owned console, and the ordinary public reads on that "
-    "same first launch: launch compatibility, an entry stop resumed through "
-    "continue_execution, freshness, a bounded debuggee-activity window, and the same two "
-    "again after its existing stop, through each installed peer"
+    "cold idle and profile refusals, then one owned console launched with entry stop, "
+    "resumed and observed for freshness and activity, restarted without and with rebuild, "
+    "and stopped before the failed-prebuild control and natural EOF, through each installed peer"
 )
 OBSERVER = "tests.native_lifecycle_launch"
 CONTROLLED_ADAPTER = "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/ControlledDapAdapter.csproj"
@@ -72,10 +70,9 @@ OBSERVER_TIMEOUT = 2700
 BUILD_TIMEOUT = 1800
 
 LIMITS = (
-    "This is a diagnostic over one owned console fixture, not card acceptance. It records "
-    "what each installed peer did with one launch, an invalid launch profile, a corrupt "
-    "profile, a stop, a second generation, and a restart with and without rebuild; it does "
-    "not qualify the product and issues no receipt.",
+    "The full scope reuses one owned launch configuration for both restarts. The profile "
+    "refusals and the deliberately failing prebuild do not establish DAP startup rollback. "
+    "This is a diagnostic and issues no qualification receipt.",
     "A side that fails keeps its own raw frames, streams and identity and does not borrow "
     "the other side's outcome. A run with one missing consumer reports the gap and ends "
     "NOT_QUALIFIED instead of a passing outcome.",
@@ -98,8 +95,8 @@ LIMITS = (
     "The launch-compatibility verdict is read on an idle session before that side starts "
     "anything, so it describes the assembly the launch will run and reports no mutation. "
     "Freshness and the bounded activity window run on the first launch the run already "
-    "made, not on an extra start, and the same two tools run again after that session's "
-    "existing stop. The only deliberate mismatch compares a harmless label with that same "
+    "made, not on an extra start, and the same two tools run again after the terminal stop. "
+    "The only deliberate mismatch compares a harmless label with that same "
     "owned target; no other process is addressed.",
     "Activity is judged by new fixture output in the window, not by a nonzero counter: the "
     "output buffer is read before and after, and at least one new heartbeat line must have "
@@ -236,14 +233,17 @@ def restart_evidence(observation: dict) -> dict:
                 "label": restart.get("label"),
                 "rebuild": restart.get("rebuild"),
                 "replacedPid": restart.get("replacedPid"),
+                "replacedBirth": restart.get("replacedBirth"),
                 "pid": restart.get("pid"),
                 "birth": restart.get("birth"),
                 "startedUnixMs": restart.get("startedUnixMs"),
                 "buildReported": after.get("available") if isinstance(after, dict) else None,
                 "buildProject": after.get("projectPath") if isinstance(after, dict) else None,
-                "assemblyChanged": isinstance(before_bytes, dict)
-                and isinstance(after_bytes, dict)
-                and before_bytes.get("sha256") != after_bytes.get("sha256"),
+                "assemblyChanged": (
+                    before_bytes["sha256"] != after_bytes["sha256"]
+                    if all(isinstance(item, dict) and item.get("sha256") for item in (before_bytes, after_bytes))
+                    else None
+                ),
                 "metadata": restart.get("metadata"),
             }
         )
@@ -275,9 +275,9 @@ def restart_coverage(evidence: dict | None) -> dict:
         if not isinstance(restart, dict):
             continue
         rebuild = restart.get("rebuild")
-        if type(rebuild) is not bool or restart.get("pid") is None:
-            continue
-        if restart.get("pid") == restart.get("replacedPid"):
+        current = (restart.get("pid"), restart.get("birth"))
+        replaced = (restart.get("replacedPid"), restart.get("replacedBirth"))
+        if type(rebuild) is not bool or None in current or None in replaced or current == replaced:
             continue
         if rebuild:
             proven = (
@@ -285,7 +285,7 @@ def restart_coverage(evidence: dict | None) -> dict:
                 and restart.get("assemblyChanged") is True
             )
         else:
-            proven = restart.get("buildReported") is False
+            proven = restart.get("buildReported") is False and restart.get("assemblyChanged") is False
         routes[f"rebuild={'true' if rebuild else 'false'}"] = bool(proven)
     return routes
 
@@ -480,6 +480,7 @@ def observe_side(
     attached = None
     overlap = None
     cleanup = None
+    owned_lifecycle = None
     if observation.is_file():
         try:
             parsed = json.loads(observation.read_text(encoding="utf-8"))
@@ -493,6 +494,9 @@ def observe_side(
             attached = parsed.get("attach", stages.get("attach"))
             overlap = parsed.get("stopOverlap", stages.get("stopOverlap"))
             cleanup = parsed.get("cleanup", stages.get("cleanup"))
+            if plan.get("journey") == "full":
+                owned_lifecycle = {key: parsed.get(key, stages.get(key)) for key in
+                                   ("cold", "refusals", "restartEntries", "terminalStop", "failedStartup")}
     return {
         "label": label,
         "peer": plan["peer"],
@@ -513,6 +517,7 @@ def observe_side(
         "attach": attached,
         "stopOverlap": overlap,
         "cleanup": cleanup,
+        "ownedLifecycle": owned_lifecycle,
         "evidence": evidence,
         "streams": {
             "stdout": pair.tail_text(stdout),
@@ -631,6 +636,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "refusedRestarts": (record.get("restarts") or {}).get("refusedRestarts", []),
                 "observations": observation_coverage(record.get("observations")),
                 "attach": record.get("attach"),
+                **({"ownedLifecycle": record.get("ownedLifecycle")} if hashes.get("journey") == "full" else {}),
                 **({"stopOverlap": record.get("stopOverlap")} if hashes.get("journey") == "stop-overlap" else {}),
                 **({"cleanup": record.get("cleanup")} if hashes.get("journey") == "cleanup" else {}),
             }
@@ -657,9 +663,10 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "fixture can produce: the fixture prints nothing before its entry point, so "
                 "the stopped PID is bound to this run's own process by an OS read of the "
                 "descendants it spawned. That same lifetime is resumed through the ordinary "
-                "continue tool, proves its facts nonce/argv/env and heartbeat, and is stopped "
-                "once. Freshness and the bounded activity window run on it before that stop, "
-                "and the same two tools run again after it. The only deliberate mismatch "
+                "continue tool and proves its facts nonce/argv/env and heartbeat. Freshness and "
+                "the bounded activity window run on this first lifetime; in full, both saved "
+                "restarts replace it before the terminal stop. The idle reads follow that stop. "
+                "The only deliberate mismatch "
                 "compares a harmless label with that same owned target. A side that did not "
                 "reach a stage reports it as a gap for that side."
             ),

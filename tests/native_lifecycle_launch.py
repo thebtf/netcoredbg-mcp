@@ -84,6 +84,7 @@ BUILD_TARGET = "net8.0"
 # .NET assembly version components stop at 65534, so the rebuilding restart bumps the
 # staged project to one fixed, valid version instead of a random one.
 PROJECT_VERSION = "1.0.37"
+STARTUP_FAILURE_MARKER = "NCD037 deliberate prebuild failure"
 # The repository fixture the driver builds once. Its project and single source are staged
 # into the peer's project root so the peer's own build has something in scope to rebuild.
 FIXTURE_DIRECTORY = Path(__file__).resolve().parent / "fixtures" / "NativePauseApp"
@@ -437,10 +438,8 @@ def launch_request(
     is only a saved setting for a later restart: with ``pre_build`` false neither peer
     builds it now, and both require it before a restart may rebuild.
 
-    ``stop_at_entry`` is a per-call flag with the same default the peers use. Only the
-    observations journey sets it, and only on the one launch it will resume; every other
-    launch keeps the plain behaviour and the restart that follows reuses whatever this
-    launch saved.
+    ``stop_at_entry`` is saved with the launch configuration, so a restart of
+    that launch must also stop at entry.
     """
     request: dict[str, Any] = {
         "program": str(program),
@@ -1245,6 +1244,11 @@ async def resume_to_running(
     return {"call": outcome, "state": resumed, "pid": pid}
 
 
+def require_entry_identity(entry: dict[str, Any], row: dict[str, Any]) -> None:
+    require((entry["pid"], entry["birth"]) == (row["pid"], row["birth"]),
+            "The resumed fixture is not the entry-stopped lifetime")
+
+
 async def collect_lifetime(
     peer: Peer,
     owned: Owned,
@@ -1255,8 +1259,10 @@ async def collect_lifetime(
     """The facts and identity of the lifetime that stopped at entry and then resumed."""
     facts, text = await await_facts(peer, generation)
     owned.sample()
-    same = observations.require_same_lifetime(facts, int(at_entry["pid"]), program)
-    return {"facts": facts, "text": text, "identity": same}
+    observations.require_same_lifetime(facts, int(at_entry["pid"]), program)
+    row = need(owned.admit_bound(facts["pid"]), "The resumed fixture is not independently live")
+    require_entry_identity(at_entry, row)
+    return {"facts": facts, "text": text}
 
 
 async def finish_launch(
@@ -1326,6 +1332,7 @@ async def finish_launch(
         ),
         "state": state,
         "factsLine": facts_line(text, facts),
+        "osProcess": {**row, "cwd": observed_cwd, "arguments": observed_arguments},
     }
 
 
@@ -1403,6 +1410,8 @@ async def restart_and_observe(
     rebuild: bool,
     label: str,
     stages: dict[str, Any],
+    *,
+    stop_at_entry: bool = False,
 ) -> dict[str, Any]:
     """Restart the saved launch and prove both what persisted and what was replaced.
 
@@ -1445,6 +1454,14 @@ async def restart_and_observe(
             }
         )
         require(False, f"restart_debug(rebuild={rebuild}) was refused: {refusal}")
+    entry = None
+    if stop_at_entry:
+        program = Path(previous["program"])
+        attempt = stages.setdefault("restartEntries", {})[label] = {}
+        entry = attempt["entry"] = await entry_stop(peer, owned, program)
+        require((entry["pid"], entry["birth"]) != (previous["pid"], previous["birth"]),
+                "Restart stopped the old target at entry instead of replacing it")
+        attempt["resume"] = await resume_to_running(peer, program, entry)
     owned.sample()
     facts, text = await await_facts(
         peer,
@@ -1465,6 +1482,8 @@ async def restart_and_observe(
     )
 
     row = owned.retain(facts, label)
+    if entry is not None:
+        require_entry_identity(entry, row)
     require(
         (row["pid"], row["birth"]) != replaced,
         f"The restart kept the replaced process identity {replaced}",
@@ -1512,8 +1531,9 @@ async def restart_and_observe(
             f"{diagnostics_after}",
         )
         require(
-            diagnostics_after.get("success") is True,
-            f"The restart build did not succeed: {diagnostics_after}",
+            diagnostics_after.get("success") is True and diagnostics_after.get("command") == "build"
+            and diagnostics_after.get("configuration") == BUILD_CONFIGURATION,
+            f"The saved configuration did not report a successful restart build: {diagnostics_after}",
         )
         require(
             after["sha256"] != before["sha256"],
@@ -1537,6 +1557,7 @@ async def restart_and_observe(
         "birth": row["birth"],
         "startedUnixMs": facts["startedUnixMs"],
         "replacedPid": previous["pid"],
+        "replacedBirth": previous["birth"],
         "program": previous["program"],
         "cwd": facts["cwd"],
         "argv": facts["argv"],
@@ -1559,6 +1580,7 @@ async def restart_and_observe(
         "artifact": {"before": before, "after": after},
         "state": state,
         "factsLine": facts_line(text, facts),
+        "osProcess": {**row, "cwd": observed_cwd},
     }
 
 
@@ -1566,13 +1588,15 @@ async def stop_and_confirm(peer: Peer, owned: Owned, generation: str) -> dict[st
     """Stop the session, then prove this generation's fixture died and the peer answers."""
     is_error, body = await peer.call("stop_debug", {})
     refusal = refusal_of(is_error, body)
-    require(refusal is None, f"stop_debug was refused: {refusal}")
+    require(refusal is None and data_of(body).get("success") is True,
+            f"stop_debug did not report success: {refusal or body}")
     require(await owned.gone(generation), f"Generation {generation} survived stop_debug")
     idle = await await_idle(peer)
     return {
         "kind": body.get("kind") or "stop_debug_success",
         "generation": generation,
         "state": state_event(idle),
+        "idleState": idle,
         "remainingOwned": [row["pid"] for row in owned.remaining()],
         "liveFixtures": len(owned.live_fixtures()),
     }
@@ -1676,13 +1700,8 @@ async def observe_stopped(peer: Peer) -> dict[str, Any]:
         observations.request_freshness(require_active=True),
     )
     refusal = refusal_of(is_error, body)
-    if refusal is not None:
-        return {
-            "state": stopped,
-            "freshness": {"refused": refusal},
-            "activity": {"refused": None},
-        }
-    freshness = observations.require_stopped_freshness(observations.freshness(body))
+    freshness = ({"refused": refusal} if refusal is not None else
+                 observations.require_stopped_freshness(observations.freshness(body)))
 
     is_error, body = await peer.call(
         observations.ACTIVITY, observations.request_activity()
@@ -1708,9 +1727,11 @@ async def refusal_case(
         live_fixtures == [],
         f"A live fixture was observed despite the refusal: {live_fixtures}",
     )
-    require(state_event(await await_idle(peer)) == "idle", "A refusal changed the session state")
+    after = await await_idle(peer)
+    observations.require_not_live(after)
     return {
         "case": label,
+        "stateAfter": after,
         "profile": profile,
         "refusal": refusal,
         "fixtureStartObserved": False,
@@ -1736,12 +1757,58 @@ async def corrupt_profile_case(
         )
     finally:
         profile.write_bytes(original)
+    after = await await_idle(peer)
+    observations.require_not_live(after)
     return {
         "case": "corrupt-profile",
+        "stateAfter": after,
         "refusal": refusal,
         "fixtureStartObserved": False,
         "note": "no live fixture was observed after the refusal; a short-lived one is not excluded",
     }
+
+
+def require_failed_startup(reply, build, project_file, remaining):
+    require(refusal_of(*reply) is not None, "The failed startup was not refused")
+    require(build.get("success") is False and build.get("state") == "failed" and
+            build.get("command") == "build" and names_project(build, project_file) and
+            type(build.get("exitCode")) is int and build["exitCode"] != 0 and
+            any(STARTUP_FAILURE_MARKER in str(build.get(key, "")) for key in ("stdout", "stderr")),
+            f"The injected prebuild failure was not observed: {build}")
+    require(not remaining, f"An adapter or fixture survived the failed startup: {remaining}")
+
+
+async def failed_startup(peer: Peer, owned: Owned, program: Path, cwd: Path,
+                         project: Path, nonce: str, stages: dict[str, Any]) -> None:
+    project_file = project / PROJECT_FILE
+    original = project_file.read_bytes()
+    control = original.replace(b"</Project>", (
+        '  <Target Name="Ncd037RefuseStartup" BeforeTargets="CoreCompile">\n'
+        f'    <Error Text="{STARTUP_FAILURE_MARKER}" />\n'
+        '  </Target>\n</Project>'
+    ).encode("utf-8"), 1)
+    require(control != original, "Could not arm the staged project's build failure")
+    request = launch_request(program, cwd, f"{nonce}-failed-prebuild", project=project)
+    request["pre_build"] = True
+    report = stages["failedStartup"] = {"projectSha256": hashlib.sha256(control).hexdigest(),
+                                        "artifactBefore": artifact(program)}
+    project_file.write_bytes(control)
+    try:
+        reply = await peer.call("start_debug", request, timeout=RESTART_TIMEOUT)
+        report.update(isError=reply[0], reply=reply[1])
+        build = report["build"] = await read_build_report(peer)
+        idle = report["stateAfter"] = await await_idle(peer)
+        owned.sample()
+        remaining = report["remainingDebuggerProcesses"] = [
+            row for row in owned.remaining() if row["role"] in ("adapter", "fixture")
+        ]
+        require_failed_startup(reply, build, project_file, remaining)
+        observations.require_not_live(idle)
+        report["artifactAfter"] = artifact(program)
+        require(report["artifactBefore"]["sha256"] == report["artifactAfter"]["sha256"],
+                "The failed prebuild replaced the previously built assembly")
+    finally:
+        project_file.write_bytes(original)
 
 
 # ----------------------------------------------------------------------- driver
@@ -2294,23 +2361,20 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
             exited, "Terminate must report a terminal state and prove exit of the exact owned target before peer EOF")
 
 
-async def observe_restarts(peer: Peer, owned: Owned, program: Path, cwd: Path, nonce: str, stages: dict[str, Any]) -> None:
-    # Save the staged build project without rebuilding the initially launched console.
-    initial = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g2", project=cwd)
-    if stages["launches"]:
-        previous = stages["launches"][-1]
-        require((initial["pid"], initial["birth"]) != (previous["pid"], previous["birth"]),
-                "The restartable launch reused an earlier process identity")
-    stages["launches"].append(initial)
-    require(same_path(initial["program"], build_output(cwd)), "The restartable launch did not use the staged build output")
-    project_file = cwd / PROJECT_FILE
-    kept = await restart_and_observe(peer, owned, initial, project_file, rebuild=False, label=f"{nonce}-g2-kept", stages=stages)
+async def observe_restarts(peer: Peer, owned: Owned, initial: dict[str, Any], project: Path,
+                           stages: dict[str, Any], *, stop_at_entry: bool = False) -> dict[str, Any]:
+    require(same_path(initial["program"], build_output(project)),
+            "The restartable launch did not use the staged build output")
+    project_file = project / PROJECT_FILE
+    kept = await restart_and_observe(peer, owned, initial, project_file, rebuild=False,
+                                     label=f"{initial['label']}-kept", stages=stages, stop_at_entry=stop_at_entry)
     stages["restarts"].append(kept)
     # Rebuilding unchanged bytes cannot prove that the saved project was rebuilt.
-    mark_project_revision(cwd, PROJECT_VERSION)
-    rebuilt = await restart_and_observe(peer, owned, kept, project_file, rebuild=True, label=f"{nonce}-g2-built", stages=stages)
+    mark_project_revision(project, PROJECT_VERSION)
+    rebuilt = await restart_and_observe(peer, owned, kept, project_file, rebuild=True,
+                                        label=f"{initial['label']}-built", stages=stages, stop_at_entry=stop_at_entry)
     stages["restarts"].append(rebuilt)
-    stages["stops"].append(await stop_and_confirm(peer, owned, rebuilt["label"]))
+    return rebuilt
 
 
 async def journey(
@@ -2359,17 +2423,44 @@ async def journey(
     require(not missing, f"The installed peer does not advertise {missing}")
     owned.sample()
 
-    if inputs.journey == "full":
-        stages["refusals"].append(
-            await refusal_case(peer, owned, program, cwd, MISSING_PROFILE, "unknown-profile")
-        )
-        stages["refusals"].append(await corrupt_profile_case(peer, owned, profile, program, cwd))
-
     nonce = secrets.token_hex(6)
-    if inputs.journey != "restart":
-        await observe_launch_boundary(inputs, peer, owned, program, cwd, nonce, stages)
-    if inputs.journey in ("full", "restart"):
-        await observe_restarts(peer, owned, program, cwd, nonce, stages)
+    if inputs.journey == "full":
+        cold = stages["cold"] = {"state": await state_body(peer)}
+        owned.sample()
+        cold["processes"] = list(owned.known.values())
+        observations.require_not_live(cold["state"])
+        require(not any(row["role"] in ("adapter", "fixture") for row in owned.known.values()),
+                "The cold peer already had an observed adapter or fixture")
+        target_cwd = cwd / "launch cwd"
+        target_cwd.mkdir()
+        stages["refusals"].append(
+            await refusal_case(peer, owned, program, target_cwd, MISSING_PROFILE, "unknown-profile")
+        )
+        stages["refusals"].append(await corrupt_profile_case(peer, owned, profile, program, target_cwd))
+        initial = await observe_launch_boundary(inputs, peer, owned, program, target_cwd, nonce, stages, project=cwd)
+        final = await observe_restarts(peer, owned, initial, cwd, stages, stop_at_entry=True)
+        owned.sample()
+        adapters = [row for row in owned.known.values() if row["role"] == "adapter" and
+                    live(row["pid"], row["birth"]) is not None]
+        stages["terminalStop"] = terminal = {"target": final["osProcess"], "adaptersBefore": adapters}
+        require(live(final["pid"], final["birth"]) is not None and bool(adapters),
+                "The final owned fixture and stock adapter were not both live before terminal stop")
+        stages["stops"].append(await stop_and_confirm(peer, owned, final["label"]))
+        stages["stopped"] = await observe_stopped(peer)
+        owned.sample()
+        terminal["remainingBeforeEof"] = remaining = owned.remaining()
+        require(not any(row["role"] in ("adapter", "fixture") for row in remaining),
+                "A stock adapter or fixture survived the terminal stop")
+        await failed_startup(peer, owned, program, target_cwd, cwd, nonce, stages)
+    elif inputs.journey == "restart":
+        initial = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g2", project=cwd)
+        stages["launches"].append(initial)
+        final = await observe_restarts(peer, owned, initial, cwd, stages)
+        stages["stops"].append(await stop_and_confirm(peer, owned, final["label"]))
+    else:
+        first = await observe_launch_boundary(inputs, peer, owned, program, cwd, nonce, stages)
+        stages["stops"].append(await stop_and_confirm(peer, owned, first["label"]))
+        stages["stopped"] = await observe_stopped(peer)
 
     return {
         "peer": inputs.peer,
@@ -2392,35 +2483,19 @@ async def journey(
     }
 
 
-async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, nonce: str, stages: dict[str, Any]) -> None:
-    # The idle verdict describes the assembly the launch will run without mutating it.
+async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path,
+                                  nonce: str, stages: dict[str, Any], *, project: Path | None = None) -> dict[str, Any]:
     stages["inspection"] = await inspect_before_start(peer, program, inputs)
-    if inputs.journey == "observations":
-        # One launch, stopped at entry and resumed: the entry stop is the first real public
-        # stop this fixture can produce, and every later read addresses the same lifetime.
-        body = await start_session(
-            peer, program, cwd, f"{nonce}-g1", stop_at_entry=True
-        )
-        at_entry = await entry_stop(peer, owned, program)
-        stages["entry"] = at_entry
-        resumed = await resume_to_running(peer, program, at_entry)
-        stages["resume"] = resumed
-        collected = await collect_lifetime(peer, owned, program, f"{nonce}-g1", at_entry)
-        first = await finish_launch(
-            peer, owned, program, cwd, f"{nonce}-g1", collected, body
-        )
-    else:
-        first = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g1")
-        stages["entry"] = None
-        stages["resume"] = None
+    stages["artifactBeforeLaunch"] = artifact(program)
+    generation = f"{nonce}-g1"
+    body = await start_session(peer, program, cwd, generation, project=project, stop_at_entry=True)
+    at_entry = stages["entry"] = await entry_stop(peer, owned, program)
+    stages["resume"] = await resume_to_running(peer, program, at_entry)
+    collected = await collect_lifetime(peer, owned, program, generation, at_entry)
+    first = await finish_launch(peer, owned, program, cwd, generation, collected, body)
     stages["launches"].append(first)
-    # Freshness and a bounded activity window on this already-launched console, not a
-    # third start: the identity compared is the one this run retained from its own facts.
-    stages["observations"] = await observe_launched(peer, first, cwd)
-    stopped = await stop_and_confirm(peer, owned, first["label"])
-    stages["stops"].append(stopped)
-    # The same two tools against the idle session that stop already produced.
-    stages["stopped"] = await observe_stopped(peer)
+    stages["observations"] = await observe_launched(peer, first, project if project is not None else cwd)
+    return first
 
 
 async def observe(inputs: Inputs) -> dict[str, Any]:
@@ -2480,6 +2555,7 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
             {
                 "eof": spoken,
                 "remaining": remaining,
+                "observedProcesses": list(owned.known.values()),
                 "diagnostics": diagnostics,
                 "stages": stages,
                 "failure": None if failure is None else f"{type(failure).__name__}: {failure}",
@@ -2500,7 +2576,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         )
         raise failure
     assert outcome is not None
-    require(spoken["exit_code"] == 0, f"Unclean peer EOF: {spoken['exit_code']} {diagnostics}")
+    require(not spoken["escalated"] and spoken["exit_code"] == 0,
+            f"Unclean peer EOF: {spoken['exit_code']} {diagnostics}")
     require(not spoken["residual_stdout"].strip(), "Unexpected stdout after the last reply")
     require(not remaining, f"Owned processes outlived the peer: {remaining}")
     outcome["eof"] = {"exit_code": 0, "remaining": 0}
