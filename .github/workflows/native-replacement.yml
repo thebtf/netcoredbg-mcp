@@ -10,6 +10,7 @@ run-name: >-
       inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
@@ -62,6 +63,7 @@ on:
             inspection-adapter,
             values-stock,
             values-buffer,
+            values-controls,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -108,10 +110,14 @@ permissions:
 
 jobs:
   value-preflight:
-    name: State contract preflight / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && inputs.scope == 'preflight'
-    runs-on: windows-latest
+    name: ${{ inputs.scope == 'values-controls' && 'Value safety' || 'State contract preflight' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && (inputs.scope == 'preflight' || inputs.scope == 'values-controls')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'values-controls' && '["windows-x64","linux-x64"]' || '["windows-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -123,7 +129,12 @@ jobs:
             8.0.x
             10.0.x
       - name: Observe released value defaults and filtered paging
+        if: inputs.scope == 'preflight'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging|FullyQualifiedName~LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~VariablesPaging_|FullyQualifiedName~LegacyCompat_BreakpointsLocalsAndEvaluation_UseCurrentStoppedEpoch|FullyQualifiedName~LegacyCompat_InspectionUtilities_SnapshotDiffCollectionAndRetention'
+
+      - name: Check evaluation custody and refused artificial-buffer operations without a desktop
+        if: inputs.scope == 'values-controls'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyCompat_MemoryInspection_UnsupportedCapabilitiesDoNotWrite|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~LegacyCompat_WriteMemory_UnsupportedCapabilityDoesNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_InvalidInputAndForeignOwnerDoNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_ChangedStoppedEpochIsNotReportedOrReplayed|FullyQualifiedName~LegacyCompat_InspectionUtilities_InvalidatedSnapshotIsNotStored'
 
   value-installed:
     name: Installed ${{ inputs.scope == 'values-buffer' && 'synthetic buffer' || 'stock values' }} / ${{ matrix.platform }}
