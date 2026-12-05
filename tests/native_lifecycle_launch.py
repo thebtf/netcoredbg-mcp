@@ -2140,7 +2140,7 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
     require(proof["decoyExit"] == {"exitCode": 0, "forced": False}, "The decoy did not exit by its own request")
 
 
-def cleanup_process_scope(processes, peer, roots):
+def cleanup_process_scope(processes, peer, roots, baseline):
     children = {}
     for ident, row in processes.items():
         children.setdefault(tuple(row["parent"]), []).append(ident)
@@ -2157,7 +2157,8 @@ def cleanup_process_scope(processes, peer, roots):
             if parent == peer:
                 break
             require(parent in processes, "The cleanup owner has no recorded path to the MCP peer")
-            scope.add(parent)
+            if parent not in baseline:
+                scope.add(parent)
             parent = tuple(processes[parent]["parent"])
         require(parent == peer, "The cleanup owner's parent chain did not reach the MCP peer")
     return scope
@@ -2177,12 +2178,7 @@ def require_owned_cleanup(reply, remaining, *, repeated=False):
 
 
 async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any]) -> None:
-    target = await launch_and_observe(peer, owned, program, cwd, f"{secrets.token_hex(6)}-cleanup")
-    stages["launches"].append(target)
-    incarnation = (target["pid"], target["birth"])
-    require(live(*incarnation) is not None, "The original fixture did not survive until cleanup")
-    report = stages["cleanup"] = {"target": {"pid": incarnation[0], "birth": incarnation[1]},
-                                    "attempts": [], "processes": []}
+    report = stages["cleanup"] = {"attempts": [], "processes": []}
     recorded = {}
 
     def sample():
@@ -2195,14 +2191,23 @@ async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, st
                 report["processes"].append(record)
 
     sample()
-    adapters = [ident for ident, row in recorded.items() if row["role"] == "adapter" and live(*ident) is not None]
+    baseline = set(recorded)
+    report["beforeLaunch"] = sorted(baseline)
+    target = await launch_and_observe(peer, owned, program, cwd, f"{secrets.token_hex(6)}-cleanup")
+    stages["launches"].append(target)
+    incarnation = (target["pid"], target["birth"])
+    require(live(*incarnation) is not None and incarnation not in baseline, "Cleanup fixture was not the new live launch")
+    report["target"] = {"pid": incarnation[0], "birth": incarnation[1]}
+    sample()
+    adapters = [ident for ident, row in recorded.items() if ident not in baseline and
+                row["role"] == "adapter" and live(*ident) is not None]
     require(adapters, "No live adapter identity was established before cleanup")
     roots = (incarnation, *adapters)
     report["adapters"] = [{"pid": pid, "birth": birth} for pid, birth in adapters]
     for repeated in (False, True):
         reply = await peer.call("cleanup_processes", {"force": True})
         sample()
-        scope = cleanup_process_scope(recorded, owned.anchor, roots)
+        scope = cleanup_process_scope(recorded, owned.anchor, roots, baseline)
         descendants = [row for row in owned.remaining() if (row["pid"], row["birth"]) != owned.anchor]
         remaining = [row for row in descendants if (row["pid"], row["birth"]) in scope]
         report["attempts"].append({"isError": reply[0], "reply": reply[1], "remainingDescendants": descendants,
@@ -2306,7 +2311,8 @@ async def journey(
         require("cleanup_processes" in tools, "The installed peer lacks forced cleanup")
         await observe_cleanup(peer, owned, program, cwd, stages)
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
-                "protocol": initialized.get("protocolVersion"), "cleanup": stages["cleanup"], "stops": []}
+                "protocol": initialized.get("protocolVersion"), "cleanup": stages["cleanup"],
+                "launches": stages["launches"], "stops": []}
     if inputs.journey == "owner-tools":
         await observe_owner_tools(peer, owned, program, cwd, stages)
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,

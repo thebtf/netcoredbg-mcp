@@ -187,13 +187,15 @@ def test_owned_cleanup_requires_real_exit_and_idle_cleanup_cannot_claim_another_
 
 def test_cleanup_scope_excludes_peer_helpers_but_keeps_launched_wrappers_and_orphans():
     peer = (12, 100.0)
-    helper, wrapper, adapter, target, child = ((pid, 101.0) for pid in range(13, 18))
-    reused_parent_child = (18, 103.0)
+    helper, interpreter, wrapper, adapter, target, child = ((pid, 101.0) for pid in range(13, 19))
+    reused_parent_child = (19, 103.0)
     processes = {ident: {"parent": parent} for ident, parent in (
-        (helper, peer), (wrapper, peer), (adapter, wrapper), (target, adapter), (child, target),
+        (helper, peer), (interpreter, peer), (wrapper, interpreter), (adapter, wrapper), (target, adapter), (child, target),
         (reused_parent_child, (target[0], 102.0)),
     )}
-    assert observer.cleanup_process_scope(processes, peer, (target, adapter)) == {wrapper, adapter, target, child}
+    assert observer.cleanup_process_scope(processes, peer, (target, adapter), {peer, helper, interpreter}) == {
+        wrapper, adapter, target, child,
+    }
 
 
 # ------------------------------------------------------------------ admission
