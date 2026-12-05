@@ -79,7 +79,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private readonly Dictionary<string, Dictionary<int, long>> _legacyHitCounts = new(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private int _legacyHitCountLocations;
-    private int _legacyHitObservationActive;
+    private Task? _legacyHitObservation;
     private bool _legacyHitCountsIncomplete;
     private readonly ConcurrentDictionary<int, PendingRequest> _pending = new();
     private readonly TaskCompletionSource<bool> _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2685,12 +2685,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private void ScheduleLegacyBreakpointHit(int threadId, string context, LegacyBreakpointObservation[] captured)
     {
-        if (Interlocked.CompareExchange(ref _legacyHitObservationActive, 1, 0) != 0)
+        if (_legacyHitObservation is { IsCompleted: false })
         {
-            lock (_stateGate) _legacyHitCountsIncomplete = true;
+            _legacyHitCountsIncomplete = true;
             return;
         }
-        _ = Task.Run(async () =>
+        _legacyHitObservation = Task.Run(async () =>
         {
             try
             {
@@ -2740,11 +2740,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 }
             }
             catch (Exception) { lock (_stateGate) _legacyHitCountsIncomplete = true; }
-            finally { Volatile.Write(ref _legacyHitObservationActive, 0); }
         });
     }
 
-    internal bool LegacyHitCountsComplete { get { lock (_stateGate) return !_legacyHitCountsIncomplete && Volatile.Read(ref _legacyHitObservationActive) == 0; } }
+    internal Task WaitForLegacyHitObservationAsync()
+    {
+        lock (_stateGate) return _legacyHitObservation ?? Task.CompletedTask;
+    }
+
+    internal bool LegacyHitCountsComplete { get { lock (_stateGate) return !_legacyHitCountsIncomplete && _legacyHitObservation is not { IsCompleted: false }; } }
     internal bool LegacyHitCountsUnavailable { get { lock (_stateGate) return _legacyHitCountsIncomplete; } }
 
     internal Task<DapBreakpointUpdateResult> AddBreakpointAsync(string file, int line, CancellationToken cancellationToken) =>

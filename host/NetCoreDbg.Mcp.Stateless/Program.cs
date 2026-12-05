@@ -3449,6 +3449,7 @@ internal static partial class Program
 
                 var operation = lease?.AbortToken ?? traceToken;
                 await session.WaitForExecutionSettlementAsync().WaitAsync(operation).ConfigureAwait(false);
+                await session.WaitForLegacyHitObservationAsync().WaitAsync(operation).ConfigureAwait(false);
                 if (!session.IsStoppedContextCurrent(threadId, context)) return default;
                 var stack = await session.GetCallStackAsync(threadId, 0, 1, true, operation).ConfigureAwait(false);
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != context
