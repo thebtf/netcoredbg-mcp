@@ -43,6 +43,7 @@ from . import native_protocol_mux as mux
 from . import native_protocol_mux_journey as mux_journey
 from . import native_protocol_negotiation as negotiation
 from . import native_protocol_prompt_examples as prompt_examples
+from . import native_protocol_prompt_exception as prompt_exception
 from . import native_protocol_subscriptions as subscriptions
 from .installed_python_reference import (
     DIGEST,
@@ -102,6 +103,7 @@ async def capture(
     *,
     breakpoints_only: bool = False,
     prompt_examples_only: bool = False,
+    prompt_exception_only: bool = False,
 ) -> dict:
     """Record a whole content capture from one installed peer over its own frames.
 
@@ -113,6 +115,8 @@ async def capture(
     connection, so idle evidence is already recorded and its own claim about a
     debugger never covers this stage's launch.
     """
+    prompt_only = prompt_examples_only or prompt_exception_only
+    prompt_key = "promptException" if prompt_exception_only else "promptExamples"
     workspace.mkdir(parents=True)
     command_line = [str(executable), *arguments, "--project", str(fixture)]
     with stderr.open("wb") as diagnostics:
@@ -163,7 +167,7 @@ async def capture(
                 )
                 await wire.send(method="notifications/initialized", params={})
                 catalog, idle, record, binding = {}, None, None, None
-                if not (breakpoints_only or prompt_examples_only):
+                if not (breakpoints_only or prompt_only):
                     live = await subscriptions.capture(wire, fixture / "Marker.cs")
                     idle = subscriptions.summarize(live, wire.frames, fixture / "Marker.cs")
                     pair.save(evidence.with_name(executable.name + "-subscriptions.json"), {
@@ -188,11 +192,14 @@ async def capture(
                 require(all(name is not None for name in idle_names), "could not identify all idle descendants")
                 idle_children = sorted(name for name in idle_names if name is not None)
                 stage = None
-                if prompt_examples_only:
+                if prompt_only:
                     assert active is not None
                     require(not any(name.startswith("netcoredbg") for name in idle_children),
                             "the installed peer started a debugger before the prompt console journey")
-                    prompt_record = await prompt_examples.observe(wire, active, owner, sample_children)
+                    if prompt_exception_only:
+                        prompt_record = await prompt_exception.observe(wire, active, owner, sample_children, workspace)
+                    else:
+                        prompt_record = await prompt_examples.observe(wire, active, owner, sample_children)
                     pair.save(evidence.with_name(evidence.name.replace("-failure", "-observed")), prompt_record)
                 elif active is not None:
                     stage = await active_stage.observe(wire, active, breakpoints_only=breakpoints_only)
@@ -226,7 +233,7 @@ async def capture(
         except BaseException as error:
             failure = failure_record(executable.name, error, wire, stderr, observed, process.pid)
             if prompt_record is not None:
-                failure["promptExamples"] = prompt_record
+                failure[prompt_key] = prompt_record
             try:
                 await cleanup_failure(process, owner, observed, failure["eof"])
             except Exception as cleanup_error:
@@ -234,11 +241,11 @@ async def capture(
             finally:
                 pair.save(evidence, failure)
             raise
-    if not prompt_examples_only:
+    if not prompt_only:
         require((fixture / "Marker.cs").read_bytes() == FIXTURE, "the owned fixture changed during the run")
     return {
         "command": command_line,
-        **({"promptExamples": prompt_record} if prompt_examples_only else {}),
+        **({prompt_key: prompt_record} if prompt_only else {}),
         "arguments": arguments,
         "protocol": init["protocolVersion"],
         "catalog": catalog,
@@ -519,8 +526,9 @@ def summarize(
 
 def run(args: argparse.Namespace, checkout: Path) -> dict:
     scratch = scratch_root(args.platform, args.run_id, args.attempt)
-    output = (pair.owned_evidence(f"043-{prompt_examples.JOURNEY}", args.platform, args.run_id, args.attempt)
-              if args.journey == prompt_examples.JOURNEY else evidence_root(args.platform, args.run_id, args.attempt))
+    output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
+              if args.journey in (prompt_examples.JOURNEY, prompt_exception.JOURNEY)
+              else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
     scratch.mkdir()
@@ -554,15 +562,19 @@ def run_owned(args, checkout, scratch, output):
     adapter = work / "not-provisioned-debugger" if roots_only else pair.stock_adapter(args.platform, work)
     fixture = work / "fixture"
     prompt_examples_only = args.journey == prompt_examples.JOURNEY
+    prompt_exception_only = args.journey == prompt_exception.JOURNEY
+    prompt_only = prompt_examples_only or prompt_exception_only
     if not roots_only:
         fixture.mkdir()
-        if not prompt_examples_only:
+        if not prompt_only:
             (fixture / "Marker.cs").write_bytes(FIXTURE)
         (work / "logs").mkdir()
     full = args.journey == "full"
     breakpoints_only = args.journey == "breakpoints"
     active = {}
-    if full or breakpoints_only or prompt_examples_only:
+    if prompt_exception_only:
+        active = {side: prompt_exception.prepare(checkout, fixture / side) for side in SIDES}
+    elif full or breakpoints_only or prompt_examples_only:
         active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES}
 
     hashes = {
@@ -577,7 +589,8 @@ def run_owned(args, checkout, scratch, output):
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
         "stockAdapterSha256": None if roots_only else pair.sha256(adapter),
         "activeFixtures": {side: row["sources"] for side, row in active.items()},
-        "activeBreakpointLine": active["reference"]["breakpointLine"] if active else None,
+        "activeBreakpointLine": active.get("reference", {}).get("breakpointLine"),
+        **({"exceptionThrowLine": active["reference"]["throwLine"]} if prompt_exception_only else {}),
     }
     require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
 
@@ -607,13 +620,15 @@ def run_owned(args, checkout, scratch, output):
                       "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", result)
             return result
-        if full or breakpoints_only or prompt_examples_only:
+        if full or breakpoints_only or prompt_only:
             recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active,
                                              breakpoints_only=breakpoints_only,
-                                             prompt_examples_only=prompt_examples_only)
-        if prompt_examples_only:
-            summary = {**args.stamp, "slice": prompt_examples.JOURNEY, "hashes": hashes,
-                       "promptExamples": frames, "peerProcesses": {side: row.get("peerProcesses")
+                                             prompt_examples_only=prompt_examples_only,
+                                             prompt_exception_only=prompt_exception_only)
+        if prompt_only:
+            prompt_key = "promptException" if prompt_exception_only else "promptExamples"
+            summary = {**args.stamp, "slice": args.journey, "hashes": hashes,
+                       prompt_key: frames, "peerProcesses": {side: row.get("peerProcesses")
                                                                    for side, row in recorded.items()},
                        "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", summary)
@@ -782,8 +797,9 @@ def require_matching_breakpoint_updates(observations: dict) -> None:
 
 
 def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, *,
-                  breakpoints_only=False, prompt_examples_only=False):
+                  breakpoints_only=False, prompt_examples_only=False, prompt_exception_only=False):
     """Drive both installed peers, retaining raw evidence for each side."""
+    prompt_only = prompt_examples_only or prompt_exception_only
     recorded, frames = {}, {}
     for label, (peer, arguments, workspace) in sides.items():
         require(
@@ -803,7 +819,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
             path = env["PATH"].split(os.pathsep)
         stderr = work / "logs" / f"{label}.stderr"
         neg = []
-        if not (breakpoints_only or prompt_examples_only):
+        if not (breakpoints_only or prompt_only):
             probe = work / "negotiation" / label
             neg = asyncio.run(
                 negotiation.capture(
@@ -817,15 +833,16 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
                 f"this run declares {NEGOTIATION_DIALECTS} and must be updated to match",
             )
         prepared = active[label] if active else None
-        project_root = Path(prepared["source"]).parent if prompt_examples_only and prepared else fixture
+        project_root = Path(prepared["source"]).parent if prompt_only and prepared else fixture
         try:
             recorded[label] = asyncio.run(capture(
                 peer, arguments, project_root, workspace, env, stderr,
                 output / "raw" / f"{label}-failure.json", prepared,
                 breakpoints_only=breakpoints_only, prompt_examples_only=prompt_examples_only,
+                prompt_exception_only=prompt_exception_only,
             ))
         except Exception as error:
-            if not prompt_examples_only:
+            if not prompt_only:
                 raise
             recorded[label] = {}
             frames[label] = {"error": f"{type(error).__name__}: {error}"}
@@ -842,7 +859,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
             },
             "streams": {"stderr": pair.tail_text(stderr)},
         }
-        if prompt_examples_only:
+        if prompt_only:
             pair.save(output / "raw" / f"{label}.json", recorded[label])
             try:
                 binding = verify_frames(recorded[label], label)
@@ -850,8 +867,9 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
                 for name, digest in prepared["sources"].items():
                     require(active_stage.sha256(Path(prepared["source"]).with_name(name)) == digest,
                             f"the {label} console fixture changed: {name}")
-                frames[label] = {**asyncio.run(prompt_examples.verify(recorded[label], prepared)),
-                                 "rawFrameBinding": binding}
+                verified = (prompt_exception.verify(recorded[label], prepared, workspace) if prompt_exception_only
+                            else prompt_examples.verify(recorded[label], prepared))
+                frames[label] = {**asyncio.run(verified), "rawFrameBinding": binding}
             except Exception as error:
                 frames[label] = {"error": f"{type(error).__name__}: {error}"}
         else:
@@ -895,7 +913,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
     parser.add_argument("--journey", choices=("full", "mux", "encoding", "breakpoints", "roots-fallback",
-                                              prompt_examples.JOURNEY), default="full")
+                                              prompt_examples.JOURNEY, prompt_exception.JOURNEY), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
@@ -921,13 +939,18 @@ def main() -> None:
                         "encoding": len(SIDES) * NEGOTIATION_DIALECTS,
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
-                        prompt_examples.JOURNEY: len(SIDES) * CAPTURE_PROCESSES}[args.journey],
+                        prompt_examples.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
+                        prompt_exception.JOURNEY: len(SIDES) * CAPTURE_PROCESSES}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)
     if args.journey == prompt_examples.JOURNEY:
         print("NCD-043 PROMPT EXAMPLES CONSOLE " + json.dumps(summary["promptExamples"], separators=(",", ":")))
         prompt_examples.require_pair(summary["promptExamples"])
+        return
+    if args.journey == prompt_exception.JOURNEY:
+        print("NCD-043 PROMPT EXCEPTION CONSOLE " + json.dumps(summary["promptException"], separators=(",", ":")))
+        prompt_exception.require_pair(summary["promptException"])
         return
     if args.journey == "roots-fallback":
         print("NCD-043 ROOTS FALLBACK " + json.dumps(summary["rootsFallback"], separators=(",", ":")))

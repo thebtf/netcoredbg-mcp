@@ -9,6 +9,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging' && 'MCP build logging without a target / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress' && 'MCP request-scoped execution progress / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-examples-console' && 'MCP rendered Debug prompt on an owned console / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-exception-console' && 'MCP rendered Exception prompt on an owned throw / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
       inputs.card == 'NCD-033' && inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
@@ -128,6 +129,7 @@ on:
             build-logging,
             execution-progress,
             prompt-examples-console,
+            prompt-exception-console,
           ]
         default: full
       mcp_platform:
@@ -1745,7 +1747,7 @@ jobs:
   content:
     name: NCD-043 / ${{ matrix.platform }}
     env:
-      NCD_043_ARCHIVE_LABEL: ${{ inputs.mcp_journey == 'prompt-examples-console' && '043-prompt-examples-console' || '043' }}
+      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console') && format('043-{0}', inputs.mcp_journey) || '043' }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
@@ -1807,6 +1809,15 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install pytest==9.0.2
           python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_examples.py
+
+      - name: Verify rendered Exception prompt evidence reconstruction
+        if: inputs.mcp_journey == 'prompt-exception-console'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install pytest==9.0.2
+          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_exception.py
 
       - name: Run the installed content diagnostic
         shell: pwsh

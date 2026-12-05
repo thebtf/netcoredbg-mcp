@@ -1,0 +1,309 @@
+"""Observe the rendered Exception Investigation Protocol on one owned throw per peer."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from . import native_protocol_active as active
+from . import native_protocol_prompt_examples as prompt_examples
+from .installed_reference_consumer import PROTOCOL, require
+from .native_inspection_oracle import (PHASES, frame_coordinates, marker_lines, matches_execution_location,
+                                       read_journal, require_exception_info, require_exception_profile)
+from .native_inspection_runner import FIXTURE, data, top_fixture_frame
+from .native_protocol_content import encoded
+
+JOURNEY = "prompt-exception-console"
+PROMPT = {"name": "debug-exception"}
+TITLE = "## Exception Investigation Protocol"
+EPISODE = "caught-1"
+THROW = f"throw-{EPISODE}"
+SECTIONS = (
+    ("### Quick Path: One Call (preferred)", (("context", r"get_exception_context\(\)"),)),
+    ("### Step 1: Get Exception Details", (("info", r"get_exception_info\(\)"),)),
+    ("### Step 2: Get Stack Trace", (("stack", r"get_call_stack\(\)"),)),
+    ("### Step 3: Inspect Local State", (("scopes", r"get_scopes\((?P<reference>frame_id)=<from step 2>\)"),
+                                         ("variables", r"get_variables\((?P<reference>variables_reference)=<from scopes>\)"))),
+    ("### Step 4: Check Recent Output", (("tail", r"get_output_tail\((?P<key>lines)=(?P<value>30)\)"),)),
+)
+
+
+def prepare(checkout, directory):
+    fixture = checkout / "tests" / "fixtures" / FIXTURE
+    directory.mkdir()
+    files = ("Program.cs", f"{FIXTURE}.csproj")
+    for name in files:
+        (directory / name).write_bytes((fixture / name).read_bytes())
+    source = directory / files[0]
+    markers = marker_lines(source)
+    return {"sources": {name: active.sha256(directory / name) for name in files}, "source": str(source),
+            "buildProject": str(directory / files[1]),
+            "program": str(directory / "bin" / "Debug" / "net8.0" / f"{FIXTURE}.dll"),
+            "setupLine": markers["B_AFTER_FILTERED"], "throwLine": markers["B_THROW"]}
+
+
+def examples(exchange):
+    request, response = exchange["request"], exchange["response"]
+    require(request.get("method") == "prompts/get" and request.get("params") == PROMPT
+            and type(request.get("id")) is int and type(response.get("id")) is int and response["id"] == request["id"],
+            "wire does not contain the expected Exception prompt exchange")
+    messages = prompt_examples.result(exchange).get("messages")
+    if not isinstance(messages, list) or len(messages) != 3:
+        raise ValueError("Exception prompt must render three messages")
+    for message, role in zip(messages, ("user", "assistant", "user")):
+        content = message.get("content") if isinstance(message, dict) else None
+        require(isinstance(content, dict) and message.get("role") == role and content.get("type") == "text"
+                and isinstance(content.get("text"), str), "invalid rendered Exception prompt conversation")
+    lines = messages[2]["content"]["text"].splitlines()
+    require(lines and lines[0] == TITLE and lines.count(TITLE) == 1, "not the rendered Exception Investigation Protocol")
+    found = {}
+    last = 0
+    for heading, calls in SECTIONS:
+        require(lines.count(heading) == 1 and lines.index(heading) > last,
+                f"missing, repeated or moved Exception prompt section: {heading}")
+        last = lines.index(heading)
+        end = next((i for i in range(last + 1, len(lines)) if lines[i].startswith("#")), len(lines))
+        fences = [i for i in range(last + 1, end) if lines[i] == "```"]
+        require(len(fences) == 2 and fences[1] - fences[0] == len(calls) + 1,
+                f"missing or altered Exception prompt example block: {heading}")
+        for i, (label, pattern) in enumerate(calls, start=fences[0] + 1):
+            match = re.fullmatch(pattern, lines[i])
+            if match is None:
+                raise ValueError(f"altered or moved Exception prompt example: {label}")
+            groups = match.groupdict()
+            literal = match[0]
+            arguments = {groups["key"]: int(groups["value"])} if "key" in groups else {}
+            found[label] = {"promptRequestId": request["id"], "messageIndex": 2, "heading": heading,
+                            "line": i + 1, "column": 1, "renderedLine": lines[i], "literal": literal,
+                            "params": {"name": literal.partition("(")[0], "arguments": arguments}}
+            if "reference" in groups:
+                found[label]["referenceArgument"] = groups["reference"]
+    return found
+
+
+def stop(body, reason, pid=None):
+    state = data(body, state="stopped")
+    actual_pid = active.candidate_pid(state)
+    thread = state.get("currentThreadId")
+    timestamp = state.get("lastStopAt")
+    require(state.get("state") == "stopped" and state.get("stopReason") == reason
+            and actual_pid is not None and actual_pid > 0 and (pid is None or actual_pid == pid)
+            and type(thread) is int and thread > 0 and type(timestamp) in (int, float) and timestamp > 0,
+            f"missing owned {reason} stop")
+    return actual_pid, thread, timestamp
+
+
+def journal_rows(text, nonce, identity):
+    return read_journal(text.encode("utf-8"), nonce=nonce, target=(identity["pid"], identity["createTime"]), closed=True)
+
+
+async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False):
+    rendered = examples(await call("prompts/get", PROMPT))
+
+    async def tool(name, arguments, **extra):
+        exchange = await call("tools/call", {"name": name, "arguments": arguments, **extra})
+        reply = exchange["response"]
+        value = active.payload(reply)
+        active.refusal(value, name, reply)
+        return exchange["request"]["id"], value
+
+    async def setup(name, **arguments):
+        return (await tool(name, arguments))[1]
+
+    async def example(label, reference=None):
+        row = rendered[label]
+        params = row["params"]
+        if reference is not None:
+            params["arguments"][row["referenceArgument"]] = reference
+        row["toolRequestId"], value = await tool(**params)
+        return data(value, state="stopped")
+
+    source = Path(prepared["source"])
+    _, launched = await tool("start_debug", {
+        "program": prepared["program"], "cwd": str(source.parent), "pre_build": True, "stop_at_entry": True,
+        "build_project": prepared["buildProject"], "build_configuration": "Debug",
+        "env": {"NCD038_ORACLE_DIR": workspace, "NCD038_ORACLE_NONCE": nonce},
+    }, _meta={"progressToken": "owned-exception-start"})
+    require(data(launched).get("success") is True, "inspection fixture launch was not acknowledged")
+    for _ in range(active.SETTLE_ATTEMPTS):
+        entry = await setup("get_debug_state")
+        if entry.get("state") == "stopped":
+            break
+        require(entry.get("state") == "running", "fixture left the launch before its entry stop")
+        if live:
+            await asyncio.sleep(active.SETTLE_INTERVAL)
+    else:
+        raise ValueError("owned inspection fixture did not reach its entry stop")
+    pid, _, entry_at = stop(entry, "entry")
+    identity = bind_owner(entry["data"])
+    require(not await witness("entry"), "fixture ran before the observed entry stop")
+
+    await setup("add_breakpoint", file=str(source), line=prepared["setupLine"])
+    checkpoint = await setup("continue_execution")
+    require(checkpoint.get("state") == "stopped" and checkpoint.get("reason") == "breakpoint"
+            and (checkpoint.get("location") or {}).get("line") == prepared["setupLine"]
+            and prompt_examples.same_source((checkpoint.get("location") or {}).get("file"), str(source)),
+            "did not reach the owned fixture checkpoint before enabling caught exceptions")
+    configured = data(await setup("configure_exceptions", filters=["all"]), state="stopped")
+    require(configured.get("configured") is True and configured.get("filters") == ["all"],
+            "adapter did not acknowledge breaking on caught exceptions")
+    thrown = await setup("continue_execution")
+    _, thread, throw_at = stop(await setup("get_debug_state"), "exception", pid)
+    require(thrown.get("reason") == "exception" and type(thrown.get("thread_id")) is int
+            and thrown["thread_id"] == thread and throw_at > entry_at, "continue did not reach a fresh owned exception stop")
+    journal = await witness("exception")
+    rows = journal_rows(journal, nonce, identity)
+    expected = PHASES["inspection-b"][:PHASES["inspection-b"].index(THROW) + 1]
+    require(tuple(phase for phase in rows if rows[phase]["thread"] == "inspection-b") == expected
+            and set(rows) <= {*expected, "a-ready"}, "journal did not end at the exact outstanding caught throw")
+
+    context = await example("context")
+    info = await example("info")
+    stack = await example("stack")
+    top = top_fixture_frame({"state": "stopped", "data": stack}, lambda line: type(line) is int and line == prepared["throwLine"],
+                            source, lambda name: isinstance(name, str) and re.match(r"^NativeInspectApp\.Program\.Throw(?:\(|$)", name))
+    require(type(top.get("id")) is int and top["id"] >= 0 and matches_execution_location(thrown, top),
+            "manual stack did not resolve the actual exception movement location")
+    require_exception_info(info, EPISODE, "always")
+    require_exception_profile(context, thread, top, EPISODE, 10, True, True)
+    require(context["exception"]["details"] == info["details"] and len(stack["frames"]) >= len(context["frames"])
+            and all(frame_coordinates(a) == frame_coordinates(b) for a, b in zip(context["frames"], stack["frames"])),
+            "quick context and manual reads disagree about the same throw")
+
+    scopes = await example("scopes", top["id"])
+    locals_refs = [row.get("variablesReference") for row in scopes if row.get("name") == "Locals"]
+    require(len(locals_refs) == 1 and type(locals_refs[0]) is int and locals_refs[0] > 0,
+            "manual scopes did not produce one live Locals reference")
+    variables = await example("variables", locals_refs[0])
+    episodes = [row.get("value") for row in variables if row.get("name") == "episode"]
+    require(episodes == [f'"{EPISODE}"'], "manual variables did not identify the actual throw episode")
+
+    tail = await example("tail")
+    total, returned, output = (tail.get(key) for key in ("total_lines", "returned_lines", "output"))
+    limit = rendered["tail"]["params"]["arguments"]["lines"]
+    require(isinstance(output, str) and type(total) is int and type(returned) is int
+            and returned == min(total, limit) == len(output.splitlines()), "invalid rendered output-tail line accounting")
+    phases = [line.removeprefix("NCD038:") for line in output.splitlines() if line.startswith("NCD038:")]
+    worker_phases = tuple(phase for phase in phases if phase != "a-ready")
+    require(bool(worker_phases) and worker_phases == expected[-len(worker_phases):]
+            and all(phase in rows for phase in phases),
+            "rendered tail did not show the journaled throw in order")
+
+    require(stop(await setup("get_debug_state"), "exception", pid) == (pid, thread, throw_at),
+            "the prompt's reads did not stay on the original throw")
+    stop_id, final = await tool("stop_debug", {})
+    require(final.get("state") == "idle", "stop_debug did not return the exception session to idle")
+    require(await witness("cleanup") == journal, "fixture advanced past the observed throw during cleanup")
+    return {"examples": rendered, "frame": top, "threadId": thread, "exception": info, "outputPhases": phases,
+            "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE}
+
+
+async def observe(wire, prepared, peer, sample_children, workspace):
+    nonce = uuid4().hex
+    journal = Path(workspace) / f"{nonce}.jsonl"
+    gate = Path(workspace) / f"{nonce}.b-begin.release"
+    record = {"prepared": prepared, "launchTime": None, "identity": None, "cleanup": None, "error": None,
+              "workspace": str(workspace), "nonce": nonce, "journal": {}}
+    needs_stop = False
+
+    async def call(method, params):
+        nonlocal needs_stop
+        name = params.get("name") if method == "tools/call" else None
+        if name == "start_debug":
+            record["launchTime"] = time.time()
+            needs_stop = True
+        elif name == "stop_debug":
+            sample_children()
+            needs_stop = False
+        exchange = await wire.call(method, params)
+        if name == "start_debug" and Path(prepared["program"]).is_file():
+            record["builtProgramSha256"] = active.sha256(Path(prepared["program"]))
+        return exchange
+
+    def bind(state):
+        sample_children()
+        identity = active.bind_identity(state, peer, prepared, record["launchTime"])
+        record["identity"] = identity
+        require(identity["error"] is None, f"cannot bind the owned inspection fixture: {identity['error']}")
+        return identity
+
+    async def witness(phase):
+        if phase == "cleanup":
+            record["cleanup"] = await active.termination(record["identity"])
+        text = journal.read_bytes().decode("utf-8") if journal.is_file() else ""
+        record["journal"][phase] = text
+        if phase == "entry" and not text:
+            gate.touch(exist_ok=False)
+        return text
+
+    try:
+        record["observed"] = await exercise(call, bind, witness, prepared, str(workspace), nonce, live=True)
+    except Exception as error:
+        record["error"] = f"{type(error).__name__}: {error}"
+        if needs_stop:
+            try:
+                reply = (await call("tools/call", {"name": "stop_debug", "arguments": {}}))["response"]
+                active.refusal(active.payload(reply), "cleanup stop_debug", reply)
+            except Exception as cleanup_error:
+                record["cleanupStopError"] = f"{type(cleanup_error).__name__}: {cleanup_error}"
+    finally:
+        if record["identity"] is not None and record["cleanup"] is None:
+            record["cleanup"] = await active.termination(record["identity"])
+    return record
+
+
+async def verify(side, prepared, workspace):
+    record = side["promptException"]
+    require(record["error"] is None, f"exception prompt stopped: {record['error']}")
+    require(record["prepared"] == prepared and record["workspace"] == str(workspace)
+            and isinstance(record["nonce"], str) and re.fullmatch(r"[0-9a-f]{32}", record["nonce"]) is not None, "exception fixture identity changed")
+    eof = side["eof"]
+    require(eof["natural"] is True and eof["forced"] is False and type(eof["exit_code"]) is int
+            and eof["exit_code"] == 0 and type(eof["remaining_observed_processes"]) is int
+            and eof["remaining_observed_processes"] == 0 and eof["stdout_residue"] == "",
+            "exception prompt peer did not close at clean EOF")
+    exchanges = iter(prompt_examples.ordered_exchanges(side["frames"]))
+    init = next(exchanges, None)
+    require(init is not None and init["request"].get("method") == "initialize"
+            and init["request"]["params"].get("protocolVersion") == prompt_examples.result(init).get("protocolVersion") == PROTOCOL,
+            "exception prompt did not negotiate the installed protocol")
+
+    async def call(method, params):
+        exchange = next(exchanges, None)
+        require(exchange is not None and exchange["request"].get("method") == method
+                and encoded(exchange["request"].get("params")) == encoded(params),
+                f"wire does not contain the expected {method} {params}")
+        return exchange
+
+    def bind(state):
+        identity, launched = record["identity"], record["launchTime"]
+        require(isinstance(identity, dict) and identity.get("error") is None
+                and type(identity.get("pid")) is int and identity["pid"] == active.candidate_pid(state)
+                and type(launched) in (int, float) and type(identity.get("createTime")) in (int, float)
+                and active.born_after(identity["createTime"], launched), "missing bound exception fixture identity")
+        return identity
+
+    async def witness(phase):
+        return record["journal"][phase]
+
+    observed = await exercise(call, bind, witness, prepared, str(workspace), record["nonce"])
+    require(next(exchanges, None) is None, "extra request in the exception prompt wire")
+    require(encoded(observed) == encoded(record["observed"]), "stored exception prompt evidence does not match the raw wire")
+    cleanup, digest = record["cleanup"], record.get("builtProgramSha256")
+    require(isinstance(cleanup, dict) and cleanup.get("pid") == record["identity"]["pid"]
+            and cleanup.get("terminated") is True and cleanup.get("error") is None,
+            "the bound exception fixture was not observed gone at cleanup")
+    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "missing hash for the built inspection fixture")
+    return {**observed, "identity": record["identity"], "cleanup": cleanup, "builtProgramSha256": digest,
+            "cleanEof": True}
+
+
+def require_pair(observations):
+    require(observations.keys() == {"reference", "candidate"}
+            and all(row.get("cleanEof") is True for row in observations.values()),
+            "both installed peers must complete the rendered exception prompt journey")
+    require(len({(row["identity"]["pid"], row["identity"]["createTime"]) for row in observations.values()}) == 2,
+            "the installed peers reused one exception fixture lifetime")
