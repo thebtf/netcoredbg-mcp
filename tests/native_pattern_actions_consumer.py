@@ -268,8 +268,9 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
 
 
 UNREADABLE_SELECTOR_ERROR = "The complete bounded selector or element identity could not be read."
+UIA_E_ELEMENTNOTAVAILABLE = -2147220991
 INVALID_SELECTION_MODE_ERROR = "FlaUI bridge error: Internal error: Unknown multi_select mode. Use 'replace' or 'add'."
-AMBIGUOUS_READ = {"automation_id": "AmbiguousReadMarker", "root_id": "ScopedRoot"}
+AMBIGUOUS_READ = {"automation_id": "AmbiguousReadMarker", "root_id": "AmbiguousReadScope"}
 FIRST_MATCH_NAMES = ("First scoped match", "Second scoped match")
 PROVIDER_BOUNDARY_REQUESTS = {
     "invalid-mode": (("ui_select_items", {"automation_id": LIST, "indices": [0], "mode": "not-a-mode"}),),
@@ -316,21 +317,34 @@ def provider_boundary_observation(case, reply, before, after):
 
 def require_first_match_witness(observed, bound):
     require_invoke_window(observed, bound)
-    require(observed.get("rootId") == AMBIGUOUS_READ["root_id"] and observed.get("readMatches") == list(FIRST_MATCH_NAMES),
-            "independent UIA client did not observe both matching children in the owned root")
+    require(observed.get("rootId") == AMBIGUOUS_READ["root_id"] and observed.get("readMatches") == list(FIRST_MATCH_NAMES) and
+            observed.get("windowMatches") == ["Outside requested scope", *FIRST_MATCH_NAMES],
+            "independent UIA client did not distinguish the two scoped matches from the preceding outside match")
 
 
 def require_selector_fault_witness(observed, bound, *, armed):
     require_invoke_window(observed, bound)
     require(observed.get("unaffectedId") == TOGGLE, "the unaffected control is not readable on the same window")
+    runtime_id = observed.get("runtimeId")
+    require(isinstance(runtime_id, list) and 0 < len(runtime_id) <= 64 and all(type(part) is int for part in runtime_id),
+            "independent UIA client did not identify the exact automation element")
     if armed:
         error = observed.get("propertyError")
         require("property" not in observed and isinstance(error, dict) and isinstance(error.get("type"), str) and
-                type(error.get("hresult")) is int and error["hresult"] < 0,
+                error.get("hresult") == UIA_E_ELEMENTNOTAVAILABLE,
                 "independent UIA client did not observe the armed property read fail")
     else:
         require("propertyError" not in observed and observed.get("property") == "ArmableSelectorWitness",
                 "independent UIA client did not resolve the original readable property")
+    return runtime_id
+
+
+def require_armed_getter(before, confirmed):
+    old, new = (row.get("selectorFaultReads") for row in (before, confirmed))
+    require(before.get("selectorFaultArmed") is True and confirmed.get("selectorFaultArmed") is True and
+            type(old) is int and type(new) is int and 0 <= old < new and
+            before["patternControls"] == confirmed["patternControls"] and before["input"] == confirmed["input"],
+            "independent property failure was not witnessed by the armed getter before the action")
 
 
 async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *, edges):
@@ -341,19 +355,22 @@ async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *
     witness_log(decoy.directory, "before-provider-boundaries", witness[1], next_request=wire.next_id)
     async def fault_witness(phase, armed):
         observed = await inspect_owned_patterns(bound, proof="SelectorFault")
-        require_selector_fault_witness(observed, bound, armed=armed)
+        runtime_id = require_selector_fault_witness(observed, bound, armed=armed)
         witness_log(directory, "provider-boundaries/unreadable/" + phase, observed, next_request=wire.next_id)
+        return runtime_id
 
     for name, requests in PROVIDER_BOUNDARY_REQUESTS.items():
         key = "provider-boundaries/" + name
         if name == "unreadable":
             if recorder.side == "reference":
                 continue
-            await fault_witness("before", False)
+            fault_runtime_id = await fault_witness("before", False)
         action = {"first-match": "add-ambiguous-read", "unreadable": "arm-selector-fault"}.get(name, "pattern-sample")
         before = await oracle.snapshot(bound, wire.next_id, label=key, action=action)
         if name == "unreadable":
-            await fault_witness("armed", True)
+            require(await fault_witness("armed", True) == fault_runtime_id, "selector fault changed its runtime identity")
+            confirmed = await oracle.snapshot(bound, wire.next_id, label=key + "/observed")
+            require_armed_getter(before, confirmed)
         if name == "first-match":
             matches = await inspect_owned_patterns(bound, proof="ReadMatches")
             require_first_match_witness(matches, bound)
@@ -362,12 +379,15 @@ async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *
         for tool, args in requests:
             reply = await call(wire, tool, args)
             after = await oracle.snapshot(bound, wire.next_id, label=key)
+            if name == "unreadable":
+                require_armed_getter(confirmed, after)
             facts.append(provider_boundary_observation(name, reply, before, after))
             calls.append(reply)
             before = after
         if name == "unreadable":
             await oracle.snapshot(bound, wire.next_id, label=key + "/disarmed", action="disarm-selector-fault")
-            await fault_witness("restored", False)
+            require(await fault_witness("restored", False) == fault_runtime_id,
+                    "disarming the fault replaced the original automation element")
         record_key = "candidate-safety/unreadable-selector" if name == "unreadable" else key
         recorder.record(record_key, "exact request and unchanged independent boundary receiver", {"cases": facts}, calls)
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)

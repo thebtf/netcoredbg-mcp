@@ -38,6 +38,21 @@ def compare_pair(left, right, tools):
     return left.merge(right, sorted(left.rows))
 
 
+def save_boundary_diagnostic(output, label, side, rows) -> None:
+    from .native_provider_evidence import bind_stage_rows, original_tool_pairs, replay_provider_boundary_stage, require_single_lifetime
+    from .native_window_discovery_consumer import state
+    with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as handle:
+        samples = [json.loads(line) for line in handle]
+    first = next(mark["observation"] for mark in samples if mark["label"] == "provider-boundaries/invalid-mode")
+    bound = state(first, required=("main",))
+    originals = original_tool_pairs(load(output / f"{label}-wire.json"))
+    with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as handle:
+        origins = bind_stage_rows(rows, originals, map(json.loads, handle), bound)
+    wire_lifetime = require_single_lifetime(originals, origins)
+    replay_provider_boundary_stage(rows, origins, originals, (samples, bound), side)
+    save(output / f"{label}-provider-boundaries.json", {"cases": rows, "origins": origins, "lifetime": wire_lifetime})
+
+
 def diagnostic_profiles(selection):
     if selection == "both":
         return ("primary", "fallback")
@@ -350,25 +365,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         lifetime_frames = require_single_lifetime(originals, origins)
                         save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
                     if boundary_diagnostic:
-                        from .native_provider_evidence import bind_stage_rows, original_tool_pairs, replay_provider_boundary, require_single_lifetime
-                        from .native_window_discovery_consumer import state
-
-                        rows = {key: {"facts": row["facts"], "calls": row["raw"]} for key, row in observed.rows.items()}
-                        expected = {"provider-boundaries/first-match": "first-match", "provider-boundaries/invalid-mode": "invalid-mode"}
-                        if side == "candidate":
-                            expected["candidate-safety/unreadable-selector"] = "unreadable"
-                        require(rows.keys() == expected.keys(), "incomplete boundary diagnostic cases")
-                        with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as handle:
-                            samples = [json.loads(line) for line in handle]
-                        first = next(mark["observation"] for mark in samples if mark["label"] == "provider-boundaries/invalid-mode")
-                        bound = state(first, required=("main",))
-                        originals = original_tool_pairs(load(output / f"{label}-wire.json"))
-                        with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as handle:
-                            origins = bind_stage_rows(rows, originals, map(json.loads, handle), bound)
-                        lifetime = require_single_lifetime(originals, origins)
-                        for key, case in expected.items():
-                            replay_provider_boundary(case, rows[key], (samples, bound))
-                        save(output / f"{label}-provider-boundaries.json", {"cases": rows, "origins": origins, "lifetime": lifetime})
+                        save_boundary_diagnostic(output, label, side,
+                            {key: {"facts": row["facts"], "calls": row["raw"]} for key, row in observed.rows.items()})
                     if stamp["journey"] == "selection-removal":
                         row = observed.rows["tool:ui_select_items"]
                         save(output / f"{label}-selection-removal.json", {"calls": row["raw"], "facts": row["facts"]})

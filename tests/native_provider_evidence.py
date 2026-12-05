@@ -476,7 +476,8 @@ def released_provider_call(pair):
 
 def replay_provider_boundary(case, row, journal):
     from .native_pattern_actions_consumer import (PROVIDER_BOUNDARY_REQUESTS, provider_boundary_observation,
-                                                 require_first_match_witness, require_selector_fault_witness)
+                                                 require_armed_getter, require_first_match_witness,
+                                                 require_selector_fault_witness)
 
     samples, bound = journal
     label = "provider-boundaries/" + case
@@ -503,25 +504,44 @@ def replay_provider_boundary(case, row, journal):
         require_first_match_witness(order[1]["observation"], bound)
     if case == "unreadable":
         reading = [(idx, mark) for idx, mark in enumerate(samples) if mark["label"].startswith(label + "/")]
-        phases = ("before", "armed", "disarmed", "restored")
+        phases = ("before", "armed", "observed", "disarmed", "restored")
         require([mark["label"] for _, mark in reading] == [label + "/" + phase for phase in phases] and
-                [mark["nextRequest"] for _, mark in reading] == [ids[0], ids[0], ids[0] + 1, ids[0] + 1],
+                [mark["nextRequest"] for _, mark in reading] == [ids[0]] * 3 + [ids[0] + 1] * 2,
                 "provider property failure was not observed on the exact action boundary")
-        pre, armed, disarmed, restored = (index for index, _ in reading)
+        pre, armed, observed, disarmed, restored = (index for index, _ in reading)
         first = next(index for index, mark in enumerate(samples) if mark is marks[0])
         last = next(index for index, mark in enumerate(samples) if mark is marks[-1])
-        released = reading[2][1]["observation"]
-        released_state = state(released, required=("main",))
-        require(pre < first < armed < last < disarmed < restored and
-                released.get("selectorFaultArmed") is False and released["seq"] > observations[-1]["seq"] and
-                all(released_state[key] == bound[key] for key in ("pid", "started", "windows", "input")),
-                "provider selector fault was not armed and then restored on the same receiver")
-        for index, armed_read in ((0, False), (1, True), (3, False)):
-            require_selector_fault_witness(reading[index][1]["observation"], bound, armed=armed_read)
+        confirmed, released = (reading[index][1]["observation"] for index in (2, 3))
+        require(pre < first < armed < observed < last < disarmed < restored and
+                observations[0]["seq"] < confirmed["seq"] < observations[-1]["seq"] < released["seq"] and
+                released.get("selectorFaultArmed") is False, "provider selector fault was not armed and restored in order")
+        for extra in (confirmed, released):
+            actual = state(extra, required=("main",))
+            require(all(actual[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                    "provider selector fault sample belongs to another receiver")
+        runtime_ids = [require_selector_fault_witness(reading[index][1]["observation"], bound, armed=is_armed)
+                       for index, is_armed in ((0, False), (1, True), (4, False))]
+        require(runtime_ids[0] == runtime_ids[1] == runtime_ids[2], "selector fault was rebound to another automation element")
+        require_armed_getter(observations[0], confirmed)
+        require_armed_getter(confirmed, observations[-1])
     facts = [provider_boundary_observation(case, released_provider_call(pair), observations[index], observations[index + 1])
              for index, pair in enumerate(calls)]
     require(row["facts"] == {"cases": facts}, "saved provider boundary facts differ from raw evidence")
     return ids
+
+
+def replay_provider_boundary_stage(rows, origins, originals, journal, side):
+    pairs = {"provider-boundaries/invalid-mode": "invalid-mode", "provider-boundaries/first-match": "first-match"}
+    if side == "candidate":
+        pairs["candidate-safety/unreadable-selector"] = "unreadable"
+    require(rows.keys() == pairs.keys(), "incomplete provider boundary cases")
+    brackets = {(origins[key]["firstRequest"], origins[key]["nextStageRequest"]) for key in pairs}
+    require(len(brackets) == 1, "provider boundary cases did not share one decoy bracket")
+    start, end = next(iter(brackets))
+    wanted = [ident for key in pairs for ident in origins[key]["requestIds"]]
+    require([ident for ident in originals if start <= ident < end] == wanted,
+            "unexpected original request or retry in the provider boundary stage")
+    return {key: replay_provider_boundary(case, rows[key], journal) for key, case in pairs.items()}
 
 
 def require_read_only_range_probe(wire, originals, origin, journal):
@@ -1071,14 +1091,12 @@ def review_capture(output, source):
                                                                       wire, originals, lifetime, journal)
                     boundary_rows = {key for key in stages if key.startswith("provider-boundaries/")}
                     if framework == "wpf" and profile == "primary":
-                        boundaries = {key: replay_provider_boundary(key.split("/", 1)[1], stages[key], journal)
-                                      for key in sorted(boundary_rows)}
                         unreadable = "candidate-safety/unreadable-selector"
-                        if side == "candidate" and (unreadable in safety or stamp.get("scope") == "qualification"):
-                            require(unreadable in safety, "missing original unreadable selector observation")
-                            boundaries[unreadable] = replay_provider_boundary("unreadable", safety[unreadable], journal)
-                        if boundaries:
-                            side_result["providerBoundaries"] = boundaries
+                        witnesses = {key: stages[key] for key in boundary_rows}
+                        if unreadable in safety:
+                            witnesses[unreadable] = safety[unreadable]
+                        if witnesses or stamp.get("scope") == "qualification":
+                            side_result["providerBoundaries"] = replay_provider_boundary_stage(witnesses, origins, originals, journal, side)
                     else:
                         require(not boundary_rows, "unexpected primary WPF provider boundary witness")
                     replayed = (boundary_rows | selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,

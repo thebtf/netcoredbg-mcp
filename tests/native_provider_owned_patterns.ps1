@@ -80,6 +80,7 @@ if ($SelectorFault)
     {
         throw 'The selector fault and live control are not uniquely owned by this fixture.'
     }
+    $report['runtimeId'] = $fault[0].GetRuntimeId()
     try
     {
         $report['property'] = $fault[0].GetCurrentPropertyValue($byId, $true)
@@ -95,7 +96,7 @@ elseif ($ReadMatches)
 {
     $id = [Windows.Automation.AutomationElement]::AutomationIdProperty
     $scope = [Windows.Automation.TreeScope]::Descendants
-    $roots = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'ScopedRoot'))
+    $roots = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadScope'))
     if ($roots.Count -ne 1 -or $roots[0].Current.ProcessId -ne $TargetPid)
     {
         throw 'The read probes do not share one owned root.'
@@ -107,8 +108,16 @@ elseif ($ReadMatches)
             $match.Current.Name
         }
     )
+    $all = @(
+        foreach ($match in $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadMarker')))
+        {
+            if ($match.Current.ProcessId -ne $TargetPid) { throw 'Foreign window-wide read marker.' }
+            $match.Current.Name
+        }
+    )
     $report['rootId'] = $roots[0].Current.AutomationId
     $report['readMatches'] = $names
+    $report['windowMatches'] = $all
 }
 else
 {

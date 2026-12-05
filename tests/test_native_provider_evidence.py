@@ -829,8 +829,10 @@ def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_
 
 @pytest.mark.parametrize(("case", "gap"), [
     ("first-match", None), ("first-match", "wrong-recipient"), ("first-match", "missing-second"),
+    ("first-match", "root-does-not-change-the-first-match"),
     ("invalid-mode", None), ("invalid-mode", "selection-changed"),
     ("unreadable", None), ("unreadable", "property-still-readable"), ("unreadable", "other-window"),
+    ("unreadable", "changed-runtime-id"), ("unreadable", "armed-getter-did-not-run"),
 ])
 def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evidence(case, gap):
     from .native_pattern_actions_consumer import (AMBIGUOUS_READ, FIRST_MATCH_NAMES, INVALID_SELECTION_MODE_ERROR,
@@ -848,7 +850,8 @@ def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evide
     def snapshot(seq):
         selection = [0] if gap == "selection-changed" and seq > 10 else [2]
         return {**fixture, "seq": seq, "patternControls": {"selected": selection, "checked": False},
-                "selectorFaultArmed": case == "unreadable" and seq < 12,
+                "selectorFaultArmed": case == "unreadable" and seq < 13,
+                "selectorFaultReads": 0 if gap == "armed-getter-did-not-run" else min(seq - 10, 2),
                 "ambiguousRead": {"rootId": AMBIGUOUS_READ["root_id"], "markers": [
                     {"automationId": AMBIGUOUS_READ["automation_id"], "name": text, "text": text}
                     for text in FIRST_MATCH_NAMES]}}
@@ -858,14 +861,18 @@ def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evide
     sample = [mark("", 10, snapshot(10))]
     if case == "first-match":
         sample.append(mark("/uia", 10, {**identity, "rootId": AMBIGUOUS_READ["root_id"],
-                                      "readMatches": list(FIRST_MATCH_NAMES[:1] if gap == "missing-second" else FIRST_MATCH_NAMES)}))
+                                      "readMatches": list(FIRST_MATCH_NAMES[:1] if gap == "missing-second" else FIRST_MATCH_NAMES),
+                                      "windowMatches": list(FIRST_MATCH_NAMES) if gap == "root-does-not-change-the-first-match"
+                                      else ["Outside requested scope", *FIRST_MATCH_NAMES]}))
     if case == "unreadable":
-        readable = {**identity, "property": "ArmableSelectorWitness", "unaffectedId": "PatternToggle"}
-        broken = {**identity, "propertyError": {"type": "System.Windows.Automation.ElementNotAvailableException", "hresult": -2147220991},
+        readable = {**identity, "runtimeId": [42, 9], "property": "ArmableSelectorWitness", "unaffectedId": "PatternToggle"}
+        broken = {**identity, "runtimeId": [42, 8 if gap == "changed-runtime-id" else 9],
+                  "propertyError": {"type": "System.Windows.Automation.ElementNotAvailableException", "hresult": -2147220991},
                   "unaffectedId": "PatternToggle"}
         sample.insert(0, mark("/before", 10, readable))
         sample.append(mark("/armed", 10, readable if gap == "property-still-readable" else
                            {**broken, "hwnd": "600"} if gap == "other-window" else broken))
+        sample.append(mark("/observed", 10, snapshot(11)))
     for ident, (tool, arguments) in enumerate(args, 10):
         pair = exchange(ident)
         pair["request"]["params"] = {"name": tool, "arguments": arguments}
@@ -885,14 +892,27 @@ def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evide
             facts.append({"error": error, **({"selected": [2]} if case == "invalid-mode" else {"checked": False})})
         pair["response"]["result"] = released_tool_result(payload)
         calls.append(pair)
-        sample.append(mark("", ident + 1, snapshot(ident + 1)))
+        sample.append(mark("", ident + 1, snapshot(ident + (2 if case == "unreadable" else 1))))
     if case == "unreadable":
-        sample += [mark("/disarmed", 11, snapshot(12)), mark("/restored", 11, readable)]
+        sample += [mark("/disarmed", 11, snapshot(13)), mark("/restored", 11, readable)]
     if gap:
         with pytest.raises(ValueError):
             replay_provider_boundary(case, {"calls": calls, "facts": {"cases": facts}}, (sample, bound))
     else:
         assert replay_provider_boundary(case, {"calls": calls, "facts": {"cases": facts}}, (sample, bound)) == list(range(10, 10 + len(args)))
+
+
+def test_unlisted_provider_request_inside_the_decoy_bracket_is_rejected():
+    from .native_provider_evidence import replay_provider_boundary_stage
+
+    names = ("provider-boundaries/invalid-mode", "provider-boundaries/first-match", "candidate-safety/unreadable-selector")
+    rows = dict.fromkeys(names)
+    origins = {name: {"firstRequest": 10, "nextStageRequest": 15, "requestIds": ids}
+               for name, ids in zip(names, ([10], [11, 12], [13]), strict=True)}
+    originals = {ident: exchange(ident) for ident in range(10, 15)}
+    originals[14]["request"]["params"] = {"name": "ui_toggle", "arguments": {"automation_id": "PatternToggle"}}
+    with pytest.raises(ValueError, match="unexpected original request or retry"):
+        replay_provider_boundary_stage(rows, origins, originals, ([], {}), "candidate")
 
 
 @pytest.mark.parametrize("gap", ["wpf-only", "no-fallback", "no-winforms10", "diagnostic"])

@@ -28,7 +28,7 @@ internal sealed class DiscoveryScene
     private PatternScene? _patterns, _otherPatterns;
     private Button? _namedButton;
     private TextBlock? _emptyReadMarker;
-    private TextBlock[]? _ambiguousReadMarkers;
+    private GroupBox? _ambiguousReadGroup;
     private SelectorFaultButton? _selectorFault;
     private int _namedInvocations, _replacementInvocations, _duplicateInvocations, _namedPointerDown, _namedKeyDown;
     private bool _replacedNamedButton;
@@ -432,16 +432,15 @@ internal sealed class DiscoveryScene
                 patternPanel.UpdateLayout();
                 return true;
             case DiscoveryContract.AddAmbiguousRead:
-                if (_ambiguousReadMarkers is not null || _main?.Content is not GroupBox { Content: Panel readRoot })
+                if (_ambiguousReadGroup is not null || _main?.Content is not GroupBox { Content: Panel readRoot })
                     return Refuse("no empty scoped read fixture");
-                _ambiguousReadMarkers = [new TextBlock { Text = "First scoped match" },
-                    new TextBlock { Text = "Second scoped match" }];
-                foreach (var marker in _ambiguousReadMarkers)
-                {
-                    AutomationProperties.SetAutomationId(marker, "AmbiguousReadMarker");
-                    AutomationProperties.SetName(marker, marker.Text);
-                    readRoot.Children.Add(marker);
-                }
+                var matches = new StackPanel();
+                matches.Children.Add(AmbiguousReadMarker("First scoped match"));
+                matches.Children.Add(AmbiguousReadMarker("Second scoped match"));
+                _ambiguousReadGroup = new GroupBox { Header = "Owned matching children", Content = matches };
+                AutomationProperties.SetAutomationId(_ambiguousReadGroup, "AmbiguousReadScope");
+                readRoot.Children.Add(AmbiguousReadMarker("Outside requested scope"));
+                readRoot.Children.Add(_ambiguousReadGroup);
                 readRoot.UpdateLayout();
                 return true;
             case DiscoveryContract.ArmSelectorFault:
@@ -647,17 +646,29 @@ internal sealed class DiscoveryScene
             application.Shutdown();
     }
 
+    private static TextBlock AmbiguousReadMarker(string text)
+    {
+        var marker = new TextBlock { Text = text };
+        AutomationProperties.SetAutomationId(marker, "AmbiguousReadMarker");
+        AutomationProperties.SetName(marker, text);
+        return marker;
+    }
+
     private sealed class SelectorFaultButton : Button
     {
         internal bool Armed { get; set; }
+        internal int FaultReads { get; private set; }
 
         protected override System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new SelectorFaultPeer(this);
 
         private sealed class SelectorFaultPeer(SelectorFaultButton owner) : System.Windows.Automation.Peers.ButtonAutomationPeer(owner)
         {
-            protected override string GetAutomationIdCore() => owner.Armed
-                ? throw new ElementNotAvailableException()
-                : "ArmableSelectorWitness";
+            protected override string GetAutomationIdCore()
+            {
+                if (!owner.Armed) return "ArmableSelectorWitness";
+                ++owner.FaultReads;
+                throw new ElementNotAvailableException();
+            }
         }
     }
 
@@ -703,11 +714,11 @@ internal sealed class DiscoveryScene
                 ["automationId"] = AutomationProperties.GetAutomationId(_emptyReadMarker),
                 ["text"] = _emptyReadMarker.Text,
             };
-        if (_main?.Content is GroupBox { Content: Panel readRoot } readContainer && _ambiguousReadMarkers is not null)
+        if (_main is not null && _ambiguousReadGroup is { Content: Panel readRoot } readContainer)
         {
             var markers = new System.Text.Json.Nodes.JsonArray();
             foreach (var child in readRoot.Children)
-                if (child is TextBlock marker && _ambiguousReadMarkers.Contains(marker))
+                if (child is TextBlock marker)
                     markers.Add(new System.Text.Json.Nodes.JsonObject
                     {
                         ["automationId"] = AutomationProperties.GetAutomationId(marker),
@@ -721,7 +732,10 @@ internal sealed class DiscoveryScene
             };
         }
         if (_selectorFault is not null)
+        {
             observation["selectorFaultArmed"] = _selectorFault.Armed;
+            observation["selectorFaultReads"] = _selectorFault.FaultReads;
+        }
         if (_otherPatterns is not null && !_exitRequested)
         {
             if (!_otherPatterns.Root.IsLoaded) return;
