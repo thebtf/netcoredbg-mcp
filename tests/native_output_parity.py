@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 from itertools import count
 from pathlib import Path
 from shutil import copytree
@@ -138,7 +139,7 @@ async def exercise(wire, family, workspace: Path, program: Path):
         "Invalid regex looked like a valid empty result",
     )
     require_bound_status(
-        await call("output_assert_since", checkpoint="middle", required=[AFTER]), "PASS"
+        await call("output_assert_since", checkpoint="middle", required=[re.escape(AFTER)]), "PASS"
     )
     require_bound_status(
         await call("output_assert_since", checkpoint="middle", forbidden=[BEFORE], regex=False),
@@ -156,7 +157,7 @@ async def exercise(wire, family, workspace: Path, program: Path):
         "Clear did not consume the whole snapshot",
     )
     require_bound_status(
-        await call("output_assert_since", checkpoint="middle", required=[AFTER]), "FAIL"
+        await call("output_assert_since", checkpoint="middle", required=[re.escape(AFTER)]), "FAIL"
     )
     async with family.monitor_shutdown():
         require(
@@ -180,6 +181,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program):
     family = Family()
     out.mkdir()
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
+    command += ["--project", str(program.parents[3])]
     eof, forced, failure, fixture = False, False, None, None
     with (out / "stderr.log").open("xb") as err:
         peer = await asyncio.create_subprocess_exec(
