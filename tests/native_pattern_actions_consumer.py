@@ -46,10 +46,11 @@ NO_XPATH = (
 class PatternOracle(Oracle):
     commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root",
                 "add-pattern-duplicate", "expand-duplicate-branches", "show-pattern-sibling", "add-ambiguous-read",
-                "arm-selector-fault", "disarm-selector-fault")
+                "arm-selector-fault", "disarm-selector-fault", "share-toggle-name", "restore-toggle-name")
 
     def __init__(self, directory, framework, *, edges=False):
         super().__init__(directory)
+        self.framework = framework
         self.expected_fields = FIELDS | ({"unsupportedValue", "unsupportedChangedCount"} if framework == "winforms" else set())
 
         if edges:

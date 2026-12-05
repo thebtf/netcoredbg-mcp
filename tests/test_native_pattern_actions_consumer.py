@@ -13,6 +13,54 @@ BASE = {
 }
 
 
+def test_owned_named_toggle_fixture_can_be_armed_and_restored(tmp_path):
+    import json
+
+    from .native_pattern_actions_consumer import PatternOracle
+
+    oracle = PatternOracle(tmp_path, "wpf", edges=True)
+    destination = tmp_path / "command.json"
+    assert oracle.send("share-toggle-name") == 1
+    assert json.loads(destination.read_text(encoding="utf-8")) == {"seq": 1, "action": "share-toggle-name"}
+    assert oracle.send("restore-toggle-name") == 2
+    assert json.loads(destination.read_text(encoding="utf-8")) == {"seq": 2, "action": "restore-toggle-name"}
+
+
+@pytest.mark.asyncio
+async def test_avalonia_fallback_toggles_by_name_and_type_inside_its_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from . import native_pattern_actions_consumer as patterns
+
+    oracle = patterns.PatternOracle(tmp_path, "avalonia", edges=True)
+    selected = {**BASE, "selected": [2]}
+    observed = selected.copy()
+    requests = []
+
+    async def call(_wire, tool, args):
+        requests.append((tool, args))
+        if tool != "ui_toggle" or "xpath" in args:
+            error = patterns.UNSUPPORTED if tool != "ui_toggle" else patterns.NO_XPATH
+            return SimpleNamespace(error=error, envelope={"state": "running", "error": error})
+        observed["checked"] = not observed["checked"]
+        observed["checkedCount" if observed["checked"] else "uncheckedCount"] += 1
+        return SimpleNamespace(error=None, body={"toggled": True, "name": "Pattern option", "controlType": "CheckBox",
+            "automationId": "PatternToggle", "newState": "On" if observed["checked"] else "Off"})
+
+    async def sample(_bound, _next_request):
+        return observed.copy()
+
+    monkeypatch.setattr(patterns, "call", call)
+    monkeypatch.setattr(oracle, "sample", sample)
+    calls = {tool: [] for tool in ("ui_toggle", "ui_expand", "ui_collapse")}
+    facts = {tool: [] for tool in calls}
+    after = await patterns.observe_patterns(SimpleNamespace(next_id=1), oracle, {}, selected, calls, facts, True,
+                                            lambda *_args, **_kwargs: None, named_toggle=True)
+    assert requests[0] == ("ui_toggle", {"name": "Pattern option", "control_type": "CheckBox", "root_id": "PatternToggleScope"})
+    assert facts["ui_toggle"][0]["before"] is False and facts["ui_toggle"][0]["after"] is True
+    assert after == {**selected, "checked": True, "checkedCount": 2, "uncheckedCount": 1}
+
+
 def test_fallback_witness_processes_reference_site_pth_before_uia_import(tmp_path):
     import subprocess
     import sys
