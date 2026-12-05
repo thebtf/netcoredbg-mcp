@@ -50,6 +50,7 @@ from typing import Any, TypeVar
 import psutil
 
 from . import native_lifecycle_observations as observations
+from . import native_lifecycle_shim_alternate as alternate_shim
 from . import native_lifecycle_startup_failure as startup_failure
 
 T = TypeVar("T")
@@ -105,7 +106,9 @@ SECRET_VALUES = (PROFILE_VALUE_A, PROFILE_VALUE_C, TOOL_VALUE_B, TOOL_VALUE_C, C
 ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
-JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "startup-failure", "stop-overlap", "mux")
+SHIM_ALTERNATE = "shim-alternate"
+JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "startup-failure",
+            "stop-overlap", "mux", SHIM_ALTERNATE)
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
 # States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
@@ -1956,6 +1959,7 @@ class Inputs:
     output: Path
     sha: str
     journey: str = "full"
+    shim_inputs: tuple[Path, Path] | None = None
 
 
 def prepare(arguments: argparse.Namespace) -> Inputs:
@@ -1990,6 +1994,12 @@ def prepare(arguments: argparse.Namespace) -> Inputs:
         ),
         "The observer pins --project itself; remove it from the peer arguments",
     )
+    shim_inputs = None
+    if arguments.journey == SHIM_ALTERNATE:
+        require(arguments.platform == alternate_shim.PLATFORM and arguments.shim_inputs is not None,
+                "The alternate shim journey requires Windows x64 and both pinned archives")
+        stock, alternate = (path.resolve(strict=True) for path in arguments.shim_inputs)
+        shim_inputs = (stock, alternate)
     return Inputs(
         peer=arguments.peer,
         platform=arguments.platform,
@@ -2001,6 +2011,7 @@ def prepare(arguments: argparse.Namespace) -> Inputs:
         output=output,
         sha=arguments.sha,
         journey=arguments.journey,
+        shim_inputs=shim_inputs,
     )
 
 
@@ -2632,6 +2643,7 @@ async def journey(
     program: Path,
     cwd: Path,
     stages: dict[str, Any],
+    shim: alternate_shim.Fixture | None = None,
 ) -> dict[str, Any]:
     initialized = await peer.initialize()
     if inputs.journey == "stop-overlap":
@@ -2639,6 +2651,16 @@ async def journey(
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "stopOverlap": stages["stopOverlap"], "stops": []}
     tools = await peer.catalog()
+    if shim is not None:
+        require({"start_debug", "get_debug_state", "stop_debug"} <= set(tools),
+                "The installed peer lacks alternate shim lifecycle tools")
+        selection = await alternate_shim.observe(
+            shim, peer, owned, program, cwd, secrets.token_hex(6), stages,
+            runtime_modules=lambda pid: windows_shim_modules(pid, "coreclr.dll"),
+        )
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), "shimSelection": selection,
+                "launches": stages["launches"], "stops": stages["stops"]}
     if inputs.journey == "startup-failure":
         require({"start_debug", "get_debug_state"} <= set(tools), "The installed peer lacks startup failure tools")
         await startup_failure.observe(inputs, peer, owned, program, cwd, stages)
@@ -2777,6 +2799,11 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     env = child_environment(
         inputs.root, inputs.entry, inputs.debugger, Path(dotnet) if dotnet else None
     )
+    shim = None
+    if inputs.shim_inputs is not None:
+        stock, alternate = inputs.shim_inputs
+        shim = alternate_shim.prepare(inputs, env, stock_archive=stock, alternate_package=alternate,
+                                      trusted_adapter_sha256=sha256(inputs.debugger))
     if inputs.journey == "stop-overlap":
         env.update(CONTROLLED_DAP_OPTIONS="--spawn-descendant;--block-graceful-shutdown;--lifecycle-mode=all-stop",
                    CONTROLLED_DAP_TRANSCRIPT=str(inputs.output / "controlled-dap.jsonl"),
@@ -2786,7 +2813,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     frames: list[dict[str, Any]] = []
     peer_arguments = inputs.arguments + ["--project", str(project)]
     process = await spawn(inputs.entry, peer_arguments, project, env)
-    owned = Owned.anchor_at(process.pid, inputs.entry, inputs.debugger, program)
+    owned = Owned.anchor_at(process.pid, inputs.entry,
+                            shim.debugger if shim is not None else inputs.debugger, program)
     peer = Peer(process, frames, mux_session=MUX_OWNER if inputs.journey == "mux" else None)
     outcome: dict[str, Any] | None = None
     failure: BaseException | None = None
@@ -2808,7 +2836,7 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     }
     try:
         outcome = await asyncio.wait_for(
-            journey(inputs, peer, owned, profile, program, project, stages), JOURNEY_TIMEOUT
+            journey(inputs, peer, owned, profile, program, project, stages, shim), JOURNEY_TIMEOUT
         )
     except BaseException as caught:  # noqa: BLE001 - recorded, then re-raised below
         failure = caught
@@ -2817,9 +2845,12 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         spoken = await quiet(peer)
         diagnostics = await recover(process)
         remaining = await owned.settled()
-        if inputs.journey == "startup-failure" and failure is None:
+        if failure is None:
             try:
-                startup_failure.require_teardown(stages[startup_failure.STAGE], spoken, remaining)
+                if shim is not None:
+                    alternate_shim.require_teardown(shim, stages["shimSelection"], spoken, remaining)
+                elif inputs.journey == "startup-failure":
+                    startup_failure.require_teardown(stages[startup_failure.STAGE], spoken, remaining)
             except Exception as error:
                 failure = error
         write_evidence(inputs.output, "frames.json", frames)
@@ -2877,6 +2908,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sha", required=True)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--shim-inputs", nargs=2, type=Path, metavar=("STOCK_ZIP", "ALTERNATE_NUPKG"))
     parser.add_argument("peer_arguments", nargs="*", default=[])
     arguments = parser.parse_args(argv)
     inputs = prepare(arguments)

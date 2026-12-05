@@ -160,6 +160,7 @@ on:
             owner-tools,
             mux,
             cleanup,
+            shim-alternate,
             stop-overlap,
             linux-clr-transport,
             linux-clr-detach,

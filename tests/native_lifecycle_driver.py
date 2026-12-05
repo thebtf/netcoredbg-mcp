@@ -36,6 +36,7 @@ from typing import Any
 
 from . import native_installed_pair as pair
 from . import native_lifecycle_observations as observations_module
+from . import native_lifecycle_shim_alternate as alternate_shim
 from .installed_python_reference import (
     DIGEST,
     RELEASE,
@@ -49,6 +50,7 @@ from .native_lifecycle_launch import (
     JOURNEYS,
     MUX_OTHER,
     MUX_OWNER,
+    SHIM_ALTERNATE,
     data_of,
     mux_mutations,
     mux_reply,
@@ -73,6 +75,7 @@ COMPOUND_SCOPES = (
     ("owner-tools", "stock"),
     ("cleanup", "stock"),
     ("startup-failure", "controlled"),
+    (SHIM_ALTERNATE, "stock"),
     ("stop-overlap", "controlled"),
 )
 WITNESS_DIRS = {"attach": "attach-oracle", "stop-overlap": "overlap-decoy"}
@@ -136,7 +139,13 @@ LIMITS = (
 # ── the two installed peers ──────────────────────────────────────────────
 
 
-def plans(entries: dict[str, Path], work: Path, journey: str = "full") -> dict[str, dict]:
+def compound_scopes(platform: str) -> tuple[tuple[str, str], ...]:
+    return tuple((scope, role) for scope, role in COMPOUND_SCOPES
+                 if scope != SHIM_ALTERNATE or platform == alternate_shim.PLATFORM)
+
+
+def plans(entries: dict[str, Path], work: Path, journey: str = "full", *,
+          shim_inputs: tuple[Path, Path] | None = None) -> dict[str, dict]:
     """One plan per installed peer, each with its own fresh root and output directory."""
     require(
         set(entries) == {label for label, _, _ in SIDES},
@@ -150,6 +159,7 @@ def plans(entries: dict[str, Path], work: Path, journey: str = "full") -> dict[s
             "entry": entries[label],
             "root": work / "run" / label / "root",
             "output": work / "run" / label / "output",
+            **({"shimInputs": shim_inputs} if shim_inputs is not None else {}),
         }
         for label, peer, arguments in SIDES
     }
@@ -181,6 +191,8 @@ def observer_command(
         "--journey",
         plan["journey"],
     ]
+    if plan["journey"] == SHIM_ALTERNATE:
+        argv += ["--shim-inputs", *(str(path) for path in plan["shimInputs"])]
     if plan["arguments"]:
         argv += ["--", *plan["arguments"]]
     return argv
@@ -677,7 +689,17 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
                 "no completed observation for the attempted scope and peer")
         require(cleanup["failure"] is None and cleanup["remaining"] == [] and clean_eof(capture["eof"]),
                 "no clean peer EOF without escalation or surviving owned processes")
-        if scope == "full":
+        if scope == SHIM_ALTERNATE:
+            selection = observed["shimSelection"]
+            identity = record["identity"]
+            require(selection == cleanup["stages"]["shimSelection"] and
+                    selection["adapter"]["sha256"] == identity["stockAdapterSha256"] and
+                    selection["module"]["sha256"] == identity["alternateShim"]["memberSha256"] and
+                    selection["stock"]["archiveSha256"] == identity["alternateShim"]["stockArchiveSha256"] and
+                    selection["stockAfterStop"] == selection["stockAfterEof"] and
+                    selection["teardown"] == {"exitCode": 0, "remainingOwned": [], "retainedStagePaths": []},
+                    "the alternate loader, untouched stock, stop or EOF provenance is incomplete")
+        elif scope == "full":
             require(all(record["ownedLifecycle"].values()) and
                     all(restart_coverage(record["restarts"]).values()) and
                     all(observation_coverage(record["observations"]).values()),
@@ -717,12 +739,12 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
 
 def summarize_compound(identity: dict, scopes: dict[str, dict[str, dict]]) -> dict:
     labels = {label for label, _, _ in SIDES}
-    expected = dict(COMPOUND_SCOPES)
+    expected = dict(compound_scopes(identity["platform"]))
     entries = {"candidate": identity["hostSha256"], "reference": identity["referenceEntrySha256"]}
     seen_peers = set()
     result = {}
     complete = identity["journey"] == COMPOUND and set(scopes) == set(expected)
-    for scope, role in COMPOUND_SCOPES:
+    for scope, role in expected.items():
         records = scopes.get(scope, {})
         complete = complete and set(records) == labels
         sides = {}
@@ -805,6 +827,8 @@ def build_controlled_adapter(checkout: Path, work: Path, platform: str) -> Path:
 
 
 def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == SHIM_ALTERNATE:
+        return "one owned .NET 8 launch per peer with its alternate DbgShim loaded, then stop and EOF"
     if hashes.get("journey") == "mux":
         return "one mux-owned stock console per peer, three foreign mutations, and owner stop"
     if hashes.get("journey") == "cleanup":
@@ -970,28 +994,49 @@ def load_adapter(role: str, checkout: Path, work: Path, platform: str, hashes: d
     return adapter
 
 
+def alternate_inputs(work: Path, hashes: dict) -> tuple[Path, Path]:
+    archive, digest, _ = pair.STOCK[alternate_shim.PLATFORM]
+    stock = work / archive
+    package = alternate_shim.fetch_alternate_package(work / "microsoft-dbgshim.nupkg")
+    hashes["alternateShim"] = {
+        "stockArchiveSha256": digest,
+        "packageSha256": pair.sha256(package),
+        "memberSha256": alternate_shim.verified_member_sha256(package),
+    }
+    return stock, package
+
+
 def run_compound(
     entries: dict[str, Path], program: Path, checkout: Path, work: Path, archive: Path,
     stamp: dict, hashes: dict,
 ) -> dict:
     adapters = {}
     setup_errors = {}
-    for role in dict.fromkeys(role for _, role in COMPOUND_SCOPES):
+    enabled = compound_scopes(stamp["platform"])
+    for role in dict.fromkeys(role for _, role in enabled):
         try:
             adapters[role] = load_adapter(role, checkout, work, stamp["platform"], hashes)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             setup_errors[role] = error
+    shim_inputs = None
+    if stamp["platform"] == alternate_shim.PLATFORM and "stock" in adapters:
+        try:
+            shim_inputs = alternate_inputs(work, hashes)
+        except (OSError, ValueError) as error:
+            setup_errors[SHIM_ALTERNATE] = error
     identity = {**stamp, **hashes}
     pair.save(archive / "identity.json", identity)
     scopes = {}
-    for index, (scope, role) in enumerate(COMPOUND_SCOPES):
+    for index, (scope, role) in enumerate(enabled):
         scope_archive = archive / "scopes" / scope
         logs = scope_archive / "logs"
         logs.mkdir(parents=True)
         # Keep the private TMPDIR short for the Linux CLR diagnostic socket.
-        planned = plans(entries, work.parent / str(index), scope)
-        if role in setup_errors:
-            records = {label: failure_record(label, plan, setup_errors[role], identity)
+        planned = plans(entries, work.parent / str(index), scope,
+                        shim_inputs=shim_inputs if scope == SHIM_ALTERNATE else None)
+        error = setup_errors.get(scope) or setup_errors.get(role)
+        if error is not None:
+            records = {label: failure_record(label, plan, error, identity)
                        for label, plan in planned.items()}
         else:
             records = run_sides(
@@ -1021,10 +1066,12 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
         attempt=args.attempt,
         owned_children=len(SIDES),
     )
+    if args.journey == SHIM_ALTERNATE:
+        require(args.platform == alternate_shim.PLATFORM, "Alternate DbgShim is Windows x64 only")
     if args.journey == COMPOUND:
         require(os.environ.get("GITHUB_JOB") == "lifecycle" and os.environ.get("GITHUB_SHA") == args.source_sha,
                 "the compound capture must run in the exact hosted lifecycle job")
-        stamp.update(jobId=args.job_id, ownedChildren=len(COMPOUND_SCOPES) * len(SIDES))
+        stamp.update(jobId=args.job_id, ownedChildren=len(compound_scopes(args.platform)) * len(SIDES))
     scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
@@ -1088,26 +1135,32 @@ def run_owned(
             fixtureTarget=DOTNET_TARGET,
         )
         entries = {"candidate": executable, "reference": reference}
-        if args.journey == COMPOUND:
+        if args.journey in (COMPOUND, SHIM_ALTERNATE):
             hashes["referenceEntrySha256"] = pair.sha256(reference)
+        if args.journey == COMPOUND:
             summary = run_compound(entries, program, checkout, work, archive, stamp, hashes)
             pair.save(archive / "summary.json", summary)
             return summary
         role = dict(COMPOUND_SCOPES).get(args.journey, "stock")
         adapter = load_adapter(role, checkout, work, args.platform, hashes)
-        pair.save(archive / "identity.json", {**stamp, **hashes})
+        shim_inputs = alternate_inputs(work, hashes) if args.journey == SHIM_ALTERNATE else None
+        identity = {**stamp, **hashes}
+        pair.save(archive / "identity.json", identity)
+        planned = plans(entries, work, args.journey, shim_inputs=shim_inputs)
         records = run_sides(
-            plans(entries, work, args.journey),
+            planned,
             platform_key=args.platform,
             adapter=adapter,
             program=program,
             source_sha=args.source_sha,
-            identity=hashes,
+            identity=identity if shim_inputs is not None else hashes,
             checkout=checkout,
             logs=logs,
             archive=archive,
         )
         for label, record in records.items():
+            if shim_inputs is not None:
+                retain_compound_capture(args.journey, planned[label], archive, record)
             pair.save(archive / "sides" / f"{label}.json", record)
         summary = summarize(stamp, hashes, records)
         pair.save(archive / "summary.json", summary)
