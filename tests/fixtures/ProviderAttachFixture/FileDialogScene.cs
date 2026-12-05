@@ -59,7 +59,7 @@ internal sealed class FileDialogScene
         _threadId = GetWindowThreadProcessId(_ownerHandle, out _);
         _scratch = scratch;
         _decoy = decoy;
-        _directory = decoy ? Path.Combine(scratch, FileDialogContract.DecoyDirectory) : scratch;
+        _directory = Path.Combine(scratch, FileDialogContract.DataDirectory);
         _inputPath = Path.Combine(_directory, FileDialogContract.InputFile);
         _outputPath = Path.Combine(_directory, FileDialogContract.OutputFile);
         _writer = new DiscoveryObservationWriter(scratch, FileDialogContract.ObservationFile(decoy));
@@ -73,8 +73,7 @@ internal sealed class FileDialogScene
 
         try
         {
-            if (decoy)
-                Directory.CreateDirectory(_directory);
+            Directory.CreateDirectory(_directory);
             if (!IsOrdinaryDirectory(_directory))
                 throw new IOException("The dialog work directory is not an ordinary directory.");
 
@@ -82,6 +81,8 @@ internal sealed class FileDialogScene
             _input = new FileStream(_inputPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
             _input.Write(Encoding.UTF8.GetBytes(FileDialogContract.InputMarker));
             _input.Flush();
+            using var initial = new FileStream(Path.Combine(_directory, FileDialogContract.InitialFile),
+                FileMode.CreateNew, FileAccess.Write, FileShare.Read);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -203,6 +204,7 @@ internal sealed class FileDialogScene
             dialog.InitialDirectory = _directory;
             dialog.DefaultDirectory = _directory;
             dialog.RootDirectory = _directory;
+            dialog.FileName = FileDialogContract.InitialFile;
             dialog.AddToRecent = false;
             dialog.AddExtension = false;
             dialog.CheckFileExists = false;

@@ -94,7 +94,11 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, prob
         if probe and side == "candidate" and kind == "open":
             continue
         opened = await own.command(wire, f"{kind}-file-dialog", "open", f"{kind}:before")
-        path = str(oracle_dir / filename)
+        path = str(oracle_dir / "file-dialog-data" / filename)
+        if probe and side == "candidate" and kind == "save":
+            controls = await call(wire, "ui_get_window_tree", {"max_depth": 16, "max_children": 50})
+            witness_log(oracle_dir, "save:provider-control-query", {"call": controls.pair(),
+                        "ownerHandle": opened["ownerHandle"], "dialogHandle": opened["dialogHandle"]}, next_request=wire.next_id)
         args = {"path": path} if kind == "open" else {"path": path, "accept_button": "Save"}
         answer = await call(wire, TOOL, args)
         phase = "closed" if not answer.error else ("open", "closed")

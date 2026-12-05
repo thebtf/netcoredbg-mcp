@@ -12,7 +12,8 @@ public static class FileDialogContract
     public const string OutputFile = "dialog-save-output.txt";
     public const string InputMarker = "ncd-034-open-input";
     public const string OutputMarker = "ncd-034-save-output";
-    public const string DecoyDirectory = "file-dialog-decoy";
+    public const string DataDirectory = "file-dialog-data";
+    public const string InitialFile = "not-the-requested-file.txt";
 
     public static DiscoveryCommand? TryRead(string directory, bool decoy, long appliedSequence)
     {
