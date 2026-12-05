@@ -42,6 +42,7 @@ public static partial class GridCommands
         OwnedSingle state, Func<bool> gridCurrent, JsonObject request)
     {
         JsonObject? visibility = null;
+        int[]? visibleId = null;
         var effectPossible = false;
         try
         {
@@ -52,7 +53,7 @@ public static partial class GridCommands
             // Only a prepare-time miss may scroll. A prepared row cannot be replaced by a new match.
             if (range is null)
             {
-                visibility = EnsureOwnedVisible(grid, newScope, gridCurrent, request, out effectPossible);
+                visibility = EnsureOwnedVisible(grid, newScope, gridCurrent, request, out effectPossible, out visibleId);
                 if (visibility is null)
                     return null;
                 if (ViewportText(visibility["status"]) != "PASS")
@@ -87,7 +88,8 @@ public static partial class GridCommands
             {
                 if (lookup is not null)
                     return WithVisibility(SingleRefusal(lookup, request), skipped: true);
-                if (!JsonNode.DeepEquals(visibility!["resolved_row"], resolved))
+                if (visibleId is null || !visibleId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(element!)) ||
+                    !JsonNode.DeepEquals(visibility!["resolved_row"], resolved))
                     return Changed();
                 if (BindOwnedSingle(grid, scope, request, element!, resolved!, out range) is { } refusal)
                     return WithVisibility(SingleRefusal(refusal, request, resolved), skipped: true);
