@@ -192,7 +192,7 @@ async def observe(side, entry, env, directory, output, fixtures):
 
 
 async def capture(platform):
-    root, inputs = prepare(platform, "SearchTestApp")
+    root, inputs = prepare(platform, fixture=None)
     output = root / "evidence"
     sdk = Path(inputs["buildSdk"])
     fixtures = [
