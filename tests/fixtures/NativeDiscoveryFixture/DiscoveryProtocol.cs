@@ -63,6 +63,7 @@ public static class DiscoveryContract
     public const string ReplacePatternButton = "replace-pattern-button";
     public const string OpenPatternDropdown = "open-pattern-dropdown";
     public const string HidePatternRoot = "hide-pattern-root";
+    public const string ShowPatternSibling = "show-pattern-sibling";
     public const string SnapshotSample = "snapshot-sample";
     public const string SnapshotChange = "snapshot-change";
     public const string SnapshotRestore = "snapshot-restore";
@@ -582,6 +583,7 @@ public static class DiscoveryCommands
         DiscoveryContract.ReplacePatternButton,
         DiscoveryContract.OpenPatternDropdown,
         DiscoveryContract.HidePatternRoot,
+        DiscoveryContract.ShowPatternSibling,
         DiscoveryContract.SnapshotSample,
         DiscoveryContract.SnapshotChange,
         DiscoveryContract.SnapshotRestore,

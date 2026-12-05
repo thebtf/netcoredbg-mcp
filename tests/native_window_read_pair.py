@@ -121,7 +121,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     stamp["journey"] = ("assembled-provider-matrix" if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
-                        and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection")
+                        and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window")
                         else env.get("PARITY_STATE_CASE"))
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
     if previous_bridge is not None:
@@ -219,6 +219,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 if side == "reference" and framework not in reference_frameworks:
                     continue
                 label = (profile + "-" if profile != "primary" else "") + framework + "-" + side
+                if stamp["journey"] == "sibling-window" and side == "candidate" and "reference" not in sides:
+                    errors[label] = "published peer did not enter and act on the owned sibling; no candidate dispatch"
+                    continue
                 first_provider = provider_idle and profile == "primary" and framework == "wpf"
                 if provider_idle and not first_provider and side not in idle_records:
                     errors[label] = "peer did not qualify the initial idle contract; target not admitted"
@@ -243,7 +246,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 try:
                     workplace = f"{profile}-{side}" if card in ("NCD-029", "NCD-035") else f"{profile}-{framework}-{side}"
                     stop_observer = after_stop
-                    if provider_idle and framework == "wpf":
+                    if (provider_idle and framework == "wpf") or stamp["journey"] == "sibling-window":
                         from .native_provider_evidence import original_tool_pairs, retired_read_cases, retired_read_facts
 
                         async def retain_retired_reads(wire, _):
@@ -312,6 +315,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     if stamp["journey"] == "selection-removal":
                         row = observed.rows["tool:ui_select_items"]
                         save(output / f"{label}-selection-removal.json", {"calls": row["raw"], "facts": row["facts"]})
+                    if stamp["journey"] == "sibling-window":
+                        save(output / f"{label}-sibling-window.json", {
+                            key: {"calls": row["raw"], "facts": row["facts"]} for key, row in observed.rows.items()
+                        })
                     if lifetime is not None:
                         lifetime_results[side] = verify_lifetime(lifetime.trace)
                     sides[side] = observed

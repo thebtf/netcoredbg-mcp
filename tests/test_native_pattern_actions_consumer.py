@@ -55,6 +55,39 @@ async def test_paired_winforms_keeps_false_reference_success_distinct_from_a_rea
     assert observed[1]["cases"][-1]["after"] == [0, 1, 2]
 
 
+@pytest.mark.asyncio
+async def test_refused_sibling_switch_never_dispatches_invoke(monkeypatch):
+    from types import SimpleNamespace
+
+    from . import native_pattern_actions_consumer as patterns
+
+    calls, brackets = [], []
+    sibling = {"handle": "2220", "controls": BASE}
+
+    async def sample(_oracle, action, *_args, original_visible):
+        assert action == "show-pattern-sibling" and original_visible
+        return BASE, sibling
+
+    async def call(_wire, name, args):
+        calls.append((name, args))
+        return SimpleNamespace(error="No top-level window matches", body={})
+
+    async def bracket():
+        return 1, {}
+
+    monkeypatch.setattr(patterns, "read_observation", lambda _directory: {"seq": 1})
+    monkeypatch.setattr(patterns, "pattern_sibling_sample", sample)
+    monkeypatch.setattr(patterns, "call", call)
+    monkeypatch.setattr(patterns, "require_fresh_pair", lambda _before, after, _bound: after[1])
+    monkeypatch.setattr(patterns, "witness_log", lambda _path, stage, _sample, **_ctx: brackets.append(stage))
+    recorder = SimpleNamespace(framework="winforms", cell="primary")
+    with pytest.raises(ObservationError, match="stock provider did not select"):
+        await patterns.observe_selected_sibling(SimpleNamespace(next_id=2), recorder, None, {},
+                SimpleNamespace(directory=None, bracket=bracket))
+    assert calls == [("ui_switch_window", {"name": "Pattern sibling"})]
+    assert brackets == ["before-selected-sibling", "after-selected-sibling"]
+
+
 def test_idless_observation_requires_explicit_empty_id_and_independent_nonphysical_receiver():
     from .native_pattern_actions_consumer import IDLESS_NAME, named_receiver
     row = dict(name=IDLESS_NAME, automationId="", supportsInvoke=True, hitTestVisible=False, focusable=False,

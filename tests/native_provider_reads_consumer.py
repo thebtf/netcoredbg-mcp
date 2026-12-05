@@ -661,7 +661,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -725,6 +725,9 @@ async def journey(
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
+    if sibling_window:
+        await patterns.observe_selected_sibling(wire, recorder, oracle_dir, main_state, decoy)
+        return recorder
     if action_repair:
         await patterns.observe_action_repair(wire, recorder, oracle_dir, main_state, decoy, require_envelope)
         return recorder
@@ -1026,7 +1029,7 @@ if __name__ == "__main__":
     from .native_window_read_pair import run
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "avalonia-selection", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "avalonia-selection", "sibling-window", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
     action_repair = scope in ("action-repair", "selection-removal", "avalonia-selection")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins", "first-named")
@@ -1048,6 +1051,10 @@ if __name__ == "__main__":
         tools = (*patterns.PATTERNS, "ui_set_value", "ui_select_items")
     elif scope == "selected-read":
         tools = ("ui_get_selected_item",)
+    if scope == "sibling-window":
+        run("NCD-030", ("ui_switch_window", "ui_invoke"), partial(journey, sibling_window=True),
+            profiles=("primary",), frameworks=("winforms",))
+        raise SystemExit(0)
     if action_repair:
         run("NCD-030", ("ui_select_items",), partial(journey, action_repair=True),
             profiles=("primary",), frameworks=("avalonia" if scope == "avalonia-selection" else "winforms",),

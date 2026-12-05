@@ -43,7 +43,7 @@ NO_XPATH = (
 
 class PatternOracle(Oracle):
     commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root",
-                "add-pattern-duplicate", "expand-duplicate-branches")
+                "add-pattern-duplicate", "expand-duplicate-branches", "show-pattern-sibling")
 
     def __init__(self, directory, framework, *, edges=False):
         super().__init__(directory)
@@ -423,7 +423,7 @@ async def observe_scoped_button(wire, oracle, bound, button, controls, calls):
     calls.extend((found_scoped, invoke_scoped))
 
 
-async def hidden_root_sample(oracle, action, bound, next_request):
+async def pattern_sibling_sample(oracle, action, bound, next_request, *, original_visible=False):
     sequence = oracle.send(action)
     async with asyncio.timeout(15):
         while True:
@@ -433,13 +433,56 @@ async def hidden_root_sample(oracle, action, bound, next_request):
                 original = next((w for w in raw["windows"] if w["role"] == "main"), {})
                 require(raw["pid"] == bound["pid"] and str(raw["processStartTicks"]) == bound["started"]
                         and not raw["rejections"] and original.get("handle") == bound["windows"]["main"]["hwnd"]
-                        and original["visible"] is False and sibling.get("visible") is True
+                        and original.get("visible") is original_visible and sibling.get("visible") is True
                         and sibling.get("handle") not in (None, "0", original["handle"])
                         and set(sibling["controls"]) == set(raw["patternControls"]) == oracle.expected_fields,
-                        "missing independent evidence for the hidden original and visible sibling")
+                        "missing independent evidence for the original and visible sibling")
                 witness_log(oracle.directory, action, raw, next_request=next_request)
                 return raw["patternControls"], sibling
             await asyncio.sleep(0.08)
+
+
+async def observe_selected_sibling(wire, recorder, directory, bound, decoy):
+    require(recorder.framework == "winforms" and recorder.cell == "primary", "unexpected sibling provider")
+    oracle = PatternOracle(directory, recorder.framework)
+    oracle.sequence = read_observation(directory)["seq"]
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-selected-sibling", witness[1], next_request=wire.next_id)
+    try:
+        original, sibling = await pattern_sibling_sample(oracle, "show-pattern-sibling", bound, wire.next_id,
+                                                         original_visible=True)
+        require(original["invokeCount"] == sibling["controls"]["invokeCount"] == 0, "used receiver")
+        chosen = await call(wire, "ui_switch_window", {"name": "Pattern sibling"})
+        require_envelope_switch(chosen, "Pattern sibling")
+        found = await call(wire, "ui_find_element", {"automation_id": "PatternInvoke"})
+        require(not found.error and found.body.get("found") is True and found.body.get("automationId") == "PatternInvoke"
+                and "Invoke" in (found.body.get("patterns") or []), "the selected sibling has no verified Invoke provider")
+        before = await pattern_sibling_sample(oracle, "pattern-sample", bound, wire.next_id, original_visible=True)
+        require(before == (original, sibling), "choosing and finding the sibling changed a receiver")
+        answer = await call(wire, "ui_invoke", {"automation_id": "PatternInvoke"})
+        current, acted = await pattern_sibling_sample(oracle, "pattern-sample", bound, wire.next_id,
+                                                       original_visible=True)
+        require(not answer.error and current == original and acted["handle"] == sibling["handle"],
+                "operation did not preserve the original receiver and exact selected sibling")
+        require_invoke_reply(answer.body, False)
+        require_effect(sibling["controls"], acted["controls"], "ui_invoke")
+        restored = await call(wire, "ui_switch_window", {"name": "Discovery Main"})
+        require_envelope_switch(restored, "Discovery Main")
+        terminal = await pattern_sibling_sample(oracle, "pattern-sample", bound, wire.next_id, original_visible=True)
+        require(terminal == (original, acted), "restoring the original changed the receiver")
+        recorder.record("tool:ui_switch_window", "same live process entered sibling and returned to the original",
+                        {"selected": chosen.body["title"], "restored": restored.body["title"]}, [chosen, restored])
+        recorder.record("tool:ui_invoke", "only the selected sibling's own button was invoked",
+                        {"original": current["invokeCount"], "sibling": acted["controls"]["invokeCount"],
+                         "method": answer.body["method"]}, [found, answer])
+    finally:
+        foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+        witness_log(decoy.directory, "after-selected-sibling", foreign, next_request=wire.next_id)
+
+
+def require_envelope_switch(answer, title):
+    require(not answer.error and answer.body.get("switched") is True and answer.body.get("title") == title,
+            f"stock provider did not select {title}: {answer.error}")
 
 
 def require_scoped_invoke_refusal(answer, root_id):
@@ -479,11 +522,11 @@ async def observe_hidden_root(wire, recorder, directory, bound, decoy):
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-hidden-root", witness[1], next_request=wire.next_id)
     before = await oracle.sample(bound, wire.next_id)
-    lost = await hidden_root_sample(oracle, "hide-pattern-root", bound, wire.next_id)
+    lost = await pattern_sibling_sample(oracle, "hide-pattern-root", bound, wire.next_id)
     require(lost[0] == before and not lost[0]["expanded"] and not lost[1]["controls"]["expanded"],
             "the original and sibling controls must both be closed before testing the refusal")
     reply = await call(wire, "ui_expand", {"automation_id": BRANCH})
-    after = await hidden_root_sample(oracle, "pattern-sample", bound, wire.next_id)
+    after = await pattern_sibling_sample(oracle, "pattern-sample", bound, wire.next_id)
     require(reply.error == "The session, process, main window, or the element resolved for this action changed before dispatch."
             and after == lost, "hidden original or visible sibling was affected")
     final = require_fresh_pair(witness, await decoy.bracket(), bound)
@@ -1051,10 +1094,10 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
                 calls["ui_invoke"].extend(actions)
                 facts["ui_invoke"].append(evidence)
     if controls_only and recorder.side == "candidate":
-        lost = await hidden_root_sample(oracle, "hide-pattern-root", bound, wire.next_id)
+        lost = await pattern_sibling_sample(oracle, "hide-pattern-root", bound, wire.next_id)
         require(lost[0] == previous and not lost[1]["controls"]["expanded"], "fixture changed a control while hiding its original root")
         denied = await call(wire, "ui_expand", {"automation_id": BRANCH})
-        after_denial = await hidden_root_sample(oracle, "pattern-sample", bound, wire.next_id)
+        after_denial = await pattern_sibling_sample(oracle, "pattern-sample", bound, wire.next_id)
         require(denied.error == "The session, process, main window, or the element resolved for this action changed before dispatch."
                 and after_denial == lost, "a changed original window was not refused without acting on its sibling")
     decoy_after = require_fresh_pair(decoy_before, await decoy.bracket(), bound)

@@ -8,6 +8,7 @@ run-name: >-
       inputs.card == 'NCD-030' && inputs.provider_slice == 'required-fields' && 'Installed provider argument validation / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'avalonia-selection' && 'Installed Avalonia selection preconditions / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'selection-removal' && 'Installed WinForms 10 selection removal / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'sibling-window' && 'Installed owned sibling invocation / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'action-repair' && 'Installed WinForms list write guard / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'first-named' && 'Installed first-action named provider / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.scope == 'owned-reads' && (inputs.provider_slice || 'all') == 'all' && 'Assembled provider matrix / NCD-030' ||
@@ -170,6 +171,7 @@ on:
             edge-repair,
             action-repair,
             selection-removal,
+            sibling-window,
             avalonia-selection,
             duplicate-ids,
           ]
@@ -1484,7 +1486,7 @@ jobs:
             dotnet publish (Join-Path $priorSource 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'prior-bridge')
             if ($LASTEXITCODE -ne 0) { throw 'Cannot build the prior compatible bridge' }
           }
-          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('all','pattern-edges','edge-repair','first-named')) { @('ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-controls','action-repair','selection-removal')) { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -eq 'avalonia-selection') { @('AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins','provider-read-gaps','provider-read-repair')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
+          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('all','pattern-edges','edge-repair','first-named')) { @('ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-controls','action-repair','selection-removal','sibling-window')) { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -eq 'avalonia-selection') { @('AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins','provider-read-gaps','provider-read-repair')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
           if ($env:PARITY_CARD -eq 'NCD-028' -and $env:PARITY_MODE -eq 'qualification') {
             dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
             $fixtures += 'SmokeTestApp', 'AvaloniaSmokeApp'
@@ -1499,7 +1501,7 @@ jobs:
           }
 
       - name: Check provider action contracts without opening a window
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss' && inputs.provider_slice != 'invoke-cancel' && inputs.provider_slice != 'first-named' && inputs.provider_slice != 'selection-removal' && inputs.provider_slice != 'avalonia-selection' && inputs.provider_slice != 'required-fields'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss' && inputs.provider_slice != 'invoke-cancel' && inputs.provider_slice != 'first-named' && inputs.provider_slice != 'selection-removal' && inputs.provider_slice != 'sibling-window' && inputs.provider_slice != 'avalonia-selection' && inputs.provider_slice != 'required-fields'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind|FullyQualifiedName~NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow'

@@ -325,12 +325,13 @@ internal sealed class DiscoveryScene
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
             case DiscoveryContract.HidePatternRoot:
+            case DiscoveryContract.ShowPatternSibling:
                 if (_patterns is null || _main is null || _patternSibling is not null) return Refuse("no unique original pattern window");
                 _siblingControls = new PatternScene();
                 _patternSibling = new Form { Text = "Pattern sibling", Name = "PatternSibling", Width = 520, Height = 380 };
                 _patternSibling.Controls.Add(_siblingControls.Root);
                 _patternSibling.Show();
-                _main.Hide();
+                if (command.Action == DiscoveryContract.HidePatternRoot) _main.Hide();
                 return true;
             case DiscoveryContract.OpenPatternDropdown:
                 return _patterns?.OpenDropdown() == true || Refuse("no closed pattern dropdown");
