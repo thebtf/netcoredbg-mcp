@@ -166,14 +166,19 @@ def selection_controls(journal, request_id):
     for next_id in (request_id, request_id + 1):
         matched = [sample["observation"] for sample in samples
                    if sample["label"] == "pattern-sample" and sample["nextRequest"] == next_id]
-        require(len(matched) == 1, "missing or ambiguous selection receiver sample")
-        snapshot = matched[0]
-        observed = state(snapshot, required=("main",))
-        require(all(observed[key] == bound[key] for key in ("pid", "started", "windows", "input")),
-                "selection receiver is not the bound fixture")
-        controls.append(snapshot["patternControls"])
-        sequences.append(snapshot["seq"])
-    require(sequences[0] < sequences[1], "selection receiver samples did not advance")
+        require(matched, "missing selection receiver sample")
+        control = matched[0]["patternControls"]
+        seqs = []
+        for snapshot in matched:
+            observed = state(snapshot, required=("main",))
+            require(all(observed[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                    "selection receiver is not the bound fixture")
+            require(snapshot["patternControls"] == control, "selection changed between samples with no request")
+            seqs.append(snapshot["seq"])
+        require(all(left < right for left, right in zip(seqs, seqs[1:])), "selection samples were repeated or reordered")
+        controls.append(control)
+        sequences.append((seqs[0], seqs[-1]))
+    require(sequences[0][-1] < sequences[1][0], "selection receiver samples did not advance")
     return controls
 
 
@@ -240,6 +245,34 @@ def fallback_selection_boundary(reference, candidate, journals):
             ids.append(ident)
         locators[side] = ids
     return {"kind": "optional-nonempty-selection-refused-without-effect", "requestIds": locators}
+
+
+def avalonia_selected_row_correction(key, reference, candidate, journals):
+    from .native_pattern_actions_consumer import LIST, selected_row_observation
+    from .native_provider_reads_consumer import require_envelope, selected_xpath_cases
+
+    xpath_case = key == "selected-selectors/xpath"
+    args = dict(selected_xpath_cases(True))["xpath"] if xpath_case else {"automation_id": LIST, "root_id": "PatternGroup"}
+    locators = {}
+    for side, row in (("reference", reference), ("candidate", candidate)):
+        facts = [row["facts"]] if xpath_case else row["facts"]["observations"]
+        require(len(facts) == len(row["calls"]) == (1 if xpath_case else 4), "wrong Avalonia selection readback count")
+        ids = []
+        for pair, sample in zip(row["calls"], facts, strict=True):
+            name = "ui_get_selected_item"
+            require(pair["request"]["params"] == {"name": name, "arguments": args}, "wrong Avalonia selected-list request")
+            ident = pair["request"]["id"]
+            answer = Call(name, args, pair["request"], pair["response"])
+            require_envelope(answer, "running")
+            expected = selected_row_observation(answer.body, [2], True, "avalonia", side)
+            require(sample == expected and expected["falseEmpty"] is (side == "reference"),
+                    "the reference false-empty or the actual row was not observed")
+            if not xpath_case:
+                before, after = selection_controls(journals[side], ident)
+                require(before == after and after["selected"] == [2], "the selected-row read changed its receiver")
+            ids.append(ident)
+        locators[side] = ids
+    return {"kind": "optional-avalonia-false-empty-corrected", "requestIds": locators}
 
 
 def fallback_conflict_boundary(reference, candidate):
@@ -375,6 +408,14 @@ def review_capture(output, source):
                                 and key == "edges/tool:ui_select_items"):
                             try:
                                 corrections[key] = invalid_selection_correction(left[key], right[key], journals)
+                            except ValueError:
+                                pass
+                            else:
+                                del differences[key]
+                        elif (profile == "fallback" and framework == "avalonia"
+                              and key in ("selected-selectors/xpath", "tool:ui_get_selected_item")):
+                            try:
+                                corrections[key] = avalonia_selected_row_correction(key, left[key], right[key], journals)
                             except ValueError:
                                 pass
                             else:

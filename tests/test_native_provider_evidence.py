@@ -268,6 +268,45 @@ def test_conflicting_name_refusal_does_not_hide_other_property_differences(gap):
             fallback_conflict_boundary(rows["reference"], rows["candidate"])
 
 
+@pytest.mark.parametrize("gap", [None, "false-empty", "changed-before-next-request", "duplicate-sequence"])
+def test_avalonia_readback_needs_the_row_and_consistent_samples(gap):
+    from .native_provider_evidence import avalonia_selected_row_correction
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    empty = {"index": -1, "automationId": "", "name": "", "controlType": ""}
+    selected = {"index": 2, "automationId": "PatternItem2", "name": "Pattern item 2", "controlType": "ListItem"}
+    fixture = provider_selection_fixture()
+    rows, journals = {}, {}
+    for side, body in (("reference", empty), ("candidate", selected)):
+        calls, facts, samples = [], [], []
+        for ident in (10, 13, 16, 19):
+            pair = exchange(ident)
+            pair["request"]["params"] = {"name": "ui_get_selected_item", "arguments": {
+                "automation_id": "PatternList", "root_id": "PatternGroup"}}
+            pair["response"]["result"] = {"structuredContent": {**released_envelope("running"), "data": body}}
+            calls.append(pair)
+            facts.append({"reply": body, "receiver": [2], "falseEmpty": side == "reference"})
+            for offset in range(3):
+                snapshot = {**fixture, "seq": ident + offset,
+                            "patternControls": {"selected": [2], "selectionChangedCount": 0}}
+                samples.append({"label": "pattern-sample", "nextRequest": ident + min(offset, 1), "observation": snapshot})
+        rows[side] = {"calls": calls, "facts": {"observations": facts}}
+        journals[side] = samples, state(samples[0]["observation"], required=("main",))
+    if gap == "false-empty":
+        rows["candidate"]["calls"][-1]["response"]["result"]["structuredContent"]["data"] = empty
+    elif gap == "changed-before-next-request":
+        journals["candidate"][0][-1]["observation"]["patternControls"]["selected"] = [1]
+    elif gap == "duplicate-sequence":
+        journals["candidate"][0][-1]["observation"]["seq"] -= 1
+    args = ("tool:ui_get_selected_item", rows["reference"], rows["candidate"], journals)
+    if gap is None:
+        assert avalonia_selected_row_correction(*args)["requestIds"]["candidate"] == [10, 13, 16, 19]
+    else:
+        with pytest.raises(ValueError):
+            avalonia_selected_row_correction(*args)
+
+
 def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
     from .native_provider_evidence import review_capture
     from .native_replacement_verify import save
