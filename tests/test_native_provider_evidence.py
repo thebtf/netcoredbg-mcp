@@ -390,7 +390,7 @@ def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
             replay_foreign_invokes(safety, origins, (samples, bound), after_named_toggle=after_named)
 
 
-@pytest.mark.parametrize("gap", [None, "false-success", "stale-effect", "changed-birth", "invented-effect"])
+@pytest.mark.parametrize("gap", [None, "false-success", "stale-effect", "changed-birth", "invented-effect", "late-effect"])
 def test_stale_pin_replays_exact_refusal_and_fresh_receiver(gap):
     from .native_pattern_actions_consumer import FALLBACK_IDLESS_STALE_ERROR
     from .native_provider_reads_consumer import released_envelope
@@ -424,6 +424,7 @@ def test_stale_pin_replays_exact_refusal_and_fresh_receiver(gap):
         (20, "pattern-sample", receiver), (21, "pattern-sample", receiver), (22, "pattern-sample", invoked),
         (22, "replace-pattern-button", invoked), (23, "pattern-sample", replacement if gap == "stale-effect" else invoked),
         (24, "pattern-sample", invoked), (25, "pattern-sample", replacement),
+        (25, "pattern-sample", {**replacement, "replacementInvokeCount": 2} if gap == "late-effect" else replacement),
     ])]
     facts = {"originalBefore": receiver, "afterOriginal": invoked, "staleRefusal": refusal, "afterStale": invoked,
              "afterFreshFind": invoked, "afterFreshInvoke": invoked if gap == "invented-effect" else replacement}

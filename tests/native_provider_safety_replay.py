@@ -42,16 +42,21 @@ class Receivers:
                     if mark["label"] == label and mark["nextRequest"] == next_request]
         require(bool(matching), f"missing provider safety receiver sample: {label}/{next_request}")
         raw = matching[-1 if last else 0]
-        observed = raw
-        if hidden:
-            windows = raw["windows"]
-            require(len(windows) == 1 and windows[0]["role"] == "main" and windows[0]["visible"] is False,
-                    "the original provider window was not hidden")
-            observed = {**raw, "windows": [{**windows[0], "visible": True}]}
-        actual = state(observed, required=("main",))
-        require(all(actual[key] == self.owner[key] for key in ("pid", "started", "windows", "input")) and not raw["rejections"],
-                "provider safety sample changed its owned receiver, input, or acknowledged command")
-        seq = actual["seq"]
+        fields = ("patternControls", "otherPatternControls", "namedButton", "patternSibling")
+        for index, sample in enumerate(matching):
+            observed = sample
+            if hidden:
+                windows = sample["windows"]
+                require(len(windows) == 1 and windows[0]["role"] == "main" and windows[0]["visible"] is False,
+                        "the original provider window was not hidden")
+                observed = {**sample, "windows": [{**windows[0], "visible": True}]}
+            actual = state(observed, required=("main",))
+            require(all(actual[key] == self.owner[key] for key in ("pid", "started", "windows", "input")) and not sample["rejections"],
+                    "provider safety sample changed its owned receiver, input, or acknowledged command")
+            require(all(exact_json(sample.get(key), raw.get(key)) for key in fields) and
+                    (index == 0 or matching[index - 1]["seq"] + 1 == sample["seq"]),
+                    "provider safety receiver changed between samples without an MCP request")
+        seq = raw["seq"]
         require(self.last_sequence is None or seq == self.last_sequence + 1, "provider safety samples were reused or not consecutive")
         self.last_sequence = seq
         return raw
