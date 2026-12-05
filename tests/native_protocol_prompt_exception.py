@@ -12,7 +12,7 @@ from . import native_protocol_active as active
 from . import native_protocol_prompt_examples as prompt_examples
 from .installed_reference_consumer import PROTOCOL, require
 from .native_inspection_oracle import (PHASES, frame_coordinates, marker_lines, matches_execution_location,
-                                       read_journal, require_exception_info, require_exception_profile)
+                                       matches_source_window, read_journal, require_exception_info, require_exception_profile)
 from .native_inspection_runner import FIXTURE, data, top_fixture_frame
 from .native_protocol_content import NOTICE, encoded
 
@@ -23,6 +23,39 @@ EPISODE = "caught-1"
 THROW = f"throw-{EPISODE}"
 VARIABLE_CALL = "get_variables(variables_reference=...)"
 RELEASED_VARIABLE_CALL = "get_variables(ref=...)"
+MISTAKES = {"name": "debug-mistakes"}
+FRESH_VARIABLE_CALL = 'get_variables(variables_reference=new_scopes["data"][0]["variablesReference"])'
+RELEASED_FRESH_VARIABLE_CALL = "get_variables(ref=new_scopes[0].ref)"
+MISTAKE_SECTIONS = {
+    "## 2. Polling for state": ("continue_execution()   # BLOCKS until stopped. One call. Done.",),
+    "## 3. Using stale variable references": (
+        "continue_execution()",
+        "new_scopes = get_scopes(frame_id=...)   # fresh refs",
+        FRESH_VARIABLE_CALL + "    # valid",
+    ),
+    '## 4. Telling user to "check the console"': (
+        "output = get_output_tail(lines=30)",
+        "\"The app logged: 'Connection timeout after 30s to database server'\"",
+    ),
+    "## 5. Leaving the app frozen at breakpoint": (
+        "get_call_stack()", VARIABLE_CALL, "continue_execution()  # resume THEN think about findings",
+    ),
+    "## 6. Guessing instead of inspecting": (
+        VARIABLE_CALL,
+        '"The variable `customer` IS null. The `LoadCustomer()` returned null',
+        'because the query found 0 results for ID=42."',
+    ),
+    "## 8. Ignoring build warnings": (
+        "get_build_diagnostics()",
+        "# CS8602: Possible null reference. Line 42 in Service.cs",
+        "# THAT'S why — nullable dereference the compiler warned about!",
+    ),
+    "## 9. Not reading source context from execution response": (
+        "continue_execution()",
+        "# Response: stopped at Service.cs:42, source_context shows 5 lines around it",
+        "# Already have the context — no need to read the file",
+    ),
+}
 SECTIONS = (
     ("### Quick Path: One Call (preferred)", (("context", r"get_exception_context\(\)"),)),
     ("### Step 1: Get Exception Details", (("info", r"get_exception_info\(\)"),)),
@@ -86,7 +119,7 @@ def examples(exchange):
     return found
 
 
-def console_examples(exchange, params, header, sections):
+def console_text(exchange, params, header):
     request, response = exchange["request"], exchange["response"]
     name = params["name"]
     require(request.get("method") == "prompts/get" and request.get("params") == params
@@ -102,6 +135,51 @@ def console_examples(exchange, params, header, sections):
     lines = text.splitlines()
     start = NOTICE.count("\n") if text.startswith(NOTICE) else 0
     require("\n".join(lines[start:]).startswith(header + "\n"), f"not the expected console plan for {name}")
+    return lines, start
+
+
+def mistake_examples(exchange, *, released):
+    lines, start = console_text(exchange, MISTAKES, "# Debugging Anti-Patterns")
+    sections = {}
+    for heading, expected in MISTAKE_SECTIONS.items():
+        if released:
+            expected = tuple(line.replace(VARIABLE_CALL, RELEASED_VARIABLE_CALL)
+                             .replace(FRESH_VARIABLE_CALL, RELEASED_FRESH_VARIABLE_CALL) for line in expected)
+        require(lines.count(heading) == 1 and lines.index(heading) >= start,
+                f"missing, repeated or moved debug-mistakes section: {heading}")
+        start = lines.index(heading) + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+        labels = [(i, lines[i]) for i in range(start, end) if lines[i] in ("WRONG:", "CORRECT:")]
+        require([label for _, label in labels] == ["WRONG:", "CORRECT:"],
+                f"missing or reordered WRONG/CORRECT blocks: {heading}")
+        begin = labels[1][0] + 1
+        fences = [i for i in range(start, end) if lines[i] == "```"]
+        require(len(fences) == 4 and fences[2:] == [begin, begin + len(expected) + 1]
+                and labels[0][0] < fences[0] < fences[1] < labels[1][0]
+                and tuple(lines[begin + 1:fences[3]]) == expected,
+                f"altered CORRECT block: {heading}")
+        anchors = {}
+        for index in range(begin + 1, fences[3]):
+            match = re.fullmatch(r"(?:[a-z_]+ = )?(?P<literal>(?P<name>[a-z_]+)\(.*\))(?: +#.*)?", lines[index])
+            if match is not None:
+                anchors[match["name"]] = {
+                    "promptRequestId": exchange["request"]["id"], "messageIndex": 0, "heading": heading,
+                    "block": "CORRECT", "line": index + 1, "column": match.start("literal") + 1,
+                    "renderedLine": lines[index], "literal": match["literal"],
+                }
+                if match["literal"] in (RELEASED_VARIABLE_CALL, RELEASED_FRESH_VARIABLE_CALL):
+                    correction = {"released": "ref", "issued": "variables_reference"}
+                    if match["literal"] == RELEASED_FRESH_VARIABLE_CALL:
+                        correction.update(releasedSelector="new_scopes[0].ref",
+                                          issuedSelector='new_scopes["data"][0]["variablesReference"]')
+                    anchors[match["name"]]["argumentCorrection"] = correction
+        sections[heading.split()[1].rstrip(".")] = anchors
+    return sections
+
+
+def console_examples(exchange, params, header, sections):
+    name = params["name"]
+    lines, start = console_text(exchange, params, header)
     found = {}
     for heading, literals in sections:
         require(lines.count(heading) == 1 and lines.index(heading) >= start,
@@ -116,7 +194,7 @@ def console_examples(exchange, params, header, sections):
             require(len(positions) == 1, f"missing, altered or repeated {name} example: {literal}")
             index = positions[0]
             found[literal.partition("(")[0]] = {
-                "promptRequestId": request["id"], "messageIndex": 0, "heading": heading,
+                "promptRequestId": exchange["request"]["id"], "messageIndex": 0, "heading": heading,
                 "line": index + 1, "column": 1, "renderedLine": lines[index], "literal": literal,
             }
             if literal == RELEASED_VARIABLE_CALL:
@@ -164,21 +242,42 @@ def journal_rows(text, nonce, identity):
     return read_journal(text.encode("utf-8"), nonce=nonce, target=(identity["pid"], identity["createTime"]), closed=True)
 
 
+def locals_reference(scopes):
+    refs = [row.get("variablesReference") for row in scopes if row.get("name") == "Locals"]
+    require(len(refs) == 1 and type(refs[0]) is int and refs[0] > 0,
+            "manual scopes did not produce one live Locals reference")
+    return refs[0]
+
+
 async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False, released=False):
     source = Path(prepared["source"])
+    fixture_source = Path(__file__).parent / "fixtures" / FIXTURE / "Program.cs"
+    source_lines = fixture_source.read_text(encoding="utf-8-sig").splitlines()
     rendered = examples(await call("prompts/get", PROMPT))
     plans = await render_console_plans(call, str(source), released=released)
+    mistakes = mistake_examples(await call("prompts/get", MISTAKES), released=released)
+    requests = {}
 
-    async def tool(name, arguments, **extra):
+    def bind_mistake(section, *request_ids):
+        anchors = mistakes[str(section)]
+        require(len(anchors) == len(request_ids), f"unbound debug-mistakes section {section}")
+        for request_id, (name, anchor) in zip(request_ids, anchors.items()):
+            params = requests[request_id]
+            require(params["name"] == name, f"wrong tool for debug-mistakes section {section}")
+            anchor.update(toolRequestId=request_id, params=params)
+
+    async def tool(name, arguments, *, bind_console_plans=True, **extra):
         params = {"name": name, "arguments": arguments, **extra}
         exchange = await call("tools/call", params)
         reply = exchange["response"]
         value = active.payload(reply)
         active.refusal(value, name, reply)
         request_id = exchange["request"]["id"]
-        for plan in plans.values():
-            if (anchor := plan.get(name)) is not None and "toolRequestId" not in anchor:
-                anchor.update(toolRequestId=request_id, params=params)
+        requests[request_id] = exchange["request"]["params"]
+        if bind_console_plans:
+            for plan in plans.values():
+                if (anchor := plan.get(name)) is not None and "toolRequestId" not in anchor:
+                    anchor.update(toolRequestId=request_id, params=params)
         return request_id, value
 
     async def setup(name, **arguments):
@@ -198,6 +297,18 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
         "env": {"NCD038_ORACLE_DIR": workspace, "NCD038_ORACLE_NONCE": nonce},
     }, _meta={"progressToken": "owned-exception-start"})
     require(data(launched).get("success") is True, "inspection fixture launch was not acknowledged")
+    build_id, build = await tool("get_build_diagnostics", {})
+    diagnostics = data(build)
+    require(diagnostics.get("success") is True and diagnostics.get("command") == "build"
+            and prompt_examples.same_source(diagnostics.get("projectPath"), prepared["buildProject"])
+            and diagnostics.get("configuration") == "Debug" and diagnostics.get("errorCount") == 0
+            and type(diagnostics.get("warningCount")) is int and diagnostics["warningCount"] >= 0,
+            "build diagnostics did not describe the owned fixture build")
+    if diagnostics["warningCount"]:
+        warnings = diagnostics.get("diagnostics")
+        require(isinstance(warnings, list) and any(row.get("severity") == "warning" for row in warnings),
+                "build diagnostics counted warnings without returning warning details")
+    bind_mistake(8, build_id)
     for _ in range(active.SETTLE_ATTEMPTS):
         entry = await setup("get_debug_state")
         if entry.get("state") == "stopped":
@@ -212,23 +323,43 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
     require(not await witness("entry"), "fixture ran before the observed entry stop")
 
     await setup("add_breakpoint", file=str(source), line=prepared["setupLine"])
-    checkpoint = await setup("continue_execution")
+    checkpoint_id, checkpoint = await tool("continue_execution", {})
     require(checkpoint.get("state") == "stopped" and checkpoint.get("reason") == "breakpoint"
+            and checkpoint.get("timed_out") is False
             and (checkpoint.get("location") or {}).get("line") == prepared["setupLine"]
             and prompt_examples.same_source((checkpoint.get("location") or {}).get("file"), str(source)),
             "did not reach the owned fixture checkpoint before enabling caught exceptions")
+    bind_mistake(2, checkpoint_id)
     configured = data(await setup("configure_exceptions", filters=["all"]), state="stopped")
     require(configured.get("configured") is True and configured.get("filters") == ["all"],
             "adapter did not acknowledge breaking on caught exceptions")
-    thrown = await setup("continue_execution")
+    stack_id, checkpoint_stack = await tool("get_call_stack", {}, bind_console_plans=False)
+    checkpoint_frame = top_fixture_frame(checkpoint_stack, lambda line: line == prepared["setupLine"],
+                                         source, lambda name: isinstance(name, str) and name.startswith("NativeInspectApp.Program.WorkerB("))
+    require(type(checkpoint_frame.get("id")) is int and checkpoint_frame["id"] >= 0
+            and matches_execution_location(checkpoint, checkpoint_frame), "checkpoint stack did not match the actual breakpoint")
+    require(matches_source_window(checkpoint["location"].get("source_context"), source_lines, checkpoint_frame["line"]),
+            "continue reply did not carry the exact fixture source context")
+    bind_mistake(9, checkpoint_id)
+    scopes_id, checkpoint_scopes = await tool("get_scopes", {"frame_id": checkpoint_frame["id"]}, bind_console_plans=False)
+    checkpoint_ref = locals_reference(data(checkpoint_scopes, state="stopped"))
+    vars_id, checkpoint_vars = await tool("get_variables", {"variables_reference": checkpoint_ref}, bind_console_plans=False)
+    require(any(row.get("name") == "oracle" and isinstance(row.get("value"), str) and row["value"] not in ("", "null")
+                for row in data(checkpoint_vars, state="stopped")), "checkpoint locals did not show the fixture oracle")
+
+    throw_id, thrown = await tool("continue_execution", {})
     _, thread, throw_at = stop(await setup("get_debug_state"), "exception", pid)
-    require(thrown.get("reason") == "exception" and type(thrown.get("thread_id")) is int
-            and thrown["thread_id"] == thread and throw_at > entry_at, "continue did not reach a fresh owned exception stop")
+    require(thrown.get("reason") == "exception" and thrown.get("timed_out") is False
+            and type(thrown.get("thread_id")) is int and thrown["thread_id"] == thread
+            and checkpoint.get("thread_id") == thread and throw_at > entry_at,
+            "continue did not reach a fresh owned exception stop on the checkpoint thread")
     journal = await witness("exception")
     rows = journal_rows(journal, nonce, identity)
     expected = PHASES["inspection-b"][:PHASES["inspection-b"].index(THROW) + 1]
     require(tuple(phase for phase in rows if rows[phase]["thread"] == "inspection-b") == expected
             and set(rows) <= {*expected, "a-ready"}, "journal did not end at the exact outstanding caught throw")
+    bind_mistake(5, stack_id, vars_id, throw_id)
+    mistakes["5"]["get_variables"]["scopesRequestId"] = scopes_id
 
     context = await example("context")
     info = await example("info")
@@ -244,12 +375,15 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
             "quick context and manual reads disagree about the same throw")
 
     scopes = await example("scopes", top["id"])
-    locals_refs = [row.get("variablesReference") for row in scopes if row.get("name") == "Locals"]
-    require(len(locals_refs) == 1 and type(locals_refs[0]) is int and locals_refs[0] > 0,
-            "manual scopes did not produce one live Locals reference")
-    variables = await example("variables", locals_refs[0])
+    live_ref = locals_reference(scopes)
+    require(scopes[0].get("variablesReference") == live_ref,
+            "debug-mistakes fresh reference was not in the first scope")
+    variables = await example("variables", live_ref)
     episodes = [row.get("value") for row in variables if row.get("name") == "episode"]
     require(episodes == [f'"{EPISODE}"'], "manual variables did not identify the actual throw episode")
+    bind_mistake(3, throw_id, rendered["scopes"]["toolRequestId"], rendered["variables"]["toolRequestId"])
+    mistakes["3"]["get_scopes"]["frameRequestId"] = rendered["stack"]["toolRequestId"]
+    bind_mistake(6, rendered["variables"]["toolRequestId"])
 
     tail = await example("tail")
     total, returned, output = (tail.get(key) for key in ("total_lines", "returned_lines", "output"))
@@ -261,6 +395,7 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
     require(bool(worker_phases) and worker_phases == expected[-len(worker_phases):]
             and all(phase in rows for phase in phases),
             "rendered tail did not show the journaled throw in order")
+    bind_mistake(4, rendered["tail"]["toolRequestId"])
 
     require(stop(await setup("get_debug_state"), "exception", pid) == (pid, thread, throw_at),
             "the prompt's reads did not stay on the original throw")
@@ -269,7 +404,8 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
     require(await witness("cleanup") == journal, "fixture advanced past the observed throw during cleanup")
     require(all("toolRequestId" in anchor for plan in plans.values() for anchor in plan.values()),
             "a rendered console plan example did not resolve to an observed tool call")
-    return {"examples": rendered, "consolePlans": plans, "frame": top, "threadId": thread, "exception": info, "outputPhases": phases,
+    return {"examples": rendered, "consolePlans": plans, "debugMistakes": mistakes, "buildWarningCount": diagnostics["warningCount"],
+            "frame": top, "threadId": thread, "exception": info, "outputPhases": phases,
             "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE}
 
 

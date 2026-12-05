@@ -92,6 +92,113 @@ continue_execution() # jump to next breakpoint
 stop_debug()
 ```
 """
+MISTAKES = '''# Debugging Anti-Patterns
+
+## 2. Polling for state
+
+WRONG:
+```
+continue_execution()   # before v0.2: returned immediately, needed polling
+get_debug_state()      # running...
+get_debug_state()      # running...
+get_debug_state()      # stopped!
+```
+
+CORRECT:
+```
+continue_execution()   # BLOCKS until stopped. One call. Done.
+```
+
+## 3. Using stale variable references
+
+WRONG:
+```
+scopes = get_scopes(frame_id=1)
+vars = get_variables(variables_reference=42)
+continue_execution()         # refs invalidated!
+get_variables(variables_reference=42)        # GARBAGE or error
+```
+
+CORRECT:
+```
+continue_execution()
+new_scopes = get_scopes(frame_id=...)   # fresh refs
+get_variables(variables_reference=new_scopes["data"][0]["variablesReference"])    # valid
+```
+
+## 4. Telling user to "check the console"
+
+WRONG:
+```
+"Check the debug output for errors"
+```
+
+CORRECT:
+```
+output = get_output_tail(lines=30)
+"The app logged: 'Connection timeout after 30s to database server'"
+```
+
+## 5. Leaving the app frozen at breakpoint
+
+WRONG:
+```
+get_call_stack()
+get_variables(variables_reference=...)
+# ... thinking for 30 seconds while app is frozen ...
+```
+
+CORRECT:
+```
+get_call_stack()
+get_variables(variables_reference=...)
+continue_execution()  # resume THEN think about findings
+```
+
+## 6. Guessing instead of inspecting
+
+WRONG:
+```
+"The variable is probably null because the constructor didn't initialize it"
+```
+
+CORRECT:
+```
+get_variables(variables_reference=...)
+"The variable `customer` IS null. The `LoadCustomer()` returned null
+because the query found 0 results for ID=42."
+```
+
+## 8. Ignoring build warnings
+
+WRONG:
+```
+# Build succeeded, moving on...
+```
+
+CORRECT:
+```
+get_build_diagnostics()
+# CS8602: Possible null reference. Line 42 in Service.cs
+# THAT'S why — nullable dereference the compiler warned about!
+```
+
+## 9. Not reading source context from execution response
+
+WRONG:
+```
+continue_execution()
+# Response has location + source_context but agent ignores it
+# Reads the entire file separately
+```
+
+CORRECT:
+```
+continue_execution()
+# Response: stopped at Service.cs:42, source_context shows 5 lines around it
+# Already have the context — no need to read the file
+```
+'''
 NONCE = "a" * 32
 PID = 2345
 BIRTH = 101.0
@@ -142,22 +249,34 @@ def evidence(tmp_path):
         ("investigate", {"symptom": "InvalidOperationException", "app_type": "console"}, INVESTIGATE),
         ("debug-scenario", {"problem": "InvalidOperationException", "app_type": "console", "file_hint": source},
          SCENARIO.format(source=source)),
+        ("debug-mistakes", {}, MISTAKES),
     ):
-        ids[name] = add("prompts/get", {"name": name, "arguments": arguments},
+        ids[name] = add("prompts/get", {"name": name, **({"arguments": arguments} if arguments else {})},
                         {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]})
     tool("start_debug", body={"success": True}, arguments={
         "program": prepared["program"], "cwd": str(root), "pre_build": True, "stop_at_entry": True,
         "build_project": prepared["buildProject"], "build_configuration": "Debug",
         "env": {"NCD038_ORACLE_DIR": workspace, "NCD038_ORACLE_NONCE": NONCE},
     })
+    tool("get_build_diagnostics", body={"success": True, "command": "build", "projectPath": prepared["buildProject"],
+                                        "configuration": "Debug", "errorCount": 0, "warningCount": 0})
     entry = {"state": "stopped", "stopReason": "entry", "currentThreadId": 81, "debuggeePid": PID, "lastStopAt": 110.0}
     thrown = {**entry, "stopReason": "exception", "currentThreadId": THREAD, "lastStopAt": 112.0}
     tool("entry-state", "get_debug_state", body=entry)
     tool("add_breakpoint", arguments={"file": source, "line": 77})
-    tool("checkpoint", "continue_execution", reason="breakpoint", location={"file": source, "line": 77})
+    worker = "NativeInspectApp.Program.WorkerB()"
+    fixture = Path(__file__).parent / "fixtures" / "NativeInspectApp" / "Program.cs"
+    source_lines = fixture.read_text(encoding="utf-8-sig").splitlines()
+    source_context = [{"line": i, "text": source_lines[i - 1], "current": i == 77} for i in range(72, 83)]
+    tool("checkpoint", "continue_execution", reason="breakpoint", thread_id=THREAD, timed_out=False,
+         location={"file": source, "line": 77, "function": worker, "source_context": source_context})
     tool("enable", "configure_exceptions", body={"configured": True, "filters": ["all"]}, arguments={"filters": ["all"]})
+    tool("checkpoint-stack", "get_call_stack", body={"frames": [{"id": 161, "name": worker, "source": source, "line": 77}]})
+    tool("checkpoint-scopes", "get_scopes", arguments={"frame_id": 161}, body=[{"name": "Locals", "variablesReference": 706}])
+    tool("checkpoint-variables", "get_variables", arguments={"variables_reference": 706},
+         body=[{"name": "oracle", "value": "{NativeInspectApp.Program.Oracle}"}])
     top = {"id": 171, "name": "NativeInspectApp.Program.Throw()", "source": source, "line": 104}
-    tool("throw", "continue_execution", reason="exception", thread_id=THREAD,
+    tool("throw", "continue_execution", reason="exception", thread_id=THREAD, timed_out=False,
          location={"file": source, "line": 104, "function": top["name"]})
     tool("exception-state", "get_debug_state", body=thrown)
     local = {"name": "episode", "value": '"caught-1"', "type": "string"}
@@ -241,6 +360,65 @@ def test_console_plans_reuse_the_observed_fixture_calls(evidence):
     assert scenario["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
 
 
+def test_mistakes_correct_blocks_bind_distinct_stops_and_actual_calls(evidence):
+    result, ids = verify(evidence), evidence["ids"]
+    plans = result["debugMistakes"]
+    assert [[anchor["toolRequestId"] for anchor in plan.values()] for plan in plans.values()] == [
+        [ids["checkpoint"]],
+        [ids["throw"], ids["get_scopes"], ids["get_variables"]],
+        [ids["get_output_tail"]],
+        [ids["checkpoint-stack"], ids["checkpoint-variables"], ids["throw"]],
+        [ids["get_variables"]],
+        [ids["get_build_diagnostics"]],
+        [ids["checkpoint"]],
+    ]
+    rendered_lines = MISTAKES.splitlines()
+    for plan in plans.values():
+        for row in plan.values():
+            assert (row["promptRequestId"], row["block"]) == (ids["debug-mistakes"], "CORRECT")
+            assert rendered_lines[row["line"] - 1][row["column"] - 1:].startswith(row["literal"])
+    assert plans["3"]["get_scopes"]["frameRequestId"] == ids["get_call_stack"]
+    assert plans["3"]["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
+    assert plans["4"]["get_output_tail"]["params"]["arguments"] == {"lines": 30}
+    assert plans["5"]["get_variables"]["scopesRequestId"] == ids["checkpoint-scopes"]
+    assert plans["5"]["get_variables"]["params"]["arguments"] == {"variables_reference": 706}
+
+
+@pytest.mark.parametrize("original, altered", [
+    ("CORRECT:\n```\ncontinue_execution()   # BLOCKS until stopped. One call. Done.",
+     "CORRECT:\n```\ncontinue_execution()   # before v0.2: returned immediately, needed polling\nget_debug_state()"),
+    ('variables_reference=new_scopes["data"][0]["variablesReference"]', "variables_reference=42"),
+    ('variables_reference=new_scopes["data"][0]["variablesReference"]', "ref=new_scopes[0].ref"),
+    ("output = get_output_tail(lines=30)", "output = get_output_tail(lines=31)"),
+    ("CORRECT:\n```\nget_call_stack()", "WRONG:\n```\nget_call_stack()"),
+])
+def test_mistakes_rejects_substituted_wrong_block_or_altered_correct_operand(evidence, original, altered):
+    replace_frame(evidence, "received", evidence["ids"]["debug-mistakes"], lambda row:
+                  row["result"]["messages"][0]["content"].update(text=MISTAKES.replace(original, altered)))
+    with pytest.raises(ValueError, match="WRONG/CORRECT|altered CORRECT"):
+        verify(evidence)
+
+
+def test_mistakes_rejects_variable_reference_from_the_previous_stop(evidence):
+    replace_frame(evidence, "sent", evidence["ids"]["get_variables"],
+                  lambda row: row["params"]["arguments"].update(variables_reference=706))
+    with pytest.raises(ValueError, match="expected tools/call.*get_variables"):
+        verify(evidence)
+
+
+@pytest.mark.parametrize("call, change, message", [
+    ("checkpoint", lambda row: row.update(timed_out=True), "fixture checkpoint"),
+    ("checkpoint-variables", lambda row: row.update(data=[{"name": "oracle", "value": "null"}]), "fixture oracle"),
+    ("get_build_diagnostics", lambda row: row["data"].update(warningCount=1), "warning details"),
+    ("checkpoint", lambda row: row["location"].pop("source_context"), "exact fixture source context"),
+    ("get_scopes", lambda row: row["data"].insert(0, {"name": "Stale", "variablesReference": 706}), "first scope"),
+])
+def test_wrong_tool_result_cannot_substitute_for_correct_example(evidence, call, change, message):
+    replace_payload(evidence, evidence["ids"][call], change)
+    with pytest.raises(ValueError, match=message):
+        verify(evidence)
+
+
 def test_released_ref_is_retained_but_the_issued_operand_is_canonical(evidence):
     old, corrected = "get_variables(ref=...)", "get_variables(variables_reference=...)"
     for name in ("investigate", "debug-scenario"):
@@ -249,9 +427,23 @@ def test_released_ref_is_retained_but_the_issued_operand_is_canonical(evidence):
         original = evidence["promptException"]["observed"]["consolePlans"][name]["get_variables"]
         original.update(literal=old, renderedLine=original["renderedLine"].replace(corrected, old),
                         argumentCorrection={"released": "ref", "issued": "variables_reference"})
+    corrected_fresh = 'get_variables(variables_reference=new_scopes["data"][0]["variablesReference"])'
+    old_fresh = "get_variables(ref=new_scopes[0].ref)"
+    replace_frame(evidence, "received", evidence["ids"]["debug-mistakes"], lambda row:
+                  row["result"]["messages"][0]["content"].update(text=MISTAKES.replace(corrected_fresh, old_fresh).replace(corrected, old)))
+    mistakes = evidence["promptException"]["observed"]["debugMistakes"]
+    for section, literal in (("3", old_fresh), ("5", old), ("6", old)):
+        anchor = mistakes[section]["get_variables"]
+        anchor.update(renderedLine=anchor["renderedLine"].replace(anchor["literal"], literal), literal=literal,
+                      argumentCorrection={"released": "ref", "issued": "variables_reference"})
+    mistakes["3"]["get_variables"]["argumentCorrection"].update(
+        releasedSelector="new_scopes[0].ref", issuedSelector='new_scopes["data"][0]["variablesReference"]')
     with pytest.raises(ValueError, match="missing, altered or repeated investigate example"):
         verify(evidence)
     result = verify(evidence, released=True)
+    anchor = result["debugMistakes"]["3"]["get_variables"]
+    assert anchor["literal"] == old_fresh
+    assert anchor["params"]["arguments"] == {"variables_reference": 907}
     for plan in result["consolePlans"].values():
         assert plan["get_variables"]["literal"] == old
         assert plan["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
@@ -326,7 +518,14 @@ def test_cleanup_cannot_let_the_fixture_advance_past_the_throw(evidence):
         verify(evidence)
 
 
-def test_stored_prompt_anchor_cannot_cite_a_different_request(evidence):
-    evidence["promptException"]["observed"]["examples"]["tail"]["toolRequestId"] = evidence["ids"]["stop_debug"]
+@pytest.mark.parametrize("path, replacement", [
+    (("examples", "tail"), "stop_debug"),
+    (("debugMistakes", "5", "continue_execution"), "checkpoint"),
+])
+def test_stored_prompt_anchor_cannot_cite_a_different_request(evidence, path, replacement):
+    anchor = evidence["promptException"]["observed"]
+    for key in path:
+        anchor = anchor[key]
+    anchor["toolRequestId"] = evidence["ids"][replacement]
     with pytest.raises(ValueError, match="stored exception prompt evidence does not match"):
         verify(evidence)
