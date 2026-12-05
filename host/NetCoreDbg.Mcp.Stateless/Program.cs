@@ -1152,7 +1152,6 @@ internal static partial class Program
                     if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
                     if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
-                    if (name == "ui_bring_to_front") _ = wpfSlot.RevokeStealthRestore();
                     _legacyGate.Release();
                     gateHeld = false;
                     try
@@ -8914,7 +8913,6 @@ internal static partial class Program
             internal PinnedFrameSourceRoot? FrameSource { get; init; }
             internal bool RequestedStealth { get; init; }
             internal bool LegacyStealthEffective => Volatile.Read(ref _legacyStealthEffective);
-            internal Task StealthRestoreCompletion { get { lock (_gate) return _stealthRestore ?? Task.CompletedTask; } }
 
             internal bool TryPublishLegacyLaunch(Action publish, Func<Func<CancellationToken, Task>?>? createRestore)
             {
@@ -8948,6 +8946,18 @@ internal static partial class Program
                         _stealthRestoreCancellation = stop.CancelAsync();
                     return _stealthRestore ?? Task.CompletedTask;
                 }
+            }
+
+            internal async Task<bool> HandoffStealthRestoreAsync(Func<bool> current, CancellationToken token)
+            {
+                Task restore;
+                lock (_gate)
+                {
+                    if (_closed || token.IsCancellationRequested || !current() || token.IsCancellationRequested) return false;
+                    restore = RevokeStealthRestore();
+                }
+                await restore.WaitAsync(token).ConfigureAwait(false);
+                lock (_gate) return !_closed && !token.IsCancellationRequested && current();
             }
 
             internal bool TryEndLegacyStealth(Func<bool> current)

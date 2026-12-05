@@ -95,7 +95,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             TargetRequest("bind_window_state_primary", target, anchor), true, current, token, fallback: fallback, packagedObserver: packaged);
 
     internal Task<JsonObject> WindowStateAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, string tool,
-        string? title, JsonObject? selected, (int First, int Second)? transform, Func<bool> authorize, CancellationToken token)
+        string? title, JsonObject? selected, (int First, int Second)? transform, Func<bool> authorize,
+        StealthRestoreHandoff handoff, CancellationToken token)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -108,19 +109,19 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         request["selectedWindow"] = selected?.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(new JsonObject { ["message"] = "The window request exceeds the private frame limit." });
-        return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
+        return RunAsync(bridgePath, target, hwnd, request, false, authorize, token, handoff: transform.HasValue ? handoff : null);
     }
 
     internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
-        Func<bool> current, CancellationToken token)
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
     {
         var request = TargetRequest(NativeForeground.Prepare, target, hwnd);
         request["tool"] = NativeForeground.Tool;
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch);
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
     internal Task<JsonObject> FocusAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, JsonObject selector,
-        bool primary, JsonObject? window, Func<bool> current, CancellationToken token)
+        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = "ui_set_focus";
@@ -129,13 +130,14 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         request["selectedWindow"] = window?.DeepClone();
         request["focusSelector"] = selector;
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject { ["message"] = "The control focus request exceeds the private frame limit." });
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch);
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
-        NativeUiHelperLaunch? fallback = null, bool snapshot = false, bool packagedObserver = false)
+        NativeUiHelperLaunch? fallback = null, bool snapshot = false, bool packagedObserver = false,
+        StealthRestoreHandoff? handoff = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var windowState = foreground || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
@@ -146,6 +148,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         bool ApproveWindow(JsonObject window) => authorizeDispatch() && (foreground
             ? NativeForeground.MatchesPin(request, window) && IsOwnedTopLevel(new IntPtr(hwnd), target.ProcessId)
             : OwnedWindow(window) && MatchesWindowStateRequest(request, window)) && authorizeDispatch();
+        Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token) => handoff is null
+            ? Task.FromResult(ApproveWindow(window)) : handoff(() => ApproveWindow(window), token);
         JsonObject Refused(string suffix) => windowState ? new JsonObject
         {
             ["message"] = suffix switch
@@ -217,7 +221,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                 result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
-                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApproveWindow, launch.Process, operation.Token).ConfigureAwait(false)
+                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
                 {

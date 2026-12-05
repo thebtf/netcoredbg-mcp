@@ -37,6 +37,26 @@ public sealed class NativeSceneObservedWindowCaptureTests
     }
 
     [Theory]
+    [InlineData(0, true)]
+    [InlineData(1_280, false)]
+    [InlineData(1_280, true)]
+    public async Task ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership(int maxWidth, bool sessionCurrent)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        await using var binding = (IAsyncDisposable)Activator.CreateInstance(BindingType, instance, null,
+            ["unbound", null, null, false], null)!;
+        var capture = BindingType.GetMethod("CaptureObservedWindowPngAsync", instance)!;
+        Func<bool> current = () => sessionCurrent;
+        Func<Func<bool>, CancellationToken, Task<bool>> handoff = (_, _) => throw new InvalidOperationException("Unadmitted capture took restore ownership.");
+        var callback = Delegate.CreateDelegate(capture.GetParameters()[4].ParameterType, handoff.Target, handoff.Method);
+
+        var result = (Task<JsonObject?>)capture.Invoke(binding,
+            [ValidExpectation(), maxWidth, true, current, callback, CancellationToken.None])!;
+
+        Assert.Null(await result);
+    }
+
+    [Theory]
     [InlineData("processIdentity")]
     [InlineData("hwnd")]
     [InlineData("rootRuntimeId")]

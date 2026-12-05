@@ -11,6 +11,8 @@ using WindowsProcess = NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession.W
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
+internal delegate Task<bool> StealthRestoreHandoff(Func<bool> preparedTargetCurrent, CancellationToken token);
+
 internal static class NativeForeground
 {
     internal const string Mode = "--native-ui-foreground-pipe";
@@ -108,67 +110,75 @@ internal static class NativeForeground
             var dispatches = 0;
             var admittedBirthUtcTicks = 0L;
             ForegroundWindow foreground = default;
-            ForegroundWindow lastDispatch = default;
+            ForegroundWindow pendingDispatch = default;
+            ForegroundWindow restoredFrom = default;
             ForegroundWindow pending = default;
             NativeSceneTargetIdentity? admitted = null;
+            Task WaitForSample(int sampleMs, CancellationToken token)
+            {
+                var delay = TimeSpan.FromMilliseconds(sampleMs) - Stopwatch.GetElapsedTime(publishedAt);
+                return delay > TimeSpan.Zero ? Task.Delay(delay, token) : Task.CompletedTask;
+            }
+            string? Sample()
+            {
+                string? outcome = null;
+                if (!withAdmission(() =>
+                {
+                    if (stop.IsCancellationRequested || session.NativeUiInvokeAuthorityLost) return false;
+                    if (Stopwatch.GetElapsedTime(publishedAt) > LaunchRestoreDeadline)
+                    {
+                        outcome = "expired";
+                        return true;
+                    }
+                    if (session.TryGetNativeUiInvokeTargetIdentity(out var target))
+                    {
+                        if (admitted is not null && !admitted.Equals(target)) return false;
+                        if (admitted is null)
+                        {
+                            admitted = target;
+                            admittedBirthUtcTicks = NativeUiFallbackDiscovery.StartTicks(target.ProcessIdentity, target.ProcessId);
+                        }
+                    }
+                    else if (admitted is not null) return false;
+
+                    if (admitted is not null && pending.Hwnd != 0 &&
+                        !MatchesLaunchTarget(pending, admitted.ProcessId, admittedBirthUtcTicks))
+                    {
+                        foreground = pending;
+                        outcome = "foreign_foreground";
+                        return true;
+                    }
+                    var sample = RestoreStep(_window, admitted?.ProcessId ?? 0, admittedBirthUtcTicks,
+                        () => !stop.IsCancellationRequested && !session.NativeUiInvokeAuthorityLost &&
+                            (admitted is null || session.TryGetNativeUiInvokeTargetIdentity(out var live) && admitted.Equals(live)),
+                        DestinationCurrent, ReadForeground, Restore);
+                    foreground = sample.Foreground;
+                    if (sample.Dispatched)
+                    {
+                        dispatches++;
+                        pendingDispatch = foreground;
+                    }
+                    outcome = sample.Reason;
+                    if (outcome == "restored" || outcome is null && pendingDispatch.Hwnd != 0 && foreground == _window)
+                    {
+                        restoredFrom = pendingDispatch;
+                        pendingDispatch = default;
+                        outcome = "restored";
+                    }
+                    if (outcome is null && admitted is null && foreground.Hwnd != 0 && foreground != _window)
+                    {
+                        if (pending.Hwnd != 0 && (pending.Pid != foreground.Pid || pending.BirthUtcTicks != foreground.BirthUtcTicks))
+                            outcome = "foreign_foreground";
+                        else pending = foreground;
+                    }
+                    return true;
+                })) return "revoked";
+                return outcome;
+            }
             try
             {
-                foreach (var sampleMs in LaunchRestoreSamplesMs)
-                {
-                    var delay = TimeSpan.FromMilliseconds(sampleMs) - Stopwatch.GetElapsedTime(publishedAt);
-                    if (delay > TimeSpan.Zero) await Task.Delay(delay, stop).ConfigureAwait(false);
-                    if (!withAdmission(() =>
-                    {
-                        if (stop.IsCancellationRequested || session.NativeUiInvokeAuthorityLost) return false;
-                        if (Stopwatch.GetElapsedTime(publishedAt) > LaunchRestoreDeadline)
-                        {
-                            reason = "expired";
-                            return true;
-                        }
-                        if (session.TryGetNativeUiInvokeTargetIdentity(out var target))
-                        {
-                            if (admitted is not null && !admitted.Equals(target)) return false;
-                            if (admitted is null)
-                            {
-                                admitted = target;
-                                admittedBirthUtcTicks = NativeUiFallbackDiscovery.StartTicks(target.ProcessIdentity, target.ProcessId);
-                            }
-                        }
-                        else if (admitted is not null) return false;
-
-                        if (admitted is not null && pending.Hwnd != 0 &&
-                            !MatchesLaunchTarget(pending, admitted.ProcessId, admittedBirthUtcTicks))
-                        {
-                            foreground = pending;
-                            reason = "foreign_foreground";
-                            return true;
-                        }
-                        var sample = RestoreStep(_window, admitted?.ProcessId ?? 0, admittedBirthUtcTicks,
-                            () => !stop.IsCancellationRequested && !session.NativeUiInvokeAuthorityLost &&
-                                (admitted is null || session.TryGetNativeUiInvokeTargetIdentity(out var live) && admitted.Equals(live)),
-                            DestinationCurrent, ReadForeground, Restore);
-                        foreground = sample.Foreground;
-                        if (sample.Dispatched)
-                        {
-                            dispatches++;
-                            lastDispatch = foreground;
-                        }
-                        reason = sample.Reason;
-                        if (reason is null && dispatches != 0 && foreground == _window)
-                        {
-                            foreground = lastDispatch;
-                            reason = "restored";
-                        }
-                        if (reason is null && admitted is null && foreground.Hwnd != 0 && foreground != _window)
-                        {
-                            if (pending.Hwnd != 0 && (pending.Pid != foreground.Pid || pending.BirthUtcTicks != foreground.BirthUtcTicks))
-                                reason = "foreign_foreground";
-                            else pending = foreground;
-                        }
-                        return true;
-                    })) reason = "revoked";
-                    if (reason is not null) break;
-                }
+                reason = await RunLaunchRestoreScheduleAsync(WaitForSample, Sample, stop).ConfigureAwait(false);
+                if (reason == "restored") foreground = restoredFrom;
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { reason = "revoked"; }
             finally
@@ -198,6 +208,21 @@ internal static class NativeForeground
         private bool DestinationCurrent() => TryReadWindow(new IntPtr(_window.Hwnd), _window.Pid, _window.ThreadId, _process, out var live) && live == _window;
 
         private void Restore() => _ = SetForegroundWindow(new IntPtr(_window.Hwnd));
+    }
+
+    internal static async Task<string?> RunLaunchRestoreScheduleAsync(
+        Func<int, CancellationToken, Task> waitForSample, Func<string?> sample, CancellationToken stop)
+    {
+        var restored = false;
+        foreach (var sampleMs in LaunchRestoreSamplesMs)
+        {
+            await waitForSample(sampleMs, stop).ConfigureAwait(false);
+            stop.ThrowIfCancellationRequested();
+            var reason = sample();
+            if (reason == "restored") restored = true;
+            else if (reason is not null) return reason == "expired" && restored ? "restored" : reason;
+        }
+        return restored ? "restored" : null;
     }
 
     private static object? TraceWindow(ForegroundWindow window) => window.Hwnd == 0 ? null : new

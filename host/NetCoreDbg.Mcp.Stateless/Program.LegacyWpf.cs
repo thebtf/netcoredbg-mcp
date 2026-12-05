@@ -673,11 +673,17 @@ internal static partial class Program
                 ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30) : 15;
             if (name != "ui_monitor_wait") cancellation.CancelAfter(TimeSpan.FromSeconds(deadline));
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
-            bool Current() => ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope) &&
+            bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
+                Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
+                ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope) &&
                 _sessions.TryGetValue(scope.SessionId, out var current) && ReferenceEquals(current, session) &&
                 _nativeSceneBindings.TryGetValue(scope.SessionId, out var active) && ReferenceEquals(active, binding) &&
                 _slots.TryGetValue(scope.SessionId, out var currentSlot) && ReferenceEquals(currentSlot, slot) &&
                 !slot.IsClosing && !cancellation.IsCancellationRequested;
+            Task<bool> Handoff(Func<bool> preparedTargetCurrent, CancellationToken token)
+            {
+                lock (_lifetimeGate) return slot.HandoffStealthRestoreAsync(() => preparedTargetCurrent() && Current(), token);
+            }
             var ownsWindowSample = false;
             try
             {
@@ -690,13 +696,12 @@ internal static partial class Program
                 if (name == "ui_text") return await ReadTextAsync(args, state, scope, binding, session, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_bring_to_front")
                 {
-                    await slot.StealthRestoreCompletion.WaitAsync(cancellation.Token).ConfigureAwait(false);
                     bool Commit(Func<bool> sameTarget)
                     {
                         lock (_lifetimeGate)
                             return !_shutdownRequested && slot.TryEndLegacyStealth(sameTarget);
                     }
-                    var reply = await binding.RequestForegroundAsync(Current, Commit, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.RequestForegroundAsync(Current, Handoff, Commit, cancellation.Token).ConfigureAwait(false);
                     if ((string?)reply["status"] != "complete" || reply["data"] is not JsonObject data)
                         return WindowStateReply(state, null, (string?)reply["message"] ?? "Foreground activation could not be confirmed; do not automatically retry.");
                     if (reply["foregroundExecution"] is JsonObject trace)
@@ -714,7 +719,7 @@ internal static partial class Program
                     foreach (var pair in args) if (pair.Value.GetString() is { Length: > 0 } value) selector[pair.Key] = value;
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var focusReply = await binding.SetControlFocusAsync(selector, scope.WindowExplicitlySelected ? scope.Window : null,
-                        scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                        scope.InitialStateWindow, Current, Handoff, cancellation.Token).ConfigureAwait(false);
                     if (!Current()) return WindowStateReply(state, null, "The session changed during the control focus request; do not automatically retry.");
                     if ((string?)focusReply["status"] == "complete" && focusReply["data"] is JsonObject focused)
                     {
@@ -735,7 +740,7 @@ internal static partial class Program
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
                     (int First, int Second)? transform = name is "ui_resize_window" or "ui_move_window" && ReadWindowTransform(name, args, out var size) ? size : null;
-                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, transform, Current, cancellation.Token).ConfigureAwait(false);
+                    var answer = await binding.ChangeWindowStateAsync(name, title, stateWindow, scope.InitialStateWindow, transform, Current, Handoff, cancellation.Token).ConfigureAwait(false);
                     return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }
@@ -764,8 +769,8 @@ internal static partial class Program
                     return LegacyResponse(data, state);
                 }
                 if (!TryReadLegacyWpfWidth(args, out var maxWidth)) return LegacyError("Invalid screenshot width.", state);
-                await slot.StealthRestoreCompletion.WaitAsync(cancellation.Token).ConfigureAwait(false);
-                var image = await binding.CaptureObservedWindowPngAsync(selected.Target, maxWidth, slot.LegacyStealthEffective, Current, cancellation.Token).ConfigureAwait(false);
+                var image = await binding.CaptureObservedWindowPngAsync(selected.Target, maxWidth, slot.LegacyStealthEffective,
+                    Current, Handoff, cancellation.Token).ConfigureAwait(false);
                 if (!Current()) return LegacyError("Window authority changed before image delivery.", state);
                 if (image is null) return LegacyError(slot.LegacyStealthEffective
                     ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."

@@ -146,6 +146,71 @@ public sealed class LegacyWindowStateContractTests
         Assert.Equal(expectedDispatches != 0, actual.Dispatched);
     }
 
+    [Theory]
+    [InlineData(false, "restored")]
+    [InlineData(true, "foreign_foreground")]
+    public async Task StealthRestore_ConfirmedSplashDoesNotConsumeMainWindowAdmission(bool interveningForeign, string terminal)
+    {
+        var foregroundType = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!;
+        const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
+        var restoreStep = foregroundType.GetMethod("RestoreStep", methods)!;
+        (long, int, uint, long) original = (41, 9, 23, 600);
+        (long, int, uint, long) splash = (42, 10, 24, 601);
+        (long, int, uint, long) main = (43, 10, 24, 601);
+        (long, int, uint, long) foreign = (44, 11, 25, 602);
+        var dispatches = new List<(long, int, uint, long)>();
+        var samples = new Queue<(long, int, uint, long)>([splash, original, interveningForeign ? foreign : main]);
+        var lastSample = -1;
+        Func<int, CancellationToken, Task> wait = (scheduled, _) =>
+        {
+            Assert.InRange(scheduled, lastSample + 1, 5250);
+            lastSample = scheduled;
+            return Task.CompletedTask;
+        };
+        Func<string?> observe = () =>
+        {
+            var front = samples.TryDequeue(out var next) ? next : original;
+            Func<bool> current = () => true;
+            Func<(long, int, uint, long)> read = () => front;
+            Action restore = () => { dispatches.Add(front); front = original; };
+            var sample = ((string? Reason, bool Dispatched, (long, int, uint, long) Foreground))restoreStep.Invoke(null,
+                [original, 10, 601L, current, current, read, restore])!;
+            return sample.Reason;
+        };
+
+        var run = (Task<string?>)foregroundType.GetMethod("RunLaunchRestoreScheduleAsync", methods)!
+            .Invoke(null, [wait, observe, CancellationToken.None])!;
+
+        Assert.Equal(terminal, await run);
+        Assert.Equal(interveningForeign ? 250 : 5250, lastSample);
+        Assert.Equal(interveningForeign ? new[] { splash } : new[] { splash, main }, dispatches.ToArray());
+    }
+
+    [Fact]
+    public async Task StealthRestore_RevocationDuringDelayDoesNotSampleAgain()
+    {
+        var foregroundType = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!;
+        using var stop = new CancellationTokenSource();
+        var awaitingRetry = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatches = 0;
+        Func<string?> sample = () => { dispatches++; return "restored"; };
+        Func<int, CancellationToken, Task> wait = async (milliseconds, token) =>
+        {
+            if (milliseconds == 0) return;
+            awaitingRetry.SetResult(true);
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        };
+        var schedule = (Task<string?>)foregroundType.GetMethod("RunLaunchRestoreScheduleAsync", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [wait, sample, stop.Token])!;
+
+        var timeout = TimeSpan.FromSeconds(5);
+        await awaitingRetry.Task.WaitAsync(timeout);
+        stop.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => schedule.WaitAsync(timeout));
+        Assert.Equal(1, dispatches);
+    }
+
     private sealed class WindowsPipeTheoryAttribute : TheoryAttribute
     {
         public WindowsPipeTheoryAttribute() { if (!OperatingSystem.IsWindows()) Skip = "Requires Windows named-pipe peer identity."; }
@@ -227,19 +292,8 @@ public sealed class LegacyWindowStateContractTests
         var key = Guid.NewGuid().ToString("N");
         using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
         await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance, null, [key, TimeSpan.FromSeconds(4)], null)!;
-        async Task<JsonObject> Read()
-        {
-            var header = new byte[4]; await server.ReadExactlyAsync(header, deadline.Token);
-            var length = BinaryPrimitives.ReadInt32LittleEndian(header); Assert.InRange(length, 1, 8192);
-            var data = new byte[length]; await server.ReadExactlyAsync(data, deadline.Token);
-            return JsonNode.Parse(data)!.AsObject();
-        }
-        async Task Send(JsonObject frame, JsonObject response)
-        {
-            var data = JsonSerializer.SerializeToUtf8Bytes(new { nonce = (string?)frame["nonce"], correlationId = (string?)frame["correlationId"], response });
-            var size = new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(size, data.Length);
-            await server.WriteAsync(size, deadline.Token); await server.WriteAsync(data, deadline.Token); await server.FlushAsync(deadline.Token);
-        }
+        Task<JsonObject> Read() => ReadFrameAsync(server, deadline.Token);
+        Task Send(JsonObject frame, JsonObject response) => SendFrameAsync(server, frame, response, deadline.Token);
         var prepare = new JsonObject { ["operation"] = "prepare_window_state", ["tool"] = "ui_restore_window" };
         using var expectedHelper = System.Diagnostics.Process.GetCurrentProcess();
         var authorizations = 0;
@@ -249,8 +303,8 @@ public sealed class LegacyWindowStateContractTests
             prepare["primary"] = true;
             prepare["selectedWindow"] = Window(7);
         }
-        Func<JsonObject, bool> authorize = actual => (admit || revokeAfterPreparation && ++authorizations == 1) &&
-            JsonNode.DeepEquals(actual, Window(7));
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (actual, _) => Task.FromResult(
+            (admit || revokeAfterPreparation && ++authorizations == 1) && JsonNode.DeepEquals(actual, Window(7)));
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(client, ["test-nonce", prepare, authorize, expectedHelper, deadline.Token])!;
         await server.WaitForConnectionAsync(deadline.Token);
@@ -296,5 +350,95 @@ public sealed class LegacyWindowStateContractTests
         var changed = new JsonObject { ["restored"] = true, ["window_title"] = "Owned" };
         await Send(frame, new JsonObject { ["status"] = "complete", ["data"] = changed });
         Assert.True(JsonNode.DeepEquals(changed, (await exchange)["data"]));
+    }
+
+    [WindowsPipeTheory]
+    [InlineData(false, "failed")]
+    [InlineData(true, "failed")]
+    [InlineData(false, "wrong_window")]
+    [InlineData(true, "wrong_window")]
+    [InlineData(false, "retired")]
+    [InlineData(true, "retired")]
+    [InlineData(false, "current")]
+    [InlineData(true, "current")]
+    public async Task Activation_PreparedWindowRequiresCompletedHandoff(bool focus, string scenario)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [key, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var target = new JsonObject { ["hwnd"] = "31", ["processId"] = 19, ["processIdentity"] = "process_19_start_601" };
+        var request = new JsonObject { ["hwnd"] = 31L, ["processId"] = 19, ["processIdentity"] = "process_19_start_601" };
+        request["operation"] = focus ? "prepare_window_state" : "prepare_owned_foreground";
+        request["tool"] = focus ? "ui_set_focus" : "ui_bring_to_front";
+        if (focus) request["focusSelector"] = new JsonObject();
+        var approved = focus ? Window(7) : target;
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var joined = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (candidate, token) =>
+        {
+            if (!JsonNode.DeepEquals(candidate, approved)) return Task.FromResult(false);
+            entered.TrySetResult(true);
+            return joined.Task.WaitAsync(token);
+        };
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["handoff-nonce", request, authorize, helper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var prepare = await ReadFrameAsync(server, deadline.Token);
+        JsonObject response;
+        if (scenario == "failed") response = new JsonObject { ["status"] = "failed", ["message"] = "Window preparation failed." };
+        else
+        {
+            var window = approved.DeepClone().AsObject();
+            if (scenario == "wrong_window") window["hwnd"] = "32";
+            response = new JsonObject { ["status"] = "ready", ["window"] = window };
+            if (focus) response["elementRuntimeId"] = new JsonArray(7);
+        }
+        await SendFrameAsync(server, prepare, response, deadline.Token);
+        if (scenario is "failed" or "wrong_window")
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.False(entered.Task.IsCompleted);
+            Assert.Null((await exchange)["data"]);
+            return;
+        }
+
+        await entered.Task.WaitAsync(deadline.Token);
+        joined.SetResult(scenario == "current");
+        if (scenario == "retired")
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.Null((await exchange)["data"]);
+            return;
+        }
+
+        var commit = await ReadFrameAsync(server, deadline.Token);
+        Assert.Equal(focus ? "commit_window_state" : "commit_owned_foreground", (string?)commit["request"]?["operation"]);
+        Assert.True(JsonNode.DeepEquals(approved, commit["request"]?["window"]));
+        server.Dispose();
+        await exchange;
+    }
+
+    private static async Task<JsonObject> ReadFrameAsync(Stream stream, CancellationToken token)
+    {
+        var header = new byte[sizeof(int)];
+        await stream.ReadExactlyAsync(header, token);
+        var length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        Assert.InRange(length, 1, 8192);
+        var data = new byte[length];
+        await stream.ReadExactlyAsync(data, token);
+        return JsonNode.Parse(data)!.AsObject();
+    }
+
+    private static async Task SendFrameAsync(Stream stream, JsonObject request, JsonObject response, CancellationToken token)
+    {
+        var data = JsonSerializer.SerializeToUtf8Bytes(new { nonce = (string?)request["nonce"], correlationId = (string?)request["correlationId"], response });
+        var header = new byte[sizeof(int)];
+        BinaryPrimitives.WriteInt32LittleEndian(header, data.Length);
+        await stream.WriteAsync(header, token);
+        await stream.WriteAsync(data, token);
+        await stream.FlushAsync(token);
     }
 }

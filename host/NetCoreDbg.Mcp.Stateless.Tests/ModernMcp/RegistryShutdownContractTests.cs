@@ -502,6 +502,59 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyStealth_ObservedWindowHandoffCancelsPendingSamplesAndRechecksOwnership(bool ownerChangesDuringJoin)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var slotType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!
+            .GetNestedType("SessionSlot", BindingFlags.NonPublic)!;
+        const BindingFlags methods = BindingFlags.Instance | BindingFlags.NonPublic;
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unwind = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slot = Assert.Single(slotType.GetConstructors(methods)).Invoke([ObservationTimeout, (Func<CancellationToken, Task>)(_ => Task.CompletedTask),
+            (Func<ValueTask>)(() => ValueTask.CompletedTask), (Action)(() => { }), null, null]);
+        slotType.GetProperty("RequestedStealth", methods)!.SetValue(slot, true);
+        var handoff = slotType.GetMethod("HandoffStealthRestoreAsync", methods)!;
+        var close = slotType.GetMethod("CloseAndDrainAsync", methods)!;
+        var effective = slotType.GetProperty("LegacyStealthEffective", methods)!;
+        var current = false;
+        Func<bool> sameTarget = () => Volatile.Read(ref current);
+        Func<Func<CancellationToken, Task>?> createRestore = () => async stop =>
+        {
+            using var registration = stop.Register(() => cancelled.TrySetResult(true));
+            started.TrySetResult(true);
+            await unwind.Task;
+        };
+        Task<bool> Handoff() => (Task<bool>)handoff.Invoke(slot, [sameTarget, CancellationToken.None])!;
+        try
+        {
+            slotType.GetMethod("TryPublishLegacyLaunch", methods)!.Invoke(slot, [(Action)(() => { }), createRestore]);
+            await started.Task.WaitAsync(ObservationTimeout);
+            Assert.False(await Handoff().WaitAsync(ObservationTimeout));
+            Assert.False(cancelled.Task.IsCompleted);
+
+            Volatile.Write(ref current, true);
+            var preparedCapture = Handoff();
+            await cancelled.Task.WaitAsync(ObservationTimeout);
+            Assert.False(preparedCapture.IsCompleted);
+            Volatile.Write(ref current, !ownerChangesDuringJoin);
+            unwind.TrySetResult(true);
+
+            Assert.Equal(!ownerChangesDuringJoin, await preparedCapture.WaitAsync(ObservationTimeout));
+            Assert.True((bool)effective.GetValue(slot)!);
+        }
+        finally
+        {
+            unwind.TrySetResult(true);
+            await ((Task)close.Invoke(slot, [CancellationToken.None])!).WaitAsync(ObservationTimeout);
+        }
+    }
+
     [Fact]
     public async Task LegacyStartDebug_ResolvesRelativeExecutableToManagedAssembly()
     {
