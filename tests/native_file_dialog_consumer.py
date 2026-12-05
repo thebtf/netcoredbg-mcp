@@ -15,7 +15,7 @@ TOOL = "ui_file_dialog"
 TITLE = "Discovery File Dialog"
 PREFILLED = "not-the-requested-file.txt"
 PROFILE = {"NATIVE_DISCOVERY_FILE_DIALOGS": "1"}
-NATIVE_EDIT = "wm_settext(edit id=1001 within id=FileNameControlHost)"
+NATIVE_EDIT = "replace_selection(edit id=1001 within id=FileNameControlHost)"
 FILES = {"open": ("dialog-open-input.txt", "markerRead", "ncd-034-open-input"),
          "save": ("dialog-save-output.txt", "markerWritten", "ncd-034-save-output")}
 

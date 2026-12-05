@@ -16,8 +16,9 @@ internal sealed partial class NativeUiActionCommand
     private const string ShellFileNameHostId = "FileNameControlHost";
     private const int ShellFileNameEditId = 1001;
     private const string ShellFileNameEditAutomationId = "1001";
-    private const uint DialogWmSetText = 0x000C;
     private const uint DialogWmGetText = 0x000D;
+    private const uint DialogEmSetSel = 0x00B1;
+    private const uint DialogEmReplaceSel = 0x00C2;
     private const uint DialogSmtoAbortIfHung = 0x0002;
     private const uint DialogSmtoErrorOnExit = 0x0020;
     private const uint DialogEditTimeoutMs = 1_000;
@@ -78,9 +79,15 @@ internal sealed partial class NativeUiActionCommand
             attempted = true;
             if (usesNativeEdit)
             {
-                if (FileDialogSendText(target.Field.Hwnd, DialogWmSetText, UIntPtr.Zero, path,
-                        DialogSmtoAbortIfHung | DialogSmtoErrorOnExit, DialogEditTimeoutMs, out var setResult) == IntPtr.Zero ||
-                    setResult != new UIntPtr(1u))
+                // Replacing the edit selection exercises the standard edit's change path,
+                // unlike assigning its window text. Neither message changes global focus.
+                const uint flags = DialogSmtoAbortIfHung | DialogSmtoErrorOnExit;
+                if (FileDialogSendScalar(target.Field.Hwnd, DialogEmSetSel, UIntPtr.Zero, new IntPtr(-1),
+                        flags, DialogEditTimeoutMs, out _) == IntPtr.Zero ||
+                    !FileDialogControlsHold(before, target, windows, pid, _hwnd) || !OwnerHolds(root) ||
+                    !NoOtherOwnedDialogWindow(_hwnd, target.Hwnd) || !ShellFileNameEditHolds(target, pid) ||
+                    FileDialogSendText(target.Field.Hwnd, DialogEmReplaceSel, UIntPtr.Zero, path,
+                        flags, DialogEditTimeoutMs, out _) == IntPtr.Zero)
                     return Unknown();
             }
             else
@@ -112,7 +119,7 @@ internal sealed partial class NativeUiActionCommand
             {
                 ["completed"] = true,
                 ["path"] = path,
-                ["editMethod"] = usesNativeEdit ? $"wm_settext(edit id={ShellFileNameEditId} within id={ShellFileNameHostId})" :
+                ["editMethod"] = usesNativeEdit ? $"replace_selection(edit id={ShellFileNameEditId} within id={ShellFileNameHostId})" :
                     target.UsesCombo ? $"set_value(id={target.FileNameHostId})" :
                     $"set_value(edit within id={target.FileNameHostId})",
                 ["buttonMethod"] = target.UsesStandardButton ? "invoke(id=1)" : $"invoke(name={_request.AcceptButton})",
@@ -409,6 +416,10 @@ internal sealed partial class NativeUiActionCommand
 
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr FileDialogSendText(IntPtr hwnd, uint message, UIntPtr wParam, string text,
+        uint flags, uint timeout, out UIntPtr result);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true)]
+    private static extern IntPtr FileDialogSendScalar(IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam,
         uint flags, uint timeout, out UIntPtr result);
 
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, ExactSpelling = true)]

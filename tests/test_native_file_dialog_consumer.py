@@ -19,7 +19,7 @@ def test_save_probe_rejects_success_without_the_addressed_native_edit(method):
 def test_addressed_edit_does_not_allow_a_different_accept_button():
     with pytest.raises(ValueError, match="bound accept button"):
         require_candidate_methods("save", {**RESULT,
-            "editMethod": "wm_settext(edit id=1001 within id=FileNameControlHost)",
+            "editMethod": "replace_selection(edit id=1001 within id=FileNameControlHost)",
             "buttonMethod": "invoke(name=Open)"}, probe=True)
 
 
