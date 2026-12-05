@@ -2455,7 +2455,7 @@ public sealed class ModernProtocolContractTests
                 ["regex"] = false,
                 ["max_matches"] = 1,
             }, owner);
-            Assert.Equal("PASS", passed["data"]?["status"]?.GetValue<string>());
+            Assert.True(passed["data"]?["status"]?.GetValue<string>() == "PASS", passed.ToJsonString());
             Assert.Empty(Assert.IsType<JsonArray>(passed["data"]?["missing_required"]));
             Assert.Empty(Assert.IsType<JsonArray>(passed["data"]?["forbidden_matches"]));
             var match = Assert.Single(Assert.IsType<JsonArray>(passed["data"]?["matches"]));
@@ -2486,6 +2486,55 @@ public sealed class ModernProtocolContractTests
             Assert.Equal("PASS", (await LegacyConsoleCallAsync(driver, "output_checkpoint", new JsonObject { ["name"] = "before" }, owner))["data"]?["status"]?.GetValue<string>());
         }
         finally { if (active) await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner)); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_OutputEvidence_AnchorsBothSidesOfOneCheckpoint()
+    {
+        const string marker = "ready [β]";
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject { ["category"] = "stdout", ["output"] = marker + "\n" }),
+            ["threads"] = new JsonArray(new JsonObject
+            {
+                ["entries"] = new JsonArray(
+                    new JsonObject { ["category"] = "stderr", ["output"] = "after [β]\n" },
+                    new JsonObject { ["category"] = "console", ["output"] = marker + "\n" }),
+            }),
+        };
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(SuppressLifecycleEvents: true),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = script.ToJsonString() }));
+        var owner = new JsonObject { ["muxSessionId"] = "output-boundary-owner" };
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            var before = await LegacyConsoleCallAsync(driver, "get_output_tail", new JsonObject { ["category"] = "stdout" }, owner);
+            Assert.Equal(marker, before["data"]?["output"]?.GetValue<string>());
+            var checkpoint = await LegacyConsoleCallAsync(driver, "output_checkpoint", new JsonObject { ["name"] = "boundary" }, owner);
+            Assert.Equal("PASS", checkpoint["data"]?["status"]?.GetValue<string>());
+            var assertion = new JsonObject
+            {
+                ["checkpoint"] = "boundary",
+                ["forbidden"] = new JsonArray(marker),
+                ["regex"] = false,
+            };
+            var empty = await LegacyConsoleCallAsync(driver, "output_assert_since", assertion, owner);
+            Assert.True(empty["data"]?["status"]?.GetValue<string>() == "PASS", empty.ToJsonString());
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var failure = await LegacyConsoleCallAsync(driver, "output_assert_since", assertion, owner);
+            Assert.True(failure["data"]?["status"]?.GetValue<string>() == "FAIL", failure.ToJsonString());
+            var match = Assert.Single(Assert.IsType<JsonArray>(failure["data"]?["forbidden_matches"]));
+            Assert.Equal(marker, match?["text"]?.GetValue<string>());
+            Assert.Equal(2, match?["line"]?.GetValue<int>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
     [Fact]
