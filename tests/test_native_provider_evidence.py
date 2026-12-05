@@ -147,6 +147,26 @@ def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(
         review_capture(tmp_path, "c" * 40)
 
 
+@pytest.mark.parametrize("frameworks", [["wpf"], ["wpf", "avalonia"]])
+def test_wpf_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_path, frameworks):
+    from .native_provider_evidence import review_capture
+    from .native_replacement_verify import save
+
+    sha = "a" * 40
+    save(tmp_path / "identity.json", {"card": "NCD-030", "platform": "windows-x64", "sourceSha": sha,
+                                      "packageSha256": "b" * 64, "journey": "assembled-wpf-diagnostic",
+                                      "requestedReferenceFrameworks": frameworks,
+                                      "requestedProfiles": ["primary", "fallback"]})
+    if frameworks != ["wpf"]:
+        with pytest.raises(ValueError, match="wrong paired WPF scope"):
+            review_capture(tmp_path, sha)
+        return
+    report = review_capture(tmp_path, sha)
+    assert report["productStatus"] == "NOT_QUALIFIED"
+    assert set(report["cells"]) == {"wpf/primary", "wpf/fallback"}
+    assert all(not cell["matchedLocators"] for cell in report["cells"].values())
+
+
 def test_review_checks_the_published_archive_digest_before_grading(tmp_path, monkeypatch, capsys):
     import hashlib
     import sys

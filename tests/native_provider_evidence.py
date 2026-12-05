@@ -166,14 +166,21 @@ def review_capture(output, source):
     from .native_window_read_pair import drained
 
     stamp = load(output / "identity.json")
+    journey = stamp.get("journey")
     require(re.fullmatch(r"[0-9a-f]{40}", source) and stamp.get("sourceSha") == source
-            and stamp.get("journey") == "assembled-provider-matrix", "not the requested assembled source")
+            and journey in ("assembled-provider-matrix", "assembled-wpf-diagnostic"), "not the requested assembled source")
+    if journey == "assembled-wpf-diagnostic":
+        require(stamp.get("requestedReferenceFrameworks") == ["wpf"]
+                and stamp.get("requestedProfiles") == ["primary", "fallback"], "wrong paired WPF scope")
+        frameworks = ("wpf",)
+    else:
+        frameworks = FRAMEWORKS
     tools = definitions()
     expected = {"tool:" + name + ("/" + field if field else "")
                 for name, fields in tools.items() for field in ("", *fields)}
     input_coverage = request_coverage(output, stamp, tools)["cells"]
     result = {}
-    for framework in FRAMEWORKS:
+    for framework in frameworks:
         for profile in ("primary", "fallback"):
             name = framework + "/" + profile
             sides, observations = {}, {}
@@ -208,9 +215,13 @@ def review_capture(output, source):
                                                   state(fixture, required=("main",)), fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
                     retired = output / f"{label}-retired-reads.json"
+                    if framework == "wpf" and journey == "assembled-wpf-diagnostic":
+                        require(retired.is_file(), "missing WPF retired-provider exchanges")
                     if retired.is_file():
-                        require(framework == "wpf" and load(retired) == retired_read_facts(originals),
+                        readbacks = retired_read_facts(originals)
+                        require(framework == "wpf" and load(retired) == readbacks,
                                 "saved retired reads differ from the original exchanges")
+                        side_result["retiredReads"] = list(readbacks)
                     require(load(proof) == {"lifetime": lifetime, "stages": origins},
                             "saved stage identities differ from the original exchanges")
                 except ValueError as exc:
