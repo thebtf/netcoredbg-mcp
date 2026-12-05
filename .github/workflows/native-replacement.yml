@@ -16,6 +16,21 @@ run-name: >-
       inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'preflight' && 'Instrumentation contracts without a desktop / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stop-diagnostic' && 'Native Windows trace stop diagnostic / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stock' && 'Installed stock instrumentation / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-ownership' && 'Controlled instrumentation ownership / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-programmable' && 'Installed function and conditional breakpoints / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'qualification' && 'Native replacement / NCD-039' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'preflight' && 'Installed source roots without a target / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-live-edit' && 'Installed live edit / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-diagnostics' && 'Installed build diagnostics / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-boundary' && 'Installed source access boundary / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'qualification' && 'Native replacement / NCD-041' ||
+      inputs.card == 'NCD-042' && inputs.scope == 'preflight' && 'Output contracts without a desktop / NCD-042' ||
+      inputs.card == 'NCD-042' && inputs.scope == 'output-stock' && 'Installed stock output / NCD-042' ||
+      inputs.card == 'NCD-042' && inputs.scope == 'qualification' && 'Native replacement / NCD-042' ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -47,7 +62,10 @@ on:
             NCD-029,
             NCD-035,
             NCD-038,
+            NCD-039,
             NCD-040,
+            NCD-041,
+            NCD-042,
             NCD-043,
             NCD-046,
           ]
@@ -69,6 +87,15 @@ on:
             inspection-source,
             inspection-windows-path,
             inspection-adapter,
+            instrumentation-stock,
+            instrumentation-stop-diagnostic,
+            instrumentation-ownership,
+            instrumentation-programmable,
+            source-live-edit,
+            source-diagnostics,
+            source-boundary,
+            source-wheel-compiler,
+            output-stock,
             values-stock,
             values-buffer,
             values-controls,
@@ -136,6 +163,316 @@ permissions:
   contents: read
 
 jobs:
+  instrumentation-preflight:
+    name: Instrumentation contracts / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'preflight' || inputs.scope == 'instrumentation-ownership')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Check published defaults and controlled console instrumentation
+        if: inputs.scope == 'preflight'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_InstrumentationCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_ReplaceFullSetAndPersistAcrossStops|FullyQualifiedName~LegacyCompat_BreakpointInspection_StartupVerificationAndRestart|FullyQualifiedName~LegacyCompat_InstrumentationGroups_ConfirmedStopOrRestartClearsOnlyGroupOwners|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyCompat_Continue_ReportsUserStopAfterInternalTrace|FullyQualifiedName~LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume|FullyQualifiedName~LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Tracepoint_PauseBeforeBreakpointStopPreventsContinue|FullyQualifiedName~LegacyCompat_Tracepoint_PauseDuringEvaluationPreventsContinue|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession'
+
+      - name: Check ownership, partial adapter outcomes and breakpoint capabilities
+        if: inputs.scope == 'instrumentation-ownership'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearQuarantinesDirectSourceMutations|FullyQualifiedName~LegacyCompat_InstrumentationGroups_IncompatibleOwnerAdmissionPreservesFirst|FullyQualifiedName~LegacyCompat_InstrumentationGroups_SharedConditionalBreakpointIsPreservedOrRefused|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_CancelledStartupRemainsCancelled'
+
+  instrumentation-stock:
+    name: ${{ inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'instrumentation-stop-diagnostic' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe only the selected real stock instrumentation profile
+        if: inputs.scope != 'qualification'
+        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+      - name: Observe stock traces and programmable breakpoints on one exact installed version
+        if: inputs.scope == 'qualification'
+        run: python -m tests.native_instrumentation_qualification exercise ${{ matrix.platform }}
+      - name: Observe controlled mux, partial and cancelled effects
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_ReplaceFullSetAndPersistAcrossStops|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume|FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Continue_ColdTraceReplyCanArriveAfterWarmDeadline|FullyQualifiedName~LegacyCompat_Continue_ExplicitTraceDeadlineRemainsAuthoritative${{ matrix.platform == 'windows-x64' && '|FullyQualifiedName~LegacyCompat_Attach_ContinueProtocolFailureReturnsBeforeTargetExits' || '' }}'
+          --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
+          --logger 'trx;LogFileName=instrumentation.trx'
+      - name: Rebuild instrumentation qualification from original frames and fixture records
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTRUMENTATION_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-039 / $env:INSTRUMENTATION_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong instrumentation run/job identity.' }
+          "INSTRUMENTATION_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+          python -m tests.native_instrumentation_qualification capture $env:INSTRUMENTATION_PLATFORM $match[0].id
+      - name: Retain original instrumentation qualification evidence
+        id: instrumentation-archive
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-039-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Bind qualification to this exact uploaded archive
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          INSTRUMENTATION_PLATFORM: ${{ matrix.platform }}
+          INSTRUMENTATION_ARCHIVE_DIGEST: ${{ steps.instrumentation-archive.outputs.artifact-digest }}
+        run: python -m tests.native_instrumentation_qualification receipt $env:INSTRUMENTATION_PLATFORM $env:INSTRUMENTATION_JOB_ID
+      - uses: actions/upload-artifact@v7
+        if: always() && (inputs.scope != 'qualification' || steps.instrumentation-archive.outcome != 'success')
+        with:
+          name: diagnostic-NCD-039-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  source-roots:
+    name: ${{ inputs.scope == 'qualification' && 'NCD-041' || inputs.scope == 'source-diagnostics' && 'Installed failed-build diagnostics' || inputs.scope == 'source-boundary' && 'Installed source access boundary' || 'Installed source roots' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-041' && (inputs.scope == 'preflight' || inputs.scope == 'source-diagnostics' || inputs.scope == 'source-boundary' || inputs.scope == 'qualification')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Compare project operations through ordinary MCP
+        if: inputs.scope != 'qualification'
+        run: python -m tests.native_source_roots_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'source-diagnostics' && 'diagnostics' || inputs.scope == 'source-boundary' && 'boundary' || 'roots' }}
+      - name: Observe source, build and qualified live edit in one installation
+        if: inputs.scope == 'qualification'
+        run: python -m tests.native_source_qualification exercise ${{ matrix.platform }}
+      - name: Rebuild source qualification from exact wire and fixture evidence
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-041 / $env:SOURCE_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong source run/job identity.' }
+          "SOURCE_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+          python -m tests.native_source_qualification capture $env:SOURCE_PLATFORM $match[0].id
+      - name: Retain original source qualification evidence
+        id: source-archive
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-041-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Bind qualification to this exact uploaded archive
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          SOURCE_PLATFORM: ${{ matrix.platform }}
+          SOURCE_ARCHIVE_DIGEST: ${{ steps.source-archive.outputs.artifact-digest }}
+        run: python -m tests.native_source_qualification receipt $env:SOURCE_PLATFORM $env:SOURCE_JOB_ID
+      - uses: actions/upload-artifact@v7
+        if: always() && (inputs.scope != 'qualification' || steps.source-archive.outcome != 'success')
+        with:
+          name: diagnostic-NCD-041-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  source-live-edit:
+    name: Installed live edit / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-041' && (inputs.scope == 'source-live-edit' || inputs.scope == 'source-wheel-compiler')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'source-wheel-compiler' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe same-birth live edit recovery or the declared platform refusal
+        run: python -m tests.native_live_edit_runner ${{ matrix.platform }} ${{ inputs.scope == 'source-wheel-compiler' && '--reference-only' || '' }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-NCD-041-enc-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  output-preflight:
+    name: Output contracts / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-042' && inputs.scope == 'preflight'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Check legacy catalog, output ranges and checkpoint consumer behavior
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
+
+  output-stock:
+    name: ${{ inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe stock output and checkpoint boundaries
+        run: python -m tests.native_output_parity ${{ matrix.platform }}
+      - name: Check controlled diagnostic categories and owner interruption
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults'
+          --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
+          --logger 'trx;LogFileName=output.trx'
+      - name: Rebuild qualification from raw MCP and controlled case observations
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTPUT_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-042 / $env:OUTPUT_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong output run/job identity.' }
+          "OUTPUT_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+          python -m tests.native_output_qualification capture $env:OUTPUT_PLATFORM $match[0].id
+      - name: Retain original output qualification evidence
+        id: output-archive
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-042-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Bind qualification to this exact uploaded archive
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          OUTPUT_PLATFORM: ${{ matrix.platform }}
+          OUTPUT_ARCHIVE_DIGEST: ${{ steps.output-archive.outputs.artifact-digest }}
+        run: python -m tests.native_output_qualification receipt $env:OUTPUT_PLATFORM $env:OUTPUT_JOB_ID
+      - uses: actions/upload-artifact@v7
+        if: always() && (inputs.scope != 'qualification' || steps.output-archive.outcome != 'success')
+        with:
+          name: diagnostic-NCD-042-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
   value-preflight:
     name: ${{ inputs.scope == 'preflight' && 'State contract preflight' || 'Value safety' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && (inputs.scope == 'preflight' || inputs.scope == 'values-controls' || inputs.scope == 'qualification')
