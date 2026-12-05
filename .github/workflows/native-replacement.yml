@@ -10,6 +10,7 @@ run-name: >-
       inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.card == 'NCD-039' && inputs.scope == 'preflight' && 'Instrumentation contracts without a desktop / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stock' && 'Installed stock instrumentation / NCD-039' ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -63,6 +64,7 @@ on:
             inspection-source,
             inspection-windows-path,
             inspection-adapter,
+            instrumentation-stock,
             values-stock,
             values-buffer,
             values-controls,
@@ -135,6 +137,40 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
           --filter 'FullyQualifiedName~LegacyCompat_InstrumentationCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_ReplaceFullSetAndPersistAcrossStops|FullyQualifiedName~LegacyCompat_BreakpointInspection_StartupVerificationAndRestart|FullyQualifiedName~LegacyCompat_InstrumentationGroups_ConfirmedStopOrRestartClearsOnlyGroupOwners|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves'
+
+  instrumentation-stock:
+    name: Installed stock instrumentation / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stock'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe stock line, group and trace effects across owned restart
+        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-NCD-039-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
 
   value-preflight:
     name: ${{ inputs.scope == 'preflight' && 'State contract preflight' || 'Value safety' }} / ${{ matrix.platform }}
