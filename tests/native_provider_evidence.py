@@ -21,6 +21,8 @@ def stage_for(key):
         return "pattern-edges"
     if key.startswith("candidate-safety/tool:"):
         return "duplicate-actions"
+    if key == "candidate-safety/idless-invoke":
+        return "named"
     if key == "candidate-safety/held-invoke":
         return "invoke-reply-loss"
     if key == "candidate-safety/hidden-root":

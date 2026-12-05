@@ -327,9 +327,9 @@ def named_receiver(raw):
     return button
 
 
-async def observe_idless(wire, recorder, directory, bound, decoy, *, scope_only=False):
+async def observe_idless(wire, recorder, directory, bound, decoy, *, scope_only=False, assembled=False):
     require(recorder.framework == "wpf" and recorder.cell == "primary", "only the qualified primary WPF provider is admitted")
-    oracle = PatternOracle(directory, recorder.framework)
+    oracle = PatternOracle(directory, recorder.framework, edges=assembled)
     oracle.sequence = read_observation(directory)["seq"]
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-named", witness[1], next_request=wire.next_id)
@@ -403,7 +403,8 @@ async def observe_idless(wire, recorder, directory, bound, decoy, *, scope_only=
     await account(final)
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-named", foreign, next_request=wire.next_id)
-    recorder.record("tool:ui_invoke", "name-only identity with an empty provider ID, checked against activation and input counters",
+    key = "candidate-safety/idless-invoke" if assembled else "tool:ui_invoke"
+    recorder.record(key, "name-only identity with an empty provider ID, checked against activation and input counters",
                     {"receiver": final, "method": invoked.body["method"], "stale": stale.error}, calls)
 
 

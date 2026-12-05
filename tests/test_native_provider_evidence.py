@@ -49,6 +49,19 @@ def test_an_identical_request_from_another_stage_cannot_replace_the_original(gap
             bind_stage_rows(rows, originals, marks, bound)
 
 
+def test_named_action_cannot_borrow_the_nearby_regular_pattern_exchange():
+    original, earlier = exchange(20), exchange(10)
+    marks = [bracket("before-patterns", 1, 10), bracket("after-patterns", 2, 11),
+             bracket("before-named", 3, 20), bracket("after-named", 4, 21)]
+    originals = {10: earlier, 20: original}
+    bound = {"pid": 49, "windows": {"main": {"hwnd": "2210"}}}
+    key = "candidate-safety/idless-invoke"
+    origins = bind_stage_rows({key: {"calls": [original]}}, originals, marks, bound)
+    assert origins[key]["requestIds"] == [20]
+    with pytest.raises(ValueError, match="not the original occurrence"):
+        bind_stage_rows({key: {"calls": [earlier]}}, originals, marks, bound)
+
+
 def test_two_occurrences_inside_one_stage_cannot_share_a_named_selector_sample():
     first, missing = exchange(10), exchange(12)
     for pair, args in ((first, {"property": "Name", "automation_id": "ScopedMarker"}),

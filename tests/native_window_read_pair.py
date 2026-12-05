@@ -282,7 +282,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                 if framework == "winforms" and profile == "primary":
                                     keys.append("hidden-root")
                             elif profile == "primary":
-                                keys.extend(("held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
+                                keys.extend(("idless-invoke", "held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
                                              "tool:ui_set_value", "tool:ui_select_items"))
                             for case in keys:
                                 key = "candidate-safety/" + case

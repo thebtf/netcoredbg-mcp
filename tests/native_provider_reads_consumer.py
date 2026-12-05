@@ -690,7 +690,7 @@ async def journey(
                     "NATIVE_DISCOVERY_PATTERN_DUPLICATES": "1" if duplicate_ids else "0",
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke or assembled or action_repair else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
-                    "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0",
+                    "NATIVE_DISCOVERY_IDLESS": "1" if idless or terminal_hold else "0",
                     **({"NATIVE_DISCOVERY_SELECTION_WITNESS": "1"}
                        if action_repair or (assembled and framework == "winforms" and not fallback) else {}),
                     "NATIVE_DISCOVERY_EMPTY_READ": "1" if assembled or action_repair or selectors_only in ("provider-read-gaps", "provider-read-repair") else "0"},
@@ -988,6 +988,7 @@ async def journey(
     if assembled and side == "candidate" and framework == "winforms" and not fallback:
         await patterns.observe_hidden_root(wire, recorder, oracle_dir, main_state, decoy)
     if terminal_hold:
+        await patterns.observe_idless(wire, recorder, oracle_dir, main_state, decoy, assembled=True)
         await patterns.observe_duplicate_actions(wire, recorder, oracle_dir, main_state, decoy, late=True)
         await patterns.observe_invoke_reply_loss(wire, recorder, oracle_dir, main_state, decoy, held_invoke,
                                                  cancel=True, assembled=True)
