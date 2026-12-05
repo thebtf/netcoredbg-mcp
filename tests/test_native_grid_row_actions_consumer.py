@@ -1,6 +1,20 @@
 import pytest
 
-from .native_grid_row_actions_consumer import require_conflicting_row_refusal
+from .native_grid_row_actions_consumer import require_conflicting_row_refusal, witnessed
+
+
+@pytest.mark.parametrize("after_rows", [
+    [],
+    [{"index": 4, "row_index": 120, "identity": "Replacement row 120"}],
+    [{"index": 4, "row_index": 120, "identity": "Virtual row 120"}] * 2,
+])
+def test_visibility_witness_rejects_wrong_or_nonunique_confirmed_membership(after_rows):
+    reply = {
+        "resolved_row": {"index": 4, "row_index": 120, "identity": "Virtual row 120"},
+        "viewport_delta": {"after": {"visible_rows": after_rows}},
+    }
+    with pytest.raises(ValueError, match="not unique in the confirmed viewport"):
+        witnessed(120, {"gridInstance": 1, "selectedRowNames": ["Virtual row 2"]}, reply, select=False)
 
 
 @pytest.mark.parametrize(("grid_change", "reply_change", "error"), [

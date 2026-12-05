@@ -56,6 +56,8 @@ public static partial class GridCommands
                 visibility = EnsureOwnedVisible(grid, newScope, gridCurrent, request, out effectPossible, out visibleId);
                 if (visibility is null)
                     return null;
+                if (ViewportTrue(visibility["viewport_effect_unconfirmed"]))
+                    return WithVisibility((JsonObject)visibility.DeepClone(), skipped: true);
                 if (ViewportText(visibility["status"]) != "PASS")
                     return WithVisibility(SingleRefusal((JsonObject)visibility.DeepClone(), request), skipped: true);
                 if (!gridCurrent())

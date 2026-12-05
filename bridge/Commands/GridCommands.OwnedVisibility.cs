@@ -12,6 +12,11 @@ public static partial class GridCommands
 
     private sealed record OwnedVisibilitySelection(AutomationElement Peer, string? Name, int LogicalIndex, JsonObject? RealizedRow);
 
+    private sealed class OwnedVisibilityEvidenceException(string check, bool retryable = false) : Exception(check)
+    {
+        internal bool Retryable { get; } = retryable;
+    }
+
     internal static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
         Func<bool> gridCurrent, JsonObject request) => EnsureOwnedVisible(grid, newScope, gridCurrent, request, out _, out _);
 
@@ -21,6 +26,9 @@ public static partial class GridCommands
         dispatched = false;
         resolvedId = null;
         var attempted = false;
+        var lastEffect = "none";
+        var phase = "initial_view";
+        var confirmationRead = 0;
         var rowIndex = ReadOptionalInt(request, "row_index");
         var rowKey = StringValue(request["row_key"]);
         if (rowIndex is null && string.IsNullOrEmpty(rowKey))
@@ -84,63 +92,83 @@ public static partial class GridCommands
                 return AttachOwnedVisibilityDelta(refusal, before, CompactOwnedVisibility(view, identity));
             }
 
-            var targetId = NativeUiInvokeCommand.ReadRuntimeId(found.Element);
+            phase = "pin_target";
+            var targetId = ReadOwnedVisibilityRuntimeId(found.Element, "target_runtime_id_unavailable");
             var logicalIndex = ReadOwnedVisibilityTargetIndex(gridId, found.Element, newScope());
-            Refresh();
-            var target = RequireSameTarget();
+            if (rowIndex is int pinnedIndex && logicalIndex != pinnedIndex)
+                throw new OwnedVisibilityEvidenceException(logicalIndex < 0 ? "target_logical_index_unavailable" : "target_logical_index_changed");
+            if (!HasOwnedVisibilityIdentity(found.Row))
+                throw new OwnedVisibilityEvidenceException("target_data_unavailable");
+            var target = attempted ? ConfirmAfterEffect(RefreshTarget) : RefreshTarget();
+            phase = "scroll_item_pattern";
             var usedScrollItem = target.Element.Patterns.ScrollItem.TryGetPattern(out _);
             if (usedScrollItem)
             {
-                if (!HasOwnedVisibilityIdentity(found.Row))
-                    throw new InvalidOperationException();
                 ObserveSelection();
-                // Acquire the pattern from the same row and data after checking selection, never from a bare ordinal.
-                Refresh();
-                target = RequireSameTarget();
+                // Rebind the original item after selection observation before dispatching its pattern.
+                target = attempted ? ConfirmAfterEffect(RefreshTarget) : RefreshTarget();
+                phase = "scroll_item_pattern";
                 if (!target.Element.Patterns.ScrollItem.TryGetPattern(out var item))
-                    throw new InvalidOperationException();
-                Dispatch(item.ScrollIntoView);
-                target = RequireSameTarget();
+                    throw new OwnedVisibilityEvidenceException("scroll_item_pattern_unavailable");
+                Dispatch("scroll_item", item.ScrollIntoView);
             }
 
-            var visible = OwnedVisibilityIntersects(grid, target.Element);
-            RequireCurrent();
-            if (!visible)
-                return attempted ? null : Blocked(
+            if (attempted)
+            {
+                target = ConfirmAfterEffect(() =>
+                {
+                    var confirmed = RefreshTarget();
+                    ObserveSelection();
+                    phase = "target_bounds";
+                    if (!OwnedVisibilityIntersects(grid, confirmed.Element))
+                        throw new OwnedVisibilityEvidenceException("target_not_in_viewport", retryable: true);
+                    RequireCurrent();
+                    return confirmed;
+                });
+            }
+            else if (!OwnedVisibilityIntersects(grid, target.Element))
+            {
+                RequireCurrent();
+                return Blocked(
                     "grid row does not support ScrollItemPattern and is not visibly bounded",
                     RequestedRow(IntValue(found.Row["row_index"]) ?? IntValue(found.Row["index"]), RowIdentity(found.Row)),
                     new JsonObject { ["pattern"] = "ScrollItemPattern", ["bounds"] = "row bounds intersect DataGrid bounds" },
                     "Use a DataGrid row that supports UIA ScrollItemPattern or a provider that exposes visible row bounds.");
+            }
 
+            RequireCurrent();
             resolvedId = targetId;
-            var result = EnsureVisibleSuccess(found, alreadyVisible: false, usedScrollItem, scan.Attempts);
+            var result = EnsureVisibleSuccess(target, alreadyVisible: false, usedScrollItem, scan.Attempts);
             result["resolved_row"] = CompactOwnedVisibilityRow(target.Row, identity);
             return AttachOwnedVisibilityDelta(result, before, CompactOwnedVisibility(view, identity));
 
             void RequireCurrent()
             {
                 if (!gridCurrent())
-                    throw new InvalidOperationException();
+                    throw new OwnedVisibilityEvidenceException("grid_not_current");
             }
 
             void Refresh()
             {
+                phase = "refresh_view";
                 RequireCurrent();
                 var next = newScope();
                 next.Admit(grid);
-                var rowCount = gridPattern.RowCount.Value;
+                if (!grid.Patterns.Grid.TryGetPattern(out var currentGrid) || !currentGrid.RowCount.TryGetValue(out var rowCount))
+                    throw new OwnedVisibilityEvidenceException("row_count_unavailable", retryable: true);
                 if (rowCount != view.RowCount)
-                    throw new InvalidOperationException();
+                    throw new OwnedVisibilityEvidenceException("row_count_changed");
                 view = ReadOwnedVisibilityView(grid, next, rowCount, columns);
                 RequireLogicalVisibility(view, next, rowIndex);
                 RequireCurrent();
             }
 
-            RowSearchResult Search(string phase, int step)
+            RowSearchResult Search(string scanPhase, int step)
             {
+                phase = "scan_matches";
                 RequireCurrent();
                 var candidates = MatchOwnedVisibilityRows(view, rowIndex, rowKey, identity, includeKey: true);
-                var attempts = new JsonArray(ScanAttempt(grid, phase, step, view.Rows.Length,
+                var attempts = new JsonArray(ScanAttempt(grid, scanPhase, step, view.Rows.Length,
                     view.Rows.Length == 0 ? null : view.Rows[0].Row,
                     view.Rows.Length == 0 ? null : view.Rows[^1].Row, candidates));
                 if (candidates.Count <= 1)
@@ -154,62 +182,117 @@ public static partial class GridCommands
 
             void ObserveSelection()
             {
+                phase = "selection";
                 RequireCurrent();
                 var observation = ReadOwnedVisibilitySelection(grid, newScope(), gridId, view, selection);
                 RequireCurrent();
                 if (attempted && (selection is null) != (observation is null))
-                    throw new InvalidOperationException();
+                    throw new OwnedVisibilityEvidenceException("selection_pattern_changed");
                 selection = observation;
             }
 
-            void Dispatch(Action invoke)
+            void Dispatch(string effect, Action invoke)
             {
+                phase = "dispatch";
                 RequireCurrent();
                 attempted = true;
+                lastEffect = effect;
+                confirmationRead = 0;
                 invoke();
                 if (settleMs > 0)
                     Thread.Sleep(settleMs);
-                Refresh();
-                ObserveSelection();
+            }
+
+            T ConfirmAfterEffect<T>(Func<T> read)
+            {
+                confirmationRead = 1;
+                try
+                {
+                    return read();
+                }
+                catch (OwnedVisibilityEvidenceException error) when (error.Retryable)
+                {
+                    // An unsettled provider can be reread once. This never repeats the viewport action.
+                    if (settleMs > 0)
+                        Thread.Sleep(settleMs);
+                    confirmationRead++;
+                    return read();
+                }
             }
 
             bool MoveViewport(IScrollPattern pattern, ScrollAmount? amount)
             {
                 ObserveSelection();
+                phase = "scroll_percent_before";
                 var from = ReadOwnedScrollPercent(pattern);
                 if (amount == ScrollAmount.LargeIncrement && from >= 100 - ScrollPercentEpsilon)
                     return false;
                 if (amount != ScrollAmount.LargeIncrement && from <= ScrollPercentEpsilon)
                     return amount is null;
 
-                Dispatch(() =>
+                Dispatch(amount == ScrollAmount.LargeIncrement ? "scroll_down" : amount is null ? "rewind" : "scroll_up", () =>
                 {
                     if (amount is { } scroll)
                         pattern.Scroll(ScrollAmount.NoAmount, scroll);
                     else
                         pattern.SetScrollPercent(ScrollPatternConstants.NoScroll, 0);
                 });
-                var to = ReadOwnedScrollPercent(pattern);
-                RequireCurrent();
-                if (amount == ScrollAmount.LargeIncrement ? to - from <= ScrollPercentEpsilon : from - to <= ScrollPercentEpsilon)
-                    throw new InvalidOperationException();
-                return amount is not null || to <= ScrollPercentEpsilon;
+                return ConfirmAfterEffect(() =>
+                {
+                    Refresh();
+                    ObserveSelection();
+                    phase = "scroll_percent_after";
+                    var to = ReadOwnedScrollPercent(pattern);
+                    RequireCurrent();
+                    var progress = amount == ScrollAmount.LargeIncrement ? to - from : from - to;
+                    if (progress <= ScrollPercentEpsilon)
+                        throw new OwnedVisibilityEvidenceException("scroll_progress_unconfirmed", retryable: progress >= 0);
+                    return amount is not null || to <= ScrollPercentEpsilon;
+                });
             }
 
-            RowMatch RequireSameTarget()
+            RowMatch RefreshTarget()
             {
+                Refresh();
+                phase = "target_membership";
                 var candidates = MatchOwnedVisibilityRows(view, rowIndex, rowKey, identity);
-                if (candidates.Count == 1 &&
-                    targetId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(candidates[0].Element)) &&
-                    SameOwnedVisibilityRow(found.Row, candidates[0].Row) &&
-                    logicalIndex == ReadOwnedVisibilityTargetIndex(gridId, candidates[0].Element, newScope()))
-                    return candidates[0];
-                throw new InvalidOperationException();
+                if (candidates.Count == 0)
+                    throw new OwnedVisibilityEvidenceException("target_missing", retryable: true);
+                if (candidates.Count != 1)
+                    throw new OwnedVisibilityEvidenceException("target_ambiguous");
+                var candidate = candidates[0];
+                phase = "target_runtime_id";
+                if (!targetId.AsSpan().SequenceEqual(ReadOwnedVisibilityRuntimeId(candidate.Element, "target_runtime_id_unavailable")))
+                    throw new OwnedVisibilityEvidenceException("target_runtime_id_changed");
+                if (!SameOwnedVisibilityRow(found.Row, candidate.Row))
+                    throw new OwnedVisibilityEvidenceException("target_data_changed");
+                phase = "target_grid_index";
+                var currentIndex = ReadOwnedVisibilityTargetIndex(gridId, candidate.Element, newScope());
+                if (logicalIndex >= 0 && currentIndex < 0)
+                    throw new OwnedVisibilityEvidenceException("target_logical_index_unavailable", retryable: true);
+                if (logicalIndex != currentIndex)
+                    throw new OwnedVisibilityEvidenceException("target_logical_index_changed");
+                return candidate;
             }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            return attempted ? null : OwnedVisibilityUnavailable(rowIndex, rowKey);
+            return attempted ? new JsonObject
+            {
+                ["status"] = "FAIL",
+                ["reason"] = "grid viewport effect could not be confirmed",
+                ["requested"] = RequestedRow(rowIndex, rowKey),
+                ["viewport_effect_unconfirmed"] = true,
+                ["confirmation_failure"] = new JsonObject
+                {
+                    ["effect"] = lastEffect,
+                    ["phase"] = phase,
+                    ["read"] = confirmationRead,
+                    ["check"] = error is OwnedVisibilityEvidenceException evidence ? evidence.Message :
+                        error is NativeWindowReadException boundary ? boundary.Stage.ToString() : "provider_read_or_action_failed",
+                },
+                ["next_step"] = "Inspect the original grid before retrying. Do not automatically replay this action."
+            } : OwnedVisibilityUnavailable(rowIndex, rowKey);
         }
         finally
         {
@@ -299,30 +382,46 @@ public static partial class GridCommands
         foreach (var row in view.Rows)
         {
             var logicalIndex = RowIndex(row.Element, -1, scope);
-            if (logicalIndex < 0 || logicalIndex != IntValue(row.Row["row_index"]))
-                throw new InvalidOperationException();
+            if (logicalIndex < 0)
+                throw new OwnedVisibilityEvidenceException("logical_index_unavailable", retryable: true);
+            if (logicalIndex != IntValue(row.Row["row_index"]))
+                throw new OwnedVisibilityEvidenceException("logical_index_changed_during_read");
         }
     }
 
     private static bool OwnedVisibilityIntersects(AutomationElement grid, AutomationElement row)
     {
-        if (!grid.Properties.BoundingRectangle.TryGetValue(out var viewport) ||
-            viewport.Width <= 0 || viewport.Height <= 0 ||
-            !row.Properties.BoundingRectangle.TryGetValue(out var bounds))
-            throw new InvalidOperationException();
-        return viewport.IntersectsWith(bounds);
+        if (!grid.Properties.BoundingRectangle.TryGetValue(out var viewport) || viewport.Width <= 0 || viewport.Height <= 0)
+            throw new OwnedVisibilityEvidenceException("grid_bounds_unavailable", retryable: true);
+        if (!row.Properties.BoundingRectangle.TryGetValue(out var bounds))
+            throw new OwnedVisibilityEvidenceException("target_bounds_unavailable", retryable: true);
+        return bounds.Width > 0 && bounds.Height > 0 && viewport.IntersectsWith(bounds);
     }
 
     private static int ReadOwnedVisibilityTargetIndex(int[] gridId, AutomationElement row, GridReadScope scope)
     {
         scope.Admit(row);
-        if (row.Patterns.GridItem.TryGetPattern(out var item) &&
-            (!item.ContainingGrid.TryGetValue(out var container) || !MatchesOwnedGrid(container, gridId, scope)))
-            throw new InvalidOperationException();
-        if (row.Patterns.SelectionItem.TryGetPattern(out var selection) &&
-            (!selection.SelectionContainer.TryGetValue(out var owner) || !MatchesOwnedGrid(owner, gridId, scope)))
-            throw new InvalidOperationException();
+        if (row.Patterns.GridItem.TryGetPattern(out var item))
+        {
+            if (!item.ContainingGrid.TryGetValue(out var container) || container is null)
+                throw new OwnedVisibilityEvidenceException("target_containing_grid_unavailable", retryable: true);
+            if (!MatchesOwnedGrid(container, gridId, scope))
+                throw new OwnedVisibilityEvidenceException("target_containing_grid_changed");
+        }
+        if (row.Patterns.SelectionItem.TryGetPattern(out var selection))
+        {
+            if (!selection.SelectionContainer.TryGetValue(out var owner) || owner is null)
+                throw new OwnedVisibilityEvidenceException("target_selection_owner_unavailable", retryable: true);
+            if (!MatchesOwnedGrid(owner, gridId, scope))
+                throw new OwnedVisibilityEvidenceException("target_selection_owner_changed");
+        }
         return RowIndex(row, -1, scope);
+    }
+
+    private static int[] ReadOwnedVisibilityRuntimeId(AutomationElement element, string unavailable)
+    {
+        try { return NativeUiInvokeCommand.ReadRuntimeId(element); }
+        catch (InvalidOperationException) { throw new OwnedVisibilityEvidenceException(unavailable, retryable: true); }
     }
 
     private static bool HasOwnedVisibilityIdentity(JsonObject projection) => RowIdentityCandidates(projection)
@@ -330,7 +429,7 @@ public static partial class GridCommands
 
     private static double ReadOwnedScrollPercent(IScrollPattern pattern) =>
         SafeVerticalScrollPercent(pattern) is double percent && percent >= 0 && percent <= 100
-            ? percent : throw new InvalidOperationException();
+            ? percent : throw new OwnedVisibilityEvidenceException("scroll_percent_unavailable", retryable: true);
 
     private static Dictionary<string, OwnedVisibilitySelection>? ReadOwnedVisibilitySelection(AutomationElement grid,
         GridReadScope scope, int[] gridId, OwnedVisibilityView view, Dictionary<string, OwnedVisibilitySelection>? retained)
@@ -342,25 +441,34 @@ public static partial class GridCommands
             if (!ViewportTrue(candidate.Row["selected"]))
                 continue;
             scope.Admit(candidate.Element);
-            if (!visible.TryAdd(string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(candidate.Element)), candidate))
-                throw new InvalidOperationException();
+            var rowId = string.Join(',', ReadOwnedVisibilityRuntimeId(candidate.Element, "selection_realized_runtime_id_unavailable"));
+            if (!visible.TryAdd(rowId, candidate))
+                throw new OwnedVisibilityEvidenceException("selection_visible_runtime_id_duplicate");
         }
         if (!grid.Patterns.Selection.TryGetPattern(out var selection))
-            return visible.Count == 0 ? null : throw new InvalidOperationException();
-        if (!selection.Selection.TryGetValue(out var selected) || selected is null ||
-            (retained is not null && retained.Count != selected.Length))
-            throw new InvalidOperationException();
+            return visible.Count == 0 ? null : throw new OwnedVisibilityEvidenceException("selection_pattern_unavailable");
+        if (!selection.Selection.TryGetValue(out var selected) || selected is null)
+            throw new OwnedVisibilityEvidenceException("selection_aggregate_unavailable", retryable: true);
+        if (retained is not null && retained.Count != selected.Length)
+            throw new OwnedVisibilityEvidenceException("selection_count_changed");
 
         var observed = new Dictionary<string, OwnedVisibilitySelection>(selected.Length, StringComparer.Ordinal);
         foreach (var row in selected)
         {
             scope.Admit(row);
-            if (!row.Patterns.SelectionItem.TryGetPattern(out var item) ||
-                !item.IsSelected.TryGetValue(out var isSelected) || !isSelected ||
-                !item.SelectionContainer.TryGetValue(out var container) || !MatchesOwnedGrid(container, gridId, scope))
-                throw new InvalidOperationException();
+            if (!row.Patterns.SelectionItem.TryGetPattern(out var item) || !item.IsSelected.TryGetValue(out var isSelected))
+                throw new OwnedVisibilityEvidenceException("selection_item_state_unavailable", retryable: true);
+            if (!isSelected)
+                throw new OwnedVisibilityEvidenceException("selection_item_not_selected");
+            if (!item.SelectionContainer.TryGetValue(out var container) || container is null)
+                throw new OwnedVisibilityEvidenceException("selection_owner_unavailable", retryable: true);
+            if (!MatchesOwnedGrid(container, gridId, scope))
+                throw new OwnedVisibilityEvidenceException("selection_owner_changed");
 
-            var rowId = string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(row));
+            var rowId = string.Join(',', ReadOwnedVisibilityRuntimeId(row, "selection_aggregate_runtime_id_unavailable"));
+            OwnedVisibilitySelection? prior = null;
+            if (retained is not null && !retained.TryGetValue(rowId, out prior))
+                throw new OwnedVisibilityEvidenceException("selection_runtime_id_changed");
             var logicalIndex = -1;
             JsonObject? realizedRow = null;
             string? name;
@@ -368,7 +476,7 @@ public static partial class GridCommands
             {
                 realizedRow = candidate.Row;
                 if (!HasOwnedVisibilityIdentity(realizedRow))
-                    throw new InvalidOperationException();
+                    throw new OwnedVisibilityEvidenceException("selection_realized_data_unavailable", retryable: true);
                 name = StringValue(realizedRow["name"]);
                 logicalIndex = RowIndex(candidate.Element, -1, scope);
             }
@@ -376,19 +484,21 @@ public static partial class GridCommands
             {
                 // A virtualized selected data peer has no row container, cells or GridItem row index.
                 // Its grid-owned SelectionItem and exact runtime identity still refer to the data item.
-                if (!row.Patterns.VirtualizedItem.TryGetPattern(out _) ||
-                    !row.Properties.Name.TryGetValue(out name) || string.IsNullOrWhiteSpace(name) ||
+                if (!row.Patterns.VirtualizedItem.TryGetPattern(out _))
+                    throw new OwnedVisibilityEvidenceException("selection_virtualized_pattern_unavailable", retryable: true);
+                if (!row.Properties.Name.TryGetValue(out name) || string.IsNullOrWhiteSpace(name) ||
                     IsLikelyCellPlaceholder(name) || IsLikelyClrTypeName(name))
-                    throw new InvalidOperationException();
+                    throw new OwnedVisibilityEvidenceException("selection_virtualized_name_unavailable", retryable: true);
             }
 
             var peer = row;
-            if (retained is not null)
+            if (prior is not null)
             {
-                if (!retained.TryGetValue(rowId, out var prior) || prior.Name != name ||
-                    (prior.RealizedRow is not null && realizedRow is not null &&
-                     (prior.LogicalIndex != logicalIndex || !SameOwnedVisibilityRow(prior.RealizedRow, realizedRow))))
-                    throw new InvalidOperationException();
+                if (prior.Name != name)
+                    throw new OwnedVisibilityEvidenceException("selection_name_changed");
+                if (prior.RealizedRow is not null && realizedRow is not null &&
+                    (prior.LogicalIndex != logicalIndex || !SameOwnedVisibilityRow(prior.RealizedRow, realizedRow)))
+                    throw new OwnedVisibilityEvidenceException("selection_realized_data_changed");
                 peer = prior.Peer;
                 if (realizedRow is null)
                 {
@@ -398,10 +508,10 @@ public static partial class GridCommands
             }
             // Keep the provider peer referenced while the virtualizing grid releases its visual row.
             if (!observed.TryAdd(rowId, new OwnedVisibilitySelection(peer, name, logicalIndex, realizedRow)))
-                throw new InvalidOperationException();
+                throw new OwnedVisibilityEvidenceException("selection_runtime_id_duplicate");
         }
         if (visible.Count != 0)
-            throw new InvalidOperationException();
+            throw new OwnedVisibilityEvidenceException("selection_aggregate_missing_realized_row");
         return observed;
     }
 
