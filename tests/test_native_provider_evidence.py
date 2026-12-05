@@ -1009,7 +1009,7 @@ def test_provider_boundary_stage_preserves_serial_calls_and_unique_samples(gap):
 @pytest.mark.parametrize("gap", [None, "wrong-selector", "pointer-already-used", "late-input", "wrong-earlier-count"])
 @pytest.mark.parametrize("stale", [False, True])
 def test_fallback_named_replay_requires_one_owned_effect_and_no_input(stale, gap):
-    from .native_pattern_actions_consumer import FALLBACK_IDLESS_SELECTOR, IDLESS_NAME
+    from .native_pattern_actions_consumer import FALLBACK_IDLESS_SELECTOR, FALLBACK_IDLESS_STALE_ERROR, IDLESS_NAME
     from .native_provider_evidence import replay_fallback_idless
     from .native_provider_reads_consumer import released_envelope
     from .native_window_discovery_consumer import state
@@ -1026,7 +1026,7 @@ def test_fallback_named_replay_requires_one_owned_effect_and_no_input(stale, gap
     samples = [{"label": step, "nextRequest": ident, "observation": {**fixture, "seq": seq,
                 "patternControls": {"selected": [2]}, "namedButton": button.copy()}}
                for seq, (step, ident, button) in enumerate(marks, 20)]
-    error = "The element changed before dispatch." if stale else None
+    error = FALLBACK_IDLESS_STALE_ERROR if stale else None
     invoke = exchange(10 + int(stale))
     invoke["request"]["params"] = {"name": "ui_invoke", "arguments": dict(FALLBACK_IDLESS_SELECTOR)}
     answer = released_envelope("running", error=error)
@@ -1038,7 +1038,7 @@ def test_fallback_named_replay_requires_one_owned_effect_and_no_input(stale, gap
         find = exchange(10)
         find["request"]["params"] = {"name": "ui_find_element", "arguments": FALLBACK_IDLESS_SELECTOR}
         find["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
-            "found": True, "name": IDLESS_NAME, "automationId": "", "patterns": ["Invoke"]}})
+            "name": IDLESS_NAME, "automationId": "", "controlType": "Button", "isEnabled": True}})
         calls.insert(0, find)
     facts = {"replacementActivations": 0, "error": error} if stale else {"activations": 1, "method": "InvokePattern"}
     if gap == "wrong-selector":
@@ -1058,6 +1058,14 @@ def test_fallback_named_replay_requires_one_owned_effect_and_no_input(stale, gap
             wire[1], wire[2] = wire[2], wire[1]
             with pytest.raises(ValueError, match="did not occur serially"):
                 replay_fallback_idless(*args, wire=wire, stale=True)
+            wire[1], wire[2] = wire[2], wire[1]
+            other = deepcopy(calls[0])
+            other["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
+                "name": IDLESS_NAME, "automationId": "", "controlType": "Edit", "isEnabled": True}})
+            wire[1]["text"] = json.dumps(other["response"])
+            with pytest.raises(ValueError, match="did not return the original enabled ID-less Button"):
+                replay_fallback_idless({"calls": [other, invoke], "facts": facts}, (samples, bound), original_tool_pairs(wire),
+                                       wire=wire, stale=True)
     else:
         with pytest.raises(ValueError):
             replay_fallback_idless(*args, wire=wire, stale=stale)

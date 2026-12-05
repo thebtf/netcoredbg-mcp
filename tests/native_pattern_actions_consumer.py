@@ -548,6 +548,17 @@ def named_receiver(raw):
 FALLBACK_IDLESS_SELECTOR = {"name": IDLESS_NAME, "control_type": "Button"}
 FALLBACK_IDLESS_STAGE = "tool:ui_invoke/idless-name"
 FALLBACK_IDLESS_STALE_STAGE = "candidate-safety/fallback-idless-stale"
+FALLBACK_IDLESS_STALE_ERROR = "The session, process, main window, or the element resolved for this action changed before dispatch."
+
+
+def require_fallback_named_pin(found):
+    from .native_provider_reads_consumer import require_envelope
+
+    require_envelope(found, "running")
+    data = found.body
+    require(data.get("automationId") == "" and data.get("name") == IDLESS_NAME and
+            data.get("controlType") == "Button" and data.get("isEnabled") is True,
+            "fallback find did not return the original enabled ID-less Button")
 
 
 def fallback_idless_facts(reply, observations, *, found=None):
@@ -569,15 +580,11 @@ def fallback_idless_facts(reply, observations, *, found=None):
                                "controlType": "Button"}, "fallback named invocation returned the wrong receiver or method")
         return {"activations": 1, "method": "InvokePattern"}
 
-    require_envelope(found, "running")
-    require(found.body.get("found") is True and found.body.get("automationId") == "" and
-            found.body.get("name") == IDLESS_NAME and "Invoke" in found.body.get("patterns", []),
-            "previous find did not observe the original ID-less InvokePattern receiver")
+    require_fallback_named_pin(found)
     require(states == [original, original, {**original, "replaced": True}, {**original, "replaced": True}],
             "stale named invocation altered its original or replacement receiver")
-    require(reply.error is not None and "changed" in reply.error.lower(), "stale named invocation was not refused")
-    require_envelope(reply, "running", error=reply.error)
-    return {"replacementActivations": 0, "error": reply.error}
+    require_envelope(reply, "running", error=FALLBACK_IDLESS_STALE_ERROR)
+    return {"replacementActivations": 0, "error": FALLBACK_IDLESS_STALE_ERROR}
 
 
 async def observe_fallback_idless(wire, recorder, directory, bound, decoy, *, stale=False):
@@ -597,8 +604,8 @@ async def observe_fallback_idless(wire, recorder, directory, bound, decoy, *, st
     if stale:
         found = await call(wire, "ui_find_element", FALLBACK_IDLESS_SELECTOR)
         observed.append(await oracle.snapshot(bound, wire.next_id, label=label + "/found"))
-        require(not found.error and found.body.get("found") is True and found.body.get("automationId") == "" and
-                named_receiver(observed[-1]) == original, "did not establish the original named pin")
+        require_fallback_named_pin(found)
+        require(named_receiver(observed[-1]) == original, "fallback find changed the original receiver")
         observed.append(await oracle.snapshot(bound, wire.next_id, label=label, action="replace-pattern-button"))
         require(named_receiver(observed[-1]) == {**original, "replaced": True}, "fixture did not replace its named receiver")
     answer = await call(wire, "ui_invoke", FALLBACK_IDLESS_SELECTOR)
