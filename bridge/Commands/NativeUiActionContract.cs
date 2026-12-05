@@ -14,6 +14,7 @@ internal enum UiActionKind
     Invoke,
     Realize,
     FileDialog,
+    GridRange,
 }
 
 /// <summary>
@@ -272,6 +273,7 @@ internal static class NativeUiActionContract
         UiActionKind.SelectItems => ToolSelectItems,
         UiActionKind.Realize => ToolRealize,
         UiActionKind.FileDialog => ToolFileDialog,
+        UiActionKind.GridRange => NativeUiGridContract.ToolGrid,
         _ => ToolCollapse,
     };
 
@@ -284,6 +286,7 @@ internal static class NativeUiActionContract
         UiActionKind.SelectItems => "select_items",
         UiActionKind.Realize => "realize_virtualized_item",
         UiActionKind.FileDialog => "file_dialog",
+        UiActionKind.GridRange => "grid_select_range",
         _ => "collapse",
     };
 
@@ -299,6 +302,7 @@ internal static class NativeUiActionContract
             case "select_items": kind = UiActionKind.SelectItems; return true;
             case "realize_virtualized_item": kind = UiActionKind.Realize; return true;
             case "file_dialog": kind = UiActionKind.FileDialog; return true;
+            case "grid_select_range": kind = UiActionKind.GridRange; return true;
             default: kind = default; return false;
         }
     }
@@ -330,6 +334,13 @@ internal static class NativeUiActionContract
     {
         if (kind == UiActionKind.Realize)
             return TryReadRealization(selector, "property", out request) && RealizationInputError(request) is null;
+        if (kind == UiActionKind.GridRange)
+        {
+            request = default;
+            if (!NativeUiGridContract.IsRangeCommand(selector)) return false;
+            request = new UiActionRequest(kind, null, null, null, null, null, GridRange: selector);
+            return true;
+        }
         if (!TryReadPublicSelector(kind, selector, out request)) return false;
         if (kind == UiActionKind.FileDialog) return selector.Count == 2 && FileDialogInputError(request) is null;
         if (kind != UiActionKind.SelectItems) return true;
@@ -839,6 +850,7 @@ internal static class NativeUiActionContract
                 ["property"] = request.ItemProperty,
                 ["value"] = request.ItemValue,
             };
+        if (request.Kind == UiActionKind.GridRange) return request.GridRange!;
         if (request.Kind == UiActionKind.FileDialog)
             return new JsonObject { ["path"] = request.DialogPath, ["accept_button"] = request.AcceptButton };
         var selector = new JsonObject();
@@ -890,7 +902,8 @@ internal readonly record struct UiActionRequest(
     string? ItemProperty = null,
     string? ItemValue = null,
     string? DialogPath = null,
-    string? AcceptButton = null);
+    string? AcceptButton = null,
+    JsonObject? GridRange = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>
 internal readonly record struct UiActionIdentity(string? AutomationId, string? Name, string? ControlType);

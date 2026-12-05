@@ -90,14 +90,13 @@ internal static class NativeUiGridContract
                 }, action);
         }
 
-        if (!IsReadAction(canonical))
-            return WithActions(new JsonObject
+        if (canonical is not ("assert_range" or "select_range"))
+            return IsReadAction(canonical) ? null : WithActions(new JsonObject
             {
                 ["status"] = "BLOCKED",
-                ["reason"] = "grid action is not supported by the draft native read-only capability",
+                ["reason"] = "grid action is not available through the owned provider",
             }, action);
 
-        if (canonical != "assert_range") return null;
         var error = (start, end) switch
         {
             (null, _) or (_, null) => "start_index and end_index are required for range actions",
@@ -121,7 +120,7 @@ internal static class NativeUiGridContract
         foreach (var key in new[] { "automation_id", "name", "control_type", "root_id" })
             if (Text(args, key) is { Length: > 0 } text) observation[key] = text;
         // ResolveGrid never applies XPath. It counts for the public selector check but does not narrow the grid search.
-        if ((canonical is "snapshot" or "selected_rows" or "get_state") && args["columns"] is { } columns)
+        if ((canonical is "snapshot" or "selected_rows" or "get_state" or "select_range") && args["columns"] is { } columns)
             observation["columns"] = columns.DeepClone();
         if ((canonical is "get_state" or "viewport") && args["identity"] is { } identity)
             observation["identity"] = identity.DeepClone();
@@ -133,7 +132,7 @@ internal static class NativeUiGridContract
                 flag.TryGetValue<bool>(out var required) && required)
                 observation["expect"] = new JsonObject { [ViewportExpectation] = true };
         }
-        if (canonical == "assert_range")
+        if (canonical is "assert_range" or "select_range")
         {
             observation["start_index"] = (int)start!.Value;
             observation["end_index"] = (int)end!.Value;
@@ -141,24 +140,28 @@ internal static class NativeUiGridContract
         return observation;
     }
 
-    internal static bool IsReadObservation(JsonObject arguments)
+    internal static bool IsReadObservation(JsonObject arguments) =>
+        Text(arguments, "action") is { } action && IsReadAction(action) && ValidProviderArguments(arguments, action);
+
+    internal static bool IsRangeCommand(JsonObject arguments) =>
+        Text(arguments, "action") == "select_range" && ValidProviderArguments(arguments, "select_range");
+
+    private static bool ValidProviderArguments(JsonObject arguments, string action)
     {
-        var action = Text(arguments, "action");
-        if (action is null || !IsReadAction(action)) return false;
-        if (action == "assert_range" && (!TryIndex(arguments["start_index"], out var start) ||
+        if (action is ("assert_range" or "select_range") && (!TryIndex(arguments["start_index"], out var start) ||
             !TryIndex(arguments["end_index"], out var end) || start < 0 || end < start)) return false;
         return arguments.All(pair => pair.Key switch
         {
             "action" => true,
             "automation_id" or "name" or "control_type" or "root_id" =>
                 pair.Value is JsonValue value && value.TryGetValue<string>(out var text) && text.Length != 0,
-            "columns" => (action is "snapshot" or "selected_rows" or "get_state") && pair.Value is JsonArray columns &&
+            "columns" => (action is "snapshot" or "selected_rows" or "get_state" or "select_range") && pair.Value is JsonArray columns &&
                 columns.All(static column => column is JsonValue item && item.TryGetValue<string>(out _)),
             "identity" => action is "get_state" or "viewport" && pair.Value is JsonObject,
             "phase" or "probe_name" => action == "viewport" && pair.Value is JsonValue textValue && textValue.TryGetValue<string>(out _),
             "expect" => action == "viewport" && pair.Value is JsonObject { Count: 1 } expected &&
                 expected[ViewportExpectation] is JsonValue requested && requested.TryGetValue<bool>(out var preserve) && preserve,
-            "start_index" or "end_index" => action == "assert_range",
+            "start_index" or "end_index" => action is "assert_range" or "select_range",
             _ => false,
         });
     }

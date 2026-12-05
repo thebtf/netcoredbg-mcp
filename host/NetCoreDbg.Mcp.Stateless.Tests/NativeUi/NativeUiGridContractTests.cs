@@ -101,7 +101,6 @@ public sealed class NativeUiGridContractTests
 
     [Theory]
     [InlineData("ensure_visible")]
-    [InlineData("select_range")]
     [InlineData("select_row")]
     [InlineData("click_row")]
     [InlineData("right_click_row")]
@@ -114,6 +113,24 @@ public sealed class NativeUiGridContractTests
         Assert.Equal("BLOCKED", (string?)result!["status"]);
         Assert.Equal(action, (string?)result["canonical_action"]);
         Assert.False(BridgeAccepts(new JsonObject { ["action"] = action, ["automation_id"] = "Grid" }));
+    }
+
+    [Fact]
+    public void SelectionRangeCannotCrossTheObservationPipe()
+    {
+        var (result, request) = Admit(Parse("""
+            {"action":"select_range","automation_id":"Orders","start_index":0,"end_index":1,"columns":["Name"]}
+            """));
+        Assert.Null(result);
+        Assert.NotNull(request);
+        Assert.Equal(0, (int?)request["start_index"]);
+        Assert.Equal(1, (int?)request["end_index"]);
+        Assert.False(BridgeAccepts(request));
+        var (invalid, rejected) = Admit(Parse("""
+            {"action":"select_range","automation_id":"Orders","start_index":2,"end_index":1}
+            """));
+        Assert.Null(rejected);
+        Assert.Equal("invalid grid request", (string?)invalid!["reason"]);
     }
 
     [Fact]

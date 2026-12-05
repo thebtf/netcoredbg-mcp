@@ -40,11 +40,13 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     private readonly int[] _rootRuntimeId;
     private readonly int[] _elementRuntimeId;
     private readonly DialogTarget? _fileDialog;
+    private readonly GridCommands.OwnedRange? _gridRange;
     private int _commitStarted;
 
     private NativeUiActionCommand(
         Process process, string processIdentity, IntPtr hwnd, UiActionKind kind, UiActionRequest request,
-        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId, DialogTarget? fileDialog = null)
+        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId, DialogTarget? fileDialog = null,
+        GridCommands.OwnedRange? gridRange = null)
     {
         _process = process;
         _processIdentity = processIdentity;
@@ -55,6 +57,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
         _rootRuntimeId = rootRuntimeId;
         _elementRuntimeId = elementRuntimeId;
         _fileDialog = fileDialog;
+        _gridRange = gridRange;
     }
 
     internal static JsonObject Prepare(
@@ -110,6 +113,24 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                     rootId, dialog!.RuntimeId, dialog);
                 process = null;
                 return Ready(dialog.RuntimeId);
+            }
+
+            if (kind == UiActionKind.GridRange)
+            {
+                var grid = ResolveRangeGrid(main, handle, rootId, pid, windows, action.GridRange!,
+                    out var current, out var scope, out var denial);
+                if (grid is null) return denial!;
+                if (!current!()) return Refused(NativeUiActionContract.RefusedTargetChanged);
+                var args = action.GridRange!;
+                if (GridCommands.PrepareOwnedRange(grid, scope!, args["start_index"]!.GetValue<int>(),
+                        args["end_index"]!.GetValue<int>(), out var range) is { } refused)
+                    return new JsonObject { ["status"] = "blocked", ["result"] = refused };
+                if (!current() || !NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
+                    return Refused(NativeUiActionContract.RefusedTargetChanged);
+                command = new NativeUiActionCommand(process, identity, handle, kind, action, automation,
+                    rootId, range!.GridId, gridRange: range);
+                process = null;
+                return Ready(range.GridId);
             }
 
             var resolution = Resolve(kind, main, action, pid, handle, windows, automation);
@@ -173,6 +194,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
 
             if (_fileDialog is { } dialog) return AcceptFileDialog(dialog, main, windows);
+            if (_gridRange is { } range) return SelectGridRange(range, main, windows);
 
             var resolution = Resolve(_kind, main, _request, _process.Id, _hwnd, windows, _automation);
             if (resolution.Status != ResolutionStatus.Resolved)

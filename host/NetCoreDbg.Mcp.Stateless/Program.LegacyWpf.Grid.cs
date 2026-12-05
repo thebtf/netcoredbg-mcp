@@ -60,6 +60,20 @@ internal static partial class Program
             if (!current() || (scope.Window ?? scope.InitialStateWindow?.Window) is not { } selected)
                 return LegacyError("The selected window is no longer observable.", state);
 
+            if (NativeUiGridContract.IsRangeCommand(observation))
+            {
+                var command = new UiActionRequest(UiActionKind.GridRange, null, null, null, null, null, GridRange: observation);
+                var reply = await binding.ActAsync(UiActionKind.GridRange, command, current, token, selected).ConfigureAwait(false);
+                if (LegacyActionCompletionIssue(UiActionKind.GridRange, reply, current(), state) is { } issue) return issue;
+                var status = NativeUiActionContract.ReadStatus(reply);
+                if ((status is "succeeded" or "blocked") && reply["result"] is JsonObject selection)
+                {
+                    var response = LegacyResponse(NativeUiGridContract.Project(selection, action), state);
+                    return status == "succeeded" ? RememberUiAction(response) : response;
+                }
+                return LegacyError(NativeUiActionContract.ReadMessage(reply) ?? RefusalText(reply), state);
+            }
+
             var result = await binding.ObserveLegacyDiscoveryAsync(NativeUiGridContract.ToolGrid, observation, selected,
                 scope.InitialStateWindow, current, token).ConfigureAwait(false);
             if (!current() || (string?)result["kind"] != "legacy_discovery")

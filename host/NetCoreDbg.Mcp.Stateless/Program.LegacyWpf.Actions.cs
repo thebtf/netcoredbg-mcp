@@ -217,6 +217,9 @@ internal static partial class Program
             UiActionKind.SetValue =>
                 "RangeValuePattern.SetValue may have run. Its result was not confirmed; do not automatically " +
                 "retry. Inspect the application and debugger state.",
+            UiActionKind.GridRange =>
+                "The grid selection may have changed. Its exact result was not confirmed; do not automatically retry. " +
+                "Inspect the original grid.",
             UiActionKind.FileDialog =>
                 "The file path may have been set or the dialog accepted. The result was not confirmed; " +
                 "do not automatically retry. Inspect the original dialog and application state.",
