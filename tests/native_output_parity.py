@@ -61,8 +61,8 @@ async def exercise(wire, family, workspace: Path, program: Path):
     async def call(name, label=None, /, **args):
         return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
 
-    async def read(category=None, **args):
-        return data(await call("get_output", category=category, **args))["output"]
+    async def read(category=None, *, label=None, **args):
+        return data(await call("get_output", label, category=category, **args))["output"]
 
     async def wait_outputs(stdout, stderr):
         async with asyncio.timeout(12):
@@ -100,9 +100,15 @@ async def exercise(wire, family, workspace: Path, program: Path):
         "Unexpected early output or category",
     )
 
-    require_bound_status(await call("output_checkpoint", name="middle"), "PASS")
+    require_bound_status(await call("output_checkpoint", "mark-middle", name="middle"), "PASS")
     require_bound_status(
-        await call("output_assert_since", checkpoint="middle", forbidden=[BEFORE], regex=False),
+        await call(
+            "output_assert_since",
+            "before-forbidden",
+            checkpoint="middle",
+            forbidden=[BEFORE],
+            regex=False,
+        ),
         "PASS",
     )
     (workspace / f"{nonce}.after").touch(exist_ok=False)
@@ -117,7 +123,7 @@ async def exercise(wire, family, workspace: Path, program: Path):
     require(stdout == expected, "Wrong real stdout ordering")
     for lines, selected in ((50, stdout[-50:]), (0, stdout), (-2, stdout[2:]), (-1000, [])):
         args = {} if lines == 50 else {"lines": lines}
-        result = data(await call("get_output_tail", category="stdout", **args))
+        result = data(await call("get_output_tail", f"tail-{lines}", category="stdout", **args))
         require(
             result
             == {
@@ -128,10 +134,16 @@ async def exercise(wire, family, workspace: Path, program: Path):
             f"Wrong stdout tail boundary: {lines}",
         )
     search = data(
-        await call("search_output", pattern=r"sample-\d+ σ$", category="stdout", context_lines=0)
+        await call(
+            "search_output",
+            "unicode-search",
+            pattern=r"sample-\d+ σ$",
+            category="stdout",
+            context_lines=0,
+        )
     )
     require_limited_search(search, stdout)
-    bad = await call("search_output", pattern="[")
+    bad = await call("search_output", "invalid-expression", pattern="[")
     require(
         isinstance(bad.get("error"), str)
         and "regex" in bad["error"].lower()
@@ -139,25 +151,56 @@ async def exercise(wire, family, workspace: Path, program: Path):
         "Invalid regex looked like a valid empty result",
     )
     require_bound_status(
-        await call("output_assert_since", checkpoint="middle", required=[re.escape(AFTER)]), "PASS"
+        await call(
+            "output_assert_since",
+            "after-required",
+            checkpoint="middle",
+            required=[re.escape(AFTER)],
+        ),
+        "PASS",
     )
     require_bound_status(
-        await call("output_assert_since", checkpoint="middle", forbidden=[BEFORE], regex=False),
+        await call(
+            "output_assert_since",
+            "after-forbidden",
+            checkpoint="middle",
+            forbidden=[BEFORE],
+            regex=False,
+        ),
         "FAIL",
         BEFORE,
     )
+    capped = await call(
+        "output_assert_since",
+        "assertion-cap",
+        checkpoint="middle",
+        required=["NCD042 sample-"],
+        regex=False,
+        max_matches=1,
+    )
+    require_bound_status(capped, "PASS")
     require(
-        (await read("stderr", clear=True)).splitlines() == stderr
-        and (await read("stderr")).splitlines() == stderr,
+        [row["text"] for row in data(capped)["matches"]] == ["NCD042 sample-01 Σ"],
+        "The assertion cap did not retain the first of many matches",
+    )
+    require(
+        (await read("stderr", clear=True, label="filtered-clear")).splitlines() == stderr
+        and (await read("stderr", label="filtered-readback")).splitlines() == stderr,
         "Filtered reads must not consume output",
     )
-    consumed = await read(clear=True)
+    consumed = await read(clear=True, label="whole-clear")
     require(
-        BEFORE in consumed and AFTER in consumed and not await read(),
+        BEFORE in consumed and AFTER in consumed and not await read(label="empty-after-clear"),
         "Clear did not consume the whole snapshot",
     )
     require_bound_status(
-        await call("output_assert_since", checkpoint="middle", required=[re.escape(AFTER)]), "FAIL"
+        await call(
+            "output_assert_since",
+            "stale-after-clear",
+            checkpoint="middle",
+            required=[re.escape(AFTER)],
+        ),
+        "FAIL",
     )
     async with family.monitor_shutdown():
         require(
