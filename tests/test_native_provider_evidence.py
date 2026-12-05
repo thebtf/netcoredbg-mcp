@@ -206,7 +206,7 @@ def test_property_value_must_match_the_original_read_and_fixture(changed_reply):
         assert replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate") == set(rows)
 
 
-@pytest.mark.parametrize("gap", [None, "substituted-miss", "matched-miss"])
+@pytest.mark.parametrize("gap", [None, "substituted-miss", "matched-miss", "matched-fail"])
 def test_scoped_read_criterion_cannot_borrow_a_missing_marker_read(gap):
     from .native_provider_evidence import replay_read_rows
     from .native_provider_reads_consumer import ABSENT_AUTOMATION_ID, released_envelope
@@ -221,6 +221,8 @@ def test_scoped_read_criterion_cannot_borrow_a_missing_marker_read(gap):
         facts = {"status": "PASS", "property": "Name", "value": None, "selector": {"automation_id": ABSENT_AUTOMATION_ID}}
     elif gap == "matched-miss":
         facts["value"] = None
+    elif gap == "matched-fail":
+        facts = {"status": "FAIL", "reason": "Provider read failed."}
     pair = exchange(10)
     pair["request"]["params"] = {"name": "ui_property", "arguments": args}
     pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": facts})
@@ -233,8 +235,8 @@ def test_scoped_read_criterion_cannot_borrow_a_missing_marker_read(gap):
             replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate")
 
 
-@pytest.mark.parametrize("gap", [None, "stale", "later-effect"])
-def test_ordinary_reads_require_fresh_unchanged_receiver_after_the_last_reply(gap):
+@pytest.mark.parametrize("gap", [None, "stale", "later-effect", "wrong-request", "missing-before"])
+def test_ordinary_reads_require_fresh_unchanged_receiver_around_the_requests(gap):
     from .native_provider_evidence import require_unchanged_read_receiver
     from .native_window_discovery_consumer import state
 
@@ -242,14 +244,85 @@ def test_ordinary_reads_require_fresh_unchanged_receiver_after_the_last_reply(ga
     before = {**fixture, "seq": 4}
     fresh = {**fixture, "seq": 4 if gap == "stale" else 5,
              "patternControls": {"invokeCount": 1 if gap == "later-effect" else 0}}
-    samples = [{"label": "pattern-sample", "nextRequest": 11, "observation": fresh}]
+    samples = [{"label": "before-reads", "nextRequest": 7, "observation": before},
+               {"label": "after-reads", "nextRequest": 10 if gap == "wrong-request" else 11, "observation": fresh}]
+    if gap == "missing-before":
+        samples.pop(0)
     bound = state(fixture, required=("main",))
-    arguments = (samples, bound, fixture, {"after-reads": before}, 11, {"windows": ["main"], "input": fixture["input"]})
+    arguments = (samples, bound, fixture, {}, 7, 11, {"windows": ["main"], "input": fixture["input"]})
     if gap is None:
         require_unchanged_read_receiver(*arguments)
     else:
         with pytest.raises(ValueError):
             require_unchanged_read_receiver(*arguments)
+
+
+@pytest.mark.parametrize("gap", [None, "missing-effect", "missing-return", "extra-effect", "wrong-cancellation",
+                                 "duplicate-dispatch", "no-activation", "other-lifetime"])
+def test_held_invoke_requires_the_effect_and_entire_mcp_interval(tmp_path, gap):
+    from .native_pattern_actions_consumer import HELD_INVOKE, HELD_INVOKE_UNKNOWN
+    from .native_provider_evidence import replay_held_invoke, retired_read_cases
+    from .native_provider_reads_consumer import released_envelope
+    from .native_replacement_verify import save
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 1}
+    bound = state(fixture, required=("main",))
+    label = "wpf-candidate"
+    token = "a" * 32
+    effect = {"automationId": HELD_INVOKE, "pid": fixture["pid"], "ordinal": 1, "token": token,
+              "runtime": "8", "wpf": "8"}
+    returned = {"released": True}
+    if gap != "missing-effect":
+        save(tmp_path / f"{label}-invoke-effect-1.json", effect)
+    if gap != "missing-return":
+        save(tmp_path / f"{label}-invoke-return-1.json", returned)
+    if gap == "extra-effect":
+        save(tmp_path / f"{label}-invoke-effect-2.json", {**effect, "ordinal": 2})
+
+    def pair(ident, tool, args, data=None, *, status="running", error=None):
+        call = exchange(ident)
+        call["request"]["params"] = {"name": tool, "arguments": args}
+        envelope = released_envelope(status, error=error)
+        if data is not None:
+            envelope["data"] = data
+        call["response"]["result"] = released_tool_result(envelope)
+        return call
+
+    launch = pair(5, "start_debug", {"env": {"NATIVE_DISCOVERY_HELD_INVOKE": token}}, {"success": True})
+    switch = pair(10, "ui_switch_window", {"name": "Discovery Main"}, {"switched": True})
+    action = pair(11, "ui_invoke", {"automation_id": HELD_INVOKE})
+    del action["response"]["result"]
+    action["response"]["error"] = {"code": 0, "message": "Cancelled" if gap == "wrong-cancellation" else HELD_INVOKE_UNKNOWN}
+    retry = gap == "duplicate-dispatch"
+    stop_id = 12 + retry
+    calls = [launch, switch, action]
+    if retry:
+        calls.append(pair(12, "ui_invoke", {"automation_id": HELD_INVOKE}, {"invoked": True}))
+    calls.append(pair(stop_id, "stop_debug", {}, {"success": True}, status="idle"))
+    for ident, (tool, args) in enumerate(retired_read_cases().items(), stop_id + 1):
+        calls.append(pair(ident, tool, args, status="idle", error="No debug session is active. Start debugging first."))
+    wire = [{"direction": direction, "text": json.dumps(call[key])} for call in calls
+            for direction, key in (("sent", "request"), ("received", "response"))]
+    wire.insert(5, {"direction": "sent", "text": json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                                              "params": {"requestId": 11}})})
+    samples = []
+    for seq, ident in enumerate((10, 11, stop_id), 2):
+        controls = {"invokeCount": 4 + (ident == stop_id and gap != "no-activation"), "buttonPointerCount": 0,
+                    "edges": {"pointerDown": 0, "keyDown": 0}}
+        birth = "301" if ident == stop_id and gap == "other-lifetime" else fixture["processStartTicks"]
+        samples.append({"label": "pattern-sample", "nextRequest": ident,
+                        "observation": {**fixture, "processStartTicks": birth, "seq": seq, "patternControls": controls}})
+    facts = {"effect": {**effect, "pid": "present"}, "afterClientReply": returned, "activations": 1}
+    saved = {"facts": facts, "calls": [switch, action]}
+    origin = {"requestIds": [10, 11], "firstRequest": 10, "nextStageRequest": stop_id}
+    args = (tmp_path, label, saved, origin, wire, original_tool_pairs(wire), {"start_debug": 5, "stop_debug": stop_id},
+            (samples, bound))
+    if gap is None:
+        assert replay_held_invoke(*args) == facts
+    else:
+        with pytest.raises(ValueError):
+            replay_held_invoke(*args)
 
 
 @pytest.mark.parametrize("length", [1, 3])

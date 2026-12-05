@@ -85,8 +85,17 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return ToolOutcome.Refused(RefusedUnreadable);
         }
 
-        var targets = SelectionTargets(container, pid, boundary, walk);
-        var (selected, method) = SelectedItems(container, targets);
+        List<AutomationElement> targets, selected;
+        string method;
+        try
+        {
+            targets = SelectionTargets(container, pid, boundary, walk);
+            (selected, method) = SelectedItems(automation, container, targets, pid, boundary);
+        }
+        catch (Exception)
+        {
+            return ToolOutcome.Refused(RefusedUnreadable);
+        }
         if (selected.Count == 0)
             return ToolOutcome.Success(NativeUiSelectionContract.EmptyPayload(method), null, null) with
             {
@@ -140,7 +149,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// scan reports <c>SelectionItemPatternScan</c>, exactly as the release names it.
     /// </summary>
     private static (List<AutomationElement> Selected, string Method) SelectedItems(
-        AutomationElement container, List<AutomationElement> targets)
+        UIA3Automation automation, AutomationElement container, List<AutomationElement> targets, int pid, NativeRootBoundary boundary)
     {
         try
         {
@@ -158,7 +167,19 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             // The pattern reported nothing usable; the released code falls through to the scan.
         }
 
-        var scanned = targets.FindAll(IsSelected);
+        var scanned = new List<AutomationElement>();
+        var containerId = NativeUiInvokeCommand.ReadRuntimeId(container);
+        foreach (var row in targets)
+        {
+            if (!row.Patterns.SelectionItem.TryGetPattern(out var pattern) || !pattern.IsSelected.Value) continue;
+            if (containerId.Length == 0) throw new InvalidOperationException("The selection container identity is unreadable.");
+            switch (NativeUiActionCommand.RowOwnerRefusal(automation, pid, containerId, row, pattern, boundary, enumerated: true))
+            {
+                case null: scanned.Add(row); break;
+                case "provider-other-element" or "ancestor-nested-selection": break;
+                default: throw new InvalidOperationException("The selected row's provider owner is unreadable.");
+            }
+        }
         return (scanned, NativeUiSelectionContract.MethodSelectionItemScan);
     }
 
@@ -188,18 +209,6 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
         static bool IsRow(AutomationElement element) =>
             element.ControlType is ControlType.DataItem or ControlType.Custom or ControlType.ListItem;
-    }
-
-    private static bool IsSelected(AutomationElement element)
-    {
-        try
-        {
-            return element.Patterns.SelectionItem.TryGetPattern(out var pattern) && pattern.IsSelected.Value;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
     }
 
     private static int[]? RuntimeIdentity(AutomationElement element)
@@ -525,7 +534,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     {
         var walk = DiscoveryWalk.For(rootCount);
         var pending = new Stack<AutomationElement>();
-        foreach (var child in Children(element))
+        foreach (var child in element.FindAllChildren())
             pending.Push(child);
         var texts = new List<string>();
         while (pending.Count != 0)
@@ -537,34 +546,14 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 throw new InvalidOperationException("An element outside the bound process was observed.");
             if (!boundary.IsContentOfRoot(current))
                 continue;
-            try
-            {
-                if (current.ControlType == FlaUI.Core.Definitions.ControlType.Text &&
-                    current.Name is { Length: > 0 } name)
-                    texts.Add(name);
-            }
-            catch (Exception)
-            {
-                // A descendant whose type or name cannot be read contributes no text.
-            }
+            if (current.ControlType == ControlType.Text && current.Name is { Length: > 0 } name)
+                texts.Add(name);
 
-            foreach (var child in Children(current))
+            foreach (var child in current.FindAllChildren())
                 pending.Push(child);
         }
 
         return texts.Count > 0 ? string.Join(" ", texts) : string.Empty;
-    }
-
-    private static AutomationElement[] Children(AutomationElement element)
-    {
-        try
-        {
-            return element.FindAllChildren();
-        }
-        catch (Exception)
-        {
-            return [];
-        }
     }
 
     /// <summary>

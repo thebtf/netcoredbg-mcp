@@ -129,7 +129,7 @@ internal static partial class Program
                     out var request))
                 return LegacyError("The action selector is invalid.", state);
 
-            var result = await binding.ActAsync(kind, request, current, cancellationToken, bridgeRoute ? selectedWindow : null).ConfigureAwait(false);
+            var result = await binding.ActAsync(kind, request, current, cancellationToken, selectedWindow).ConfigureAwait(false);
             if (LegacyActionCompletionIssue(kind, result, current(), state) is { } issue) return issue;
 
             switch (NativeUiActionContract.ReadStatus(result))

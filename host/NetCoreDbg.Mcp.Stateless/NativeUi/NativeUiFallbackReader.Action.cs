@@ -105,7 +105,7 @@ internal static partial class NativeUiFallbackReader
     /// </summary>
     internal static JsonObject ExecuteAction(
         CUIAutomation8Class automation, IUIAutomationElement top, NativeUiFallbackLaunch launch,
-        JsonObject selector, UiActionKind kind, IReadOnlyList<int> preparedRuntimeId)
+        JsonObject selector, UiActionKind kind, IReadOnlyList<int> preparedRuntimeId, Func<bool> current)
     {
         if (kind != UiActionKind.Toggle)
             return RefusedAction(NativeUiActionContract.RefusedUnsupported);
@@ -127,6 +127,7 @@ internal static partial class NativeUiFallbackReader
             return ActionError(NativeUiActionContract.FallbackUnsupportedToggleText(
                 ControlTypeName(ReadInt(element, UiaControlType))));
 
+        if (!current()) return RefusedAction(NativeUiActionContract.RefusedTargetChanged);
         string state;
         try
         {

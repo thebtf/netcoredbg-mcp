@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 
-from .native_provider_argument_probe import cases, require_peer_validation, require_provider_descriptors
+from .native_provider_argument_probe import replay_idle_contract
 from .native_provider_coverage import definitions
 from .native_provider_evidence import original_tool_pairs, replay_winforms10_replacement, review_capture
 from .native_replacement_verify import identity, load, require, save
@@ -36,8 +36,9 @@ def assembled_report(output, stamp):
     idle = load(output / "idle-contract.json")
     require(set(idle) == set(SIDES), "missing initial installed protocol exchange")
     for side in SIDES:
-        require_provider_descriptors(idle[side]["descriptors"], definitions(), side=side)
-        require_peer_validation(idle[side]["omissions"], cases(), side)
+        frames = load(output / f"wpf-{side}-wire.json")
+        require(idle[side] == replay_idle_contract(frames, definitions(), side),
+                f"{side}: idle contract differs from the original MCP replies")
     for cell, entry in report["cells"].items():
         require(not entry["differences"], f"{cell}: unresolved paired differences {entry['differences']}")
         for side, facts in entry["sides"].items():
@@ -52,6 +53,8 @@ def assembled_report(output, stamp):
         if cell == "winforms/primary":
             keys.add("candidate-safety/hidden-root")
         if cell == "wpf/primary":
+            require(entry["sides"]["candidate"].get("heldInvoke", {}).get("activations") == 1,
+                    "missing independently replayed held invoke effect")
             keys.update("candidate-safety/" + case for case in ("idless-invoke", "held-invoke", "tool:ui_toggle",
                        "tool:ui_expand", "tool:ui_collapse", "tool:ui_set_value", "tool:ui_select_items"))
         require(set(load(output / f"{label(cell, 'candidate')}-provider-safety.json")) == keys,

@@ -41,9 +41,7 @@ internal sealed partial class NativeSceneSessionBinding
     internal static bool TryInitialPatternRoot(JsonObject read, long independentlyObservedMain, out int[] ids)
     {
         ids = [];
-        return read["kind"]?.GetValue<string>() == "legacy_discovery" && read["data"] is JsonObject inventory &&
-            inventory["count"] is JsonValue count && count.TryGetValue<int>(out var n) && n == 1 &&
-            inventory["windows"] is JsonArray { Count: 1 } && read["window"] is JsonObject window &&
+        return NativeUiDiscoveryContract.Text(read, "kind") == "ui_window_tree" && read["window"] is JsonObject window &&
             NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out var hwnd, out ids) && hwnd == independentlyObservedMain;
     }
 
@@ -53,12 +51,11 @@ internal sealed partial class NativeSceneSessionBinding
         var root = Volatile.Read(ref _primaryPatternRoot);
         if (root is null)
         {
-            // A caller's selector/window is never an authority source. Observe the initial main window independently.
-            var initial = await BindInitialStateRootAsync(sameSession, token).ConfigureAwait(false);
-            if (initial is null || !initial.Target.Equals(target)) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
-            var read = await ObserveLegacyDiscoveryAsync("ui_get_window_tree", new JsonObject { ["max_depth"] = 0, ["max_children"] = 1 },
-                null, initial, sameSession, token).ConfigureAwait(false);
-            if (!sameSession() || !TryGetBoundWindowHandle(out var hwnd) || !TryInitialPatternRoot(read, hwnd, out var ids))
+            // A caller's selector/window is never an authority source. Observe the bound HWND itself.
+            if (!TryGetBoundWindowHandle(out var hwnd)) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
+            bool SameRoot() => sameSession() && TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+            var read = await ObserveWindowTreeAsync(0, 1, SameRoot, token).ConfigureAwait(false);
+            if (!SameRoot() || !TryInitialPatternRoot(read, hwnd, out var ids))
                 return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
             var observed = new PatternRoot(target, hwnd, ids);
             root = Interlocked.CompareExchange(ref _primaryPatternRoot, observed, null) ?? observed;

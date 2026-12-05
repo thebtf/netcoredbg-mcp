@@ -80,6 +80,43 @@ def observations(frames, expected):
             for (label, (field, _)), key in zip(expected.items(), sent, strict=True)}
 
 
+def replay_idle_contract(frames, tools, side):
+    prefix = []
+    sent, received = {}, {}
+    for frame in frames:
+        message = json.loads(frame["text"])
+        direction = frame["direction"]
+        if (direction == "sent" and message.get("method") == "tools/call" and
+                message.get("params", {}).get("name") == "start_debug"):
+            break
+        prefix.append(frame)
+        key = message.get("id")
+        if type(key) is int:
+            table = sent if direction == "sent" else received
+            require(key not in table, "duplicate idle MCP frame")
+            table[key] = message
+    else:
+        raise ValueError("the initial idle requests were not followed by the owned launch")
+    expected = cases()
+    omissions = observations(prefix, expected)
+    require_peer_validation(omissions, expected, side)
+    catalogs = [key for key, request in sent.items() if request.get("method") == "tools/list"]
+    require(len(catalogs) == 1 and catalogs[0] in received, "missing original idle provider catalog")
+    ident = catalogs[0]
+    reply = received[ident]
+    catalog = reply.get("result")
+    require(sent[ident].get("params") == {} and set(reply) == {"jsonrpc", "id", "result"} and
+            isinstance(catalog, dict) and not catalog.get("nextCursor"), "invalid or incomplete idle provider catalog")
+    entries = catalog.get("tools")
+    require(isinstance(entries, list) and all(isinstance(row, dict) and isinstance(row.get("name"), str)
+                                               for row in entries), "invalid idle provider descriptors")
+    selected = [row for row in entries if row["name"] in tools]
+    descriptors = {row["name"]: row for row in selected}
+    require(len(selected) == len(descriptors) == len(tools), "missing or repeated idle provider descriptor")
+    require_provider_descriptors(descriptors, tools, side=side)
+    return {"descriptors": descriptors, "omissions": omissions}
+
+
 def require_peer_validation(records, expected, side):
     for label in expected:
         row = records[label]

@@ -378,7 +378,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 suffix = "pins" if candidate_slice == "invoke-pins" else candidate_slice
                 save(output / f"{cell}-{suffix}.json", {"framework": framework, "profile": profile,
                                                        "calls": row["raw"], "facts": row["facts"]})
-            if not provider_qualification and set(sides) == {"reference", "candidate"}:
+            if not provider_idle and set(sides) == {"reference", "candidate"}:
                 try:
                     if maintained_foreground:
                         from .native_foreground_consumer import compare_foreground
@@ -394,6 +394,21 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         save(output / "idle-contract.json", idle_records)
         if set(idle_records) != {"reference", "candidate"}:
             errors["idleProviderContract"] = "incomplete installed idle comparison"
+        if not provider_qualification:
+            from .native_provider_evidence import review_capture
+
+            report = review_capture(output, stamp["sourceSha"])
+            save(output / "replay-diagnostic.json", report)
+            for name, cell in report["cells"].items():
+                differences = cell["differences"]
+                missing = set(cell["missingMatchedAnchors"]) - cell["verifiedDifferenceLocators"].keys()
+                incomplete = {side: facts for side, facts in cell["sides"].items() if facts["status"] != "REPLAYED"}
+                if differences or missing or incomplete:
+                    errors[name] = str({"differences": differences, "missingAnchors": sorted(missing), "incomplete": incomplete})
+                else:
+                    profile = name.split("/")[1]
+                    save(output / f"{profile}-comparison.json", cell)
+                    completed.add((profile, "wpf"))
     if (qualifying or lifetime_only) and (set(lifetime_results) != {"reference", "candidate"}
             or lifetime_results["reference"] != lifetime_results["candidate"]):
         errors["lifetimes"] = "incomplete or different installed-client EOF and session-retirement outcomes"

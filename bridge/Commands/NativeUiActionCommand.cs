@@ -403,6 +403,7 @@ internal sealed class NativeUiActionCommand : IDisposable
     {
         var before = new SelectionRow[targets.Count];
         var hasSelectionToClear = false;
+        var hadEnumeratedSelection = false;
         var hasUnlistedSelection = false;
         var indices = new Dictionary<string, int>(targets.Count, StringComparer.Ordinal);
         var expected = new bool[targets.Count];
@@ -416,14 +417,13 @@ internal sealed class NativeUiActionCommand : IDisposable
                 return SelectionRefusal("row-read");
             if (expected[i] && RowOwnerRefusal(targets[i], pattern, boundary, enumerated: true) is { } ownerRefusal)
                 return SelectionRefusal("row-container-" + ownerRefusal);
+            hadEnumeratedSelection |= selected;
             hasSelectionToClear |= selected && !expected[i];
             before[i] = new(key, pattern, selected);
         }
-        if (!CheckAggregate(beforeDispatch: true))
-            return SelectionRefusal("aggregate-read");
 
-        var clearWithProvider = false;
-        if (hasSelectionToClear && container.FrameworkType == FrameworkType.WinForms && container.ControlType == ControlType.List &&
+        var stockMultiSelect = false;
+        if (container.FrameworkType == FrameworkType.WinForms && container.ControlType == ControlType.List &&
             NativeUiActionContract.IsWinFormsListBoxClass(container.Properties.ClassName.ValueOrDefault))
         {
             var handle = ElementCommands.SafeHandle(container);
@@ -433,15 +433,16 @@ internal sealed class NativeUiActionCommand : IDisposable
             if (style == 0 && Marshal.GetLastPInvokeError() != 0)
                 return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
             // Select uses SelectedIndex on this provider, so it can add without dropping old rows.
-            clearWithProvider = NativeUiActionContract.IsMultiSelectListBoxStyle(style);
-            if (clearWithProvider)
-            {
-                if (hasUnlistedSelection) return Failed(NativeUiActionContract.StockListReplacementUnsupported);
-                for (int i = 0; i < before.Length; ++i)
-                    if (before[i].WasSelected && !expected[i] && RowOwnerRefusal(targets[i], before[i].Pattern, boundary, enumerated: true) is not null)
-                        return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
-            }
+            stockMultiSelect = NativeUiActionContract.IsMultiSelectListBoxStyle(style);
         }
+        if (!CheckAggregate(beforeDispatch: true)) return SelectionRefusal("aggregate-read");
+
+        if (stockMultiSelect && hasUnlistedSelection) return Failed(NativeUiActionContract.StockListReplacementUnsupported);
+        var clearWithProvider = stockMultiSelect && hasSelectionToClear;
+        if (clearWithProvider)
+            for (int i = 0; i < before.Length; ++i)
+                if (before[i].WasSelected && !expected[i] && RowOwnerRefusal(targets[i], before[i].Pattern, boundary, enumerated: true) is not null)
+                    return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
         if (!SelectionContainerCurrent(container, windows, main)) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
         try
@@ -492,41 +493,57 @@ internal sealed class NativeUiActionCommand : IDisposable
 
         bool CheckAggregate(bool beforeDispatch, bool original = false)
         {
-            if (!container.Patterns.Selection.TryGetPattern(out var selection)) return true;
+            if (!container.Patterns.Selection.TryGetPattern(out var selection)) return !beforeDispatch || !stockMultiSelect;
             if (!selection.Selection.TryGetValue(out var selected) || selected is null || selected.Length > MaximumNodes) return false;
+            if (beforeDispatch && stockMultiSelect)
+            {
+                var aggregate = NativeSelectionTargets.ReconcileStockSelection(selected, hadEnumeratedSelection, row =>
+                {
+                    if (!IsOwnedProcess(row)) return NativeSelectionTargets.StockSelection.Contradiction;
+                    if (indices.TryGetValue(SelectionRuntimeKey(row), out var index))
+                        return before[index].WasSelected ? NativeSelectionTargets.StockSelection.Enumerated
+                            : NativeSelectionTargets.StockSelection.Contradiction;
+                    return IsOwnedVirtualRow(row) ? NativeSelectionTargets.StockSelection.Unlisted
+                        : NativeSelectionTargets.StockSelection.Contradiction;
+                });
+                hasUnlistedSelection = aggregate == NativeSelectionTargets.StockSelection.Unlisted;
+                return aggregate != NativeSelectionTargets.StockSelection.Contradiction;
+            }
+
             foreach (var row in selected)
             {
-                if (!row.Properties.ProcessId.TryGetValue(out var pid) || pid != _process.Id) return false;
+                if (!IsOwnedProcess(row)) return false;
                 if (indices.TryGetValue(SelectionRuntimeKey(row), out var index))
                 {
-                    if (original ? before[index].WasSelected : expected[index]) continue;
-                    if (!beforeDispatch) return false;
+                    if (!(original ? before[index].WasSelected : expected[index]) && !beforeDispatch) return false;
                 }
                 // A virtualized but genuinely owned row can be selected before replacement.
                 // It cannot remain selected once the exact requested set has been applied.
-                else
-                {
-                    if (!beforeDispatch || !row.Patterns.SelectionItem.TryGetPattern(out var pattern) ||
-                        RowOwnerRefusal(row, pattern, boundary, enumerated: false) is not null) return false;
-                    hasUnlistedSelection = true;
-                }
-                hasSelectionToClear = true;
+                else if (!beforeDispatch || !IsOwnedVirtualRow(row)) return false;
             }
             return true;
         }
+
+        bool IsOwnedProcess(AutomationElement row) => row.Properties.ProcessId.TryGetValue(out var pid) && pid == _process.Id;
+        bool IsOwnedVirtualRow(AutomationElement row) => row.Patterns.SelectionItem.TryGetPattern(out var pattern) &&
+            RowOwnerRefusal(row, pattern, boundary, enumerated: false) is null;
     }
 
     private bool SelectionContainerCurrent(AutomationElement container, List<AutomationElement> windows, AutomationElement main) => ElementHolds(main, container, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId, windows) &&
         NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd);
 
-    private string? RowOwnerRefusal(AutomationElement row, ISelectionItemPattern pattern, NativeRootBoundary boundary, bool enumerated)
+    private string? RowOwnerRefusal(AutomationElement row, ISelectionItemPattern pattern, NativeRootBoundary boundary, bool enumerated) =>
+        RowOwnerRefusal(_automation, _process.Id, _elementRuntimeId, row, pattern, boundary, enumerated);
+
+    internal static string? RowOwnerRefusal(UIA3Automation automation, int processId, int[] containerId,
+        AutomationElement row, ISelectionItemPattern pattern, NativeRootBoundary boundary, bool enumerated)
     {
         if (pattern is not FlaUI.UIA3.Patterns.SelectionItemPattern current) return "pattern";
-        if (_automation.WrapNativeElement(current.NativePattern.CurrentSelectionContainer) is { } owner)
+        if (automation.WrapNativeElement(current.NativePattern.CurrentSelectionContainer) is { } owner)
         {
             if (!owner.Properties.ProcessId.TryGetValue(out var pid)) return "provider-pid-unreadable";
-            if (pid != _process.Id) return "provider-other-process";
-            return NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId) ? null : "provider-other-element";
+            if (pid != processId) return "provider-other-process";
+            return NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(containerId) ? null : "provider-other-element";
         }
         if (!enumerated) return "provider-absent";
 
@@ -535,14 +552,14 @@ internal sealed class NativeUiActionCommand : IDisposable
         var refusal = "ancestor-unresolved";
         var belongs = NativeSelectionTargets.HasNearestOwner(row, static element => element.Parent, parent =>
         {
-            if (!parent.Properties.ProcessId.TryGetValue(out var parentPid) || parentPid != _process.Id ||
+            if (!parent.Properties.ProcessId.TryGetValue(out var parentPid) || parentPid != processId ||
                 !boundary.IsContentOfRoot(parent))
             {
                 refusal = "ancestor-outside-root";
                 return NativeSelectionTargets.Ancestor.Refused;
             }
             var selection = parent.Patterns.Selection.TryGetPattern(out _);
-            if (NativeUiInvokeCommand.ReadRuntimeId(parent).AsSpan().SequenceEqual(_elementRuntimeId))
+            if (NativeUiInvokeCommand.ReadRuntimeId(parent).AsSpan().SequenceEqual(containerId))
             {
                 if (selection) return NativeSelectionTargets.Ancestor.RequestedContainer;
                 // Stock Avalonia ListBox exposes SelectionItem on its rows but no Selection on the list.

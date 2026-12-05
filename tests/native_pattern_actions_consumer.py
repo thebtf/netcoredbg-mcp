@@ -1007,7 +1007,8 @@ async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previ
         cases.append({"before": previous["selected"], "after": current["selected"], "request": selector,
                       **({"difference": observation["difference"]} if "difference" in observation else {})})
         previous = current
-    invalid = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [1, 99]})
+    invalid_indices = [0, 99] if modern and not reference else [1, 99]
+    invalid = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": invalid_indices})
     sample = await oracle.snapshot(bound, wire.next_id, label="selection-after-invalid")
     same = require_selection_witness(sample, previous["selected"])
     require(invalid.error and "Index 99 out of range (0..2)" in invalid.error and same == previous,

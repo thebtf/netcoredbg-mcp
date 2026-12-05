@@ -135,6 +135,37 @@ def test_omissions_bind_to_the_recent_requests_on_an_existing_wire(gap):
         assert row["id"] == 16 and row["namedField"] and row["channel"] == "tool-error"
 
 
+@pytest.mark.parametrize("gap", [None, "success", "ambiguous-catalog", "after-launch"])
+def test_idle_replay_requires_original_refusals_before_owned_launch(gap):
+    from .native_provider_argument_probe import cases, replay_idle_contract
+    from .native_replacement_verify import frozen
+
+    def frame(direction, **fields):
+        return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **fields})}
+
+    tools = definitions()
+    catalog = frozen("catalog")["catalog"]["tools"]
+    entries = [catalog[name] for name in tools]
+    if gap == "ambiguous-catalog":
+        entries.append(entries[0])
+    frames = [frame("sent", id=2, method="tools/list", params={}),
+              frame("received", id=2, result={"tools": entries})]
+    for ident, (label, (field, params)) in enumerate(cases().items(), 3):
+        success = gap == "success" and label == "ui_select_items.indices"
+        frames.extend((frame("sent", id=ident, method="tools/call", params=params),
+                       frame("received", id=ident, result={"isError": not success, "content": [{"type": "text",
+                             "text": json.dumps({"data": {"selected": 1}}) if success else f"{field}: Field required"}]})))
+    launch = frame("sent", id=ident + 1, method="tools/call", params={"name": "start_debug", "arguments": {}})
+    frames.insert(2 if gap == "after-launch" else len(frames), launch)
+    if gap is None:
+        replay = replay_idle_contract(frames, tools, "reference")
+        assert replay["descriptors"]["ui_get_selected_item"] == catalog["ui_get_selected_item"]
+        assert replay["omissions"]["ui_select_items.indices"]["reportedError"] == "indices: Field required"
+    else:
+        with pytest.raises(ValueError):
+            replay_idle_contract(frames, tools, "reference")
+
+
 def test_provider_descriptors_do_not_mask_contract_drift_as_an_invoke_safety_change():
     from .native_provider_argument_probe import require_provider_descriptors
     from .native_replacement_verify import frozen
@@ -153,7 +184,8 @@ def test_provider_descriptors_do_not_mask_contract_drift_as_an_invoke_safety_cha
             require_provider_descriptors({**candidate, "ui_invoke": wrong}, reference, side="candidate")
 
 
-@pytest.mark.parametrize("gap", [None, "other-stage", "other-selector", "same-sample", "other-owner", "changed-selection"])
+@pytest.mark.parametrize("gap", [None, "other-stage", "other-selector", "same-sample", "other-owner", "changed-selection",
+                                 "ordered-primary", "repeated-primary"])
 def test_selected_xpath_replay_binds_the_original_request_to_its_own_fresh_receiver(gap):
     from .native_provider_coverage import replay_selected_xpath
     from .native_provider_reads_consumer import released_envelope, selected_xpath_cases
@@ -166,7 +198,8 @@ def test_selected_xpath_replay_binds_the_original_request_to_its_own_fresh_recei
         return [{"direction": direction, "text": json.dumps(message)}
                 for direction, message in (("sent", request), ("received", response))]
 
-    case, args = next(selected_xpath_cases(True))
+    primary = gap in ("ordered-primary", "repeated-primary")
+    case, args = next(selected_xpath_cases(not primary))
     receiver = {"schemaVersion": 1, "exitRequested": False, "phase": "main", "pid": 47, "processStartTicks": 200,
                 "rootAutomationId": ROOT_ID, "markerAutomationId": MARKER_ID, "markerNames": MARKERS,
                 "windows": [{"role": "main", "title": TITLES["main"], "visible": True, "handle": "500", "identityKind": "hwnd",
@@ -176,6 +209,8 @@ def test_selected_xpath_replay_binds_the_original_request_to_its_own_fresh_recei
                 "input": {"mainPointer": 0}, "patternControls": {"selected": [2]}}
     starts = exchange_at(7, "get_debug_state", {}, {"debuggeePid": 47})
     selected = {"index": 2, "automationId": "PatternItem2", "name": "Pattern item 2", "controlType": "ListItem"}
+    if primary:
+        selected.update(selected=True, selected_count=1, method="SelectionPattern")
     actual = exchange_at(8, "ui_get_selected_item", {**args, "xpath": "Wrong"} if gap == "other-selector" else args, selected)
     frames = starts + actual + exchange_at(9, "ui_get_selected_item", args, selected)
     before = {"label": f"selected-selectors/{case}:before", "nextRequest": 8, "observation": {**receiver, "seq": 1}}
@@ -188,12 +223,25 @@ def test_selected_xpath_replay_binds_the_original_request_to_its_own_fresh_recei
         after["observation"]["pid"] = 48
     elif gap == "changed-selection":
         after["observation"]["patternControls"] = {"selected": []}
-    if gap is None:
-        row = replay_selected_xpath(frames, [before, after], "wpf", "candidate", "fallback")["selected-selectors/xpath"]
+    samples, profile = [before, after], "fallback"
+    if primary:
+        profile = "primary"
+        backstop, backstop_args = list(selected_xpath_cases(False))[1]
+        frames = starts + actual + exchange_at(9, "ui_get_selected_item", backstop_args, selected)
+        offset = 2 if gap == "ordered-primary" else 0
+        samples.extend(({"label": f"selected-selectors/{backstop}:before", "nextRequest": 9,
+                         "observation": {**receiver, "seq": 1 + offset}},
+                        {"label": f"selected-selectors/{backstop}:after", "nextRequest": 10,
+                         "observation": {**receiver, "seq": 2 + offset}}))
+    if gap is None or gap == "ordered-primary":
+        replay = replay_selected_xpath(frames, samples, "wpf", "candidate", profile)
+        row = replay["selected-selectors/xpath"]
         assert row["calls"][0]["request"]["id"] == 8 and row["fixtureSequences"] == [1, 2]
+        if primary:
+            assert replay["selected-selectors/xpath-backstop"]["fixtureSequences"] == [3, 4]
     else:
         with pytest.raises(ValueError):
-            replay_selected_xpath(frames, [before, after], "wpf", "candidate", "fallback")
+            replay_selected_xpath(frames, samples, "wpf", "candidate", profile)
 
 
 def test_a_reference_false_empty_is_replayable_but_not_equivalent_to_the_right_row():

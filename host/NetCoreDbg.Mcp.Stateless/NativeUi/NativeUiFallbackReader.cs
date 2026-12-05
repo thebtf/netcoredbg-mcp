@@ -923,6 +923,25 @@ internal static partial class NativeUiFallbackReader
             }
         }
 
+        internal IEnumerable<IUIAutomationElement> ContentDescendants(IUIAutomationElement root,
+            Predicate<IUIAutomationElement>? prune = null)
+        {
+            var pending = new Stack<(IUIAutomationElementArray Children, int Next, int Count)>();
+            var direct = Children(root);
+            pending.Push((direct, 0, direct.Length));
+            while (pending.TryPop(out var branch))
+            {
+                if (branch.Next >= branch.Count) continue;
+                if (!Budget.TryTake()) throw new InvalidOperationException("The read exceeded the observation limit.");
+                pending.Push((branch.Children, branch.Next + 1, branch.Count));
+                var child = ElementAt(branch.Children, branch.Next);
+                if (Classify(child) != ElementScope.Content || prune?.Invoke(child) == true) continue;
+                yield return child;
+                var children = Children(child);
+                pending.Push((children, 0, children.Length));
+            }
+        }
+
         internal void EnqueueChildren(IUIAutomationElement element, Queue<IUIAutomationElement> pending)
         {
             var children = Children(element);

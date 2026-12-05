@@ -3,6 +3,23 @@ namespace FlaUIBridge.Commands;
 internal static class NativeSelectionTargets
 {
     internal enum Ancestor { Intermediate, RequestedContainer, Refused }
+    internal enum StockSelection { Enumerated, Unlisted, Contradiction }
+
+    internal static StockSelection ReconcileStockSelection<T>(T[] aggregate, bool hadEnumeratedSelection,
+        Func<T, StockSelection> observe)
+    {
+        var result = StockSelection.Enumerated;
+        foreach (var row in aggregate)
+        {
+            var observation = observe(row);
+            if (observation == StockSelection.Contradiction) return observation;
+            if (observation == StockSelection.Unlisted) result = observation;
+        }
+        // SelectedIndex can undercount a valid multi-selection, but it cannot name
+        // an enumerated row whose own selected state is false, or omit all selected rows.
+        return result == StockSelection.Unlisted || (aggregate.Length != 0) == hadEnumeratedSelection
+            ? result : StockSelection.Contradiction;
+    }
 
     internal static bool HasNearestOwner<T>(T row, Func<T, T?> parentOf, Func<T, Ancestor> classify)
         where T : class

@@ -137,27 +137,23 @@ public sealed class NativeUiActionContractTests
     }
 
     [Fact]
-    public void FirstPatternActionRequiresOneObservedRootMatchingTheIndependentMainWindow()
+    public void FirstPatternActionUsesTheObservedBoundRootIndependentlyOfSiblingWindows()
     {
         var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
             Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
         var method = host.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", true)!
             .GetMethod("TryInitialPatternRoot", Flags)!;
-        var rows = new JsonArray(new JsonObject());
-        var inventory = new JsonObject { ["count"] = 1, ["windows"] = rows };
         var window = new JsonObject { ["hwnd"] = "1234", ["runtimeId"] = new JsonArray(40, 10) };
-        var response = new JsonObject { ["kind"] = "legacy_discovery", ["window"] = window, ["data"] = inventory };
-        bool Accepts(long hwnd) => (bool)method.Invoke(null, [response, hwnd, null])!;
-        Assert.True(Accepts(1234));
-        Assert.False(Accepts(1235));
-        rows.Add(new JsonObject());
-        Assert.False(Accepts(1234));
-        inventory["count"] = 2;
-        Assert.False(Accepts(1234));
-        rows.RemoveAt(1);
-        inventory["count"] = 1;
+        var response = new JsonObject { ["kind"] = "ui_window_tree", ["window"] = window };
+        object?[] args = [response, 1234L, null];
+        Assert.True((bool)method.Invoke(null, args)!);
+        Assert.Equal(new[] { 40, 10 }, Assert.IsType<int[]>(args[2]));
+        Assert.False((bool)method.Invoke(null, [response, 1235L, null])!);
         window["runtimeId"] = new JsonArray();
-        Assert.False(Accepts(1234));
+        Assert.False((bool)method.Invoke(null, args)!);
+        response["kind"] = "legacy_discovery";
+        window["runtimeId"] = new JsonArray(40, 10);
+        Assert.False((bool)method.Invoke(null, args)!);
     }
 
     [Fact]

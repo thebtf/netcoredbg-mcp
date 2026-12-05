@@ -83,6 +83,10 @@ def replay_selected_xpath(frames, witnesses, framework, side, profile):
     pid = binding.body.get("debuggeePid")
     require(not binding.error and type(pid) is int and pid > 0, "missing original selected-selector ownership binding")
     origin = marks[0]["observation"]
+    sequences = [mark["observation"].get("seq") for mark in marks]
+    require(all(type(seq) is int for seq in sequences) and
+            all(left < right for left, right in zip(sequences, sequences[1:])),
+            "selected-selector receiver samples are not strictly ordered across requests")
     result = {}
     for offset, (case, args) in enumerate(plan):
         before, after = marks[2 * offset : 2 * offset + 2]

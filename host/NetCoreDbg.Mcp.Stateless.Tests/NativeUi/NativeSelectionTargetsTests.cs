@@ -41,6 +41,22 @@ public sealed class NativeSelectionTargetsTests
         Assert.Equal(new[] { targets[0], targets[0] }, owned);
     }
 
+    [Theory]
+    [InlineData("", "A", "Contradiction")]
+    [InlineData("C", "A", "Contradiction")]
+    [InlineData("AC", "", "Contradiction")]
+    [InlineData("AC", "A", "Enumerated")]
+    [InlineData("", "", "Enumerated")]
+    [InlineData("", "V", "Unlisted")]
+    [InlineData("A", "VAQ", "Contradiction")]
+    public void WinFormsSelectedIndexCannotContradictTheEnumeratedRows(string enumerated, string aggregate, string expected)
+    {
+        var observation = NativeSelectionTargets.ReconcileStockSelection(aggregate.ToCharArray(), enumerated.Length != 0,
+            row => row == 'V' ? NativeSelectionTargets.StockSelection.Unlisted :
+                enumerated.Contains(row) ? NativeSelectionTargets.StockSelection.Enumerated : NativeSelectionTargets.StockSelection.Contradiction);
+        Assert.Equal(expected, observation.ToString());
+    }
+
     [Fact]
     public void DirectRowsWinWithoutReadingDescendantsOrSelectionPatterns()
     {

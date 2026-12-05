@@ -219,41 +219,16 @@ internal static partial class NativeUiFallbackReader
         NativeUiFallbackLaunch launch, int processId)
     {
         var context = new ReadContext(automation, processId, new IntPtr(launch.RootHwnd));
-        IUIAutomationElementArray descendants;
-        try
+        var texts = new List<string>();
+        foreach (var current in context.ContentDescendants(element))
         {
-            var condition = automation.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId,
-                UIA_ControlTypeIds.UIA_TextControlTypeId);
-            descendants = element.FindAll(TreeScope.TreeScope_Descendants, condition);
-        }
-        catch (COMException exception)
-        {
-            throw new InvalidOperationException("The Text descendants of an element could not be enumerated.",
-                exception);
-        }
-
-        var texts = new List<string>(descendants.Length);
-        for (var index = 0; index < descendants.Length; index++)
-        {
-            if (!context.Budget.TryTake())
-                throw new InvalidOperationException("The text read exceeded the observation limit.");
-            IUIAutomationElement current;
-            try
-            {
-                current = descendants.GetElement(index);
-            }
-            catch (COMException exception)
-            {
-                throw new InvalidOperationException("A Text descendant could not be read.", exception);
-            }
-
-            if (context.Classify(current) != ElementScope.Content)
+            if (RequireReadInt(current, UiaControlType, "text descendant control type") != UIA_ControlTypeIds.UIA_TextControlTypeId)
                 continue;
-            if (TryReadString(current, UiaName, out var name) && name.Length > 0)
-                texts.Add(name);
+            if (!TryReadString(current, UiaName, out var name))
+                throw new InvalidOperationException("A Text descendant's name could not be read.");
+            if (name.Length > 0) texts.Add(name);
         }
-
-        return texts.Count > 0 ? string.Join(" ", texts) : string.Empty;
+        return string.Join(" ", texts);
     }
 
     private readonly record struct ResolvedElement(

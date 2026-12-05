@@ -765,6 +765,10 @@ async def journey(
         if not fallback:
             await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback,
                                  conflicts_only=True, assembled=True)
+    read_oracle = patterns.PatternOracle(oracle_dir, framework, edges=True) if assembled else None
+    if read_oracle is not None:
+        read_oracle.sequence = read_observation(oracle_dir)["seq"]
+        before_reads = await read_oracle.snapshot(main_state, wire.next_id, label="before-reads")
     before_decoy = await decoy.bracket()
     witness_log(decoy_dir, "before-reads", before_decoy[1], next_request=wire.next_id)
     by_name = await call(
@@ -963,7 +967,14 @@ async def journey(
     )
 
     # ── the owned window is untouched and still the one we bound ────────────────
-    after_raw = read_observation(oracle_dir)
+    if read_oracle is not None:
+        after_raw = await read_oracle.snapshot(main_state, wire.next_id, label="after-reads")
+        require(after_raw["patternControls"] == before_reads["patternControls"] and
+                after_raw.get("emptyReadMarker") == before_reads.get("emptyReadMarker"),
+                "ordinary reads changed the independent receiver")
+    else:
+        after_raw = read_observation(oracle_dir)
+        witness_log(oracle_dir, "after-reads", after_raw, next_request=wire.next_id)
     after = state(after_raw, required=("main",))
     require(
         after["pid"] == main_state["pid"]
@@ -974,7 +985,6 @@ async def journey(
         after["input"] == main_state["input"],
         f"{side} produced an input fact while reading: {after['input']!r}",
     )
-    witness_log(oracle_dir, "after-reads", after_raw, next_request=wire.next_id)
     final_decoy = require_fresh_pair(before_decoy, await decoy.bracket(), after)
     witness_log(decoy_dir, "after-reads", final_decoy, next_request=wire.next_id)
     recorder.record(

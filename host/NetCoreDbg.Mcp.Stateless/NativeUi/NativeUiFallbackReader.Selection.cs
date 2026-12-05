@@ -72,20 +72,31 @@ internal static partial class NativeUiFallbackReader
             return NativeUiSelectionContract.FallbackEmptyPayload();
         }
 
-        // A SelectionPattern that answers names the selected element; its index comes from
-        // matching that element back to the child list by runtime identity, not from order.
-        var chosen = SelectionPatternSelection(container);
-        if (chosen is not null)
+        var containerId = ReadRuntimeId(container);
+        bool AdmittedOwner(IUIAutomationSelectionItemPattern item)
         {
-            var wanted = ReadRuntimeId(chosen);
-            if (wanted is not null)
+            var owner = item.CurrentSelectionContainer;
+            return owner is null || (containerId is not null && context.Classify(owner) == ElementScope.Content &&
+                ReadRuntimeId(owner) is { } id && id.AsSpan().SequenceEqual(containerId));
+        }
+
+        // Keep the released direct-child index. A row below a passive wrapper can have
+        // an identity but no index in that list; a nested selection owner is a boundary.
+        if (SelectionPatternSelection(container) is { } chosen && ReadRuntimeId(chosen) is { } wanted)
+        {
+            bool Matches(IUIAutomationElement candidate) => ReadRuntimeId(candidate) is { } id && id.AsSpan().SequenceEqual(wanted) &&
+                (!ReadSelectionItem(candidate, out var item) || AdmittedOwner(item!));
+            try
             {
                 for (var index = 0; index < children.Count; index++)
-                {
-                    var candidate = ReadRuntimeId(children[index]);
-                    if (candidate is not null && candidate.AsSpan().SequenceEqual(wanted))
-                        return Row(children[index], index);
-                }
+                    if (Matches(children[index])) return Row(children[index], index);
+                foreach (var candidate in context.ContentDescendants(container,
+                    static node => node.GetCurrentPattern(UIA_PatternIds.UIA_SelectionPatternId) is IUIAutomationSelectionPattern))
+                    if (Matches(candidate)) return Row(candidate, -1);
+            }
+            catch (Exception exception) when (exception is COMException or InvalidOperationException)
+            {
+                return null;
             }
         }
 
@@ -95,7 +106,7 @@ internal static partial class NativeUiFallbackReader
                 continue;
             try
             {
-                if (item!.CurrentIsSelected != 0)
+                if (item!.CurrentIsSelected != 0 && AdmittedOwner(item))
                     return Row(children[index], index);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)

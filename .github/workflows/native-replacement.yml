@@ -1265,7 +1265,7 @@ jobs:
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
-      ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && inputs.provider_slice != 'expanded-root') ||
+      ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
@@ -1282,9 +1282,14 @@ jobs:
           persist-credentials: false
 
       - name: Create the isolated runner scratch for this run
+        env:
+          PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'qualification' -and $env:PROVIDER_SLICE -ne 'all') {
+            throw 'NCD-030 qualification requires all provider profiles.'
+          }
           $providerDiagnostic = $env:PARITY_MODE -in @('provider-fields','provider-reads','provider-read-close','provider-clipboard')
           if (($providerDiagnostic -and $env:PARITY_CARD -ne 'NCD-033') -or
               ($env:PARITY_CARD -eq 'NCD-033' -and !$providerDiagnostic -and $env:PARITY_MODE -ne 'qualification')) {
@@ -1493,7 +1498,6 @@ jobs:
           }
           $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('all','pattern-edges','edge-repair','first-named')) { @('ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-controls','action-repair','selection-removal','sibling-window')) { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -eq 'avalonia-selection') { @('AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins','provider-read-gaps','provider-read-repair')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'qualification') {
-            if ($env:PROVIDER_SLICE -ne 'all') { throw 'Qualification requires all provider profiles.' }
             dotnet publish tests/fixtures/SmokeTestApp/SmokeTestApp.csproj -c Debug -p:SelectionRemovalFixture=true -o (Join-Path $scratch 'WinFormsSelectionTen')
           }
           if ($env:PARITY_CARD -eq 'NCD-028' -and $env:PARITY_MODE -eq 'qualification') {
@@ -1537,7 +1541,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-030' && (env.PARITY_MODE == 'qualification' || inputs.provider_slice == 'avalonia-selection')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_'
+          --filter 'FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~ActionPipe_'
 
       - name: Verify atomic command replacement on Windows
         if: env.PARITY_CARD == 'NCD-030' && inputs.provider_slice == 'duplicate-ids'

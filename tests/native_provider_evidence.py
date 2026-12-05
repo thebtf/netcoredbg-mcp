@@ -363,13 +363,14 @@ def replay_winforms10_replacement(output):
     from .native_pattern_actions_consumer import LIST, primary_selection_observation
     from .native_provider_reads_consumer import require_envelope
 
-    batches = (([0], None), ([2], "add"), ([2, 0, 2], "RePlAcE"), ([1], "replace"), ([1, 99], None))
+    common = (([0], None), ([2], "add"), ([2, 0, 2], "RePlAcE"), ([1], "replace"))
     paths = {"reference": [[2], [0, 2], [0, 2], [0, 2], [0, 1, 2], [0, 1, 2]],
              "candidate": [[2], [0], [0, 2], [0, 2], [1], [1]]}
     error = ("FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. "
              "(Parameter 'Index 99 out of range (0..2)')")
     result = {}
     for side, path in paths.items():
+        batches = (*common, ([1, 99] if side == "reference" else [0, 99], None))
         label = "winforms-" + side
         processes = load(output / f"{label}-processes.json")
         row = load(output / f"{label}-selection-removal.json")
@@ -607,17 +608,25 @@ def replay_pattern_rows(rows, journal, framework, profile, side):
     return replayed
 
 
-def require_unchanged_read_receiver(samples, bound, fixture, scene, next_request, facts):
-    fresh = [mark["observation"] for mark in samples
-             if mark["label"] == "pattern-sample" and mark["nextRequest"] == next_request]
-    require(len(fresh) == 1 and fresh[0]["seq"] > max(mark["seq"] for mark in scene.values()),
-            "missing fresh receiver sample after ordinary reads")
-    after = state(fresh[0], required=("main",))
-    require(all(after[key] == bound[key] for key in ("pid", "started", "windows", "input")) and
-            fresh[0]["patternControls"] == fixture["patternControls"] and
-            fresh[0].get("emptyReadMarker") == fixture.get("emptyReadMarker") and
-            facts == {"input": after["input"], "windows": sorted(after["windows"])},
-            "ordinary reads changed their bound receiver")
+def require_unchanged_read_receiver(samples, bound, fixture, scene, first_request, next_request, facts):
+    before, after = [], []
+    for mark in samples:
+        if mark["label"] == "before-reads":
+            require(mark["nextRequest"] == first_request, "receiver sample does not precede ordinary reads")
+            before.append(mark["observation"])
+        elif mark["label"] == "after-reads":
+            require(mark["nextRequest"] == next_request, "receiver sample does not follow ordinary reads")
+            after.append(mark["observation"])
+    require(len(before) == len(after) == 1 and
+            max([fixture["seq"], *(mark["seq"] for mark in scene.values())]) < before[0]["seq"] < after[0]["seq"],
+            "missing fresh receiver samples around ordinary reads")
+    for sample in (before[0], after[0]):
+        observed = state(sample, required=("main",))
+        require(all(observed[key] == bound[key] for key in ("pid", "started", "windows", "input")) and
+                sample["patternControls"] == fixture["patternControls"] and
+                sample.get("emptyReadMarker") == fixture.get("emptyReadMarker") and
+                facts == {"input": observed["input"], "windows": sorted(observed["windows"])},
+                "ordinary reads changed their bound receiver")
 
 
 def replay_read_rows(rows, journal, fixture, framework, profile, side):
@@ -643,13 +652,17 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
         "tool:ui_read_text/root_id": {"automation_id": reads.TEXT_AUTOMATION_ID, "name": marker["name"], "root_id": reads.ROOT_ID},
     }
     scene = {mark["label"]: mark["observation"] for mark in samples
-             if mark["label"].startswith(("selectors/", "selector-precedence/")) or mark["label"] == "after-reads"}
+             if mark["label"].startswith(("selectors/", "selector-precedence/"))}
     for stage, row in rows.items():
         if stage == "AC-030-2/fixture":
-            end_id = 1 + max(read["request"]["id"] for key in ordinary_reads for read in rows[key]["calls"])
-            require(rows["tool:ui_invoke"]["calls"][0]["request"]["id"] == end_id,
-                    "the provider sample does not follow the last ordinary read")
-            require_unchanged_read_receiver(samples, bound, fixture, scene, end_id, row["facts"])
+            require(ordinary_reads.keys() <= rows.keys(), "missing ordinary receiver reads")
+            reads_in_order = sorted(read["request"]["id"] for key in ordinary_reads for read in rows[key]["calls"])
+            first_id = rows["tool:ui_property"]["calls"][0]["request"]["id"]
+            end_id = reads_in_order[-1] + 1
+            require(reads_in_order == list(range(first_id, end_id)) and
+                    rows["tool:ui_invoke"]["calls"][0]["request"]["id"] == end_id,
+                    "ordinary reads are not a complete interval before provider actions")
+            require_unchanged_read_receiver(samples, bound, fixture, scene, first_id, end_id, row["facts"])
             require(row["calls"] == rows["tool:ui_property"]["calls"] + rows["tool:ui_read_text"]["calls"],
                     "read-only fixture stage substituted a different request")
             replayed.add(stage)
@@ -697,8 +710,17 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
         else:
             actual = reads.property_facts(answer)
             prop = arguments.get("property_name") or arguments.get("property")
+            miss = arguments.get("automation_id") == reads.ABSENT_AUTOMATION_ID or variant in ("conflicting-name", "conflicting-id-and-name")
+            invalid_reason = (reads.UNKNOWN_ACTION_REASON if arguments.get("action") == "write" else
+                              reads.INVALID_PROPERTY_REASON if prop is None else
+                              reads.INVALID_SELECTOR_REASON if not any(arguments.get(key) for key in reads.SELECTOR_KEYS) else None)
+            if invalid_reason:
+                require(actual["status"] == "FAIL" and actual["reason"] == invalid_reason, "wrong invalid property refusal")
+            else:
+                require(actual["status"] == "PASS" or (miss and actual["status"] == "BLOCKED"),
+                        f"{stage}: property read did not reach its expected outcome")
             if actual["status"] == "PASS":
-                if arguments.get("automation_id") == reads.ABSENT_AUTOMATION_ID or variant in ("conflicting-name", "conflicting-id-and-name"):
+                if miss:
                     require(actual["value"] is None and actual.get("found") is not True, "missing property receiver returned a value")
                 else:
                     value = ({"AutomationId": reads.EMPTY_READ_MARKER_ID} if variant == "present-empty-marker" else
@@ -753,6 +775,54 @@ def require_qualification_stages(stages, tools, profile):
         required.update(("selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"))
     missing = required - stages.keys()
     require(not missing, f"missing mandatory provider stages: {sorted(missing)}")
+
+
+def replay_held_invoke(output, label, saved, origin, wire, originals, lifetime, journal):
+    from .native_pattern_actions_consumer import HELD_INVOKE, require_held_invoke_effect
+
+    first, end = origin["firstRequest"], origin["nextStageRequest"]
+    invoke = first + 1
+    require(end == lifetime["stop_debug"] == invoke + 1 and origin["requestIds"] == [first, invoke],
+            "held invoke was not the single terminal dispatch")
+    switch, action = originals[first], originals[invoke]
+    require(saved["calls"] == [switch, action] and
+            switch["request"]["params"] == {"name": "ui_switch_window", "arguments": {"name": "Discovery Main"}} and
+            action["request"]["params"] == {"name": "ui_invoke", "arguments": {"automation_id": HELD_INVOKE}},
+            "held invoke did not reach its rebound fixture")
+    reply = released_provider_call(switch)
+    require(not reply.error and reply.body.get("switched") is True, "held invoke requires successful window rebind")
+    messages = [(frame["direction"], json.loads(frame["text"])) for frame in wire]
+    terminal = next(i for i, entry in enumerate(messages) if entry == ("sent", switch["request"]))
+    stop = originals[end]
+    require(messages[terminal:] == [
+        ("sent", switch["request"]), ("received", switch["response"]), ("sent", action["request"]),
+        ("sent", {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": invoke}}),
+        ("received", action["response"]), ("sent", stop["request"]), ("received", stop["response"]),
+        *((direction, message) for pair in retired_read_facts(originals).values()
+          for direction, message in (("sent", pair["request"]), ("received", pair["response"]))),
+    ], "held invoke has an unexpected dispatch, cancellation or reply")
+    before, unchanged = selection_controls(journal, first)
+    rebound, after = selection_controls(journal, invoke)
+    require(before == unchanged == rebound and
+            before["buttonPointerCount"] == before["edges"]["pointerDown"] == before["edges"]["keyDown"] == 0,
+            "receiver changed during held invoke rebind or recorded input")
+    effects = sorted(output.glob(f"{label}-invoke-effect-*.json"))
+    returns = sorted(output.glob(f"{label}-invoke-return-*.json"))
+    require([path.name for path in effects] == [f"{label}-invoke-effect-1.json"] and
+            [path.name for path in returns] == [f"{label}-invoke-return-1.json"],
+            "held invoke requires exactly one original fixture effect and return")
+    effect, returned = load(effects[0]), load(returns[0])
+    launch = originals[lifetime["start_debug"]]["request"]["params"]["arguments"]
+    token = launch.get("env", {}).get("NATIVE_DISCOVERY_HELD_INVOKE")
+    require(isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token), "held fixture token is absent")
+    _, bound = journal
+    require(type(effect.get("pid")) is int and type(effect.get("ordinal")) is int, "invalid held receiver identity")
+    require_held_invoke_effect(before, after, action["response"].get("error", {}), effect,
+                               {"pid": bound["pid"], "ordinal": 1, "token": token}, returned, cancelled=True)
+    facts = {"effect": {**effect, "pid": "present"}, "afterClientReply": returned,
+             "activations": after["invokeCount"] - before["invokeCount"]}
+    require(saved["facts"] == facts, "saved held invoke facts differ from original receiver and reply")
+    return facts
 
 
 def review_capture(output, source):
@@ -823,6 +893,11 @@ def review_capture(output, source):
                                               bound, fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
                     journal = fixture_samples, bound
+                    held_key = "candidate-safety/held-invoke"
+                    if framework == "wpf" and profile == "primary" and side == "candidate":
+                        require(held_key in safety, "missing held invoke safety observation")
+                        side_result["heldInvoke"] = replay_held_invoke(output, label, safety[held_key], origins[held_key],
+                                                                      wire, originals, lifetime, journal)
                     replayed = (selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side) |
                                 replay_read_rows(stages, journal, fixture, framework, profile, side))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
