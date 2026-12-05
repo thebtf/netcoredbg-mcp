@@ -71,3 +71,27 @@ def test_stock_dap_preserves_an_unrelated_positive_frame_without_accepting_it():
         assert (trace["frames"], received.getvalue()) == ([bogus], raw)
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("variant", ["detached", "ack-only", "wrong-birth", "stale-sample"])
+def test_passive_detach_requires_a_fresh_unattached_original_target(variant):
+    async def check():
+        attached = {"pid": 41, "startedUnixMs": 8000, "sequence": 3, "debuggerAttached": True}
+        replies = [{**attached, "sequence": n, "debuggerAttached": n != 5 or variant == "ack-only"}
+                   for n in range(4, 9)]
+        if variant == "wrong-birth":
+            replies[1]["startedUnixMs"] += 1
+        if variant == "stale-sample":
+            replies[1]["sequence"] -= 1
+        read = AsyncMock(side_effect=replies)
+        kept = []
+        if variant == "detached":
+            await probe.check_passive_detach(read, attached, kept)
+            assert kept == replies[:2]
+        else:
+            match = "did not clear" if variant == "ack-only" else "fresh response"
+            with pytest.raises(ValueError, match=match):
+                await probe.check_passive_detach(read, attached, kept)
+            assert kept == replies[:5 if variant == "ack-only" else 2]
+
+    asyncio.run(check())

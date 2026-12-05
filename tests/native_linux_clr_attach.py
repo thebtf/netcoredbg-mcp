@@ -288,9 +288,25 @@ async def run_adapter(adapter, dotnet, cwd, temp, output, record, before_attach,
                     failure(record, error)
 
 
-async def probe(dotnet: Path, program: Path, adapter: Path, root: Path, archive: Path, record: dict):
+async def check_passive_detach(sample, attached: dict, result: list[dict]) -> None:
+    # The caller has drained the adapter; every sample is a new exchange with the same target.
+    previous = attached
+    for _ in range(5):
+        current = await sample()
+        result.append(current)
+        require(current["pid"] == attached["pid"] and current["startedUnixMs"] == attached["startedUnixMs"] and
+                current["sequence"] == previous["sequence"] + 1,
+                "Passive stop did not observe a fresh response from the original fixture")
+        if current["debuggerAttached"] is False:
+            return
+        previous = current
+    raise ValueError("Stock disconnect and adapter exit did not clear Debugger.IsAttached on the original fixture")
+
+
+async def probe(dotnet: Path, program: Path, adapter: Path, root: Path, archive: Path, record: dict,
+                *, check_detach: bool = False):
     target_tmp, oracle, empty, linked = (root / name for name in ("t", "o", "c", "d"))
-    for path in (target_tmp, oracle, empty, linked):
+    for path in (target_tmp, oracle, linked) if check_detach else (target_tmp, oracle, empty, linked):
         path.mkdir(mode=0o700)
     longest_socket = target_tmp / "dotnet-diagnostic-2147483647-18446744073709551615-socket"
     require(len(os.fsencode(longest_socket)) < 108, "Private TMPDIR exceeds the Linux CLR socket path budget")
@@ -337,29 +353,30 @@ async def probe(dotnet: Path, program: Path, adapter: Path, root: Path, archive:
             with private_dir(target_tmp) as source:
                 observe_pair(source, names, original)
 
-            record["phase"] = "empty-control"
-            control: dict = {}
-            record["control"] = control
+            if not check_detach:
+                record["phase"] = "empty-control"
+                control: dict = {}
+                record["control"] = control
 
-            def before_control():
-                with private_dir(empty) as dest, private_dir(target_tmp) as source:
-                    control["entriesBeforeAttach"] = sorted(os.listdir(dest))
-                    require(not control["entriesBeforeAttach"], "Control TMPDIR is not empty")
-                    current: dict = {}
-                    observe_pair(source, names, current)
-                    require(current == original, "Target FIFO identities changed before empty control")
-                return same_child()
+                def before_control():
+                    with private_dir(empty) as dest, private_dir(target_tmp) as source:
+                        control["entriesBeforeAttach"] = sorted(os.listdir(dest))
+                        require(not control["entriesBeforeAttach"], "Control TMPDIR is not empty")
+                        current: dict = {}
+                        observe_pair(source, names, current)
+                        require(current == original, "Target FIFO identities changed before empty control")
+                    return same_child()
 
-            await run_adapter(adapter, dotnet, root, empty, archive / "empty", control,
-                              before_control, sample, original, control=True)
-            if "firstFailure" in control:
-                record["firstFailure"] = {"leg": "empty-control", **control["firstFailure"]}
-                return
-            require("attachRefusal" in control,
-                    "Empty control did not produce a correlated stock attach/configuration refusal")
-            control["afterAdapterExit"] = await sample()
-            require(control["afterAdapterExit"]["debuggerAttached"] is False,
-                    "The same fixture did not remain unattached after the empty control")
+                await run_adapter(adapter, dotnet, root, empty, archive / "empty", control,
+                                  before_control, sample, original, control=True)
+                if "firstFailure" in control:
+                    record["firstFailure"] = {"leg": "empty-control", **control["firstFailure"]}
+                    return
+                require("attachRefusal" in control,
+                        "Empty control did not produce a correlated stock attach/configuration refusal")
+                control["afterAdapterExit"] = await sample()
+                require(control["afterAdapterExit"]["debuggerAttached"] is False,
+                        "The same fixture did not remain unattached after the empty control")
 
             record["phase"] = "link-original-fifos"
             transport: dict = {"linkedFifos": {}}
@@ -381,6 +398,10 @@ async def probe(dotnet: Path, program: Path, adapter: Path, root: Path, archive:
                 return
             require(transport.get("duringAttach", {}).get("debuggerAttached") is True,
                     "Linked attach did not prove Debugger.IsAttached on the original fixture")
+            if check_detach:
+                record["phase"] = "managed-detach-sample"
+                transport["afterAdapterExit"] = []
+                await check_passive_detach(sample, transport["duringAttach"], transport["afterAdapterExit"])
         except Exception as error:
             failure(record, error)
         finally:
@@ -398,7 +419,7 @@ async def probe(dotnet: Path, program: Path, adapter: Path, root: Path, archive:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--journey", required=True, choices=(JOURNEY,))
+    parser.add_argument("--journey", required=True, choices=(JOURNEY, "linux-clr-detach"))
     parser.add_argument("--platform", required=True, choices=(PLATFORM,))
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", required=True, type=int)
@@ -411,7 +432,9 @@ def main() -> int:
     require(os.getuid() == os.geteuid() != 0, "This diagnostic requires an unprivileged Linux runner")
     archive = pair.owned_evidence("037-clr", args.platform, args.run_id, args.attempt)
     archive.mkdir(mode=0o700)
-    record = {**stamp, "journey": args.journey, "claim": "stock-transport-choice-only", "phase": "scratch",
+    check_detach = args.journey == "linux-clr-detach"
+    claim = "stock-passive-detach-only" if check_detach else "stock-transport-choice-only"
+    record = {**stamp, "journey": args.journey, "claim": claim, "phase": "scratch",
               "stockRelease": pair.STOCK_RELEASE, "stockArchiveSha256": pair.STOCK[PLATFORM][1],
               "runtimeVersion": RUNTIME}
     try:
@@ -429,7 +452,7 @@ def main() -> int:
             record["phase"] = "fixture-build"
             program, sources = build_fixture(checkout, root / "f")
             record.update(fixtureSources=sources, fixtureAssemblySha256=pair.sha256(program))
-            asyncio.run(probe(dotnet, program, adapter, root, archive, record))
+            asyncio.run(probe(dotnet, program, adapter, root, archive, record, check_detach=check_detach))
         record["scratchRemoved"] = not root.exists()
         require(record["scratchRemoved"], "The probe scratch directory still exists after cleanup")
     except Exception as error:
