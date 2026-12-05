@@ -1319,3 +1319,165 @@ def test_a_refused_restart_records_both_parts_of_the_cause(tmp_path: Path) -> No
 def _no_owner() -> Any:
     """A stand-in for Owned: a refusal happens before any descendant is sampled."""
     return object()
+
+
+@pytest.mark.parametrize("damage", [
+    None, "wrong-owner", "force-as-int", "mismatched-id", "duplicate", "reordered", "rpc-error",
+])
+def test_mux_refusal_is_bound_to_the_original_mcp_exchange(damage):
+    body = {"error": "Debug session is owned by another agent.", "state": "running"}
+    request = {"direction": "sent", "jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {
+        "name": "cleanup_processes", "arguments": {"force": True},
+        "_meta": {"muxSessionId": "agent-B"},
+    }}
+    reply = {"direction": "received", "jsonrpc": "2.0", "id": 12,
+             "result": {"structuredContent": body}}
+    frames = [request, reply]
+    if damage == "wrong-owner":
+        request["params"]["_meta"]["muxSessionId"] = "agent-A"
+    elif damage == "force-as-int":
+        request["params"]["arguments"]["force"] = 1
+    elif damage == "mismatched-id":
+        reply["id"] = 13
+    elif damage == "duplicate":
+        frames.append(reply.copy())
+    elif damage == "reordered":
+        frames.reverse()
+    elif damage == "rpc-error":
+        reply["error"] = {"code": -32602, "message": body["error"]}
+        del reply["result"]
+
+    def read_reply():
+        return observer.mux_reply(frames, 12, "cleanup_processes", {"force": True}, "agent-B")
+
+    if damage:
+        with pytest.raises(ValueError, match="cleanup_processes request 12"):
+            read_reply()
+    else:
+        assert read_reply() == (False, body)
+
+
+ACTIVE_SESSION = "A debug session is already active; stop it before starting another."
+
+
+@pytest.mark.parametrize(("tool", "error", "allowed"), [
+    ("attach_debug", ACTIVE_SESSION, True),
+    ("terminate_debug", ACTIVE_SESSION, False),
+    ("cleanup_processes", "Debug session is owned by another agent (session agent-A). ", True),
+    ("cleanup_processes", "Debug session is owned by another agent (session agent-B). ", False),
+    ("attach_debug", "Unsupported or invalid argument.", False),
+    ("terminate_debug", None, False),
+])
+def test_mux_distinguishes_refusal_reasons_from_rpc_validation_and_success(tool, error, allowed):
+    body = {"error": error} if error else {"success": True}
+    if allowed:
+        assert observer.require_mux_refusal(tool, body, "agent-A") == error
+    else:
+        with pytest.raises(ValueError, match="did not return a session refusal"):
+            observer.require_mux_refusal(tool, body, "agent-A")
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    (None, None),
+    ("reuse", "did not survive B's attach_debug"),
+    ("foreign-success", "terminate_debug did not return a session refusal"),
+    ("conflicting-refusal", "terminate_debug did not return a session refusal"),
+    ("wrong-running-pid", "A did not see its original fixture running"),
+    ("stop-without-exit", "survived A's stop_debug"),
+])
+def test_mux_checks_each_effect_on_the_owned_lifetime(monkeypatch, tmp_path, change, error):
+    from types import SimpleNamespace
+
+    pid, birth = 47, 1_700_000_000.345
+    target = {"pid": pid, "birth": birth}
+    current_birth = birth
+    frames = []
+    stages = {"launches": []}
+    launches = {}
+
+    async def facts(_peer, _generation):
+        return target, "fixture output is tested separately"
+
+    async def retain(_peer, owned, _program, _cwd, generation, _collected, _body):
+        owned.generations[generation] = pid, birth
+        return target
+
+    def read_live(seen_pid, seen_birth):
+        if (seen_pid, seen_birth) == (pid, current_birth):
+            return SimpleNamespace(pid=pid, create_time=lambda: current_birth)
+        return None
+
+    async def gone(generation):
+        return read_live(*launches[generation]) is None
+
+    monkeypatch.setattr(observer, "await_facts", facts)
+    monkeypatch.setattr(observer, "finish_launch", retain)
+    monkeypatch.setattr(observer, "live", read_live)
+
+    async def run():
+        reader = asyncio.StreamReader()
+
+        def write(line):
+            nonlocal current_birth
+            request = json.loads(line)
+            tool = request["params"]["name"]
+            if tool == "start_debug":
+                body = {"state": "running"}
+            elif tool == "get_debug_state":
+                body = {"state": "running", "debuggeePid": pid + (change == "wrong-running-pid")}
+            elif tool == "stop_debug":
+                if change != "stop-without-exit":
+                    current_birth = None
+                body = {"state": "idle", "success": True}
+            elif tool == "terminate_debug" and change in ("foreign-success", "conflicting-refusal"):
+                body = {"success": True}
+                if change == "conflicting-refusal":
+                    body["error"] = "Debug session is owned by another agent."
+            else:
+                body = {"error": "Debug session is owned by another agent.", "state": "running"}
+                if tool == "attach_debug" and change == "reuse":
+                    current_birth = birth + 0.001
+            reply = {"jsonrpc": "2.0", "id": request["id"], "result": {"structuredContent": body}}
+            reader.feed_data(json.dumps(reply).encode() + b"\n")
+
+        async def drain():
+            return None
+
+        process = SimpleNamespace(stdin=SimpleNamespace(write=write, drain=drain), stdout=reader)
+        peer = observer.Peer(process, frames, mux_session="agent-A")
+        owned = SimpleNamespace(sample=list, generations=launches, gone=gone)
+        await observer.observe_mux(peer, owned, tmp_path / "NativePauseApp.dll", tmp_path, stages)
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            asyncio.run(run())
+        assert not stages["mux"]["ownerStop"].get("exitedIdentity")
+    else:
+        asyncio.run(run())
+        sent = [frame["params"] for frame in frames if frame["direction"] == "sent"]
+        assert [(params["name"], params["_meta"]["muxSessionId"]) for params in sent] == [
+            ("start_debug", "agent-A"), ("attach_debug", "agent-B"), ("terminate_debug", "agent-B"),
+            ("cleanup_processes", "agent-B"), ("get_debug_state", "agent-A"),
+            ("stop_debug", "agent-A"),
+        ]
+        assert sent[1]["arguments"] == {"process_id": pid}
+        assert sent[3]["arguments"] == {"force": True}
+        assert [attempt["after"] for attempt in stages["mux"]["attempts"]] == [target] * 3
+        assert stages["mux"]["ownerStop"]["exitedIdentity"] == target
+
+
+@pytest.mark.parametrize("read_failed", [False, True])
+def test_quiet_does_not_substitute_empty_output_for_missing_eof(read_failed):
+    from types import SimpleNamespace
+
+    async def wait():
+        return 0
+
+    async def read():
+        if read_failed:
+            raise TimeoutError
+        return b""
+
+    peer = SimpleNamespace(stdin=SimpleNamespace(is_closing=lambda: True),
+                           stdout=SimpleNamespace(read=read), process=SimpleNamespace(wait=wait))
+    assert asyncio.run(observer.quiet(peer))["stdout_eof"] is not read_failed

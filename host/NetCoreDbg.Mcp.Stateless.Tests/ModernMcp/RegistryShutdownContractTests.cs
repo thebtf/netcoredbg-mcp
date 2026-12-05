@@ -3477,9 +3477,12 @@ public sealed class RegistryShutdownContractTests
                 Assert.NotNull(harness.OwnedSlot(token));
                 using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));
                 await FixtureProcess.StopOwnedTargetAsync(target);
-                await harness.StopAsync(CancellationToken.None).WaitAsync(observation.Token);
+                var exchange = await Record.ExceptionAsync(() => handshake.WaitAsync(ObservationTimeout));
+                Assert.True(exchange is OperationCanceledException && handshake.IsCanceled,
+                    $"The target exited but the pending exchange was not abandoned: {exchange}");
+                await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
                 Assert.Null(harness.OwnedSlot(token));
-                await adapter.WaitForExitAsync(observation.Token);
+                await adapter.WaitForExitAsync().WaitAsync(ObservationTimeout);
                 Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command is "disconnect" or "terminate");
                 return;
             }
@@ -3509,33 +3512,48 @@ public sealed class RegistryShutdownContractTests
             observations.Add(job);
             if (observations.Count == 1) throw new IOException("Controlled attach job drain refusal.");
         }
-        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+        var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
             SupportsTerminate: true, SuppressLifecycleEvents: true), jobObservationForTest: Observe);
-        harness.EnableLegacyCompat();
-        using var target = harness.Fixture.StartOwnedTarget();
-        var attached = Content(await harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id },
-            "attach-job-retry").WaitAsync(ObservationTimeout));
-        Assert.True(attached["data"]?["success"]?.GetValue<bool>());
-        var token = harness.LegacySessionId;
-        var slot = harness.OwnedSlot(token);
-        Assert.NotNull(slot);
-        await FixtureProcess.StopOwnedTargetAsync(target);
-        var first = await Record.ExceptionAsync(() => harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout));
-        Assert.NotNull(first);
-        Assert.IsNotType<TimeoutException>(first);
-        harness.AcceptObservedShutdownFailure(first);
-        Assert.Same(slot, harness.OwnedSlot(token));
-        var job = Assert.Single(observations);
-        Assert.False(JobHandle(job).IsClosed);
+        Exception? assertionFailure = null;
+        try
+        {
+            harness.EnableLegacyCompat();
+            using var target = harness.Fixture.StartOwnedTarget();
+            var attached = Content(await harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id },
+                "attach-job-retry").WaitAsync(ObservationTimeout));
+            Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            var token = harness.LegacySessionId;
+            var slot = harness.OwnedSlot(token);
+            Assert.NotNull(slot);
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            var first = await Record.ExceptionAsync(() => harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout));
+            Assert.NotNull(first);
+            harness.AcceptObservedShutdownFailure(first);
+            Assert.Contains("Controlled attach job drain refusal.", first.ToString(), StringComparison.Ordinal);
+            Assert.Same(slot, harness.OwnedSlot(token));
+            var job = Assert.Single(observations);
+            Assert.False(JobHandle(job).IsClosed);
 
-        await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
-        Assert.Null(harness.OwnedSlot(token));
-        Assert.Equal(2, observations.Count);
-        Assert.Same(job, observations[1]);
-        Assert.True(JobHandle(job).IsClosed);
-        var transcript = await harness.Fixture.ReadTranscriptAsync();
-        Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect");
-        Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
+            await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
+            Assert.Null(harness.OwnedSlot(token));
+            Assert.Equal(2, observations.Count);
+            Assert.Same(job, observations[1]);
+            Assert.True(JobHandle(job).IsClosed);
+            var transcript = await harness.Fixture.ReadTranscriptAsync();
+            Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
+        }
+        catch (Exception error)
+        {
+            assertionFailure = error;
+            throw;
+        }
+        finally
+        {
+            var teardown = await Record.ExceptionAsync(() => harness.DisposeAsync().AsTask().WaitAsync(ObservationTimeout));
+            if (teardown is not null)
+                throw assertionFailure is null ? teardown : new AggregateException(assertionFailure, teardown);
+        }
     }
 
     [Theory]

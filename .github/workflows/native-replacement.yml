@@ -156,6 +156,7 @@ on:
             attach,
             attach-managed,
             owner-tools,
+            mux,
             cleanup,
             stop-overlap,
             linux-clr-transport,

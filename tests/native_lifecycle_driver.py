@@ -33,7 +33,6 @@ from typing import Any
 
 from . import native_installed_pair as pair
 from . import native_lifecycle_observations as observations_module
-from .native_lifecycle_launch import JOURNEYS
 from .installed_python_reference import (
     DIGEST,
     RELEASE,
@@ -43,6 +42,17 @@ from .installed_python_reference import (
     release_dependencies,
 )
 from .installed_reference_consumer import require
+from .native_lifecycle_launch import (
+    JOURNEYS,
+    MUX_OTHER,
+    MUX_OWNER,
+    data_of,
+    mux_mutations,
+    mux_reply,
+    refusal_of,
+    require_mux_refusal,
+    state_event,
+)
 
 CARD = "NCD-037"
 LABEL = "037-lifecycle"
@@ -423,6 +433,55 @@ def observation_coverage(evidence: dict | None) -> dict:
     }
 
 
+def validate_mux_archive(observation: dict, frames: list[dict], cleanup: dict) -> None:
+    require(observation.get("journey") == "mux" and
+            observation.get("eof") == {"exit_code": 0, "remaining": 0}, "missing mux completion")
+    mux, eof = observation["mux"], cleanup["eof"]
+    require(eof["exit_code"] == 0 and eof["escalated"] is False and eof["stdout_eof"] is True and
+            eof["residual_stdout"] == "" and cleanup["remaining"] == [] and
+            cleanup["stages"]["mux"] == mux, "missing clean mux EOF with the same proof")
+    launch = mux["launch"]
+    target = {key: launch["lifetime"][key] for key in ("pid", "birth")}
+    mutations = mux_mutations(target["pid"])
+    require([attempt["tool"] for attempt in mux["attempts"]] == [tool for tool, _ in mutations],
+            "missing ordered mux mutations")
+    stop = mux["ownerStop"]
+    calls = [(launch, MUX_OWNER, "start_debug", launch["arguments"])]
+    calls.extend((attempt, MUX_OTHER, tool, arguments)
+                 for attempt, (tool, arguments) in zip(mux["attempts"], mutations, strict=True))
+    calls.extend(((mux["ownerState"], MUX_OWNER, "get_debug_state", {}),
+                  (stop, MUX_OWNER, "stop_debug", {})))
+    ids = [record["requestId"] for record, *_ in calls]
+    require(all(type(item) is int for item in ids) and ids == sorted(set(ids)),
+            "mux proof does not name distinct ordered requests")
+    bound = [(frame.get("direction"), frame.get("id")) for frame in frames
+             if type(frame.get("id")) is int and frame["id"] in ids and
+             (frame.get("direction") == "sent") == ("method" in frame)]
+    require(bound == [(direction, request_id) for request_id in ids
+                      for direction in ("sent", "received")], "mux exchanges are out of wire order")
+    mutation_names = {"start_debug", "restart_debug", "attach_debug", "terminate_debug",
+                      "cleanup_processes", "stop_debug"}
+    effect_ids = [frame.get("id") for frame in frames if frame.get("direction") == "sent" and
+                  frame.get("method") == "tools/call" and frame["params"]["name"] in mutation_names]
+    require(effect_ids == [request_id for request_id in ids if request_id != ids[-2]],
+            "unexpected lifecycle operation in mux capture")
+    for record, session, tool, arguments in calls:
+        result = mux_reply(frames, record["requestId"], tool, arguments, session)
+        require(result == (record["isError"], record["body"]), f"{tool} proof differs from its MCP reply")
+        if session == MUX_OTHER:
+            require(record["refusal"] == require_mux_refusal(tool, result[1], MUX_OWNER) and
+                    record["before"] == record["after"] == target,
+                    f"{tool} did not preserve the owned lifetime")
+        else:
+            require(refusal_of(*result) is None, f"{tool} refused the mux owner")
+    state = mux["ownerState"]["body"]
+    require(state_event(state) == "running" and data_of(state).get("debuggeePid") == target["pid"],
+            "mux owner did not see the original PID running")
+    require(data_of(stop["body"]).get("success") is True and stop["before"] == target and
+            stop["targetExitedBeforeEof"] is True and stop["exitedIdentity"] == target,
+            "mux stop did not retire the original lifetime before EOF")
+
+
 def observe_side(
     label: str,
     plan: dict,
@@ -481,22 +540,38 @@ def observe_side(
     overlap = None
     cleanup = None
     owned_lifecycle = None
+    mux = None
+    parsed = None
     if observation.is_file():
         try:
             parsed = json.loads(observation.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             # A side whose observation is unreadable keeps its gap, never a borrowed pass.
             parsed = None
-        if parsed is not None:
+        if isinstance(parsed, dict):
             proven = restart_evidence(parsed)
             observations = observation_evidence(parsed)
             stages = parsed.get("stages") or {}
             attached = parsed.get("attach", stages.get("attach"))
             overlap = parsed.get("stopOverlap", stages.get("stopOverlap"))
             cleanup = parsed.get("cleanup", stages.get("cleanup"))
+            mux = parsed.get("mux", stages.get("mux"))
             if plan.get("journey") == "full":
                 owned_lifecycle = {key: parsed.get(key, stages.get(key)) for key in
                                    ("cold", "refusals", "restartEntries", "terminalStop", "failedStartup")}
+    if plan.get("journey") == "mux":
+        try:
+            raw = archive / "raw" / label
+            captured = json.loads((raw / "cleanup.json").read_text(encoding="utf-8"))
+            if mux is None:
+                mux = captured["stages"].get("mux")
+            if failure is None:
+                frames = json.loads((raw / "frames.json").read_text(encoding="utf-8"))
+                require(isinstance(parsed, dict), "missing mux observation")
+                validate_mux_archive(parsed, frames, captured)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+            if failure is None:
+                failure = f"the observer did not leave a complete mux capture: {exc}"
     return {
         "label": label,
         "peer": plan["peer"],
@@ -518,6 +593,7 @@ def observe_side(
         "stopOverlap": overlap,
         "cleanup": cleanup,
         "ownedLifecycle": owned_lifecycle,
+        "mux": mux,
         "evidence": evidence,
         "streams": {
             "stdout": pair.tail_text(stdout),
@@ -586,6 +662,8 @@ def build_controlled_adapter(checkout: Path, work: Path, platform: str) -> Path:
 
 
 def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == "mux":
+        return "one mux-owned stock console per peer, three foreign mutations, and owner stop"
     if hashes.get("journey") == "cleanup":
         return "one owned console, force cleanup and an explicit idle cleanup"
     if hashes.get("journey") == "stop-overlap":
@@ -639,6 +717,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 **({"ownedLifecycle": record.get("ownedLifecycle")} if hashes.get("journey") == "full" else {}),
                 **({"stopOverlap": record.get("stopOverlap")} if hashes.get("journey") == "stop-overlap" else {}),
                 **({"cleanup": record.get("cleanup")} if hashes.get("journey") == "cleanup" else {}),
+                **({"mux": record.get("mux")} if hashes.get("journey") == "mux" else {}),
             }
             for label, record in records.items()
         },
@@ -691,7 +770,11 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         },
         "hashes": hashes,
         "protocol": "implicit route (2025-11-25); native host started with --legacy-compat",
-        "limits": (["Attach and passive stop observations only. Require three managed samples from the original target, a terminal public reply and actual adapter exit before the target exits. Also check Linux endpoint-scratch cleanup. No product receipt."]
+        "limits": (["Two mux identities on each installed peer's ordinary MCP stream. "
+                    "B only addresses A's stock fixture. An active-session attach reply is distinct "
+                    "from an ownership refusal. No product receipt."]
+                   if hashes.get("journey") == "mux" else
+                   ["Attach and passive stop observations only. Require three managed samples from the original target, a terminal public reply and actual adapter exit before the target exits. Also check Linux endpoint-scratch cleanup. No product receipt."]
                    if hashes.get("journey") == "attach" else
                    ["Only scoped idle hygiene, read-only process status and termination of one owned console; no product receipt."]
                    if hashes.get("journey") == "owner-tools" else

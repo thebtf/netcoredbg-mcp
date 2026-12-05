@@ -805,3 +805,74 @@ def test_the_observation_evidence_reads_named_or_partial_stages():
     assert from_stages["running"] is None
     named = driver.observation_evidence({"inspection": {"verdict": "compatible"}})
     assert named["inspection"]["verdict"] == "compatible"
+
+
+@pytest.mark.parametrize(("label", "exit_code", "gap"), [
+    ("candidate", 0, None),
+    ("reference", 0, "missing-wire"),
+    ("candidate", 0, "reordered-wire"),
+    ("reference", 0, "different-refusal"),
+    ("candidate", 0, "no-eof"),
+    ("reference", 1, "missing-observation"),
+])
+def test_mux_summary_preserves_its_own_raw_capture_and_eof_gap(
+    monkeypatch, tmp_path, label, exit_code, gap,
+):
+    entries = {name: tmp_path / name for name in ("candidate", "reference")}
+    plan = driver.plans(entries, tmp_path / "work", "mux")[label]
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    target = {"pid": 47, "birth": 1234.5}
+    denial = "Debug session is owned by another agent."
+    frames = []
+
+    def exchange(tool, session, arguments, body):
+        request_id = len(frames) // 2 + 3
+        frames.extend([
+            {"direction": "sent", "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+             "params": {"name": tool, "arguments": arguments, "_meta": {"muxSessionId": session}}},
+            {"direction": "received", "jsonrpc": "2.0", "id": request_id,
+             "result": {"structuredContent": dict(body)}},
+        ])
+        return {"requestId": request_id, "isError": False, "body": body}
+
+    args = {"program": str(tmp_path / "fixture.dll")}
+    owner_launch = exchange("start_debug", "agent-A", args, {"state": "running"})
+    attempts = []
+    for tool, arguments in (("attach_debug", {"process_id": 47}), ("terminate_debug", {}),
+                            ("cleanup_processes", {"force": True})):
+        attempt = exchange(tool, "agent-B", arguments, {"error": denial, "state": "running"})
+        attempts.append({**attempt, "tool": tool, "before": target, "after": target,
+                         "refusal": denial})
+    state = exchange("get_debug_state", "agent-A", {}, {"state": "running", "debuggeePid": 47})
+    stop = exchange("stop_debug", "agent-A", {}, {"state": "idle", "success": True})
+    proof = {"launch": {**owner_launch, "arguments": args, "lifetime": target},
+             "attempts": attempts, "ownerState": state, "ownerStop": {**stop, "before": target,
+                 "targetExitedBeforeEof": True, "exitedIdentity": target}}
+    cleanup = {"eof": {"exit_code": 0, "escalated": False, "stdout_eof": gap != "no-eof",
+                       "residual_stdout": ""}, "remaining": [], "stages": {"mux": proof}}
+    if gap == "reordered-wire":
+        frames[2:6] = frames[4:6] + frames[2:4]
+    elif gap == "different-refusal":
+        frames[3]["result"]["structuredContent"]["error"] = "Not the refusal in the proof."
+
+    def simulate_observer(argv, **_options):
+        assert argv[argv.index("--journey") + 1] == "mux"
+        output = plan["output"]
+        if gap != "missing-wire":
+            (output / "frames.json").write_text(json.dumps(frames), encoding="utf-8")
+        (output / "cleanup.json").write_text(json.dumps(cleanup), encoding="utf-8")
+        if gap != "missing-observation":
+            observation = {"journey": "mux", "mux": proof, "eof": {"exit_code": 0, "remaining": 0}}
+            (output / "observation.json").write_text(json.dumps(observation), encoding="utf-8")
+        return type("Done", (), {"returncode": exit_code})()
+
+    monkeypatch.setattr(driver.subprocess, "run", simulate_observer)
+    record = driver.observe_side(
+        label, plan, platform_key="linux-x64", adapter=tmp_path / "netcoredbg", program=tmp_path / "a.dll",
+        source_sha=SHA, identity=HASHES, checkout=tmp_path, logs=logs, archive=tmp_path / "archive",
+    )
+    summary = driver.summarize(STAMP, {**HASHES, "journey": "mux"}, {label: record})
+    assert summary["sides"][label]["passed"] is (gap is None)
+    assert summary["sides"][label]["mux"] == proof
+    assert summary["complete"] is False and summary["receipt"] is None

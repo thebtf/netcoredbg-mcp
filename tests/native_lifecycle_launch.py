@@ -56,6 +56,8 @@ T = TypeVar("T")
 # The implicit session route this observer is written against. Both peers speak it.
 PROTOCOL = "2025-11-25"
 CLIENT = {"name": "native-lifecycle-launch", "version": "1"}
+MUX_OWNER = "agent-A"
+MUX_OTHER = "agent-B"
 REQUIRED_TOOLS = (
     "debuggee_activity",
     "get_build_diagnostics",
@@ -102,7 +104,7 @@ SECRET_VALUES = (PROFILE_VALUE_A, PROFILE_VALUE_C, TOOL_VALUE_B, TOOL_VALUE_C, C
 ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
-JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "stop-overlap")
+JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "stop-overlap", "mux")
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
 # States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
@@ -471,7 +473,11 @@ def restart_request(rebuild: bool) -> dict[str, Any]:
 class Peer:
     """One line-delimited MCP peer with request correlation and a recorded trace."""
 
-    def __init__(self, process: asyncio.subprocess.Process, frames: list[dict[str, Any]]):
+    def __init__(
+        self, process: asyncio.subprocess.Process, frames: list[dict[str, Any]],
+        *, mux_session: str | None = None,
+    ):
+        self.mux_session = mux_session
         self.process = process
         self.stdin = need(process.stdin, "Peer stdin is unavailable")
         self.stdout = need(process.stdout, "Peer stdout is unavailable")
@@ -538,12 +544,16 @@ class Peer:
             if isinstance(tool, dict) and isinstance(name := tool.get("name"), str)
         ]
 
-    async def begin_tool(self, name: str, arguments: dict[str, Any]) -> int:
+    async def begin_tool(
+        self, name: str, arguments: dict[str, Any], *, mux_session: str | None = None,
+    ) -> int:
         request_id = self.next_id
         self.next_id += 1
-        await self.send(
-            id=request_id, method="tools/call", params={"name": name, "arguments": arguments}
-        )
+        params = {"name": name, "arguments": arguments}
+        session = self.mux_session if mux_session is None else mux_session
+        if session is not None:
+            params["_meta"] = {"muxSessionId": session}
+        await self.send(id=request_id, method="tools/call", params=params)
         return request_id
 
     async def call(
@@ -1899,11 +1909,12 @@ async def quiet(peer: Peer, timeout: float = EXIT_TIMEOUT) -> dict[str, Any]:
     try:
         residual = await asyncio.wait_for(peer.stdout.read(), 10)
     except (asyncio.TimeoutError, ValueError):
-        residual = b""
+        residual = None
     return {
         "exit_code": code,
         "escalated": escalated,
-        "residual_stdout": residual.decode("utf-8", "replace"),
+        "residual_stdout": (residual or b"").decode("utf-8", "replace"),
+        "stdout_eof": residual is not None,
     }
 
 
@@ -2361,6 +2372,111 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
             exited, "Terminate must report a terminal state and prove exit of the exact owned target before peer EOF")
 
 
+def mux_reply(
+    frames: list[dict], request_id: int, tool: str, arguments: dict, session: str,
+) -> tuple[bool, dict]:
+    sent = [(index, frame) for index, frame in enumerate(frames) if frame.get("direction") == "sent" and
+            type(frame.get("id")) is int and frame["id"] == request_id and "method" in frame]
+    replies = [(index, frame) for index, frame in enumerate(frames) if frame.get("direction") == "received" and
+               type(frame.get("id")) is int and frame["id"] == request_id and "method" not in frame]
+    require(len(sent) == len(replies) == 1 and sent[0][0] < replies[0][0],
+            f"{tool} request {request_id} has no unique ordered MCP exchange")
+    request = sent[0][1]
+    expected = {"name": tool, "arguments": arguments, "_meta": {"muxSessionId": session}}
+    require(request.get("jsonrpc") == "2.0" and request.get("method") == "tools/call" and
+            json.dumps(request.get("params"), sort_keys=True) == json.dumps(expected, sort_keys=True),
+            f"{tool} request {request_id} does not carry the expected mux identity and operands")
+    reply = replies[0][1]
+    require(reply.get("jsonrpc") == "2.0" and "error" not in reply and
+            isinstance(reply.get("result"), dict),
+            f"{tool} request {request_id} did not return a tool result: {reply}")
+    return payload(reply["result"])
+
+
+def require_mux_refusal(tool: str, body: dict, owner: str) -> str:
+    error = body.get("error")
+    require(body.get("success") is not True and body.get("data") is None and isinstance(error, str) and (
+        error == "Debug session is owned by another agent." or
+        error.startswith(f"Debug session is owned by another agent (session {owner}). ") or
+        (tool == "attach_debug" and
+         error == "A debug session is already active; stop it before starting another.")
+    ), f"{tool} did not return a session refusal: {body}")
+    return error
+
+
+def mux_mutations(pid: int) -> tuple[tuple[str, dict], ...]:
+    return (("attach_debug", {"process_id": pid}), ("terminate_debug", {}),
+            ("cleanup_processes", {"force": True}))
+
+
+def mux_process(incarnation: tuple[int, float]) -> dict | None:
+    process = live(*incarnation)
+    if process is None:
+        return None
+    pid, birth = identity(process)
+    return {"pid": pid, "birth": birth}
+
+
+async def observe_mux(
+    peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any],
+) -> None:
+    owner, other = MUX_OWNER, MUX_OTHER
+    report = stages["mux"] = {"launch": {}, "attempts": [], "ownerState": {}, "ownerStop": {}}
+
+    async def exchange(record, session, tool, arguments):
+        request_id = await peer.begin_tool(tool, arguments, mux_session=session)
+        record["requestId"] = request_id
+        await peer.await_response(request_id)
+        is_error, body = mux_reply(peer.frames, request_id, tool, arguments, session)
+        record.update(isError=is_error, body=body)
+        return is_error, body
+
+    generation = f"{secrets.token_hex(6)}-mux"
+    arguments = launch_request(program, cwd, generation)
+    report["launch"]["arguments"] = arguments
+    reply = await exchange(report["launch"], owner, "start_debug", arguments)
+    require(refusal_of(*reply) is None, f"Mux owner launch was refused: {reply[1]}")
+    owned.sample()
+    facts, text = await await_facts(peer, generation)
+    owned.sample()
+    first = await finish_launch(
+        peer, owned, program, cwd, generation, {"facts": facts, "text": text}, reply[1],
+    )
+    stages["launches"].append(first)
+    report["launch"]["lifetime"] = first
+    incarnation = owned.generations[generation]
+    target = {"pid": incarnation[0], "birth": incarnation[1]}
+
+    def sample_live(record, key, when):
+        record[key] = observed = mux_process(incarnation)
+        require(observed == target, f"The original owned fixture was not live {when}")
+
+    for tool, arguments in mux_mutations(target["pid"]):
+        attempt = {"tool": tool}
+        report["attempts"].append(attempt)
+        sample_live(attempt, "before", f"before B's {tool}")
+        try:
+            _, body = await exchange(attempt, other, tool, arguments)
+        finally:
+            attempt["after"] = mux_process(incarnation)
+        require(attempt["after"] == target,
+                f"The original owned fixture did not survive B's {tool}")
+        attempt["refusal"] = require_mux_refusal(tool, body, owner)
+
+    is_error, state = await exchange(report["ownerState"], owner, "get_debug_state", {})
+    pid = data_of(state).get("debuggeePid")
+    require(refusal_of(is_error, state) is None and state_event(state) == "running" and
+            type(pid) is int and pid == target["pid"], f"A did not see its original fixture running: {state}")
+    stopped = report["ownerStop"]
+    sample_live(stopped, "before", "before A's stop_debug")
+    stop_reply = await exchange(stopped, owner, "stop_debug", {})
+    require(refusal_of(*stop_reply) is None and data_of(stop_reply[1]).get("success") is True,
+            f"A's stop_debug did not report success: {stop_reply[1]}")
+    stopped["targetExitedBeforeEof"] = await owned.gone(generation)
+    require(stopped["targetExitedBeforeEof"], "The original owned fixture survived A's stop_debug")
+    stopped["exitedIdentity"] = target
+
+
 async def observe_restarts(peer: Peer, owned: Owned, initial: dict[str, Any], project: Path,
                            stages: dict[str, Any], *, stop_at_entry: bool = False) -> dict[str, Any]:
     require(same_path(initial["program"], build_output(project)),
@@ -2397,6 +2513,15 @@ async def journey(
         await observe_cleanup(peer, owned, program, cwd, stages)
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "cleanup": stages["cleanup"],
+                "launches": stages["launches"], "stops": []}
+    if inputs.journey == "mux":
+        required = {"start_debug", "get_output", "get_debug_state", "attach_debug", "terminate_debug",
+                    "cleanup_processes", "stop_debug"}
+        missing = required.difference(tools)
+        require(not missing, f"The installed peer lacks mux journey tools: {sorted(missing)}")
+        await observe_mux(peer, owned, program, cwd, stages)
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), "mux": stages["mux"],
                 "launches": stages["launches"], "stops": []}
     if inputs.journey == "owner-tools":
         await observe_owner_tools(peer, owned, program, cwd, stages)
@@ -2516,7 +2641,7 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     peer_arguments = inputs.arguments + ["--project", str(project)]
     process = await spawn(inputs.entry, peer_arguments, project, env)
     owned = Owned.anchor_at(process.pid, inputs.entry, inputs.debugger, program)
-    peer = Peer(process, frames)
+    peer = Peer(process, frames, mux_session=MUX_OWNER if inputs.journey == "mux" else None)
     outcome: dict[str, Any] | None = None
     failure: BaseException | None = None
     spoken: dict[str, Any] = {}
@@ -2578,7 +2703,11 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     assert outcome is not None
     require(not spoken["escalated"] and spoken["exit_code"] == 0,
             f"Unclean peer EOF: {spoken['exit_code']} {diagnostics}")
-    require(not spoken["residual_stdout"].strip(), "Unexpected stdout after the last reply")
+    if inputs.journey == "mux":
+        require(spoken["stdout_eof"] and not spoken["residual_stdout"],
+                "The mux peer did not prove clean stdout EOF after the last reply")
+    else:
+        require(not spoken["residual_stdout"].strip(), "Unexpected stdout after the last reply")
     require(not remaining, f"Owned processes outlived the peer: {remaining}")
     outcome["eof"] = {"exit_code": 0, "remaining": 0}
     write_evidence(inputs.output, "observation.json", outcome)
