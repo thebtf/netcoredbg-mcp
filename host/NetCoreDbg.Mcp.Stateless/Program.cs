@@ -4753,21 +4753,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (close)
-                {
-                    var cleanup = slot.CloseAndDrainAsync();
-                    if (slot.IsAttached)
-                    {
-                        _ = cleanup.ContinueWith(static task => { _ = task.Exception; }, CancellationToken.None,
-                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                        await Task.WhenAny(cleanup, Task.Delay(StopTimeout)).ConfigureAwait(false);
-                        if (cleanup.IsFaulted) _ = cleanup.Exception;
-                    }
-                    else
-                    {
-                        try { await cleanup.ConfigureAwait(false); } catch (Exception) { }
-                    }
-                }
+                if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7614,17 +7600,30 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task DrainAfterUncertainOperationAsync(SessionSlot slot)
+        {
+            try
+            {
+                var cleanup = slot.CloseAndDrainAsync();
+                if (!slot.IsAttached)
                 {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
+                    await cleanup.ConfigureAwait(false);
+                    return;
+                }
+                // Attached cleanup retains the slot until the independent target exits. An MCP
+                // error must not wait for, or terminate, that target to report an unknown result.
+                try { await cleanup.WaitAsync(StopTimeout).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    _ = cleanup.ContinueWith(static task => { _ = task.Exception; }, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 }
             }
+            catch (Exception) { }
         }
 
         private async ValueTask<CallToolResult> PauseAsync(

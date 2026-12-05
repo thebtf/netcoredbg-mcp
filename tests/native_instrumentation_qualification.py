@@ -14,7 +14,14 @@ from .installed_python_reference import DIGEST
 from .native_inspection_wire_replay import bind_calls
 from .native_install_runner import admit, archive_member, prepare, sha256
 from .native_instrumentation_oracle import witness
-from .native_instrumentation_runner import FIXTURE, capture, require_programmable_capabilities
+from .native_instrumentation_runner import (
+    FIXTURE,
+    capture,
+    expired_cursor,
+    marker,
+    require_programmable_capabilities,
+    terminal_continue_reply,
+)
 from .native_replacement_verify import frozen, load, require, save
 
 CARD = "NCD-039"
@@ -63,7 +70,10 @@ async def exercise(platform):
         await capture(platform, profile=profile, prepared=(scratch, inputs, output))
 
 
-def recorded_controls(path):
+ATTACHED_CONTROL = "LegacyCompat_Attach_ContinueProtocolFailureReturnsBeforeTargetExits"
+
+
+def recorded_controls(path, *, windows=False):
     rows = list(ET.parse(path).iterfind(".//{*}UnitTestResult"))
     require(
         rows and all(row.get("outcome") == "Passed" for row in rows),
@@ -75,11 +85,53 @@ def recorded_controls(path):
         .removeprefix("NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.ModernProtocolContractTests.")
         for row in rows
     }
-    for names in CONTROLS.values():
+    required = {case: list(names) for case, names in CONTROLS.items()}
+    if windows:
+        required["AC-039-2"].append(ATTACHED_CONTROL)
+    for names in required.values():
         require(
             set(names) <= available, "A required exact ownership or capability case did not run"
         )
-    return {case: list(names) for case, names in CONTROLS.items()}
+    return required
+
+
+def tool_request(call, name):
+    require(call.request["params"]["name"] == name and call.cancelled is None,
+            f"Unrelated or cancelled {name} call")
+    return call.request["params"]["arguments"]
+
+
+def bound_stop(continued, stack, observed, source, line, *, location_required=False):
+    tool_request(continued, "continue_execution")
+    tool_request(stack, "get_call_stack")
+    path_type = type(source)
+    located = continued.body.get("location")
+    frame = observed["frame"]
+    frames = stack.body.get("data", {}).get("frames")
+    require(
+        continued.body.get("state") == "stopped" and not continued.body.get("timed_out")
+        and "error" not in continued.body and "protocolError" not in continued.body
+        and (not location_required or located is not None)
+        and (located is None or (isinstance(located, dict)
+            and type(located.get("line")) is int and located["line"] == line
+            and isinstance(located.get("file"), str) and path_type(located["file"]) == source))
+        and frame["line"] == line and path_type(frame["source"]) == source
+        and continued.received < stack.sent and stack.body.get("state") == "stopped"
+        and isinstance(frames, list) and bool(frames) and frames[0] == frame,
+        "The continued call and bound stack did not establish the witnessed stop",
+    )
+
+
+def confirmed_wheel_file_clear(cleared, continued, stack, observed, source, line):
+    require(
+        tool_request(cleared, "clear_breakpoints") == {"file": str(source)}
+        and cleared.body.get("state") == "stopped" and "error" not in cleared.body
+        and "protocolError" not in cleared.body
+        and type(cleared.body.get("data", {}).get("removed")) is int
+        and cleared.body["data"]["removed"] == 1 and cleared.received < continued.sent,
+        "Historical wheel stop did not follow an acknowledged clear of the exact file",
+    )
+    bound_stop(continued, stack, observed, source, line, location_required=True)
 
 
 def replay(output, inputs, side, profile):
@@ -136,9 +188,14 @@ def replay(output, inputs, side, profile):
     calls = bind_calls(load(path / "frames.json"), record["calls"])
     normalized = [(key.split(":", 1)[1], call) for key, call in calls.items()]
 
-    def reply(label):
-        (matching,) = [call.body for name, call in normalized if name == label]
+    def original(label):
+        (matching,) = [call for name, call in normalized if name == label]
         return matching
+
+    def reply(label):
+        return original(label).body
+
+    project = path_type(inputs["project"]).parent
 
     nonce = record["nonce"]
     require(re.fullmatch(r"[a-f0-9]{32}", nonce), "Invalid fixture nonce")
@@ -154,26 +211,44 @@ def replay(output, inputs, side, profile):
             and profile == "stock"
             and raw_difference["kind"] == "stopped-after-acknowledged-file-clear"
             and raw_difference["location"]["phase"] == "second"
-            and raw_difference["location"]["frame"]["line"] == 10
-            and raw_difference["location"]["frame"]["name"].endswith("ControlSites.OtherFile()"),
+            and raw_difference["location"]["frame"]["name"].endswith("ControlSites.OtherFile()")
+            and len(generations) == 1
+            and tuple(raw_difference["location"]["target"]) == generations[0]
+            and raw_difference["location"] == record["stops"][-1],
             "Misclassified legacy file-clear behavior",
         )
+        _, second = [call for label, call in normalized if label == "continue-before-checkpoint"]
+        _, stopped_stack = [call for label, call in normalized if label == "after-function-stack"]
+        confirmed_wheel_file_clear(original("clear_breakpoints"), second, stopped_stack,
+                                   raw_difference["location"], project / "ControlSites.cs",
+                                   marker(directory / "ControlSites.cs", "OTHER_FILE"))
     else:
         require(
             len(generations) == (2 if profile == "stock" else 1)
             and list(journals.values())[-1][-1]["site"] == "exit"
-            and not reply("continue-through-natural-exit").get("error"),
+            and tool_request(original("continue-through-natural-exit"), "continue_execution") == {}
+            and terminal_continue_reply(
+                reply("continue-through-natural-exit"), released=side == "reference"
+            ),
             "No real terminal fixture or replacement birth",
         )
 
     if profile == "stock":
+        (group_stop,) = [
+            row for row in record["stops"]
+            if (row["phase"], row["site"]) == ("first", "before-group-point")
+        ]
+        require(tuple(group_stop["target"]) == generations[0], "Group stop changed fixture birth")
+        bound_stop(
+            original("continue-before-group-point"), original("before-group-point-stack"),
+            group_stop, project / "Program.cs", marker(directory / "Program.cs", "GROUP_POINT"),
+        )
         observed = reply("instrumentation_group_inspect")["data"]
         require(
             observed["status"] == "PASS"
             and observed["summary"]["hit_count"] == 1
             and observed["summary"]["trace_log_count"] == 3
-            and reply("clear_trace_log")["data"]["cleared"] == 6
-            and reply("continue-before-group-point")["location"]["line"] == 56,
+            and reply("clear_trace_log")["data"]["cleared"] == 6,
             "The group effect was not the actual user stop",
         )
         rows = [
@@ -183,12 +258,26 @@ def replay(output, inputs, side, profile):
         require(
             values == [["24", "26", "28"], ["23", "25", "27"]]
             and len(reply("filtered-limit-one")["data"]["entries"]) == 1
-            and not reply("cleared-cursor")["data"]["entries"],
+            and expired_cursor(reply("cleared-cursor")["data"])
+            and tool_request(original("cleared-cursor"), "get_trace_delta")
+            == {"cursor": reply("mark_trace_cursor")["data"]["cursor"]},
             "Wrong trace values, limit or cleared cursor",
         )
         if raw_difference is None:
+            proof = original("removed-traces-before-restart")
+            checkpoints = [call for label, call in normalized if label == "before-checkpoint-stack"]
             require(
-                not reply("retired-cursor")["data"]["entries"],
+                len(checkpoints) >= 2 and checkpoints[1].received < proof.sent
+                and proof.received < original("restart_debug").sent
+                and tool_request(proof, "get_trace_log") == {}
+                and "error" not in proof.body and "protocolError" not in proof.body
+                and proof.body["data"]["entries"] == [],
+                "A removed tracepoint could have fired before restart",
+            )
+            require(
+                expired_cursor(reply("retired-cursor")["data"])
+                and tool_request(original("retired-cursor"), "get_trace_delta")
+                == tool_request(original("cleared-cursor"), "get_trace_delta"),
                 "Retired process exposed an earlier trace",
             )
         else:
@@ -243,7 +332,9 @@ def assemble(output, *, store, run, attempt, job):
         }
         for side in SIDES
     }
-    controlled = recorded_controls(output / "managed" / "instrumentation.trx")
+    controlled = recorded_controls(
+        output / "managed" / "instrumentation.trx", windows=inputs["platform"] == "windows-x64"
+    )
 
     def retain(relative, value):
         path = output / relative

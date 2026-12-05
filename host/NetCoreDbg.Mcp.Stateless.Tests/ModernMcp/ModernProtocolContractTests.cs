@@ -118,6 +118,46 @@ public sealed class ModernProtocolContractTests
         }
     }
 
+    [Fact]
+    public async Task LegacyCompat_Attach_ContinueProtocolFailureReturnsBeforeTargetExits()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-wrong-command")));
+        using var target = driver.StartOwnedTarget();
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "attached-continue-owner" };
+        var other = new JsonObject { ["muxSessionId"] = "attached-continue-other" };
+        try
+        {
+            var attached = await LegacyConsoleCallAsync(driver, "attach_debug", new JsonObject { ["process_id"] = target.Id }, owner);
+            Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+
+            var continued = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject(), owner, TimeSpan.FromSeconds(5));
+            Assert.Equal("DAP_CONTINUE_PROTOCOL_ERROR", continued["error"]?.GetValue<string>());
+            Assert.Equal("unknown", continued["state"]?.GetValue<string>());
+            Assert.False(target.HasExited);
+            var foreign = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), other);
+            Assert.Contains("owned by another agent", foreign["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            await driver.WaitForFixtureRecordAsync("disconnect-response", observation.Token);
+            var actions = (await driver.ReadNativeActionsAsync()).Where(static item => item.Kind == "request").ToArray();
+            Assert.Single(actions, static item => item.Command == "continue");
+            Assert.DoesNotContain(actions, static item => item.Command == "terminate");
+            var disconnect = Assert.Single(actions, static item => item.Command == "disconnect");
+            Assert.False(JsonNode.Parse(disconnect.Detail!)?["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
+            Assert.False(target.HasExited);
+        }
+        finally
+        {
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

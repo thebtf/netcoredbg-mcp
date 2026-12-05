@@ -38,6 +38,21 @@ def marker(source: Path, label: str) -> int:
     return lines[0]
 
 
+def expired_cursor(data):
+    return data.get("entries") == [] and data.get("stale") is True
+
+
+def terminal_continue_reply(reply, *, released):
+    return (
+        (reply.get("state") == "terminated"
+         or (released and reply.get("state") == "running"
+             and type(reply.get("exit_code")) is int and reply["exit_code"] == 0))
+        and "error" not in reply
+        and "protocolError" not in reply
+        and not reply.get("timed_out")
+    )
+
+
 class Journey:
     def __init__(self, wire, directory, program, source, family, side):
         self.side = side
@@ -357,7 +372,7 @@ class Journey:
             "Trace clear did not drain the observed log",
         )
         require(
-            not (await self.call("get_trace_delta", "cleared-cursor", cursor=cursor))["entries"],
+            expired_cursor(await self.call("get_trace_delta", "cleared-cursor", cursor=cursor)),
             "Cleared cursor returned old trace evaluations",
         )
         self.release("second")
@@ -368,6 +383,10 @@ class Journey:
         )
         if await self.continue_to(*primary("second"), known_wheel_stop=difference) is None:
             return
+        require(
+            (await self.call("get_trace_log", "removed-traces-before-restart"))["entries"] == [],
+            "A removed group or direct tracepoint still fired on the original second pass",
+        )
         old = self.generations[-1][0]
         self.family.begin()
         async with self.family.monitor_shutdown():
@@ -377,7 +396,7 @@ class Journey:
         self.release("first")
         await self.stop_at(*primary("first"))
         require(
-            not (await self.call("get_trace_delta", "retired-cursor", cursor=cursor))["entries"],
+            expired_cursor(await self.call("get_trace_delta", "retired-cursor", cursor=cursor)),
             "Retired fixture leaked earlier trace entries",
         )
         require(
@@ -394,17 +413,7 @@ class Journey:
                 f"{next(self.ordinal)}:continue-through-natural-exit", "continue_execution"
             )
             require(
-                (
-                    reply.get("state") == "terminated"
-                    or (
-                        self.side == "reference"
-                        and reply.get("state") == "running"
-                        and reply.get("exit_code") == 0
-                    )
-                )
-                and "error" not in reply
-                and "protocolError" not in reply
-                and not reply.get("timed_out"),
+                terminal_continue_reply(reply, released=self.side == "reference"),
                 f"The fixture did not run through to its terminal event: {reply}",
             )
             identity, path = self.generations[-1]
