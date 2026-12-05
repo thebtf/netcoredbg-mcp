@@ -310,7 +310,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
 
                         stop_observer = retain_retired_reads
                     cell_journey = callback
-                    if provider_idle and framework == "avalonia" and profile == "fallback" and side == "reference":
+                    if provider_idle and framework == "avalonia" and side == "reference":
                         from functools import partial
 
                         site = (entry.parent.parent / "Lib/site-packages").resolve(strict=True)

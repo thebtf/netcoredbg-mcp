@@ -728,6 +728,35 @@ def replay_pinned_fallback_invokes(row, journal):
         original = identity
 
 
+def replay_avalonia_primary_invoke(row, journal, originals, wire):
+    from .native_pattern_actions_consumer import (PRIMARY_INVOKE_SCOPE_WITNESS, can_invoke_released_button,
+                                                 require_avalonia_invoke_scope, require_invoke_window)
+    from .native_pywinauto_invoke_witness import SELECTORS
+
+    samples, bound = journal
+    selector = SELECTORS[2]
+    requests = [pair["request"] for pair in row["calls"]]
+    scopes = [r["id"] for r in requests if r["params"] == {"name": "ui_invoke", "arguments": selector}]
+    require(len(scopes) == 1, "expected one original scoped primary Invoke")
+    ident = scopes[0]
+    managed = [mark for mark in samples if mark["label"] in ("owned-provider-patterns", "owned-provider-patterns/invoke-refresh")
+               and requests[0]["id"] <= mark["nextRequest"] <= ident]
+    require(bool(managed), "primary scoped Invoke lacks a live managed window observation")
+    observation = managed[-1]["observation"]
+    require_invoke_window(observation, bound)
+    proofs = [(i, mark) for i, mark in enumerate(samples) if mark["label"] == PRIMARY_INVOKE_SCOPE_WITNESS]
+    if can_invoke_released_button(observation, selector):
+        require(not proofs, "unneeded primary scope corroboration")
+        return
+    require(len(proofs) == 1 and proofs[0][1]["nextRequest"] == ident, "missing or duplicated primary scope corroboration")
+    i, proof = proofs[0]
+    require(any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident for mark in samples[:i])
+            and any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident + 1 for mark in samples[i+1:]),
+            "primary scope corroboration is outside the receiver bracket")
+    lookup = preceding_provider_find(wire, originals, ident, journal, selector, "primary scoped Invoke capability read")
+    require_avalonia_invoke_scope(observation, selector, bound, lookup, proof["observation"].get("readers"))
+
+
 def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=False):
     from . import native_pattern_actions_consumer as patterns
     from .native_provider_reads_consumer import require_envelope
@@ -1313,8 +1342,11 @@ def review_capture(output, source):
                     if cycle in stages:
                         require_provider_cycle_order(wire, originals, stages[cycle], origins[cycle], journal,
                                                      avalonia_primary=inspect_avalonia and profile == "primary")
-                    if inspect_avalonia and profile == "fallback" and side == "reference":
-                        replay_pinned_fallback_invokes(stages["tool:ui_invoke"], journal)
+                    if inspect_avalonia and side == "reference":
+                        if profile == "fallback":
+                            replay_pinned_fallback_invokes(stages["tool:ui_invoke"], journal)
+                        else:
+                            replay_avalonia_primary_invoke(stages["tool:ui_invoke"], journal, originals, wire)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")

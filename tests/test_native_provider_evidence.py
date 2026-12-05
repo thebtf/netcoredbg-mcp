@@ -643,6 +643,55 @@ def test_fallback_invoke_admission_keeps_the_live_owned_button(gap):
         replay_pinned_fallback_invokes({"calls": calls}, (journal, bound))
 
 
+@pytest.mark.parametrize("gap", [None, "no-pattern", "changed-runtime", "late-read", "duplicate", "outside-bracket"])
+def test_primary_avalonia_scope_requires_the_original_read_and_same_receiver(gap):
+    from .native_pattern_actions_consumer import PRIMARY_INVOKE_SCOPE_WITNESS
+    from .native_provider_evidence import replay_avalonia_primary_invoke
+    from .native_provider_reads_consumer import released_envelope
+    from .native_pywinauto_invoke_witness import SELECTORS
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3}
+    bound = state(fixture, required=("main",))
+    identity = {"pid": bound["pid"], "started": bound["started"], "hwnd": bound["windows"]["main"]["hwnd"]}
+    target = {"automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button"}
+    observation = {**identity, "button": {"ids": 1, "names": 1, "roots": 0, "scoped": 0, "receiver": {
+        "automationId": "PatternInvoke", "name": "Pattern action", "type": "ControlType.Button", "enabled": True, "hasPattern": True}}}
+
+    def readback(selector, runtime, scope):
+        return {**identity, "readerPid": 123, "pywinauto": "0.6.9", "selector": selector, "matchCount": 1,
+                "rootRuntimeId": [7, 1], "scopeRuntimeId": scope, "receiver": {**target, "pid": bound["pid"],
+                "wrapper": "ButtonWrapper", "runtimeId": runtime, "enabled": True, "hasPattern": True}}
+
+    selector = SELECTORS[2]
+    witness = {"label": PRIMARY_INVOKE_SCOPE_WITNESS, "nextRequest": 12, "observation": {"readers": [
+        readback(SELECTORS[0], [7, 3], None), readback(selector, [7, 4 if gap == "changed-runtime" else 3], [7, 2])]}}
+    samples = [
+        {"label": "owned-provider-patterns", "nextRequest": 10, "observation": observation},
+        *({"label": "pattern-sample", "nextRequest": ident, "observation": {**fixture, "seq": ident,
+           "patternControls": {"invokeCount": int(ident == 13)}}} for ident in (11, 12, 13)),
+    ]
+    samples.insert(2 if gap == "outside-bracket" else 3, witness)
+    if gap == "duplicate":
+        samples.insert(3, witness)
+    direct, find, scoped = (exchange(ident) for ident in (10, 11, 12))
+    for item, tool, args in ((direct, "ui_invoke", SELECTORS[0]), (find, "ui_find_element", selector),
+                             (scoped, "ui_invoke", selector)):
+        item["request"]["params"] = {"name": tool, "arguments": args}
+    found = {**target, "found": True, "patterns": [] if gap == "no-pattern" else ["Invoke"]}
+    find["response"]["result"] = released_tool_result({**released_envelope("running"), "data": found})
+    wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in (direct, find, scoped)
+            for direction, field in (("sent", "request"), ("received", "response"))]
+    if gap == "late-read":
+        wire[3], wire[4] = wire[4], wire[3]
+    inputs = ({"calls": [direct, scoped]}, (samples, bound), original_tool_pairs(wire), wire)
+    if gap is None:
+        replay_avalonia_primary_invoke(*inputs)
+    else:
+        with pytest.raises(ValueError, match="primary scope|primary scoped"):
+            replay_avalonia_primary_invoke(*inputs)
+
+
 @pytest.mark.parametrize("gap", [None, "copied-facts", "foreign-receiver", "stale-sample", "wrong-request"])
 def test_invalid_selection_correction_needs_original_wire_and_receiver(gap):
     from .native_provider_evidence import invalid_selection_correction
