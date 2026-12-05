@@ -64,30 +64,36 @@ internal sealed class LegacyOutputEvidence
         long evidenceLength = required.Sum(static value => (long)value.Length) + forbidden.Sum(static value => (long)value.Length);
         if (evidenceLength > 256 * 1024) throw new InvalidOperationException("OUTPUT_ASSERT_TOO_LARGE");
         var storedEvidence = Math.Clamp(maxMatches, 0, MaxEvidenceMatches);
-        var compiled = new List<PythonRegex>(required.Length + forbidden.Length);
-        foreach (var pattern in required.Concat(forbidden))
+        var patternCount = required.Length + forbidden.Length;
+        string PatternAt(int index) => index < required.Length ? required[index] : forbidden[index - required.Length];
+        PythonRegex[]? compiled = null;
+        if (regex)
         {
-            CheckBudget(timer, cancellationToken);
-            try
+            compiled = new PythonRegex[patternCount];
+            for (var index = 0; index < compiled.Length; index++)
             {
-                compiled.Add(PythonRegex.Compile(regex ? pattern : PythonRegex.Escape(pattern),
-                    PythonRegexOptions.None, PatternTimeout));
-            }
-            catch (PythonRegexException ex)
-            {
-                return new
+                CheckBudget(timer, cancellationToken);
+                var pattern = PatternAt(index);
+                try
                 {
-                    status = "FAIL",
-                    reason = "invalid regex",
-                    invalid_pattern = pattern,
-                    regex_error = ex.Message,
-                    skipped_assertions = true,
-                    forbidden_matches = Array.Empty<object>()
-                };
-            }
-            catch (PythonRegexTimeoutException)
-            {
-                throw new InvalidOperationException("OUTPUT_ASSERT_TIMEOUT");
+                    compiled[index] = PythonRegex.Compile(pattern, PythonRegexOptions.None, PatternTimeout);
+                }
+                catch (PythonRegexException ex)
+                {
+                    return new
+                    {
+                        status = "FAIL",
+                        reason = "invalid regex",
+                        invalid_pattern = pattern,
+                        regex_error = ex.Message,
+                        skipped_assertions = true,
+                        forbidden_matches = Array.Empty<object>()
+                    };
+                }
+                catch (PythonRegexTimeoutException)
+                {
+                    throw new InvalidOperationException("OUTPUT_ASSERT_TIMEOUT");
+                }
             }
         }
         var lines = SplitLines(range.Text, timer, cancellationToken);
@@ -98,15 +104,17 @@ internal sealed class LegacyOutputEvidence
         var requiredCount = 0;
         try
         {
-            for (var i = 0; i < compiled.Count; i++)
+            for (var i = 0; i < patternCount; i++)
             {
                 var isRequired = i < required.Length;
-                var pattern = isRequired ? required[i] : forbidden[i - required.Length];
+                var pattern = PatternAt(i);
+                var expression = compiled?[i];
                 var found = false;
                 for (var line = 0; line < lines.Count; line++)
                 {
                     CheckBudget(timer, cancellationToken);
-                    if (!compiled[i].IsMatch(lines[line], 0, PatternTimeout)) continue;
+                    var text = lines[line];
+                    if (!(expression?.IsMatch(text, 0, PatternTimeout) ?? text.Contains(pattern, StringComparison.Ordinal))) continue;
                     found = true;
                     if (!isRequired) forbiddenCount++;
                     if (isRequired)
