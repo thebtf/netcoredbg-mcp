@@ -229,6 +229,45 @@ def test_unavailable_fallback_write_requires_a_real_refusal_and_no_effect(gap):
             fallback_selection_boundary(rows["reference"], rows["candidate"], journals)
 
 
+@pytest.mark.parametrize("gap", [None, "different-selector", "returned-value", "different-neighbor"])
+def test_conflicting_name_refusal_does_not_hide_other_property_differences(gap):
+    from .native_provider_evidence import fallback_conflict_boundary
+    from .native_provider_reads_consumer import SELECTOR_KEYS, property_facts, released_envelope
+    from .native_window_discovery_consumer import Call
+
+    tool = "ui_property"
+    aggregate = "selectors/tool:" + tool
+    selector = {"automation_id": "ScopedMarker", "name": "Absent marker name", "root_id": "ScopedRoot"}
+    args = {"action": "read", "property": "Name", **selector}
+    data = {"status": "BLOCKED", "reason": "selector not found", "requested": {"selector": selector},
+            "next_step": "Inspect the fixture UI tree and update the selector.",
+            "accepted": {"selector_keys": SELECTOR_KEYS}, "result": {"status": "BLOCKED",
+                "reason": "Element not found with criteria {'auto_id': 'ScopedMarker', 'title': 'Absent marker name'}: timed out"}}
+    rows = {}
+    for side in ("reference", "candidate"):
+        pair = exchange(10)
+        pair["request"]["params"] = {"name": tool, "arguments": args}
+        envelope = (released_envelope("running", error="timed out") if side == "reference"
+                    else {**released_envelope("running"), "data": data})
+        pair["response"]["result"] = {"structuredContent": envelope}
+        facts = ({"status": "TIMEOUT", "reason": "timed out"} if side == "reference"
+                 else property_facts(Call(tool, args, pair["request"], pair["response"])))
+        neighbor = exchange(9)
+        rows[side] = {aggregate: {"calls": [neighbor, pair], "facts": {"reads": [{"value": "Marker"}, facts]}},
+                      aggregate + "/conflicting-name": {"calls": [pair], "facts": facts}}
+    if gap == "different-selector":
+        rows["candidate"][aggregate + "/conflicting-name"]["calls"][0]["request"]["params"]["arguments"] = {**args, "name": "Other"}
+    elif gap == "returned-value":
+        data["result"]["value"] = "Wrong receiver"
+    elif gap == "different-neighbor":
+        rows["candidate"][aggregate]["facts"]["reads"][0]["value"] = "Other marker"
+    if gap is None:
+        assert fallback_conflict_boundary(rows["reference"], rows["candidate"])["requestIds"] == {"reference": 10, "candidate": 10}
+    else:
+        with pytest.raises(ValueError):
+            fallback_conflict_boundary(rows["reference"], rows["candidate"])
+
+
 def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
     from .native_provider_evidence import review_capture
     from .native_replacement_verify import save

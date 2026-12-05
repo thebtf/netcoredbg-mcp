@@ -242,6 +242,44 @@ def fallback_selection_boundary(reference, candidate, journals):
     return {"kind": "optional-nonempty-selection-refused-without-effect", "requestIds": locators}
 
 
+def fallback_conflict_boundary(reference, candidate):
+    from .native_provider_reads_consumer import ROOT_ID, SELECTOR_MISS_REASON, SELECTOR_NEXT_STEP, TEXT_AUTOMATION_ID
+    from .native_provider_reads_consumer import property_facts, require_envelope
+
+    tool = "ui_property"
+    key = "selectors/tool:" + tool
+    selector = {"automation_id": TEXT_AUTOMATION_ID, "name": "Absent marker name", "root_id": ROOT_ID}
+    args = {"action": "read", "property": "Name", **selector}
+    locators, other = {}, {}
+    for side, rows in (("reference", reference), ("candidate", candidate)):
+        require(key in rows and key + "/conflicting-name" in rows, "missing conflicting selector stage")
+        specific, all_reads = rows[key + "/conflicting-name"], rows[key]
+        require(len(specific["calls"]) == 1, "conflicting selector case must have one reply")
+        pair = specific["calls"][0]
+        require(pair["request"]["params"] == {"name": tool, "arguments": args}, "wrong conflicting selector request")
+        answer = Call(tool, args, pair["request"], pair["response"])
+        if side == "reference":
+            require_envelope(answer, "running", error="timed out")
+            require("data" not in answer.envelope, "conflicting selector returned reference data")
+            facts = {"status": "TIMEOUT", "reason": "timed out"}
+        else:
+            require_envelope(answer, "running")
+            facts = property_facts(answer)
+            require(facts == {"status": "BLOCKED", "reason": SELECTOR_MISS_REASON, "requested": selector,
+                              "next_step": SELECTOR_NEXT_STEP, "result": {
+                                  "status": "BLOCKED", "reason": "Element not found with criteria "
+                                  "{'auto_id': 'ScopedMarker', 'title': 'Absent marker name'}: timed out"}},
+                    "conflicting selector matched a receiver or returned the wrong refusal")
+        require(specific["facts"] == facts, "conflicting selector facts do not match the raw reply")
+        aggregate = list(zip(all_reads["calls"], all_reads["facts"]["reads"], strict=True))
+        require(aggregate.count((pair, facts)) == 1, "conflicting selector was not the same call in the aggregate")
+        other[side] = [(exchange["request"]["params"], None if exchange == pair else projected)
+                       for exchange, projected in aggregate]
+        locators[side] = pair["request"]["id"]
+    require(other["reference"] == other["candidate"], "another property observation differs")
+    return {"kind": "fallback-conflicting-selector-refused", "requestIds": locators}
+
+
 def review_capture(output, source):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
     from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
@@ -360,6 +398,15 @@ def review_capture(output, source):
                             for field in tools[tool]:
                                 if params["arguments"].get(field) is not None:
                                     matched.setdefault(anchor + "/" + field, locator)
+                property_rows = {"selectors/tool:ui_property", "selectors/tool:ui_property/conflicting-name"}
+                if profile == "fallback" and property_rows <= differences.keys():
+                    try:
+                        boundaries["selectors/tool:ui_property/conflicting-name"] = fallback_conflict_boundary(left, right)
+                    except ValueError:
+                        pass
+                    else:
+                        for key in property_rows:
+                            del differences[key]
             result[name] = {"sides": sides, "differences": differences, "verifiedCorrections": corrections,
                             "verifiedBoundaries": boundaries, "missingInputAnchors": input_coverage[name]["missingAnchors"],
                             "missingMatchedAnchors": sorted(expected - matched.keys()), "matchedLocators": matched}
