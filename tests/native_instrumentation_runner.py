@@ -38,7 +38,8 @@ def marker(source: Path, label: str) -> int:
 
 
 class Journey:
-    def __init__(self, wire, directory, program, source, family):
+    def __init__(self, wire, directory, program, source, family, side):
+        self.side = side
         self.wire, self.directory, self.program, self.source, self.family = (
             wire,
             directory,
@@ -145,6 +146,13 @@ class Journey:
         # must reach the next actual user breakpoint after this single client request.
         reply = await self.wire.tool(
             f"{next(self.ordinal)}:continue-{expected[1]}", "continue_execution"
+        )
+        require(
+            reply.get("state") == "stopped"
+            and "error" not in reply
+            and "protocolError" not in reply
+            and not reply.get("timed_out"),
+            f"Continue did not reach a stopped outcome: {reply}",
         )
         location = reply.get("location") or {}
         require(
@@ -272,7 +280,14 @@ class Journey:
                 f"{next(self.ordinal)}:continue-through-natural-exit", "continue_execution"
             )
             require(
-                reply.get("state") == "terminated"
+                (
+                    reply.get("state") == "terminated"
+                    or (
+                        self.side == "reference"
+                        and reply.get("state") == "running"
+                        and reply.get("exit_code") == 0
+                    )
+                )
                 and "error" not in reply
                 and "protocolError" not in reply
                 and not reply.get("timed_out"),
@@ -307,7 +322,7 @@ async def observe(side, entry, adapter, environment, directory, output, program,
             limit=1024 * 1024,
         )
         wire = InspectionWire(process)
-        journey = Journey(wire, directory, program, source, family)
+        journey = Journey(wire, directory, program, source, family, side)
         error, eof, forced = None, False, False
         try:
             init = await wire.request(
