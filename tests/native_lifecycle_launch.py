@@ -1863,6 +1863,14 @@ def managed_attachment_transition(before: dict, attached: dict, after_stop: dict
     return "still-attached" if states[2] else "observed-detached"
 
 
+def attached_adapter_matches(image: Path, original: Path, staged: bool) -> bool:
+    if not staged:
+        return same_path(image, original)
+    return (image.name.casefold() == original.name.casefold() and
+            image.parent.name.startswith(".native-passive-stage-") and not same_path(image, original) and
+            image.is_file() and sha256(image) == sha256(original))
+
+
 def require_installed_passive_stop(attach: dict, stopped: tuple[bool, dict]) -> None:
     require(attach["managedTransition"] == "observed-detached", "The original target did not prove CLR detach")
     require(refusal_of(*stopped) is None and data_of(stopped[1]).get("success") is True and
@@ -1939,10 +1947,18 @@ async def attach_sibling(
         require(data_of(attached[1]) == {"success": True, "processId": target.pid},
                 "Attach did not identify the independently owned target")
         owned.sample()
-        adapters = [row for row in owned.known.values() if row["role"] == "adapter" and live(row["pid"], row["birth"]) is not None]
-        require(len(adapters) == 1 and target.pid not in owned.known and same_path(adapters[0]["image"], inputs.debugger),
-                "The peer does not own exactly one stock adapter separate from the fixture")
+        adapters = [row for row in owned.known.values() if live(row["pid"], row["birth"]) is not None and
+                    attached_adapter_matches(Path(row["image"]), inputs.debugger, inputs.peer == "native")]
+        require(len(adapters) == 1 and target.pid not in owned.known,
+                "The peer does not own exactly one verified stock adapter separate from the fixture")
         result["adapter"] = adapters[0]
+        stage = Path(adapters[0]["image"]).parent if inputs.peer == "native" else None
+        result["stageVerified"] = stage is not None
+        if inputs.peer == "native":
+            terminate = await peer.call("terminate_debug", {})
+            result["terminateRefusal"] = terminate[1]
+            require(refusal_of(*terminate) == "Cannot terminate an externally owned process. Use stop_debug for passive detach.",
+                    "External target accepted terminate_debug or returned the wrong refusal")
         result["route"] = "attached"
         try:
             result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
@@ -1957,6 +1973,10 @@ async def attach_sibling(
         result["remainingAttachScratch"] = (sorted(entry.name for entry in temporary.iterdir()
                                                     if entry.is_dir() and entry.name not in scratch_before)
                                             if inputs.platform == "linux-x64" else [])
+        if stage is not None:
+            require(not stage.exists(), "Verified stock adapter stage survived passive stop")
+            require("CLR detach is unconfirmed" in stopped[1].get("message", ""),
+                    "Adapter retirement claimed generic CLR detach confirmation")
         require_installed_passive_stop(result, stopped)
     finally:
         (directory / "finish").touch()

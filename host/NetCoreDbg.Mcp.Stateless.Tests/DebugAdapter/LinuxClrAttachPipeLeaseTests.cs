@@ -154,6 +154,66 @@ public sealed class LinuxClrAttachPipeLeaseTests
     }
 
     [Fact]
+    public void Open_RollbackCannotRemoveLinks_ReturnsExactLeaseForCleanupRetry()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        File.WriteAllText(Path.Combine(fixture.Source, "unrelated"), "preserve");
+        string? destination = null;
+        IDisposable? retained = null;
+
+        try
+        {
+            var failure = Record.Exception(() => Open(fixture.Source, path =>
+            {
+                destination = path;
+                if (OperatingSystem.IsLinux()) File.SetUnixFileMode(path, OwnerOnly | UnixFileMode.GroupRead);
+            }));
+
+            Assert.NotNull(failure);
+            Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxClrAttachPipeAdmissionCleanupException",
+                failure.GetType().FullName);
+            retained = (IDisposable)failure.GetType().GetProperty("Lease", NonPublicInstance)!.GetValue(failure)!;
+            var errors = Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions;
+            Assert.Collection(errors,
+                admission => Assert.Contains("changed during admission", Assert.IsType<IOException>(admission).Message),
+                cleanup => Assert.Contains("cleanup was incomplete", Assert.IsType<IOException>(cleanup).Message));
+            Assert.Equal(destination, Destination(retained));
+            Assert.DoesNotContain(fixture.Root, failure.ToString(), StringComparison.Ordinal);
+            Assert.Equal(new[] { Input, Output }, Names(destination!));
+
+            File.SetUnixFileMode(destination!, OwnerOnly);
+            retained.Dispose();
+
+            Assert.False(Directory.Exists(destination));
+            Assert.Equal(new[] { Input, Output, "unrelated" }, Names(fixture.Source));
+            Assert.Equal("preserve", File.ReadAllText(Path.Combine(fixture.Source, "unrelated")));
+            using var reopened = Open(fixture.Source);
+            Assert.True(Matches(reopened));
+        }
+        finally
+        {
+            if (Directory.Exists(destination)) File.SetUnixFileMode(destination!, OwnerOnly);
+            retained?.Dispose();
+        }
+    }
+
+    [Fact]
+    public void Open_RollbackCompletes_RethrowsOnlyTheOriginalAdmissionFailure()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var admission = new IOException("Admission interrupted after linking.");
+
+        var failure = Assert.Throws<IOException>(() => Open(fixture.Source, _ => throw admission));
+
+        Assert.Same(admission, failure);
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Fact]
     public void Recheck_OriginalReplacedWithAnotherFifo_RejectsTheNewInodeAndPreservesIt()
     {
         if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
@@ -253,12 +313,12 @@ public sealed class LinuxClrAttachPipeLeaseTests
     private static string[] Names(string directory) => Directory.EnumerateFileSystemEntries(directory)
         .Select(path => Path.GetFileName(path)!).Order(StringComparer.Ordinal).ToArray();
 
-    private static IDisposable Open(string path)
+    private static IDisposable Open(string path, Action<string>? beforeAdmissionRecheck = null)
     {
         try
         {
             return (IDisposable)LeaseType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [path, ProcessId, StartTicks])!;
+                .Invoke(null, [path, ProcessId, StartTicks, beforeAdmissionRecheck])!;
         }
         catch (TargetInvocationException failure) when (failure.InnerException is not null)
         {

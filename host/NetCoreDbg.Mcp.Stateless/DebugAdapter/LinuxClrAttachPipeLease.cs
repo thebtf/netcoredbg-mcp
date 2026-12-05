@@ -54,7 +54,8 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
 
     internal string TemporaryDirectory { get; }
 
-    internal static LinuxClrAttachPipeLease Open(string attestedClrTempDirectory, int processId, ulong kernelStartTicks)
+    internal static LinuxClrAttachPipeLease Open(string attestedClrTempDirectory, int processId, ulong kernelStartTicks,
+        Action<string>? beforeAdmissionRecheckForTest = null)
     {
         if (!LinuxRegularJsonFile.Supported)
             throw new PlatformNotSupportedException("The CLR FIFO lease requires Linux x64 or arm64.");
@@ -68,6 +69,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         try
         {
             lease.CreateLinks();
+            beforeAdmissionRecheckForTest?.Invoke(lease.TemporaryDirectory);
             if (!lease.OriginalsAndLinksMatch())
                 throw new IOException("The original CLR FIFOs or their private links changed during admission.");
             return lease;
@@ -77,9 +79,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
             try { lease.Dispose(); }
             catch (Exception cleanup)
             {
-                lease.ReleaseHandles();
-                throw new IOException("CLR FIFO admission failed and lease cleanup was incomplete.",
-                    new AggregateException(failure, cleanup));
+                throw new LinuxClrAttachPipeAdmissionCleanupException(lease, cleanup, failure);
             }
             throw;
         }
@@ -350,4 +350,12 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
 
     [DllImport("libc", EntryPoint = "unlinkat", SetLastError = true)]
     private static extern int UnlinkAt(SafeFileHandle parent, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags);
+}
+
+internal sealed class LinuxClrAttachPipeAdmissionCleanupException(
+    LinuxClrAttachPipeLease lease, Exception rollbackFailure, Exception? admissionFailure = null)
+    : IOException("CLR FIFO lease cleanup was incomplete.", admissionFailure is null ? rollbackFailure :
+        new AggregateException(admissionFailure, rollbackFailure))
+{
+    internal LinuxClrAttachPipeLease Lease { get; } = lease;
 }

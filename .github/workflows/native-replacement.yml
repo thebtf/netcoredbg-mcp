@@ -1693,13 +1693,13 @@ jobs:
         if: matrix.platform == 'windows-x64' && inputs.lifecycle_journey == 'attach'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CancelledBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry'
+          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CancelledBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry|FullyQualifiedName~PassiveStockAdapterStageTests'
 
       - name: Verify Linux admission, original CLR FIFO leases and their cleanup without a desktop
         if: matrix.platform == 'linux-x64' && inputs.lifecycle_journey == 'attach'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LinuxClrAttachPipeLeaseTests|FullyQualifiedName~LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions'
+          --filter 'FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LinuxClrAttachPipeLeaseTests|FullyQualifiedName~LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions|FullyQualifiedName~PassiveStockAdapterStageTests'
 
       - name: Check merged restart, timeout and stopped-location contracts without a desktop
         if: inputs.lifecycle_journey == 'restart'

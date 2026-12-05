@@ -1,21 +1,17 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed partial class NetCoreDbgSession
 {
-    private const string LinuxStockDebuggerSha256 = "03DBC5DD30471FF5648A973E9B1542FEA6ACA345FD913292159904C44AAF8C1A";
-    private const string LinuxStockShimSha256 = "4F45A9CAAD30619B36E083711D2E94817454BA976F46BCC229FBC93F24242990";
-
-    private sealed class LinuxAttachCleanupUnconfirmedException(Exception inner)
-        : InvalidOperationException("The Linux attach endpoint cleanup is unconfirmed.", inner);
+    private sealed class AttachResourceCleanupUnconfirmedException(Exception inner)
+        : InvalidOperationException("The passive attach resource cleanup is unconfirmed.", inner);
 
     private LinuxClrAttachTarget? _linuxAttachTarget;
     private LinuxClrAttachPipeLease? _linuxAttachPipes;
-    private bool _qualifiedPassiveAdapter;
+    private PassiveStockAdapterStage? _passiveAdapterStage;
     private volatile bool _passiveAdapterStopped;
 
     internal static bool SupportsProcessBoundAttach => OperatingSystem.IsWindows() ||
@@ -36,21 +32,19 @@ internal sealed partial class NetCoreDbgSession
         Process? adapter = null;
         LinuxClrAttachTarget? target = null;
         LinuxClrAttachPipeLease? pipes = null;
+        PassiveStockAdapterStage? stage = null;
         NetCoreDbgSession? session = null;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var executable = Path.IsPathFullyQualified(debuggerPath) ? debuggerPath : DapLaunchEnvironment.FindExecutable(debuggerPath);
-            if (executable is null || !MatchesDigest(executable, LinuxStockDebuggerSha256) ||
-                !MatchesDigest(Path.Combine(Path.GetDirectoryName(executable)!, "libdbgshim.so"), LinuxStockShimSha256))
-                throw new InvalidOperationException("Linux attach requires the qualified stock debugger and its adjacent shim.");
-
             target = LinuxClrAttachTarget.Open(processId);
             pipes = LinuxClrAttachPipeLease.Open(target.ClrTempDirectory, processId, target.KernelStartTicks);
             if (!target.IsCurrent() || !pipes.OriginalsAndLinksMatch())
                 throw new InvalidOperationException("The original Linux target or CLR endpoints changed during preparation.");
 
-            var startInfo = new ProcessStartInfo(executable)
+            stage = PassiveStockAdapterStage.TryCreate(debuggerPath, cancellationToken)
+                ?? throw new InvalidOperationException("Linux attach requires the verified stock debugger package.");
+            var startInfo = new ProcessStartInfo(stage.ExecutablePath)
             {
                 UseShellExecute = false,
                 RedirectStandardInput = true,
@@ -58,6 +52,8 @@ internal sealed partial class NetCoreDbgSession
                 RedirectStandardError = true,
                 ArgumentList = { "--interpreter=vscode" },
             };
+            foreach (var name in startInfo.Environment.Keys.Where(static name => name.StartsWith("LD_", StringComparison.Ordinal)).ToArray())
+                startInfo.Environment.Remove(name);
             startInfo.Environment["TMPDIR"] = pipes.TemporaryDirectory;
             startInfo.Environment["TMP"] = pipes.TemporaryDirectory;
             startInfo.Environment["TEMP"] = pipes.TemporaryDirectory;
@@ -69,11 +65,12 @@ internal sealed partial class NetCoreDbgSession
                 _attachProcessId = processId,
                 _linuxAttachTarget = target,
                 _linuxAttachPipes = pipes,
-                _qualifiedPassiveAdapter = true,
+                _passiveAdapterStage = stage,
             };
             adapter = null;
             target = null;
             pipes = null;
+            stage = null;
             beforeAttachInitializeForTest?.Invoke(session);
             await session.InitializeProtocolAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
             if (!session.AttachTargetCurrent())
@@ -108,23 +105,25 @@ internal sealed partial class NetCoreDbgSession
             try { adapter?.Dispose(); }
             finally
             {
-                try { pipes?.Dispose(); }
+                try { DisposeUnusedAttachResources(pipes, stage); }
                 finally { target?.Dispose(); }
             }
         }
     }
 
-    private static bool MatchesDigest(string path, string expected)
+    private static void DisposeUnusedAttachResources(LinuxClrAttachPipeLease? pipes, PassiveStockAdapterStage? stage)
     {
-        try
+        Exception? failure = null;
+        try { pipes?.Dispose(); }
+        catch (Exception error) { failure = new LinuxClrAttachPipeAdmissionCleanupException(pipes!, error); }
+        try { stage?.Dispose(); }
+        catch (Exception error)
         {
-            using var file = File.OpenRead(path);
-            return Convert.ToHexString(SHA256.HashData(file)) == expected;
+            var unconfirmed = new PassiveStockAdapterStageCleanupException(stage!, error);
+            if (failure is not null) throw new DapStartupCleanupException(failure, unconfirmed);
+            throw unconfirmed;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        if (failure is not null) throw failure;
     }
 
     private bool LivePassiveTargetRemainsUnowned() => _linuxAttachTarget is { } linux
@@ -138,18 +137,21 @@ internal sealed partial class NetCoreDbgSession
         try { acknowledged = await DisconnectAttachOnceAsync(CancellationToken.None).ConfigureAwait(false); }
         catch (Exception) { /* The target's lifetime remains the only fallback authority. */ }
 
-        if (_qualifiedPassiveAdapter && acknowledged && AttachFrameWritten && !AttachStreamUncertain && LivePassiveTargetRemainsUnowned())
+        if (_passiveAdapterStage is not null && acknowledged && AttachFrameWritten && !AttachStreamUncertain && LivePassiveTargetRemainsUnowned())
         {
             // The stock adapter has no reliable CLR-detach acknowledgement. Its own clean
             // exit can settle the MCP session without claiming to know the target's CLR state.
             try
             {
                 _input.Dispose();
-                await _process.WaitForExitAsync().WaitAsync(_stopTimeout).ConfigureAwait(false);
-                if (_process.ExitCode == 0 && LivePassiveTargetRemainsUnowned())
+                // A caller may time out while this single retirement still owns both lifetimes.
+                using var observation = new PeriodicTimer(TimeSpan.FromMilliseconds(50));
+                while (!HasExited() && !AttachTargetExited)
+                    await observation.WaitForNextTickAsync().ConfigureAwait(false);
+                if (HasExited() && _process.ExitCode == 0 && LivePassiveTargetRemainsUnowned())
                     _passiveAdapterStopped = true;
             }
-            catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException)
+            catch (Exception error) when (error is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
             {
                 // Do not force cleanup or replay disconnect while the external target is live.
             }

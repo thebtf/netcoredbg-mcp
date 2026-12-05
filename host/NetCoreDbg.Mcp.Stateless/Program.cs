@@ -425,7 +425,7 @@ internal static partial class Program
         private TaskCompletionSource<bool>? _startsDrained;
         private Exception? _startCleanupFailure;
         private readonly record struct CleanupAuthority(bool IsLegacy, string? MuxId);
-        private sealed class PendingShimStage(NativeShimStage stage)
+        private sealed class PendingStartupResource(Action release)
         {
             private readonly object _gate = new();
             private bool _cleaned;
@@ -434,20 +434,20 @@ internal static partial class Program
                 lock (_gate)
                 {
                     if (_cleaned) return;
-                    stage.Cleanup();
+                    release();
                     _cleaned = true;
                 }
             }
         }
-        private readonly List<PendingShimStage> _failedShimStages = [];
-        private readonly Dictionary<PendingShimStage, CleanupAuthority> _failedShimAuthorities = [];
+        private readonly List<PendingStartupResource> _failedStartupResources = [];
+        private readonly Dictionary<PendingStartupResource, CleanupAuthority> _failedStartupResourceAuthorities = [];
         private readonly List<NetCoreDbgSession.FailedConstructedLaunchOwner> _failedConstructedOwners = [];
         private readonly Dictionary<NetCoreDbgSession.FailedConstructedLaunchOwner, CleanupAuthority> _failedConstructedAuthorities = [];
         private readonly List<NetCoreDbgSession> _failedStartOwners = [];
         private readonly Dictionary<NetCoreDbgSession, CleanupAuthority> _failedStartAuthorities = [];
         private readonly Dictionary<NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchOwner, CleanupAuthority> _failedLaunchAuthorities = [];
         private readonly List<NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchOwner> _failedLaunchOwners = [];
-        private bool HasUnconfirmedStartCleanup => _startCleanupFailure is not null || _failedStartOwners.Count != 0 || _failedLaunchOwners.Count != 0 || _failedShimStages.Count != 0 || _failedConstructedOwners.Count != 0;
+        private bool HasUnconfirmedStartCleanup => _startCleanupFailure is not null || _failedStartOwners.Count != 0 || _failedLaunchOwners.Count != 0 || _failedStartupResources.Count != 0 || _failedConstructedOwners.Count != 0;
         private readonly CancellationTokenSource _startShutdown = new();
         private readonly CancellationTokenSource _provisionShutdown = new();
         private List<(CancellationToken Token, CancellationTokenRegistration Registration)>? _startShutdownRegistrations;
@@ -1923,6 +1923,10 @@ internal static partial class Program
                     catch (Exception exception)
                     {
                         if (exception is DapStartupCleanupException startupCleanup) RecordStartupCleanupException(startupCleanup, new CleanupAuthority(true, muxId));
+                        else if (exception is LinuxClrAttachPipeAdmissionCleanupException fifoCleanup)
+                            RetainStartupResource(fifoCleanup.Lease.Dispose, new CleanupAuthority(true, muxId));
+                        else if (exception is PassiveStockAdapterStageCleanupException stageCleanup)
+                            RetainStartupResource(stageCleanup.Stage.Dispose, new CleanupAuthority(true, muxId));
                         else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException failedLaunch)
                             RecordFailedLaunchCleanup(failedLaunch, new CleanupAuthority(true, muxId));
                     }
@@ -2581,7 +2585,7 @@ internal static partial class Program
                     NetCoreDbgSession[] failedStarts;
                     NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchOwner[] failedLaunches;
                     NetCoreDbgSession.FailedConstructedLaunchOwner[] failedConstructed;
-                    PendingShimStage[] failedStages;
+                    PendingStartupResource[] failedStages;
                     bool foreignRetained;
                     lock (_lifetimeGate)
                     {
@@ -2589,9 +2593,9 @@ internal static partial class Program
                         failedStarts = _failedStartOwners.ToArray();
                         failedLaunches = _failedLaunchOwners.ToArray();
                         failedConstructed = _failedConstructedOwners.ToArray();
-                        failedStages = _failedShimStages.ToArray();
+                        failedStages = _failedStartupResources.ToArray();
                         foreignRetained = _failedStartAuthorities.Values.Concat(_failedLaunchAuthorities.Values)
-                            .Concat(_failedConstructedAuthorities.Values).Concat(_failedShimAuthorities.Values)
+                            .Concat(_failedConstructedAuthorities.Values).Concat(_failedStartupResourceAuthorities.Values)
                             .Any(authority => !authority.IsLegacy || !StringComparer.Ordinal.Equals(authority.MuxId, muxId));
                     }
                     if (foreignRetained || (orphaned.Length > 0 && (!_legacyHasOwner || _legacyOwner != muxId)))
@@ -2640,7 +2644,7 @@ internal static partial class Program
                             try
                             {
                                 await Task.Run(owner.Cleanup).ConfigureAwait(false);
-                                lock (_lifetimeGate) { _failedShimStages.Remove(owner); _failedShimAuthorities.Remove(owner); }
+                                lock (_lifetimeGate) { _failedStartupResources.Remove(owner); _failedStartupResourceAuthorities.Remove(owner); }
                             }
                             catch (Exception) { }
                         }
@@ -2755,6 +2759,7 @@ internal static partial class Program
                 {
                     if (!_sessions.TryGetValue(sessionId, out var terminatingSession) || !_slots.TryGetValue(sessionId, out var terminatingSlot))
                         return LegacyError("No active debug session.");
+                    if (terminatingSlot.IsAttached) return LegacyError("Cannot terminate an externally owned process. Use stop_debug for passive detach.");
                     using var lease = terminatingSlot.TryAcquire();
                     if (lease is null) return LegacyError("No active debug session.");
                     _legacyStopping = true;
@@ -2840,7 +2845,9 @@ internal static partial class Program
                         idleGeneration.Observe("thread");
                         _legacyResources.Publish(idleGeneration);
                         if (passiveSession.PassiveAdapterStopped && !smokeDrainPending)
-                            return cleanupForce ? LegacyCleanupResult(cleanupObservations!, true) : LegacyResponse(new { success = true });
+                            return cleanupForce ? LegacyCleanupResult(cleanupObservations!, true,
+                                    "Debugger adapter stopped; CLR detach is unconfirmed.", "idle") :
+                                LegacyResponseWithMessage(new { success = true }, "idle", "Debugger adapter stopped; CLR detach is unconfirmed.");
                         return cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")
                             : LegacyError("CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
@@ -5352,7 +5359,7 @@ internal static partial class Program
             lock (_lifetimeGate)
             {
                 owners = _ownedSlots.ToArray();
-                complete = _failedStartOwners.Count == 0 && _failedLaunchOwners.Count == 0 && _failedConstructedOwners.Count == 0 && _failedShimStages.Count == 0;
+                complete = _failedStartOwners.Count == 0 && _failedLaunchOwners.Count == 0 && _failedConstructedOwners.Count == 0 && _failedStartupResources.Count == 0;
             }
             var entries = new Dictionary<int, LegacyProcessEntry>();
             var capturedOwners = new (NetCoreDbgSession Session, int ForcedBefore)[owners.Length];
@@ -5402,7 +5409,7 @@ internal static partial class Program
             bool unavailable;
             lock (_lifetimeGate)
             {
-                remaining = _ownedSlots.Count + _failedStartOwners.Count + _failedLaunchOwners.Count + _failedConstructedOwners.Count + _failedShimStages.Count;
+                remaining = _ownedSlots.Count + _failedStartOwners.Count + _failedLaunchOwners.Count + _failedConstructedOwners.Count + _failedStartupResources.Count;
                 unavailable = _shutdownRequested || HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _buildActive || _starts != 0;
             }
             var complete = success && remaining == 0 && !unavailable;
@@ -5424,7 +5431,7 @@ internal static partial class Program
             };
             var state = stateOverride ?? LegacySnapshot().State;
             return complete
-                ? LegacyResponseWithMessage(data, state, "Cleanup complete; the count includes only confirmed forced roots.")
+                ? LegacyResponseWithMessage(data, state, reason ?? "Cleanup complete; the count includes only confirmed forced roots.")
                 : Result(new { error, state, next_actions = LegacyActions(state), message = $"Error: {error}", data }, false);
         }
 
@@ -8415,11 +8422,11 @@ internal static partial class Program
                 }
             }
             NetCoreDbgSession.FailedConstructedLaunchOwner[] failedConstructed;
-            PendingShimStage[] failedStages;
+            PendingStartupResource[] failedStages;
             lock (_lifetimeGate)
             {
                 failedConstructed = _failedConstructedOwners.ToArray();
-                failedStages = _failedShimStages.ToArray();
+                failedStages = _failedStartupResources.ToArray();
             }
             foreach (var owner in failedConstructed)
             {
@@ -8435,7 +8442,7 @@ internal static partial class Program
                 try
                 {
                     await Task.Run(owner.Cleanup).ConfigureAwait(false);
-                    lock (_lifetimeGate) { _failedShimStages.Remove(owner); _failedShimAuthorities.Remove(owner); }
+                    lock (_lifetimeGate) { _failedStartupResources.Remove(owner); _failedStartupResourceAuthorities.Remove(owner); }
                 }
                 catch (Exception retryFailure) { (retryFailures ??= []).Add(retryFailure); }
             }
@@ -8727,19 +8734,34 @@ internal static partial class Program
 
         private void RetainShimStage(NativeShimStage stage, CleanupAuthority authority)
         {
-            var owner = new PendingShimStage(stage);
+            RetainStartupResource(stage.Cleanup, authority);
+            ReportProvisioningDiagnostic($"Debugger shim stage cleanup is unconfirmed at {JsonSerializer.Serialize(stage.RootPath)}; retry owner cleanup before removing it.");
+        }
+
+        private void RetainStartupResource(Action release, CleanupAuthority authority)
+        {
+            var owner = new PendingStartupResource(release);
             lock (_lifetimeGate)
             {
-                _failedShimStages.Add(owner);
-                _failedShimAuthorities.Add(owner, authority);
+                _failedStartupResources.Add(owner);
+                _failedStartupResourceAuthorities.Add(owner, authority);
             }
-            ReportProvisioningDiagnostic($"Debugger shim stage cleanup is unconfirmed at {JsonSerializer.Serialize(stage.RootPath)}; retry owner cleanup before removing it.");
         }
 
         private void RecordStartupCleanupException(DapStartupCleanupException exception, CleanupAuthority authority)
         {
-            if (exception.RetainedSession is { } session) RetainFailedStartOwner(session, authority);
-            else RecordStartCleanupFailure(exception);
+            if (exception.RetainedSession is { } session)
+            {
+                RetainFailedStartOwner(session, authority);
+                return;
+            }
+            foreach (var failure in exception.Flatten().InnerExceptions)
+                if (failure is LinuxClrAttachPipeAdmissionCleanupException fifo)
+                    RetainStartupResource(fifo.Lease.Dispose, authority);
+                else if (failure is PassiveStockAdapterStageCleanupException stage)
+                    RetainStartupResource(stage.Stage.Dispose, authority);
+            if (exception.CleanupFailure is not (LinuxClrAttachPipeAdmissionCleanupException or PassiveStockAdapterStageCleanupException))
+                RecordStartCleanupFailure(exception);
         }
 
         private void RecordFailedLaunchCleanup(NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException exception, CleanupAuthority authority)

@@ -3224,6 +3224,11 @@ public sealed class RegistryShutdownContractTests
             using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));
             var startup = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "startup");
             Assert.Equal(startup.ProcessStartTimeUtcTicks, adapter.StartTime.ToUniversalTime().Ticks);
+            var termination = Content(await harness.CallLegacyAsync("terminate_debug", new JsonObject(), "attach-refuses-terminate"));
+            Assert.Contains("externally owned", termination["error"]?.GetValue<string>(), StringComparison.Ordinal);
+            Assert.False(target.HasExited);
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(),
+                static entry => entry.Kind == "request" && entry.Command == "terminate");
             var stop = harness.CallLegacyAsync("stop_debug", new JsonObject(), "attach-shared-stop");
             while (!(await harness.Fixture.ReadTranscriptAsync()).Any(static entry => entry.Kind == "request" && entry.Command == "disconnect"))
                 await Task.Delay(10, observation.Token);
