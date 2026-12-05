@@ -479,6 +479,7 @@ def observe_side(
     }
     attached = None
     overlap = None
+    cleanup = None
     if observation.is_file():
         try:
             parsed = json.loads(observation.read_text(encoding="utf-8"))
@@ -491,6 +492,7 @@ def observe_side(
             stages = parsed.get("stages") or {}
             attached = parsed.get("attach", stages.get("attach"))
             overlap = parsed.get("stopOverlap", stages.get("stopOverlap"))
+            cleanup = parsed.get("cleanup", stages.get("cleanup"))
     return {
         "label": label,
         "peer": plan["peer"],
@@ -510,6 +512,7 @@ def observe_side(
         "observations": observations,
         "attach": attached,
         "stopOverlap": overlap,
+        "cleanup": cleanup,
         "evidence": evidence,
         "streams": {
             "stdout": pair.tail_text(stdout),
@@ -578,6 +581,8 @@ def build_controlled_adapter(checkout: Path, work: Path, platform: str) -> Path:
 
 
 def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == "cleanup":
+        return "one owned console, force cleanup and an explicit idle cleanup"
     if hashes.get("journey") == "stop-overlap":
         return "controlled owned stop, explicit cancellation and writer EOF before disconnect release"
     if hashes.get("journey") == "owner-tools":
@@ -627,6 +632,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                 "observations": observation_coverage(record.get("observations")),
                 "attach": record.get("attach"),
                 **({"stopOverlap": record.get("stopOverlap")} if hashes.get("journey") == "stop-overlap" else {}),
+                **({"cleanup": record.get("cleanup")} if hashes.get("journey") == "cleanup" else {}),
             }
             for label, record in records.items()
         },
@@ -682,6 +688,8 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                    if hashes.get("journey") == "attach" else
                    ["Only scoped idle hygiene, read-only process status and termination of one owned console; no product receipt."]
                    if hashes.get("journey") == "owner-tools" else
+                   ["Only successful cleanup and repetition on an idle peer are installed observations. The Windows controlled refusal/retry check is separate. No product receipt."]
+                   if hashes.get("journey") == "cleanup" else
                    ["Uses the controlled adapter and its real descendant, not Samsung. Stop reply and observed custody are graded separately. No product receipt."]
                    if hashes.get("journey") == "stop-overlap" else
                    ["Only the saved owned console session is started, restarted without and with rebuilding, and stopped. No attach, broader launch, or product receipt."]

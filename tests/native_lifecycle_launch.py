@@ -101,7 +101,7 @@ SECRET_VALUES = (PROFILE_VALUE_A, PROFILE_VALUE_C, TOOL_VALUE_B, TOOL_VALUE_C, C
 ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
-JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "stop-overlap")
+JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "stop-overlap")
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
 # States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
@@ -2140,6 +2140,37 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
     require(proof["decoyExit"] == {"exitCode": 0, "forced": False}, "The decoy did not exit by its own request")
 
 
+def require_owned_cleanup(reply, remaining, *, repeated=False):
+    is_error, body = reply
+    result = data_of(body)
+    require(refusal_of(is_error, body) is None and result.get("action") == "cleanup" and
+            result.get("complete") is True and type(result.get("remaining_owners")) is int and
+            result["remaining_owners"] == 0 and result.get("errors") == [],
+            f"Cleanup did not report a complete owner drain: {body}")
+    require(not remaining, f"Cleanup reported complete with live owned descendants: {remaining}")
+    count = result.get("terminated")
+    require(type(count) is int and 0 <= count <= (0 if repeated else 1),
+            f"Cleanup reported unexpected forced root terminations: {count}")
+
+
+async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any]) -> None:
+    target = await launch_and_observe(peer, owned, program, cwd, f"{secrets.token_hex(6)}-cleanup")
+    stages["launches"].append(target)
+    incarnation = (target["pid"], target["birth"])
+    require(live(*incarnation) is not None, "The original fixture did not survive until cleanup")
+    report = stages["cleanup"] = {"target": {"pid": incarnation[0], "birth": incarnation[1]}, "attempts": []}
+    for repeated in (False, True):
+        reply = await peer.call("cleanup_processes", {"force": True})
+        owned.sample()
+        remaining = [row for row in owned.remaining() if row["role"] != "peer"]
+        report["attempts"].append({"isError": reply[0], "reply": reply[1], "remainingDescendants": remaining})
+        require_owned_cleanup(reply, remaining, repeated=repeated)
+        state = await state_body(peer)
+        report["attempts"][-1]["state"] = state
+        require(state_event(state) == "idle" and data_of(state).get("debuggeePid") != incarnation[0],
+                "Successful cleanup did not retire the original debug session")
+
+
 async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any]) -> None:
     report: dict[str, Any] = stages.setdefault("ownerTools", {})
 
@@ -2228,6 +2259,11 @@ async def journey(
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "stopOverlap": stages["stopOverlap"], "stops": []}
     tools = await peer.catalog()
+    if inputs.journey == "cleanup":
+        require("cleanup_processes" in tools, "The installed peer lacks forced cleanup")
+        await observe_cleanup(peer, owned, program, cwd, stages)
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), "cleanup": stages["cleanup"], "stops": []}
     if inputs.journey == "owner-tools":
         await observe_owner_tools(peer, owned, program, cwd, stages)
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,

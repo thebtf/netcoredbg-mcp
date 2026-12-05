@@ -169,6 +169,22 @@ def test_stop_terminal_reply_refuses_wrong_or_contradictory_evidence(frames):
         observer.stop_overlap_reply(frames, 9)
 
 
+@pytest.mark.parametrize(("remaining", "repeated", "count", "error"), [
+    ([], False, 1, None),
+    ([], True, 0, None),
+    ([{"pid": 47, "birth": 1_700_000_000.345, "role": "fixture"}], False, 0, "live owned descendants"),
+    ([], True, 1, "unexpected forced root terminations"),
+])
+def test_owned_cleanup_requires_real_exit_and_idle_cleanup_cannot_claim_another_termination(remaining, repeated, count, error):
+    reply = False, {"state": "idle", "data": {"action": "cleanup", "terminated": count, "complete": True,
+                                              "remaining_owners": 0, "errors": []}}
+    if error is None:
+        observer.require_owned_cleanup(reply, remaining, repeated=repeated)
+    else:
+        with pytest.raises(ValueError, match=error):
+            observer.require_owned_cleanup(reply, remaining, repeated=repeated)
+
+
 # ------------------------------------------------------------------ admission
 
 
