@@ -8,7 +8,7 @@ using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
-internal sealed class NativeUiInvokeSession : IAsyncDisposable
+internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
 {
     private const uint SnapshotHelperMemoryLimit = 128 * 1024 * 1024;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
@@ -45,6 +45,18 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken, observed);
     }
 
+    internal Task<JsonObject> InvokeLegacyNamedAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
+        string automationId, JsonObject selector, JsonObject expected, Func<bool> authorize, CancellationToken token)
+    {
+        var request = TargetRequest("prepare_legacy_named", target, hwnd);
+        request["automationId"] = automationId;
+        request["namedSelector"] = selector.DeepClone();
+        request["expectedTarget"] = expected.DeepClone();
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridgePath, target, hwnd, request, false, authorize, token, observedInvoke: true)
+            : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", true));
+    }
+
     internal Task<JsonObject> ObserveAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, int maxDepth, int maxChildren,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken)
@@ -64,7 +76,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
 
     internal Task<JsonObject> ReadAttachedTextAsync(string bridgePath, NetCoreDbgSession.ProviderTextTargetLease target, long hwnd,
         string tool, JsonObject selector, JsonObject? window, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback) =>
-        tool is FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State
+        tool is NativeTextObservation.Extract or NativeTextObservation.State
             ? ObserveReadOnlyAsync(bridgePath, target, hwnd, tool, selector, window, current, token, fallback)
             : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
 
@@ -72,8 +84,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
         NativeUiHelperLaunch? fallback, bool snapshot = false)
     {
-        if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query"
-                or "ui_focus" or "ui_get_focused_element" or FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State) ||
+        if (!NativeUiReadContract.SupportsObservation(tool) ||
             (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
         var request = TargetRequest("legacy_discovery", target, hwnd);
@@ -136,8 +147,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
     private async Task<JsonObject> RunAsync(
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
-        NativeUiHelperLaunch? fallback = null, bool snapshot = false, bool packagedObserver = false,
-        StealthRestoreHandoff? handoff = null)
+        NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var windowState = foreground || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
@@ -161,13 +172,19 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             }
         } : observation
             ? NativeUiDiscoveryResult.Error("UI_DISCOVERY_" + suffix)
-            : NativeUiInvokeResult.Refused("UI_INVOKE_" + suffix, observedInvoke);
+            : action
+                ? SlotRefused(suffix)
+                : NativeUiInvokeResult.Refused("UI_INVOKE_" + suffix, observedInvoke);
         CancellationTokenSource operation;
         TaskCompletionSource<bool> completion;
         lock (_gate)
         {
             if (_retired)
-                return observation ? NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND") : NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observedInvoke);
+                return observation
+                    ? NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND")
+                    : action
+                        ? SlotRefused("DEBUG_SESSION_NOT_FOUND")
+                        : NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observedInvoke);
             if (_activeCancellation is not null)
                 return Refused("BUSY");
             if (!TryFinishRetainedCleanup())
@@ -192,7 +209,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             else
             {
                 // Older configured bridges accept the same request and keep their original response ceiling.
-                var prefix = snapshot ? DiscoveryResponseJson.SnapshotPipePrefix : observation ? "native-ui-observe-" : "native-ui-invoke-";
+                var prefix = snapshot ? DiscoveryResponseJson.SnapshotPipePrefix : observation ? "native-ui-observe-" : action ? "native-ui-action-" : "native-ui-invoke-";
                 var pipeName = prefix + CreateToken();
                 var nonce = CreateToken();
                 var isAssembly = bridgePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
@@ -200,7 +217,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     ? Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } dotnetHost ? dotnetHost : "dotnet.exe"
                     : bridgePath;
                 var processId = target.ProcessId.ToString(CultureInfo.InvariantCulture);
-                var mode = observation ? "--native-ui-observe-pipe" : "--native-ui-invoke-pipe";
+                var mode = observation ? "--native-ui-observe-pipe" : action ? "--native-ui-action-pipe" : "--native-ui-invoke-pipe";
                 string[] arguments = isAssembly
                     ? [bridgePath, mode, pipeName, nonce, processId]
                     : [mode, pipeName, nonce, processId];
@@ -222,6 +239,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
                     : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token).ConfigureAwait(false)
+                    : action ? await client.SendActionAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
                 {
@@ -237,7 +255,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                             request["maxDepth"]!.GetValue<int>(), request["maxChildren"]!.GetValue<int>()))
                         result = Refused("UNREADABLE");
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
-                        ((fallback.HasValue && result.ContainsKey("target")) ||
+                        ((fallback.HasValue && (result.ContainsKey("target") || result.ContainsKey("namedObservation"))) || (!fallback.HasValue && result.ContainsKey("observedElement")) ||
                          !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd,
                              fallback is null ? AttestedOwnedWindow(request, result, target, hwnd) : null)))
                     {
@@ -252,7 +270,9 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         {
             result = observation
                 ? Refused(cancellationToken.IsCancellationRequested || IsRetired() ? "CANCELLED" : "TIMEOUT")
-                : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
+                : action
+                    ? SlotRefused("UNAVAILABLE")
+                    : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
         }
         catch (Exception)
         {
@@ -276,7 +296,11 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)
-            return observation ? Refused("CLEANUP_UNCONFIRMED") : NativeUiInvokeResult.CleanupUnconfirmed(result, observedInvoke);
+        {
+            if (observation) return Refused("CLEANUP_UNCONFIRMED");
+            if (!action) return NativeUiInvokeResult.CleanupUnconfirmed(result, observedInvoke);
+            result["cleanupUnconfirmed"] = true;
+        }
         return result;
     }
 
@@ -392,6 +416,23 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         try { await stream.CopyToAsync(Stream.Null, 4_096).ConfigureAwait(false); }
         catch (Exception) { }
     }
+
+    /// <summary>
+    /// A slot-level refusal of the action route. The slot speaks in its own suffixes; each
+    /// keeps its own meaning rather than collapsing into "the target moved".
+    /// </summary>
+    private static JsonObject SlotRefused(string suffix) => new()
+    {
+        ["status"] = "refused",
+        ["code"] = suffix switch
+        {
+            "DEBUG_SESSION_NOT_FOUND" => "DEBUG_SESSION_NOT_FOUND",
+            "BUSY" => NativeUiActionContract.RefusedBusy,
+            "CLEANUP_UNCONFIRMED" => NativeUiActionContract.RefusedCleanupUnconfirmed,
+            "TARGET_CHANGED" => NativeUiActionContract.RefusedTargetChanged,
+            _ => NativeUiActionContract.RefusedUnavailable,
+        },
+    };
 
     private static JsonObject TargetRequest(string operation, INativeUiProcessIdentity target, long hwnd) => new()
     {

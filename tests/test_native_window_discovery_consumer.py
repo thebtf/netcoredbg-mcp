@@ -1,5 +1,6 @@
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,7 @@ from .native_window_discovery_consumer import (
     TITLES,
     Call,
     ObservationError,
+    Oracle,
     Recorder,
     compare_facts,
     find_facts,
@@ -20,6 +22,29 @@ from .native_window_discovery_consumer import (
 )
 
 DIALOGS = {"modal": "DiscoveryModalWindow", "popup": "DiscoveryPopupWindow"}
+
+
+def test_oracle_publishes_one_sequence_after_previous_snapshot_unlocks(tmp_path, monkeypatch):
+    destination = tmp_path / "command.json"
+    destination.write_bytes(b'{"seq":1,"action":"open-popup"}')
+    original_replace = Path.replace
+    blocked = True
+
+    def replace_once(source, target):
+        nonlocal blocked
+        if blocked:
+            blocked = False
+            collision = PermissionError("command snapshot still open")
+            collision.winerror = 5
+            raise collision
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", replace_once)
+    oracle = Oracle(tmp_path)
+    oracle.sequence = 1
+    sequence = oracle.send("close-child")
+    assert json.loads(destination.read_bytes()) == {"seq": sequence, "action": "close-child"}
+    assert sequence == 2
 
 
 def result(name, envelope, *, text_only=False):

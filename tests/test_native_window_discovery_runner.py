@@ -1,10 +1,45 @@
 import asyncio
 import os
 import sys
+from subprocess import CompletedProcess
 
 import pytest
 
-from .native_window_discovery_runner import _confirm_windows_wait, managed, private_environment
+from . import native_window_discovery_runner as runner
+from .native_window_discovery_runner import (
+    _confirm_windows_wait,
+    fixture_runtime,
+    managed,
+    private_environment,
+)
+
+
+@pytest.mark.parametrize("major, selected", [(8, "8.0.34"), (10, "10.0.14")])
+def test_fixture_runtime_copies_the_requested_release(tmp_path, monkeypatch, major, selected):
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    dotnet = installed / "dotnet.exe"
+    dotnet.write_bytes(b"CLI")
+    (installed / "sdk").mkdir()
+    packs = ("host/fxr", "shared/Microsoft.NETCore.App", "shared/Microsoft.WindowsDesktop.App")
+    for component in packs:
+        for version in ("8.0.9", "8.0.34", "10.0.3", "10.0.14", "10.0.99-preview"):
+            path = installed / component / version
+            path.mkdir(parents=True)
+            (path / "version").write_text(version, encoding="ascii")
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *args, **kwargs: CompletedProcess(args, 0, stdout=b"")
+    )
+
+    runtime = fixture_runtime(dotnet, tmp_path / "isolated", major=major).parent
+
+    actual = {
+        file.relative_to(runtime).as_posix(): file.read_text(encoding="ascii")
+        for file in runtime.rglob("version")
+    }
+    assert actual == {f"{pack}/{selected}/version": selected for pack in packs}
+    assert not (runtime / "sdk").exists()
+
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows hosted process manager")
