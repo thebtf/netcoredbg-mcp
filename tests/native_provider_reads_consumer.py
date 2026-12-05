@@ -691,7 +691,8 @@ async def journey(
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke or assembled or action_repair else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
                     "NATIVE_DISCOVERY_IDLESS": "1" if idless else "0",
-                    **({"NATIVE_DISCOVERY_SELECTION_WITNESS": "1"} if action_repair else {}),
+                    **({"NATIVE_DISCOVERY_SELECTION_WITNESS": "1"}
+                       if action_repair or (assembled and framework == "winforms" and not fallback) else {}),
                     "NATIVE_DISCOVERY_EMPTY_READ": "1" if assembled or action_repair or selectors_only in ("provider-read-gaps", "provider-read-repair") else "0"},
             "pre_build": False,
             "stop_at_entry": False,

@@ -107,7 +107,8 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
     assembled = owned_patterns is not None
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
-    before = await oracle.sample(bound, wire.next_id)
+    legacy_winforms = assembled and recorder.framework == "winforms" and not fallback
+    before = await selection_sample(oracle, bound, wire.next_id, legacy_winforms=legacy_winforms)
     require(before["edges"] == {"triState": "On", "triTransitions": 0, "readOnlyValue": 4, "pointerDown": 0, "keyDown": 0} and
             (assembled or (before["selected"] == [2] and before["value"] == 0)),
             "fixture does not expose its initial edge states")
@@ -121,7 +122,8 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
 
     async def checked(tool, args):
         reply = await call(wire, tool, args)
-        return reply, await oracle.sample(bound, wire.next_id)
+        sample = await selection_sample(oracle, bound, wire.next_id, legacy_winforms=legacy_winforms)
+        return reply, sample
 
     states = []
     if repair and recorder.framework == "avalonia":
@@ -169,13 +171,14 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         check_batch = not repair or recorder.framework == "avalonia"
         if check_batch:
             await require_list_patterns(wire, oracle, bound, before)
-        batches = (([0, 2], "RePlAcE", [0, 2]), ([2, 1, 1], "ADD", [0, 1, 2])) if check_batch else ()
-        for indices, spelling, expected in batches:
+        batches = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD")) if check_batch else ()
+        for indices, spelling in batches:
             reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": indices, "mode": spelling})
-            require(not reply.error and reply.body == {"selected": len(indices), "selected_count": len(indices), "automationId": LIST,
-                    "indices": indices, "mode": spelling.lower(), "method": "SelectionItemPattern"}, f"wrong batch reply: {reply.envelope}")
-            require_receiver(before, after, "selected", "selectionChangedCount", expected)
-            note("ui_select_items", reply, {"reply": reply.body, "selected": after["selected"]})
+            facts_row = primary_selection_observation(
+                reply, before, after, indices, spelling.lower(), recorder.side,
+                legacy_winforms=legacy_winforms,
+            )
+            note("ui_select_items", reply, facts_row)
             before = after
         # The release validates indices one at a time. Retain a partial release write as a delta,
         # never reproduce it in the native client or call it equivalent to zero changes.
@@ -605,11 +608,51 @@ async def require_list_patterns(wire, oracle, bound, previous):
                 "unqualified provider row; refusing to exercise a physical fallback")
 
 
+WINFORMS_REPLACE_ERROR = (
+    "FlaUI bridge error: Internal error: This WinForms list cannot replace the existing selection "
+    "safely. No items were changed."
+)
+
+
+async def selection_sample(oracle, bound, next_request, *, legacy_winforms):
+    if not legacy_winforms:
+        return await oracle.sample(bound, next_request)
+    sample = await oracle.snapshot(bound, next_request)
+    require(sample.get("winFormsAssemblyMajor") == 8, "wrong WinForms assembly for the paired fixture")
+    return require_selection_witness(sample, sample["patternControls"]["selected"])
+
+
+def primary_selection_observation(answer, before, after, indices, mode, side, *, legacy_winforms):
+    selected = set(before["selected"])
+    requested = set(indices)
+    expected = sorted(selected | requested if mode == "add" else requested)
+    notes = {}
+    if legacy_winforms and mode == "replace" and selected - requested:
+        if side == "candidate" and answer.error == WINFORMS_REPLACE_ERROR:
+            require(after == before, "refused replacement changed WinForms or a sibling")
+            return {"reply": {"error": answer.error}, "selected": after["selected"],
+                    "difference": "stock-provider-replacement-refused"}
+        if side == "reference" and after["selected"] != expected:
+            expected = sorted(selected | requested)
+            notes["difference"] = "released-provider-kept-old-selection"
+    reply = {"selected": len(indices), "selected_count": len(indices), "automationId": LIST,
+             "indices": indices, "mode": mode, "method": "SelectionItemPattern"}
+    require(answer.error is None and answer.body == reply and type(answer.body["selected"]) is int,
+            f"selection reply: {answer.envelope}")
+    require_receiver(before, after, "selected", "selectionChangedCount", expected)
+    return {"reply": reply, "selected": after["selected"], **notes}
+
+
 async def observe_selection(wire, oracle, bound, previous, calls, facts, fallback, side, check_envelope, framework, *, assembled=False):
+    legacy_winforms = assembled and framework == "winforms" and not fallback
+
+    async def sample_selection():
+        return await selection_sample(oracle, bound, wire.next_id, legacy_winforms=legacy_winforms)
+
     async def read_selection(sample):
         response = await call(wire, "ui_get_selected_item", {"automation_id": LIST, "root_id": "PatternGroup"})
         check_envelope(response, "running")
-        after = await oracle.sample(bound, wire.next_id)
+        after = await sample_selection()
         require(after == sample and response.error is None, "selection read refused or changed its receiver")
         indices = sample["selected"]
         if assembled:
@@ -638,22 +681,20 @@ async def observe_selection(wire, oracle, bound, previous, calls, facts, fallbac
         if mode is not None:
             args["mode"] = mode
         answer = await call(wire, "ui_select_items", args)
-        current = await oracle.sample(bound, wire.next_id)
-        refusal = selection_refusal(fallback, side, answer.error, previous, current)
-        check_envelope(answer, "running", error=refusal)
-        if refusal is not None:
-            reply = {"error": refusal}
+        current = await sample_selection()
+        if fallback:
+            refusal = selection_refusal(True, side, answer.error, previous, current)
+            evidence = {"reply": {"error": refusal}, "receiver": current["selected"]}
         else:
-            expected = sorted(set(previous["selected"]) | {index}) if mode == "add" else [index]
-            require_receiver(previous, current, "selected", "selectionChangedCount", expected)
-            reply = {"selected": 1, "indices": [index], "mode": mode or "replace",
-                     "method": "pattern" if fallback else "SelectionItemPattern"}
-            if not fallback:
-                reply.update(selected_count=1, automationId=LIST)
-            require(answer.body == reply and type(answer.body["selected"]) is int,
-                    f"selection reply: {answer.envelope}")
+            evidence = primary_selection_observation(
+                answer, previous, current, [index], mode or "replace", side,
+                legacy_winforms=legacy_winforms,
+            )
+            evidence["receiver"] = evidence.pop("selected")
+            refusal = evidence["reply"].get("error")
+        check_envelope(answer, "running", error=refusal)
         calls["ui_select_items"].append(answer)
-        facts["ui_select_items"].append({"reply": reply, "receiver": current["selected"]})
+        facts["ui_select_items"].append(evidence)
         await read_selection(current)
         previous = current
     return previous
@@ -846,8 +887,7 @@ async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previ
     else:
         refusal = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [0]})
         sample = await oracle.snapshot(bound, wire.next_id, label="selection-after-refusal")
-        error = "FlaUI bridge error: Internal error: This WinForms list cannot replace the existing selection safely. No items were changed."
-        check_envelope(refusal, "running", error=error)
+        check_envelope(refusal, "running", error=WINFORMS_REPLACE_ERROR)
         require(require_selection_witness(sample, [2]) == previous, "refused replacement changed a list or sibling")
         calls.append(refusal)
         batches = (([0], "add", [0, 2]), ([2, 0, 2], "RePlAcE", [0, 2]))

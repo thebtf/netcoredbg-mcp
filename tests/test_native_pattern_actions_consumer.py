@@ -238,6 +238,57 @@ def test_winforms_replacement_requires_native_and_managed_selection_to_agree():
         require_selection_witness({**sample, "nativeListSelection": [0, 2]}, [1])
 
 
+@pytest.mark.parametrize("side, retained, error, difference", [
+    ("reference", [0, 2], False, "released-provider-kept-old-selection"),
+    ("candidate", [2], True, "stock-provider-replacement-refused"),
+    ("candidate", [0], False, None),
+])
+def test_paired_old_winforms_keeps_provider_defect_distinct_from_replacement(
+    side, retained, error, difference,
+):
+    from types import SimpleNamespace
+
+    from . import native_pattern_actions_consumer as patterns
+
+    before = {**BASE, "selected": [2]}
+    after = {**before, "selected": retained, "selectionChangedCount": int(retained != [2])}
+    body = {"selected": 1, "selected_count": 1, "automationId": patterns.LIST,
+            "indices": [0], "mode": "replace", "method": "SelectionItemPattern"}
+    answer = SimpleNamespace(error=patterns.WINFORMS_REPLACE_ERROR if error else None,
+                             body={} if error else body, envelope={})
+
+    evidence = patterns.primary_selection_observation(
+        answer, before, after, [0], "replace", side, legacy_winforms=True,
+    )
+
+    assert evidence == {"reply": {"error": answer.error} if error else body, "selected": retained,
+                        **({"difference": difference} if difference else {})}
+
+
+@pytest.mark.parametrize("side, retained, error, legacy_winforms", [
+    ("candidate", [0, 2], False, True),  # A release false-success is still a native defect.
+    ("candidate", [0], True, True),  # No clean refusal after delivering any effect.
+    ("reference", [0, 1, 2], False, True),  # An unexpected additional row is not the known delta.
+    ("reference", [0, 2], False, False),
+])
+def test_paired_old_winforms_rejects_unexpected_effects(side, retained, error, legacy_winforms):
+    from types import SimpleNamespace
+
+    from . import native_pattern_actions_consumer as patterns
+
+    before = {**BASE, "selected": [2]}
+    after = {**before, "selected": retained, "selectionChangedCount": 1}
+    body = {"selected": 1, "selected_count": 1, "automationId": patterns.LIST,
+            "indices": [0], "mode": "replace", "method": "SelectionItemPattern"}
+    answer = SimpleNamespace(error=patterns.WINFORMS_REPLACE_ERROR if error else None,
+                             body={} if error else body, envelope={})
+
+    with pytest.raises(ObservationError):
+        patterns.primary_selection_observation(
+            answer, before, after, [0], "replace", side, legacy_winforms=legacy_winforms,
+        )
+
+
 def test_range_requires_real_effect_and_unchanged_siblings():
     result = {**BASE, "value": 3.5, "valueChangedCount": 1}
     require_receiver(BASE, result, "value", "valueChangedCount", 3.5)
