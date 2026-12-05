@@ -3118,34 +3118,46 @@ internal static partial class Program
                         : LegacyBoundedUtilityResponse(memory.Data!, state);
                 }
                 var legacyStop = name is StepOver or StepInto or StepOut or ContinueExecution ? new LegacyExecutionObservation() : null;
-                var result = name switch
+                var executionProgress = legacyStop is not null && LegacyCompat && context.Params.ProgressToken is { } executionToken
+                    ? new LegacyExecutionProgress(context.Server, executionToken) : null;
+                if (executionProgress is not null)
+                    await executionProgress.StartAsync(name, cancellationToken).ConfigureAwait(false);
+                Action? onAcknowledged = executionProgress is null ? null : executionProgress.Acknowledge;
+                var execution = name switch
                 {
-                    GetThreads => await GetThreadsAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetCallStack => await GetCallStackAsync(request, cancellationToken, includeLegacySource: true).ConfigureAwait(false),
-                    StepOver => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Over, cancellationToken, legacyStop).ConfigureAwait(false),
-                    StepInto => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Into, cancellationToken, legacyStop).ConfigureAwait(false),
-                    StepOut => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Out, cancellationToken, legacyStop).ConfigureAwait(false),
-                    PauseExecution => await PauseAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
-                    GetOutput => await GetOutputAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetOutputTail => await GetOutputAsync(request, cancellationToken, tail: true).ConfigureAwait(false),
-                    GetScopes => await GetScopesAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetVariables => await GetVariablesAsync(request, cancellationToken, legacy: true).ConfigureAwait(false),
-                    EvaluateExpression => await EvaluateExpressionAsync(request, cancellationToken).ConfigureAwait(false),
-                    SetVariable => await SetVariableAsync(request, cancellationToken).ConfigureAwait(false),
-                    ConfigureExceptions => await ConfigureExceptionsAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
-                    GetExceptionInfo => await GetExceptionInfoAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetStopContext => await GetCompositeContextAsync(request, false, cancellationToken, legacy: true, expectedContext: exceptionContext!.Value.Context).ConfigureAwait(false),
-                    GetExceptionContext => await GetCompositeContextAsync(request, true, cancellationToken, legacy: true, expectedContext: exceptionContext!.Value.Context).ConfigureAwait(false),
-                    GetModules => await GetRuntimeInventoryAsync(request, modules: true, cancellationToken).ConfigureAwait(false),
-                    GetProgress => await GetRuntimeInventoryAsync(request, modules: false, cancellationToken).ConfigureAwait(false),
-                    GetLoadedSources => await GetLoadedSourcesAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetStepInTargets => await GetStepInTargetsAsync(request, cancellationToken).ConfigureAwait(false),
-                    AddBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: false, breakpointLines).ConfigureAwait(false),
-                    RemoveBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: true, breakpointLines).ConfigureAwait(false),
-                    ContinueExecution => await ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken, legacyStop,
-                        traceResumePending, traceResumeRevision).ConfigureAwait(false),
-                    _ => throw new InvalidOperationException(),
+                    StepOver => StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Over, cancellationToken, legacyStop, onAcknowledged),
+                    StepInto => StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Into, cancellationToken, legacyStop, onAcknowledged),
+                    StepOut => StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Out, cancellationToken, legacyStop, onAcknowledged),
+                    ContinueExecution => ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken, legacyStop,
+                        traceResumePending, traceResumeRevision, onAcknowledged),
+                    _ => default,
                 };
+                var result = legacyStop is not null
+                    ? executionProgress is null ? await execution.ConfigureAwait(false)
+                        : await executionProgress.TrackAsync(execution, cancellationToken).ConfigureAwait(false)
+                    : name switch
+                    {
+                        GetThreads => await GetThreadsAsync(request, cancellationToken).ConfigureAwait(false),
+                        GetCallStack => await GetCallStackAsync(request, cancellationToken, includeLegacySource: true).ConfigureAwait(false),
+                        PauseExecution => await PauseAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
+                        GetOutput => await GetOutputAsync(request, cancellationToken).ConfigureAwait(false),
+                        GetOutputTail => await GetOutputAsync(request, cancellationToken, tail: true).ConfigureAwait(false),
+                        GetScopes => await GetScopesAsync(request, cancellationToken).ConfigureAwait(false),
+                        GetVariables => await GetVariablesAsync(request, cancellationToken, legacy: true).ConfigureAwait(false),
+                        EvaluateExpression => await EvaluateExpressionAsync(request, cancellationToken).ConfigureAwait(false),
+                        SetVariable => await SetVariableAsync(request, cancellationToken).ConfigureAwait(false),
+                        ConfigureExceptions => await ConfigureExceptionsAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
+                        GetExceptionInfo => await GetExceptionInfoAsync(request, cancellationToken).ConfigureAwait(false),
+                        GetStopContext => await GetCompositeContextAsync(request, false, cancellationToken, legacy: true, expectedContext: exceptionContext!.Value.Context).ConfigureAwait(false),
+                        GetExceptionContext => await GetCompositeContextAsync(request, true, cancellationToken, legacy: true, expectedContext: exceptionContext!.Value.Context).ConfigureAwait(false),
+                        GetModules => await GetRuntimeInventoryAsync(request, modules: true, cancellationToken).ConfigureAwait(false),
+                        GetProgress => await GetRuntimeInventoryAsync(request, modules: false, cancellationToken).ConfigureAwait(false),
+                        GetLoadedSources => await GetLoadedSourcesAsync(request, cancellationToken).ConfigureAwait(false),
+                        GetStepInTargets => await GetStepInTargetsAsync(request, cancellationToken).ConfigureAwait(false),
+                        AddBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: false, breakpointLines).ConfigureAwait(false),
+                        RemoveBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: true, breakpointLines).ConfigureAwait(false),
+                        _ => throw new InvalidOperationException(),
+                    };
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 gateHeld = true;
                 if (!string.Equals(_legacySessionId, sessionId, StringComparison.Ordinal))
@@ -7429,7 +7441,7 @@ internal static partial class Program
             RequestId requestId,
             DapStepKind kind,
             CancellationToken cancellationToken,
-            LegacyExecutionObservation? legacyStop = null)
+            LegacyExecutionObservation? legacyStop = null, Action? onAcknowledged = null)
         {
             var tool = kind switch
             {
@@ -7469,8 +7481,8 @@ internal static partial class Program
                 }
 
                 var stepOver = arguments.TargetId is { } target
-                    ? await session.StepIntoTargetAsync(arguments.ThreadId, target, arguments.InspectionContextId!, operation.Token).ConfigureAwait(false)
-                    : await session.StepForOptionalThreadAsync(arguments.ThreadId, kind, operation.Token).ConfigureAwait(false);
+                    ? await session.StepIntoTargetAsync(arguments.ThreadId, target, arguments.InspectionContextId!, operation.Token, onAcknowledged).ConfigureAwait(false)
+                    : await session.StepForOptionalThreadAsync(arguments.ThreadId, kind, operation.Token, onAcknowledged).ConfigureAwait(false);
                 if (stepOver.Outcome == DapStepOverOutcome.Unsupported)
                     return Error("dap_step_targets_unsupported", "DAP_STEP_TARGETS_UNSUPPORTED");
                 if (stepOver.Outcome == DapStepOverOutcome.Refused)
@@ -7611,7 +7623,7 @@ internal static partial class Program
             CancellationToken cancellationToken,
             LegacyExecutionObservation? legacyStop = null,
             TaskCompletionSource<bool>? pendingResume = null,
-            long pauseRevision = 0)
+            long pauseRevision = 0, Action? onAcknowledged = null)
         {
             if (!TryReadContinueArguments(request.Arguments, out var arguments))
             {
@@ -7645,7 +7657,7 @@ internal static partial class Program
 
                 var started = Stopwatch.GetTimestamp();
                 var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token,
-                    classifyLegacyTrace: legacyStop is not null).ConfigureAwait(false);
+                    classifyLegacyTrace: legacyStop is not null, onAcknowledged: onAcknowledged).ConfigureAwait(false);
                 closeAfterLease = continued.RequiresDrain;
                 if (legacyStop is not null)
                 {

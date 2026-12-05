@@ -1734,8 +1734,11 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
-      - name: Check execution progress on the controlled DAP transport
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyExecutionProgressTests'
+      - name: Check execution progress and adjacent motion contracts on the controlled DAP transport
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyExecutionProgressTests|FullyQualifiedName~ImplicitThread_ContinuedAndRestopCannotOvertakeAdmittedWrite|FullyQualifiedName~StepIntoTarget_ContinuedAndRestopCannotOvertakeAdmittedWrite|FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrame|FullyQualifiedName~LegacyLaunchProgressTests'
 
   content:
     name: NCD-043 / ${{ matrix.platform }}

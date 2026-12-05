@@ -77,7 +77,10 @@ internal static class LegacyLaunchProgress
         await ReportAsync(target, update, cancellationToken).ConfigureAwait(false);
     }
 
-    internal static async Task ReportAsync(LegacyLaunchTarget target, LegacyLaunchUpdate update,
+    internal static Task ReportAsync(LegacyLaunchTarget target, LegacyLaunchUpdate update, CancellationToken cancellationToken) =>
+        ReportAsync(target.Server, target.Token, update, cancellationToken);
+
+    internal static async Task ReportAsync(McpServer server, ProgressToken token, LegacyLaunchUpdate update,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -85,10 +88,10 @@ internal static class LegacyLaunchProgress
         bound.CancelAfter(NotificationTimeout);
         try
         {
-            await target.Server.SendNotificationAsync(NotificationMethods.ProgressNotification,
+            await server.SendNotificationAsync(NotificationMethods.ProgressNotification,
                 new ProgressNotificationParams
                 {
-                    ProgressToken = target.Token,
+                    ProgressToken = token,
                     Progress = new ProgressNotificationValue
                     {
                         Progress = update.Progress,
@@ -99,11 +102,11 @@ internal static class LegacyLaunchProgress
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            // The write exceeded the two-second transport bound; the launch proceeds without it.
+            // The write exceeded the two-second transport bound; the request proceeds without it.
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
-            // A progress update is advisory: losing it does not change the launch outcome.
+            // A progress update is advisory: losing it does not change the operation outcome.
         }
     }
 }

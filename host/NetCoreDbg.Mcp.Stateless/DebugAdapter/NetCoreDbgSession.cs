@@ -1926,14 +1926,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal Task<DapStepOverResult> StepOutAsync(int threadId, CancellationToken cancellationToken) =>
         StepAsync(threadId, DapStepKind.Out, cancellationToken);
 
-    internal Task<DapStepOverResult> StepForOptionalThreadAsync(int? threadId, DapStepKind kind, CancellationToken cancellationToken) =>
-        StepAsync(threadId, kind, cancellationToken);
+    internal Task<DapStepOverResult> StepForOptionalThreadAsync(int? threadId, DapStepKind kind, CancellationToken cancellationToken,
+        Action? onAcknowledged = null) =>
+        StepAsync(threadId, kind, cancellationToken, onAcknowledged: onAcknowledged);
 
-    internal Task<DapStepOverResult> StepIntoTargetAsync(int? threadId, int targetId, string inspectionContextId, CancellationToken cancellationToken) =>
-        StepAsync(threadId, DapStepKind.Into, cancellationToken, targetId, inspectionContextId);
+    internal Task<DapStepOverResult> StepIntoTargetAsync(int? threadId, int targetId, string inspectionContextId, CancellationToken cancellationToken,
+        Action? onAcknowledged = null) =>
+        StepAsync(threadId, DapStepKind.Into, cancellationToken, targetId, inspectionContextId, onAcknowledged);
 
     private async Task<DapStepOverResult> StepAsync(int? threadId, DapStepKind kind, CancellationToken cancellationToken,
-        int? targetId = null, string? inspectionContextId = null)
+        int? targetId = null, string? inspectionContextId = null, Action? onAcknowledged = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!TryAdmitExecution())
@@ -1963,7 +1965,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
 
                     selectedThreadId = resolved;
-                    active = new StepOverRecord(selectedThreadId, kind, cancellationToken);
+                    active = new StepOverRecord(selectedThreadId, kind, cancellationToken, onAcknowledged);
                     _activeStepOver = active;
                     _state = _state with { CurrentThreadId = null };
                     ClearCallStackEligibility();
@@ -2069,8 +2071,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         ContinueForOptionalThreadAsync(threadId, cancellationToken);
 
     internal Task<DapContinueResult> ContinueForOptionalThreadAsync(int? threadId, CancellationToken cancellationToken,
-        bool classifyLegacyTrace = false) =>
-        ContinueCoreAsync(threadId, cancellationToken, null, null, null, classifyLegacyTrace: classifyLegacyTrace);
+        bool classifyLegacyTrace = false, Action? onAcknowledged = null) =>
+        ContinueCoreAsync(threadId, cancellationToken, null, null, null, classifyLegacyTrace: classifyLegacyTrace, onAcknowledged: onAcknowledged);
 
     internal Task<DapContinueResult> ContinueTracepointAsync(int threadId, string expectedContext,
         TaskCompletionSource<bool> admissionFinished, long breakpointRevision, CancellationToken cancellationToken,
@@ -2082,7 +2084,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private async Task<DapContinueResult> ContinueCoreAsync(int? threadId, CancellationToken cancellationToken,
         string? expectedContext, TaskCompletionSource<bool>? admissionFinished, long? breakpointRevision,
-        bool acknowledgementOnly = false, bool classifyLegacyTrace = false)
+        bool acknowledgementOnly = false, bool classifyLegacyTrace = false, Action? onAcknowledged = null)
     {
         if (cancellationToken.IsCancellationRequested || !TryAdmitExecution())
         {
@@ -2113,7 +2115,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
 
                     selectedThreadId = resolved;
-                    active = new ContinueRecord(selectedThreadId, cancellationToken) { ClassifyLegacyTrace = classifyLegacyTrace };
+                    active = new ContinueRecord(selectedThreadId, cancellationToken, onAcknowledged) { ClassifyLegacyTrace = classifyLegacyTrace };
                     if (acknowledgementOnly) { active.QuickPause = _quickPauseRecord; active.QuickContext = expectedContext; }
                     _activeContinue = active;
                     if (!acknowledgementOnly)
@@ -6894,7 +6896,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private sealed record DapPauseArguments([property: JsonPropertyName("threadId")] int ThreadId);
 
-    private sealed class StepOverRecord(int threadId, DapStepKind kind, CancellationToken callerCancellation) : IDisposable
+    private sealed class StepOverRecord(int threadId, DapStepKind kind, CancellationToken callerCancellation, Action? onAcknowledged) : IDisposable
     {
         private bool _acknowledged;
         private int _writeStarted;
@@ -6944,6 +6946,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (success)
             {
                 _acknowledged = true;
+                onAcknowledged?.Invoke();
             }
             else
             {
@@ -6989,7 +6992,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         Closing,
     }
 
-    private sealed class ContinueRecord(int threadId, CancellationToken callerCancellation) : IDisposable
+    private sealed class ContinueRecord(int threadId, CancellationToken callerCancellation, Action? onAcknowledged) : IDisposable
     {
         private int _writeStarted;
         private int _committedWrite;
@@ -7046,6 +7049,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (success)
             {
                 Acknowledged = true;
+                onAcknowledged?.Invoke();
                 if (ProtocolFailure is null && Outcome?.Outcome != DapContinueOutcome.Terminal && _stoppedCandidate is not null)
                 {
                     Outcome = _stoppedCandidate;

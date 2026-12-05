@@ -79,7 +79,9 @@ public sealed class LegacyExecutionProgressTests
             }
             finally { driver.ReleaseNextResponse(); }
             var result = Payload(await pending);
+            var repliesBeforeResult = received.Count;
             _ = Payload(await Call("get_debug_state", new JsonObject(), owner, "untokened-barrier", Observe));
+            Assert.Equal(repliesBeforeResult, received.Count);
             Assert.Equal("stopped", result["state"]?.GetValue<string>());
             Assert.Single(await driver.ReadNativeActionsAsync(token), item => item.Command == command);
             Assert.True(reportedWhileHeld, "The requesting MCP client did not receive progress while the adapter held the stop.");

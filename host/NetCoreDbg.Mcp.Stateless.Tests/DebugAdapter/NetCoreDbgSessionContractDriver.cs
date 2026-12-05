@@ -171,21 +171,21 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
 
     public async Task ContinueOptionalThreadAsync(CancellationToken cancellationToken)
     {
-        var method = RequireTaskMethod(_session.GetType(), "ContinueForOptionalThreadAsync", typeof(int?), typeof(CancellationToken));
-        _ = await AwaitAsyncResult(method.Invoke(_session, [null, cancellationToken]), "ContinueForOptionalThreadAsync", CancellationToken.None);
+        var method = RequireTaskMethod(_session.GetType(), "ContinueForOptionalThreadAsync", typeof(int?), typeof(CancellationToken), typeof(bool), typeof(Action));
+        _ = await AwaitAsyncResult(method.Invoke(_session, [null, cancellationToken, false, null]), "ContinueForOptionalThreadAsync", CancellationToken.None);
     }
 
     public async Task StepOptionalThreadAsync(CancellationToken cancellationToken)
     {
         var kind = RequireType(_session.GetType().Assembly, "NetCoreDbg.Mcp.Stateless.DebugAdapter.DapStepKind");
-        var method = RequireTaskMethod(_session.GetType(), "StepForOptionalThreadAsync", typeof(int?), kind, typeof(CancellationToken));
-        _ = await AwaitAsyncResult(method.Invoke(_session, [null, Enum.Parse(kind, "Over"), cancellationToken]), "StepForOptionalThreadAsync", CancellationToken.None);
+        var method = RequireTaskMethod(_session.GetType(), "StepForOptionalThreadAsync", typeof(int?), kind, typeof(CancellationToken), typeof(Action));
+        _ = await AwaitAsyncResult(method.Invoke(_session, [null, Enum.Parse(kind, "Over"), cancellationToken, null]), "StepForOptionalThreadAsync", CancellationToken.None);
     }
 
     public async Task StepIntoTargetAsync(string context, int targetId, CancellationToken cancellationToken)
     {
-        var method = RequireTaskMethod(_session.GetType(), "StepIntoTargetAsync", typeof(int?), typeof(int), typeof(string), typeof(CancellationToken));
-        _ = await AwaitAsyncResult(method.Invoke(_session, [null, targetId, context, cancellationToken]), "StepIntoTargetAsync", CancellationToken.None);
+        var method = RequireTaskMethod(_session.GetType(), "StepIntoTargetAsync", typeof(int?), typeof(int), typeof(string), typeof(CancellationToken), typeof(Action));
+        _ = await AwaitAsyncResult(method.Invoke(_session, [null, targetId, context, cancellationToken, null]), "StepIntoTargetAsync", CancellationToken.None);
     }
 
     public async Task<bool> AddBreakpointIsAddedAsync(string file, int line, CancellationToken cancellationToken)
