@@ -167,31 +167,16 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             // The pattern reported nothing usable; the released code falls through to the scan.
         }
 
-        var scanned = new List<AutomationElement>();
         var containerId = NativeUiInvokeCommand.ReadRuntimeId(container);
-        var incomplete = false;
-        foreach (var row in targets)
+        var scanned = NativeSelectionTargets.CollectCompleteSelection(targets, row =>
         {
-            try
-            {
-                if (!row.Patterns.SelectionItem.TryGetPattern(out var pattern)) continue;
-                if (!pattern.IsSelected.TryGetValue(out var selected)) { incomplete = true; continue; }
-                if (!selected) continue;
-                if (containerId.Length == 0) { incomplete = true; break; }
-                switch (NativeUiActionCommand.RowOwnerRefusal(automation, pid, containerId, row, pattern, boundary, enumerated: true))
-                {
-                    case null: scanned.Add(row); break;
-                    case "provider-other-element" or "ancestor-nested-selection": break;
-                    default: incomplete = true; break;
-                }
-            }
-            catch (Exception)
-            {
-                incomplete = true;
-            }
-        }
-        if (incomplete && scanned.Count == 0)
-            throw new InvalidOperationException("The selection could not be determined from the owned rows.");
+            if (!row.Patterns.SelectionItem.TryGetPattern(out var pattern)) return false;
+            var owner = containerId.Length == 0 ? "container-id-unreadable" :
+                NativeUiActionCommand.RowOwnerRefusal(automation, pid, containerId, row, pattern, boundary, enumerated: true);
+            if (owner is "provider-other-element" or "ancestor-nested-selection") return false;
+            if (!pattern.IsSelected.TryGetValue(out var selected)) return null;
+            return !selected ? false : owner is null ? true : null;
+        }) ?? throw new InvalidOperationException("The requested container's selection could not be determined.");
         return (scanned, NativeUiSelectionContract.MethodSelectionItemScan);
     }
 

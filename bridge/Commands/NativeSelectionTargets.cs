@@ -21,6 +21,18 @@ internal static class NativeSelectionTargets
             ? result : StockSelection.Contradiction;
     }
 
+    internal static List<T>? CollectCompleteSelection<T>(List<T> rows, Func<T, bool?> observed)
+    {
+        var selected = new List<T>();
+        foreach (var row in rows)
+        {
+            var state = observed(row);
+            if (state is null) return null;
+            if (state.Value) selected.Add(row);
+        }
+        return selected;
+    }
+
     internal static bool HasNearestOwner<T>(T row, Func<T, T?> parentOf, Func<T, Ancestor> classify)
         where T : class
     {

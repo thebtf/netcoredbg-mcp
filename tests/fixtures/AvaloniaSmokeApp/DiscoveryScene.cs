@@ -99,7 +99,8 @@ internal sealed class DiscoveryScene
             }
             // The released bridge-less reader resolves this subtree again for individual properties.
             // Its scoped marker reads must not re-enumerate unrelated pattern controls.
-            content = new StackPanel { Children = { new DiscoveryRoot(role, markers), _patterns.Root } };
+            var groups = new StackPanel { Children = { new DiscoveryRoot(role, markers), _patterns.Root } };
+            content = new DiscoveryRoot(role, groups, "ProviderSelectorRoot");
             height = 420;
         }
         else
@@ -458,13 +459,13 @@ internal sealed class DiscoveryScene
 /// </summary>
 internal sealed class DiscoveryRoot : ContentControl
 {
-    public DiscoveryRoot(string role, Control content)
+    public DiscoveryRoot(string role, Control content, string automationId = DiscoveryContract.RootAutomationId)
     {
         HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Left;
         VerticalContentAlignment = Avalonia.Layout.VerticalAlignment.Top;
         Content = content;
-        AutomationProperties.SetAutomationId(this, DiscoveryContract.RootAutomationId);
-        AutomationProperties.SetName(this, DiscoveryContract.RootAutomationId);
+        AutomationProperties.SetAutomationId(this, automationId);
+        AutomationProperties.SetName(this, automationId);
     }
 
     protected override AutomationPeer OnCreateAutomationPeer() => new DiscoveryRootPeer(this);

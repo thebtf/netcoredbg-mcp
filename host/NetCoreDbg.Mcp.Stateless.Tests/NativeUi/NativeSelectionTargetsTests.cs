@@ -57,6 +57,17 @@ public sealed class NativeSelectionTargetsTests
         Assert.Equal(expected, observation.ToString());
     }
 
+    [Theory]
+    [InlineData("?A")]
+    [InlineData("A?")]
+    public void SelectionScanNeverReturnsAPartialFirstRowOrCount(string observations)
+    {
+        Assert.Null(NativeSelectionTargets.CollectCompleteSelection(observations.ToList(),
+            row => row == '?' ? null : true));
+        Assert.Equal(new[] { 'A', 'C' }, NativeSelectionTargets.CollectCompleteSelection(new List<char> { 'A', 'B', 'C' },
+            row => row != 'B'));
+    }
+
     [Fact]
     public void DirectRowsWinWithoutReadingDescendantsOrSelectionPatterns()
     {

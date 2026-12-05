@@ -475,6 +475,10 @@ def require_property_from_fixture(facts: dict, name: str, expected: str) -> dict
     return facts
 
 
+def selector_precedence_root(framework):
+    return "ProviderSelectorRoot" if framework == "avalonia" else ROOT_ID
+
+
 def selected_xpath_cases(fallback):
     root = "PatternGroup"
     yield "xpath", {"automation_id": patterns.LIST, "root_id": root, "xpath": "//*[@AutomationId='AbsentList']"}
@@ -580,8 +584,9 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
             require_text_from_fixture(data, expected)
             return data
 
-        by_id = {"automation_id": TEXT_AUTOMATION_ID, "name": sibling_name, "xpath": xpath, "root_id": ROOT_ID}
-        by_xpath = {"name": expected_text, "xpath": xpath, "root_id": ROOT_ID}
+        root = selector_precedence_root(recorder.framework)
+        by_id = {"automation_id": TEXT_AUTOMATION_ID, "name": sibling_name, "xpath": xpath, "root_id": root}
+        by_xpath = {"name": expected_text, "xpath": xpath, "root_id": root}
 
         def conjunction_miss(answer):
             data = property_facts(answer)
@@ -592,7 +597,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
                         f"blocked response did not describe the original selector: {data}")
             return data
 
-        await record(prop, {"action": "read", "property": "Name", **sibling_selector, "root_id": ROOT_ID},
+        await record(prop, {"action": "read", "property": "Name", **sibling_selector, "root_id": root},
                      value("Name", sibling_name), "conflict-control")
         await record(prop, {"action": "read", "property": "Name", **by_id}, conjunction_miss, "conflicting-id-and-name")
         await record(prop, {"action": "read", "property": "Text", **by_id}, value("Text", expected_text), "text-id-first")

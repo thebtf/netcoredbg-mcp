@@ -543,7 +543,9 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             if (!owner.Properties.ProcessId.TryGetValue(out var pid)) return "provider-pid-unreadable";
             if (pid != processId) return "provider-other-process";
-            return NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(containerId) ? null : "provider-other-element";
+            var ownerId = NativeUiInvokeCommand.ReadRuntimeId(owner);
+            return ownerId.Length == 0 ? "provider-id-unreadable" :
+                ownerId.AsSpan().SequenceEqual(containerId) ? null : "provider-other-element";
         }
         if (!enumerated) return "provider-absent";
 

@@ -235,6 +235,30 @@ def test_scoped_read_criterion_cannot_borrow_a_missing_marker_read(gap):
             replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate")
 
 
+@pytest.mark.parametrize("root", ["ProviderSelectorRoot", "ScopedRoot"])
+def test_avalonia_precedence_cannot_borrow_the_marker_only_scope(root):
+    from .native_provider_evidence import replay_read_rows
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"selected": [2]}}
+    selector = {"automation_id": "PatternItem2", "root_id": root}
+    args = {"action": "read", "property": "Name", **selector}
+    facts = {"status": "PASS", "property": "Name", "value": "Pattern item 2", "selector": selector}
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_property", "arguments": args}
+    pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": facts})
+    stage = "selector-precedence/tool:ui_property/conflict-control"
+    rows = {stage: {"calls": [pair], "facts": facts}}
+    journal = [{"label": "selector-precedence/ui_property/conflict-control", "nextRequest": 11,
+                "observation": {**fixture, "seq": 4}}], state(fixture, required=("main",))
+    if root == "ProviderSelectorRoot":
+        assert replay_read_rows(rows, journal, fixture, "avalonia", "primary", "candidate") == {stage}
+    else:
+        with pytest.raises(ValueError, match="common root"):
+            replay_read_rows(rows, journal, fixture, "avalonia", "primary", "candidate")
+
+
 @pytest.mark.parametrize(("variant", "gap"), [(variant, gap) for variant in ("action", "property")
                                                  for gap in (None, "accepted", "next-step")] + [("action", "wrong-action")])
 def test_replayed_invalid_input_keeps_released_recovery_fields(variant, gap):

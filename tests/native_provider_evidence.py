@@ -702,6 +702,9 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
         if stage in empty_reads:
             require(arguments == empty_reads[stage] and fixture.get("emptyReadMarker") == {
                     "automationId": reads.EMPTY_READ_MARKER_ID, "text": ""}, f"{stage}: no exact present empty receiver")
+        if stage.startswith("selector-precedence/"):
+            require(arguments.get("root_id") == reads.selector_precedence_root(framework),
+                    f"{stage}: precedence must observe both fixtures under the common root")
         answer = released_provider_call(pair)
         reads.require_envelope(answer, "running", error=answer.error)
         variant = stage.rsplit("/", 1)[-1]
