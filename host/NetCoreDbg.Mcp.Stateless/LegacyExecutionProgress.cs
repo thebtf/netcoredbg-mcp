@@ -5,14 +5,15 @@ using ModelContextProtocol.Server;
 
 namespace NetCoreDbg.Mcp.Stateless;
 
-internal sealed class LegacyExecutionProgress(McpServer server, ProgressToken token)
+internal sealed class LegacyExecutionProgress(McpServer server, ProgressToken token) : IDisposable
 {
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
     private readonly TaskCompletionSource _acknowledged = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource _finishedWaiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _finishedWaiting = new();
 
     internal void Acknowledge() => _acknowledged.TrySetResult();
-    internal void FinishWaiting() => _finishedWaiting.TrySetResult();
+    internal void FinishWaiting() => _finishedWaiting.Cancel();
+    public void Dispose() => _finishedWaiting.Dispose();
 
     internal Task StartAsync(string tool, CancellationToken cancellationToken) =>
         ReportAsync(0, tool + "...", cancellationToken);
@@ -25,39 +26,31 @@ internal sealed class LegacyExecutionProgress(McpServer server, ProgressToken to
         {
             var started = Stopwatch.GetTimestamp();
             await ReportAsync(30, "Waiting for stop event...", cancellationToken).ConfigureAwait(false);
-            var stop = Task.WhenAny(_finishedWaiting.Task, completion);
-            using var timerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            while (!stop.IsCompleted && !cancellationToken.IsCancellationRequested)
+            using var timerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _finishedWaiting.Token);
+            while (!completion.IsCompleted && !timerCancellation.IsCancellationRequested)
             {
                 var tick = Task.Delay(HeartbeatInterval, timerCancellation.Token);
-                if (await Task.WhenAny(stop, tick).ConfigureAwait(false) != tick || stop.IsCompleted || tick.IsCanceled)
+                if (await Task.WhenAny(completion, tick).ConfigureAwait(false) != tick || completion.IsCompleted || tick.IsCanceled)
                 {
                     timerCancellation.Cancel();
                     break;
                 }
                 var elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
-                await ReportAsync(30, FormattableString.Invariant($"Still waiting... ({elapsed:0}s)"), cancellationToken)
+                await ReportAsync(30, FormattableString.Invariant($"Still waiting... ({elapsed:0}s)"), timerCancellation.Token)
                     .ConfigureAwait(false);
             }
         }
 
-        var result = await completion.ConfigureAwait(false);
-        if (!_acknowledged.Task.IsCompletedSuccessfully || result.IsError == true || result.StructuredContent is not { } content)
-            return result;
-        var kind = content.GetProperty("kind").GetString();
-        var terminal = kind switch
-        {
-            "continue_stopped" => "Program stopped: " + (content.GetProperty("reason").GetString() ?? "unknown"),
-            "step_over_success" or "step_into_success" or "step_out_success" => "Program stopped: step",
-            "continue_terminal" or "step_into_terminal" or "step_out_terminal" =>
-                $"Program terminated (exit code: {(content.TryGetProperty("exitCode", out var exit) ? exit.GetRawText() : "None")})",
-            "continue_timed_out" or "step_into_timed_out" or "step_out_timed_out" =>
-                "Timed out waiting (30s) — program still running",
-            _ => null,
-        };
-        if (terminal is not null)
-            await ReportAsync(100, terminal, cancellationToken).ConfigureAwait(false);
-        return result;
+        return await completion.ConfigureAwait(false);
+    }
+
+    internal Task ReportResultAsync(string state, string? reason, bool timedOut, int? exitCode, CancellationToken cancellationToken)
+    {
+        if (!_acknowledged.Task.IsCompletedSuccessfully) return Task.CompletedTask;
+        var message = timedOut ? "Timed out waiting (30s) — program still running"
+            : state == "terminated" ? $"Program terminated (exit code: {exitCode?.ToString() ?? "None"})"
+            : "Program stopped: " + (reason ?? "unknown");
+        return ReportAsync(100, message, cancellationToken);
     }
 
     private async Task ReportAsync(float progress, string message, CancellationToken cancellationToken)

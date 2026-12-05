@@ -24,27 +24,31 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
         var wrap = gate.GetMethod("Wrap", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var wire = new DuplexChannel();
         await using var stdout = new HeldFirstWrite();
-        await using var sender = new StreamServerTransport(wire.ServerInputStream, stdout);
+        var sender = new StreamServerTransport(wire.ServerInputStream, stdout);
+        await using var server = McpServer.Create(sender, new McpServerOptions());
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var caller = new CancellationTokenSource();
         using var queued = new CancellationTokenSource();
-        McpMessageHandler Send(JsonRpcMessage message) => (McpMessageHandler)wrap.Invoke(instance,
-            [(McpMessageHandler)((_, ct) => sender.SendMessageAsync(message, ct))])!;
-        var notification = Send(new JsonRpcNotification { Method = NotificationMethods.ProgressNotification });
-        var abandoned = Send(new JsonRpcNotification { Method = "abandoned" });
-        var reply = Send(new JsonRpcResponse { Id = new RequestId("operation"), Result = new JsonObject() });
-        var first = notification(null!, caller.Token);
+        var send = (McpMessageHandler)wrap.Invoke(instance,
+            [(McpMessageHandler)((context, ct) => sender.SendMessageAsync(context.JsonRpcMessage, ct))])!;
+        var notification = new MessageContext(server, new JsonRpcNotification { Method = NotificationMethods.ProgressNotification });
+        var abandoned = new MessageContext(server, new JsonRpcNotification { Method = "abandoned" });
+        var reply = new MessageContext(server, new JsonRpcResponse { Id = new RequestId("operation"), Result = new JsonObject() });
+        var first = send(notification, caller.Token);
+        Task second;
         try
         {
             await stdout.PayloadWritten.Task.WaitAsync(deadline.Token);
-            var blocked = abandoned(null!, queued.Token);
+            var blocked = send(abandoned, queued.Token);
             caller.Cancel();
             queued.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked.WaitAsync(deadline.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(deadline.Token));
+            second = send(reply, deadline.Token);
+            Assert.False(second.IsCompleted, "The admitted frame still owns stdout after its progress caller stops waiting.");
         }
         finally { stdout.Release.TrySetResult(); }
-        await first.WaitAsync(deadline.Token);
-        await reply(null!, deadline.Token);
+        await second.WaitAsync(deadline.Token);
         var frames = Encoding.UTF8.GetString(stdout.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(2, frames.Length);
         Assert.Equal(NotificationMethods.ProgressNotification, JsonNode.Parse(frames[0])?["method"]?.GetValue<string>());

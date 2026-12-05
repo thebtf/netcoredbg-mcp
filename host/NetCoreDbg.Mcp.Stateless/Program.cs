@@ -3120,7 +3120,7 @@ internal static partial class Program
                         : LegacyBoundedUtilityResponse(memory.Data!, state);
                 }
                 var isExecution = name is StepOver or StepInto or StepOut or ContinueExecution;
-                var executionProgress = isExecution && LegacyCompat && context.Params.ProgressToken is { } executionToken
+                using var executionProgress = isExecution && LegacyCompat && context.Params.ProgressToken is { } executionToken
                     ? new LegacyExecutionProgress(context.Server, executionToken) : null;
                 var legacyStop = isExecution ? new LegacyExecutionObservation { Progress = executionProgress } : null;
                 if (executionProgress is not null)
@@ -3379,24 +3379,31 @@ internal static partial class Program
                     return LegacyResponse(new { total_lines = content.GetProperty("totalLines"), returned_lines = content.GetProperty("returnedLines"), output = content.GetProperty("output") }, observedState);
                 if (name == PauseExecution && kind == "pause_acknowledged")
                     return LegacyResponse(new { success = true, threadId = content.GetProperty("threadId") }, observedState);
-                if ((name == StepInto && kind == "step_into_success") || (name == StepOut && kind == "step_out_success")
-                    || (name == StepOver && kind == "step_over_success"))
-                    return LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null,
-                        CurrentLegacyLocation(sessionId, legacyStop!));
-                if ((name == StepInto && kind == "step_into_terminal") || (name == StepOut && kind == "step_out_terminal"))
-                    return LegacyExecution("terminated", null, null, false,
-                        content.TryGetProperty("exitCode", out var stepExit) ? stepExit.GetInt32() : null);
-                if ((name == StepInto && kind == "step_into_timed_out") || (name == StepOut && kind == "step_out_timed_out"))
-                    return LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null);
-                if (name == ContinueExecution && kind == "continue_stopped")
-                    return LegacyExecution("stopped", content.GetProperty("reason").GetString(),
+                var motion = (name, kind) switch
+                {
+                    (StepInto, "step_into_success") or (StepOut, "step_out_success") or (StepOver, "step_over_success") =>
+                        LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null,
+                            CurrentLegacyLocation(sessionId, legacyStop!)),
+                    (ContinueExecution, "continue_stopped") => LegacyExecution("stopped", content.GetProperty("reason").GetString(),
                         content.TryGetProperty("threadId", out var thread) ? thread.GetInt32() : null, false, null,
-                        CurrentLegacyLocation(sessionId, legacyStop!));
-                if (name == ContinueExecution && kind == "continue_terminal")
-                    return LegacyExecution("terminated", null, null, false,
-                        content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null);
-                if (name == ContinueExecution && kind == "continue_timed_out")
-                    return LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null);
+                        CurrentLegacyLocation(sessionId, legacyStop!)),
+                    (StepInto, "step_into_terminal") or (StepOut, "step_out_terminal") or (ContinueExecution, "continue_terminal") =>
+                        LegacyExecution("terminated", null, null, false, content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null),
+                    (StepInto, "step_into_timed_out") or (StepOut, "step_out_timed_out") or (ContinueExecution, "continue_timed_out") =>
+                        LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null),
+                    _ => null,
+                };
+                if (motion is not null)
+                {
+                    if (executionProgress is not null)
+                    {
+                        _legacyGate.Release();
+                        gateHeld = false;
+                        await executionProgress.ReportResultAsync(motion.state, motion.reason, motion.timed_out, motion.exit_code,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    return Result(motion, false);
+                }
                 return LegacyError($"Native operation outcome: {kind ?? "unknown"}.", observedState);
             }
             finally
@@ -5521,11 +5528,11 @@ internal static partial class Program
             return LegacyError(error ?? "Native operation did not complete successfully.", state);
         }
 
-        private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode,
+        private static LegacyExecutionContent LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode,
             LegacyExecutionLocation? location = null) =>
-            Result(new LegacyExecutionContent(state, reason, threadId, timedOut, exitCode,
+            new(state, reason, threadId, timedOut, exitCode,
                 timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
-                LegacyActions(state), location), false);
+                LegacyActions(state), location);
 
         private LegacyExecutionLocation? CurrentLegacyLocation(string sessionId, LegacyExecutionObservation observation) =>
             observation.Location is { } location && _sessions.TryGetValue(sessionId, out var current)
