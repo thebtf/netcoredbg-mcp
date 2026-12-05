@@ -10,7 +10,8 @@ from typing import cast
 
 from .installed_reference_consumer import CLIENT, PROTOCOL, Wire
 from .native_install_journey import Family, private_env
-from .native_install_runner import prepare, require, save
+from .native_install_preservation import run
+from .native_install_runner import prepare, require, save, sha256
 
 PLATFORMS = ("windows-x64", "linux-x64")
 SYMBOL = "RootComparisonMarker"
@@ -45,7 +46,7 @@ def locations(files: dict[str, list[str]]) -> list[dict]:
     ]
 
 
-async def source_call(wire: Wire, root: Path, name: str, **args) -> dict:
+async def source_call(wire: Wire, root: Path, name: str, /, **args) -> dict:
     call_id = await wire.begin("tools/call", {"name": name, "arguments": args})
     request = await wire.roots_request()
     await wire.send(id=request["id"], result={"roots": [{"uri": root.as_uri(), "name": root.name}]})
@@ -199,12 +200,32 @@ async def capture(platform):
         (root / f"root-{tag}", stage(root / f"root-{tag}", tag)) for tag in ("alpha", "beta")
     ]
     save(output / "fixtures.json", {str(path): files for path, files in fixtures})
+    native = Path(inputs["host"])
+    setup_dir = root / "stock-setup"
+    setup_dir.mkdir()
+    setup = await run(
+        native,
+        ["--legacy-compat", "--setup"],
+        cwd=setup_dir,
+        env=private_env(setup_dir, platform, sdk, native, True),
+    )
+    save(output / "stock-setup.json", setup)
+    require(setup["code"] == 0, "Could not provision verified stock debugger for reference startup")
+    config = json.loads(setup["stdout"])["mcpServers"]["netcoredbg"]
+    stock = Path(config["env"]["NETCOREDBG_PATH"]).resolve(strict=True)
+    require(
+        stock.is_relative_to(setup_dir / "home"),
+        "Unexpected adapter path outside the private setup",
+    )
+    save(output / "reference-startup.json", {"stockPath": str(stock), "stockSha256": sha256(stock)})
     failures = []
     for side, key in (("candidate", "host"), ("reference", "reference")):
         entry = Path(inputs[key])
         directory = root / side
         directory.mkdir()
         env = private_env(directory, platform, sdk, entry, side == "candidate")
+        if side == "reference":
+            env["NETCOREDBG_PATH"] = str(stock)
         try:
             await observe(side, entry, env, directory, output / side, fixtures)
         except (ValueError, OSError) as exc:
