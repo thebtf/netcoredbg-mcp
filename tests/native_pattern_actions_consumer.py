@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -107,34 +108,17 @@ def require_tri_transition(before, after, reply):
 
 
 def require_tri_cycle(states):
-    require(len(states) == 3 and set(states) == {"On", "Off", "Indeterminate"} and states[-1] == "On",
+    require(states == ["Indeterminate", "Off", "On"],
             "provider did not complete a three-state cycle")
 
 
 TRI_STATE_SELECTOR = {"automation_id": "PatternTriState"}
-TRI_STATE_WITNESS = "owned-provider-patterns/tri-edge"
 
 
 def has_tri_state_pattern(reply):
     body = reply.body
     return (not reply.error and body.get("found") is True and body.get("automationId") == "PatternTriState" and
             body.get("controlType") == "CheckBox" and isinstance(body.get("patterns"), list) and "Toggle" in body["patterns"])
-
-
-def has_owned_tri_state(report, bound):
-    require_invoke_window(report, bound)
-    reader = report.get("readerPid")
-    tri = report["tri"]
-    receiver = tri.get("receiver") or {}
-    runtime = receiver.get("runtimeId")
-    scoped = tri.get("scopedRuntimeId")
-    return (type(reader) is int and reader > 0 and reader != bound["pid"] and
-            all(type(tri.get(key)) is int and tri[key] == 1 for key in ("roots", "ids", "scoped")) and
-            tri.get("rootPid") == bound["pid"] and receiver.get("pid") == bound["pid"] and
-            isinstance(runtime, list) and isinstance(scoped, list) and 0 < len(runtime) <= 64 and
-            all(type(part) is int for part in runtime) and all(type(part) is int for part in scoped) and runtime == scoped and
-            receiver.get("automationId") == "PatternTriState" and receiver.get("type") == "ControlType.CheckBox" and
-            receiver.get("enabled") is True and receiver.get("hasPattern") is True)
 
 
 PRIMARY_SELECTION_EDGES = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD"), ([0, 99], None))
@@ -198,10 +182,10 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
     if assembled and recorder.framework == "avalonia" and not fallback:
         exact, after = await checked("ui_find_element", TRI_STATE_SELECTOR)
         require(after == before, "read-only three-state identity lookup changed a receiver")
-        report = await inspect_owned_patterns(bound, proof="TriState")
-        witness_log(directory, TRI_STATE_WITNESS, report, next_request=wire.next_id)
-        if not (has_owned_tri_state(report, bound) and has_tri_state_pattern(exact)):
-            note("ui_toggle", exact, {"cycleObserved": False, "provider": report["tri"],
+        # Both installed toggle implementations dispatch TogglePattern only; unlike legacy invoke,
+        # an unavailable provider cannot fall back to physical input.
+        if not has_tri_state_pattern(exact):
+            note("ui_toggle", exact, {"cycleObserved": False,
                                      "read": {k: exact.body.get(k) for k in ("automationId", "patterns", "status")}})
             cycles = 0
     for _ in range(cycles):
@@ -1112,6 +1096,52 @@ def can_invoke_released_button(report, selector):
                                       "type": "ControlType.Button", "enabled": True, "hasPattern": True})
 
 
+FALLBACK_INVOKE_WITNESS = "owned-provider-patterns/fallback-invoke"
+
+
+def pinned_fallback_receiver(report, selector, bound):
+    require_invoke_window(report, bound)
+    require(report.get("pywinauto") == "0.6.9" and report.get("selector") == selector and
+            type(report.get("readerPid")) is int and report["readerPid"] > 0 and report["readerPid"] != bound["pid"] and
+            type(report.get("matchCount")) is int and report["matchCount"] == 1,
+            "pinned fallback observer did not establish one exact selector")
+    receiver = report.get("receiver") or {}
+    require(receiver.get("pid") == bound["pid"] and receiver.get("automationId") == "PatternInvoke" and
+            receiver.get("name") == "Pattern action" and receiver.get("controlType") == "Button" and
+            receiver.get("wrapper") == "ButtonWrapper" and receiver.get("enabled") is True and receiver.get("hasPattern") is True,
+            "pinned fallback receiver is not an owned enabled InvokePattern ButtonWrapper")
+    root, scope, element = report.get("rootRuntimeId"), report.get("scopeRuntimeId"), receiver.get("runtimeId")
+    ids = (root, scope, element) if "root_id" in selector else (root, element)
+    require(all(isinstance(value, list) and 0 < len(value) <= 64 and all(type(part) is int for part in value)
+                for value in ids) and len({tuple(value) for value in ids}) == len(ids) and
+            ("root_id" in selector or scope is None), "pinned fallback scope or receiver runtime identity is missing or aliased")
+    return root, element
+
+
+async def inspect_pinned_fallback_receiver(bound, selector, site_packages):
+    from .native_target_binding_consumer import require_runner
+
+    require_runner(os.environ["GITHUB_SHA"])
+    script = Path(__file__).with_name("native_pywinauto_invoke_witness.py")
+    args = (sys._base_executable, "-I", str(script), str(site_packages), str(bound["pid"]), bound["started"],
+            bound["windows"]["main"]["hwnd"], json.dumps(selector))
+
+    def collect():
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                stdout, stderr = child.communicate(timeout=12)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                raise
+            require(child.returncode == 0, f"pinned fallback observer refused: {stderr[:512]!r}")
+            report = json.loads(stdout)
+            require(report.get("readerPid") == child.pid, "fallback witness is not from its supervised process")
+            return report
+
+    return await asyncio.to_thread(collect)
+
+
 async def require_released_invoke(report, selector, bound, refresh):
     require_invoke_window(report, bound)
     if refresh is not None and not can_invoke_released_button(report, selector):
@@ -1278,7 +1308,7 @@ async def inspect_owned_patterns(bound, *, proof=None):
     return json.loads(result.stdout)
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, assembled=False, named_only=False):
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, assembled=False, named_only=False, reference_site_packages=None):
     oracle = PatternOracle(directory, recorder.framework, edges=assembled)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
@@ -1290,11 +1320,13 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     calls = {tool: [] for tool in tools}
     facts = {tool: [] for tool in tools}
-    owned_patterns = None
+    pinned_fallback = assembled and fallback and recorder.framework == "avalonia" and recorder.side == "reference"
+    require(not pinned_fallback or reference_site_packages is not None, "missing pinned Avalonia reference environment")
     if not selection_only and not pins_only and not controls_only:
+        owned_patterns = pinned_identity = None
         cases = ([{"name": "Pattern action"}, {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}]
                  if named_only else [{"automation_id": "PatternInvoke"}])
-        if assembled:
+        if assembled and recorder.side == "reference" and not pinned_fallback:
             owned_patterns = await inspect_owned_patterns(bound)
             witness_log(directory, "owned-provider-patterns", owned_patterns, next_request=wire.next_id)
             require_invoke_window(owned_patterns, bound)
@@ -1314,8 +1346,15 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
 
         for args in cases:
             if assembled and recorder.side == "reference" and not (fallback and "xpath" in args):
-                invoke_witness = await require_released_invoke(
-                    invoke_witness, args, bound, refresh_invoke_witness if can_refresh else None)
+                if pinned_fallback:
+                    report = await inspect_pinned_fallback_receiver(bound, args, reference_site_packages)
+                    identity = pinned_fallback_receiver(report, args, bound)
+                    require(pinned_identity is None or pinned_identity == identity, "fallback invocation changed its original receiver")
+                    pinned_identity = identity
+                    witness_log(directory, FALLBACK_INVOKE_WITNESS, report, next_request=wire.next_id)
+                else:
+                    invoke_witness = await require_released_invoke(
+                        invoke_witness, args, bound, refresh_invoke_witness if can_refresh else None)
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
             xpath_refusal = fallback and "xpath" in args

@@ -543,10 +543,13 @@ def test_qualification_rejects_an_edge_selection_without_its_final_case(profile)
         replay_pattern_rows(rows, ([], {}), "wpf", profile, "candidate", qualifying=True)
 
 
-@pytest.mark.parametrize(("length", "witness_gap"), [(1, None), (3, None), (3, "valid"), (3, "missing"),
-                                                       (3, "stale"), (3, "duplicate"), (3, "other-element"),
-                                                       (3, "before-find-sample"), (3, "after-toggle-sample")])
-def test_a_cycle_requires_its_complete_transitions_and_owned_avalonia_witness(length, witness_gap):
+@pytest.mark.parametrize(("framework", "states", "valid"), [
+    ("wpf", ("Indeterminate", "Off", "On"), True),
+    ("avalonia", ("Indeterminate", "Off", "On"), True),
+    ("wpf", ("Indeterminate",), False),
+    ("avalonia", ("Off", "Indeterminate", "On"), False),
+])
+def test_a_cycle_requires_three_ordered_receiver_transitions(framework, states, valid):
     from .native_provider_evidence import replay_pattern_rows
     from .native_provider_reads_consumer import released_envelope
     from .native_window_discovery_consumer import state
@@ -555,7 +558,7 @@ def test_a_cycle_requires_its_complete_transitions_and_owned_avalonia_witness(le
     bound = state(fixture, required=("main",))
     samples, calls, facts = [], [], []
     args = {"automation_id": "PatternTriState"}
-    for index, choice in enumerate(("On", "Indeterminate", "Off", "On")[:length + 1]):
+    for index, choice in enumerate(("On", *states)):
         snapshot = {**fixture, "seq": 3 + index, "patternControls": {"edges": {"triState": choice, "triTransitions": index}}}
         samples.append({"label": "pattern-sample", "nextRequest": 10 + index, "observation": snapshot})
         if index:
@@ -566,27 +569,43 @@ def test_a_cycle_requires_its_complete_transitions_and_owned_avalonia_witness(le
             calls.append(pair)
             facts.append({"state": choice, "transitions": index})
     rows = {"edges/tool:ui_toggle": {"calls": calls, "facts": {"cases": facts}}}
-    if witness_gap is not None:
-        if witness_gap != "missing":
-            slot = {"before-find-sample": 0, "after-toggle-sample": 2}.get(witness_gap, 1)
-            samples.insert(slot, {"label": "owned-provider-patterns/tri-edge", "nextRequest": 9 if witness_gap == "stale" else 10,
-                               "observation": {"pid": bound["pid"], "started": bound["started"],
-                                               "hwnd": bound["windows"]["main"]["hwnd"], "readerPid": 123,
-                                               "tri": {"roots": 1, "rootPid": bound["pid"], "ids": 2 if witness_gap == "duplicate" else 1,
-                                                       "scoped": 1, "scopedRuntimeId": [42, 8 if witness_gap == "other-element" else 9],
-                                                       "receiver": {"pid": bound["pid"], "runtimeId": [42, 9],
-                                                                    "automationId": "PatternTriState", "type": "ControlType.CheckBox",
-                                                                    "enabled": True, "hasPattern": True}}}})
-        if witness_gap == "valid":
-            assert replay_pattern_rows(rows, (samples, bound), "avalonia", "primary", "candidate", qualifying=True) == set(rows)
-        else:
-            with pytest.raises(ValueError, match="three-state receiver witness"):
-                replay_pattern_rows(rows, (samples, bound), "avalonia", "primary", "candidate", qualifying=True)
-    elif length == 3:
-        assert replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate") == set(rows)
+    if valid:
+        assert replay_pattern_rows(rows, (samples, bound), framework, "primary", "candidate", qualifying=True) == set(rows)
     else:
         with pytest.raises(ValueError, match="three-state cycle"):
-            replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate")
+            replay_pattern_rows(rows, (samples, bound), framework, "primary", "candidate", qualifying=True)
+
+
+@pytest.mark.parametrize("gap", [None, "stale", "wrong-receiver", "fixture-reader", "duplicate", "wrong-scope", "old-reader"])
+def test_fallback_invoke_admission_keeps_the_live_owned_button(gap):
+    from .native_provider_evidence import replay_pinned_fallback_invokes
+    from .native_pywinauto_invoke_witness import SELECTORS
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3}
+    bound = state(fixture, required=("main",))
+    journal, calls = [], []
+    for request_id, selector in enumerate(SELECTORS, 10):
+        call = exchange(request_id)
+        call["request"]["params"] = {"name": "ui_invoke", "arguments": selector}
+        calls.append(call)
+        sample = {"label": "pattern-sample", "nextRequest": request_id, "observation": fixture}
+        receiver = {"pid": bound["pid"], "automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button",
+                    "wrapper": "ButtonWrapper", "runtimeId": [7, 8 if gap == "wrong-receiver" and request_id == 12 else 9],
+                    "enabled": True, "hasPattern": True}
+        report = {"pid": bound["pid"], "started": bound["started"], "hwnd": bound["windows"]["main"]["hwnd"],
+                  "readerPid": bound["pid"] if gap == "fixture-reader" else 123,
+                  "pywinauto": "0.6.8" if gap == "old-reader" else "0.6.9", "selector": selector,
+                  "rootRuntimeId": [7, 1], "scopeRuntimeId": [7, 1 if gap == "wrong-scope" else 2] if "root_id" in selector else None,
+                  "matchCount": 2 if gap == "duplicate" else 1, "receiver": receiver}
+        mark = {"label": "owned-provider-patterns/fallback-invoke", "nextRequest": request_id, "observation": report}
+        journal.extend([mark, sample] if gap == "stale" else [sample, mark])
+    journal.append({"label": "pattern-sample", "nextRequest": 13, "observation": fixture})
+    if gap:
+        with pytest.raises(ValueError, match="pinned fallback"):
+            replay_pinned_fallback_invokes({"calls": calls}, (journal, bound))
+    else:
+        replay_pinned_fallback_invokes({"calls": calls}, (journal, bound))
 
 
 @pytest.mark.parametrize("gap", [None, "copied-facts", "foreign-receiver", "stale-sample", "wrong-request"])
@@ -795,23 +814,24 @@ def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(
         review_capture(tmp_path, "c" * 40)
 
 
-@pytest.mark.parametrize("frameworks", [["wpf"], ["wpf", "avalonia"]])
-def test_wpf_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_path, frameworks):
+@pytest.mark.parametrize("framework", ["wpf", "avalonia"])
+@pytest.mark.parametrize("paired", [True, False])
+def test_single_framework_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_path, framework, paired):
     from .native_provider_evidence import review_capture
     from .native_replacement_verify import save
 
     sha = "a" * 40
     save(tmp_path / "identity.json", {"card": "NCD-030", "platform": "windows-x64", "sourceSha": sha,
-                                      "packageSha256": "b" * 64, "journey": "assembled-wpf-diagnostic",
-                                      "requestedReferenceFrameworks": frameworks,
+                                      "packageSha256": "b" * 64, "journey": f"assembled-{framework}-diagnostic",
+                                      "requestedReferenceFrameworks": [framework] if paired else ["wpf", "avalonia"],
                                       "requestedProfiles": ["primary", "fallback"]})
-    if frameworks != ["wpf"]:
-        with pytest.raises(ValueError, match="wrong paired WPF scope"):
+    if not paired:
+        with pytest.raises(ValueError, match="wrong paired diagnostic scope"):
             review_capture(tmp_path, sha)
         return
     report = review_capture(tmp_path, sha)
     assert report["productStatus"] == "NOT_QUALIFIED"
-    assert set(report["cells"]) == {"wpf/primary", "wpf/fallback"}
+    assert set(report["cells"]) == {f"{framework}/primary", f"{framework}/fallback"}
     assert all(not cell["matchedLocators"] for cell in report["cells"].values())
 
 

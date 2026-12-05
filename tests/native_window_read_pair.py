@@ -146,7 +146,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     boundary_diagnostic = card == "NCD-030" and provider_scope == "provider-boundaries"
     require(not boundary_diagnostic or (not provider_idle and profiles == ("primary",) and frameworks == reference_frameworks == ("wpf",)),
             "focused provider boundaries require both primary WPF peers")
-    assembled_fixtures = {"all": ("wpf", "winforms", "avalonia"), "wpf-assembled": ("wpf",)}
+    assembled_fixtures = {"all": ("wpf", "winforms", "avalonia"), "wpf-assembled": ("wpf",), "avalonia-assembled": ("avalonia",)}
     require(not provider_idle or (card == "NCD-030" and profiles == ("primary", "fallback")
             and frameworks == reference_frameworks == assembled_fixtures.get(provider_scope) and not candidate_slice),
             "assembled provider run requires both peers and backends on every selected framework")
@@ -169,7 +169,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         stamp["winforms10FixtureSha256"] = sha256(winforms10)
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
-    stamp["journey"] = (("assembled-wpf-diagnostic" if provider_scope == "wpf-assembled" else "assembled-provider-matrix")
+    assembled_diagnostic = {"wpf-assembled": "assembled-wpf-diagnostic", "avalonia-assembled": "assembled-avalonia-diagnostic"}
+    stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
@@ -274,7 +275,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 if stamp["journey"] == "sibling-window" and side == "candidate" and "reference" not in sides:
                     errors[label] = "published peer did not enter and act on the owned sibling; no candidate dispatch"
                     continue
-                first_provider = provider_idle and profile == "primary" and framework == "wpf"
+                first_provider = provider_idle and profile == "primary" and framework == frameworks[0]
                 if provider_idle and not first_provider and side not in idle_records:
                     errors[label] = "peer did not qualify the initial idle contract; target not admitted"
                     continue
@@ -307,12 +308,19 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             save(output / f"{label}-retired-reads.json", retired_read_facts(original_tool_pairs(wire.frames)))
 
                         stop_observer = retain_retired_reads
+                    cell_journey = callback
+                    if provider_idle and framework == "avalonia" and profile == "fallback" and side == "reference":
+                        from functools import partial
+
+                        site = (entry.parent.parent / "Lib/site-packages").resolve(strict=True)
+                        require(site.is_dir() and site.is_relative_to(scratch), "unowned Avalonia reference environment")
+                        cell_journey = partial(callback, reference_site_packages=site)
                     observed = asyncio.run(capture_side(
-                        side, framework, paths, root / workplace, output, {}, profile, journey=callback, tools=tools,
+                        side, framework, paths, root / workplace, output, {}, profile, journey=cell_journey, tools=tools,
                         at_idle=at_idle if first_provider else None,
                         after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
                         configured_bridge=profile == "configured-prior",
-                        archive_held_invoke=first_provider and side == "candidate",
+                        archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
                     ))
                     if provider_idle:
                         from .native_provider_coverage import indexed_calls, replay_selected_xpath
@@ -430,9 +438,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 if differences or missing or incomplete:
                     errors[name] = str({"differences": differences, "missingAnchors": sorted(missing), "incomplete": incomplete})
                 else:
-                    profile = name.split("/")[1]
-                    save(output / f"{profile}-comparison.json", cell)
-                    completed.add((profile, "wpf"))
+                    framework, profile = name.split("/")
+                    label = profile if framework == "wpf" else f"{profile}-{framework}"
+                    save(output / f"{label}-comparison.json", cell)
+                    completed.add((profile, framework))
     if (qualifying or lifetime_only) and (set(lifetime_results) != {"reference", "candidate"}
             or lifetime_results["reference"] != lifetime_results["candidate"]):
         errors["lifetimes"] = "incomplete or different installed-client EOF and session-retirement outcomes"

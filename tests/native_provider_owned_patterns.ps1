@@ -3,8 +3,7 @@ param(
     [Parameter(Mandatory)][Int64]$ExpectedStartTicks,
     [Parameter(Mandatory)][Int64]$WindowHandle,
     [switch]$SelectorFault,
-    [switch]$ReadMatches,
-    [switch]$TriState
+    [switch]$ReadMatches
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,13 +44,13 @@ function Get-NamedReceiver([string]$Id, [string]$Name, [Windows.Automation.Autom
             $receiver = $match
         }
         if ($match.Current.Name -ceq $Name)
-        { $names++ 
+        { $names++
         }
     }
     $scoped = if ($roots.Count -eq 1)
-    { $roots[0].FindAll($scope, $byId).Count 
+    { $roots[0].FindAll($scope, $byId).Count
     } else
-    { 0 
+    { 0
     }
     $observed = $null
     $patternObject = $null
@@ -139,41 +138,7 @@ if ($SelectorFault)
     $report['rootId'] = $roots[0].Current.AutomationId
     $report['readMatches'] = $names
     $report['windowMatches'] = $all
-} elseif ($TriState)
-{
-    $id = [Windows.Automation.AutomationElement]::AutomationIdProperty
-    $scope = [Windows.Automation.TreeScope]::Descendants
-    $exact = [Windows.Automation.PropertyCondition]::new($id, 'PatternTriState')
-    $roots = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'PatternGroup'))
-    $matches = $window.FindAll($scope, $exact)
-    $tri = [ordered]@{ roots = $roots.Count; ids = $matches.Count; scoped = 0; rootPid = $null;
-                       scopedRuntimeId = $null; receiver = $null }
-    if ($roots.Count -eq 1)
-    {
-        $tri['rootPid'] = $roots[0].Current.ProcessId
-        if ($tri['rootPid'] -eq $TargetPid)
-        {
-            $scoped = $roots[0].FindAll($scope, $exact)
-            $tri['scoped'] = $scoped.Count
-            if ($scoped.Count -eq 1 -and $scoped[0].Current.ProcessId -eq $TargetPid)
-            {
-                $tri['scopedRuntimeId'] = $scoped[0].GetRuntimeId()
-            }
-        }
-    }
-    if ($matches.Count -eq 1 -and $matches[0].Current.ProcessId -eq $TargetPid)
-    {
-        $receiver = $matches[0]
-        $pattern = $null
-        $tri['receiver'] = [ordered]@{ pid = $receiver.Current.ProcessId; runtimeId = $receiver.GetRuntimeId();
-                                      automationId = $receiver.Current.AutomationId; type = $receiver.Current.ControlType.ProgrammaticName;
-                                      enabled = $receiver.Current.IsEnabled;
-                                      hasPattern = $receiver.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern) }
-    }
-    $report['readerPid'] = $PID
-    $report['tri'] = $tri
-}
-else
+} else
 {
     $report['button'] = Get-NamedReceiver 'PatternInvoke' 'Pattern action' ([Windows.Automation.InvokePattern]::Pattern)
 }

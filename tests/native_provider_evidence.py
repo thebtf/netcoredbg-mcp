@@ -575,25 +575,30 @@ def require_read_only_range_probe(wire, originals, origin, journal):
     require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
 
 
-def tri_edge_witness(journal, next_request, *, dispatched=False):
-    from .native_pattern_actions_consumer import TRI_STATE_WITNESS
+def replay_pinned_fallback_invokes(row, journal):
+    from .native_pattern_actions_consumer import FALLBACK_INVOKE_WITNESS, pinned_fallback_receiver
+    from .native_pywinauto_invoke_witness import SELECTORS
 
-    samples = journal[0]
-    reports = [(index, mark) for index, mark in enumerate(samples) if mark["label"] == TRI_STATE_WITNESS]
-    require(len(reports) == 1 and reports[0][1]["nextRequest"] == next_request,
-            "missing or misplaced three-state receiver witness")
-    (position, report), = reports
-    post_find, post_toggle = [], []
+    samples, bound = journal
+    requests = [pair["request"] for pair in row["calls"] if "xpath" not in pair["request"]["params"]["arguments"]]
+    require([request["params"] for request in requests] == [{"name": "ui_invoke", "arguments": selector} for selector in SELECTORS],
+            "missing or changed pinned fallback invoke requests")
+    reports = [(index, mark) for index, mark in enumerate(samples) if mark["label"] == FALLBACK_INVOKE_WITNESS]
+    require([mark["nextRequest"] for _, mark in reports] == [request["id"] for request in requests],
+            "missing, duplicated or reordered pinned fallback witness")
+    first, last = {}, {}
     for index, mark in enumerate(samples):
         if mark["label"] == "pattern-sample":
-            if mark["nextRequest"] == next_request:
-                post_find.append(index)
-            elif dispatched and mark["nextRequest"] == next_request + 1:
-                post_toggle.append(index)
-    require(len(post_find) == 1 and post_find[0] < position and
-            (not dispatched or (len(post_toggle) == 1 and position < post_toggle[0])),
-            "three-state receiver witness is outside the action's receiver sample bracket")
-    return report["observation"]
+            first.setdefault(mark["nextRequest"], index)
+            last[mark["nextRequest"]] = index
+    original = None
+    for request, (index, mark) in zip(requests, reports, strict=True):
+        ident = request["id"]
+        require(last.get(ident, index) < index < first.get(ident + 1, index),
+                "pinned fallback witness is outside the action's receiver samples")
+        identity = pinned_fallback_receiver(mark["observation"], request["params"]["arguments"], bound)
+        require(original is None or identity == original, "pinned fallback witness changed the original receiver")
+        original = identity
 
 
 def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=False):
@@ -628,10 +633,8 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
                 require(not qualifying, "a capability miss cannot qualify a required provider edge")
                 require(framework == "avalonia" and not fallback and before == after, "wrong edge capability probe")
                 if name == "ui_toggle" and args == patterns.TRI_STATE_SELECTOR:
-                    report = tri_edge_witness(journal, request["id"] + 1)
-                    require(not (patterns.has_owned_tri_state(report, journal[1]) and patterns.has_tri_state_pattern(answer)),
-                            "available tri-state operation replaced with a read")
-                    reconstructed.append({"cycleObserved": False, "provider": report["tri"],
+                    require(not patterns.has_tri_state_pattern(answer), "available tri-state operation replaced with a read")
+                    reconstructed.append({"cycleObserved": False,
                                           "read": {k: answer.body.get(k) for k in ("automationId", "patterns", "status")}})
                 else:
                     require(name == "ui_set_value" and args == patterns.READ_ONLY_RANGE_SELECTOR and
@@ -734,10 +737,8 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
         if edge and name == "ui_toggle":
             transitions = [item for item in reconstructed if "transitions" in item]
             if transitions:
-                if qualifying and framework == "avalonia" and not fallback:
-                    first = row["calls"][0]["request"]["id"]
-                    require(patterns.has_owned_tri_state(tri_edge_witness(journal, first, dispatched=True), journal[1]),
-                            "three-state receiver witness did not establish a unique owned TogglePattern")
+                ids = [pair["request"]["id"] for pair in row["calls"]]
+                require(ids == list(range(ids[0], ids[0] + len(ids))), "intervening request in the three-state cycle")
                 patterns.require_tri_cycle([item["state"] for item in transitions])
                 require(transitions == reconstructed and [item["transitions"] for item in transitions] == [1, 2, 3],
                         "incomplete or reordered three-state receiver history")
@@ -1052,17 +1053,18 @@ def review_capture(output, source):
     stamp = load(output / "identity.json")
     journey = stamp.get("journey")
     require(re.fullmatch(r"[0-9a-f]{40}", source) and stamp.get("sourceSha") == source
-            and journey in ("assembled-provider-matrix", "assembled-wpf-diagnostic", "selection-removal"),
+            and journey in ("assembled-provider-matrix", "assembled-wpf-diagnostic", "assembled-avalonia-diagnostic", "selection-removal"),
             "not the requested assembled source")
     if journey == "selection-removal":
         require(stamp.get("card") == "NCD-030" and stamp.get("platform") == "windows-x64"
                 and stamp.get("requestedProfiles") == ["primary"] and stamp.get("requestedReferenceFrameworks") == ["winforms"],
                 "wrong paired WinForms ten scope")
         return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "winforms10": replay_winforms10_replacement(output)}
-    if journey == "assembled-wpf-diagnostic":
-        require(stamp.get("requestedReferenceFrameworks") == ["wpf"]
-                and stamp.get("requestedProfiles") == ["primary", "fallback"], "wrong paired WPF scope")
-        frameworks = ("wpf",)
+    diagnostic_framework = {"assembled-wpf-diagnostic": "wpf", "assembled-avalonia-diagnostic": "avalonia"}.get(journey)
+    if diagnostic_framework:
+        require(stamp.get("requestedReferenceFrameworks") == [diagnostic_framework]
+                and stamp.get("requestedProfiles") == ["primary", "fallback"], "wrong paired diagnostic scope")
+        frameworks = (diagnostic_framework,)
     else:
         frameworks = FRAMEWORKS
     tools = definitions()
@@ -1135,13 +1137,16 @@ def review_capture(output, source):
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     if stamp.get("scope") == "qualification" and profile == "primary":
                         require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal)
-                        if framework == "avalonia":
+                    if framework == "avalonia" and (stamp.get("scope") == "qualification" or journey == "assembled-avalonia-diagnostic"):
+                        if profile == "primary":
                             from .native_pattern_actions_consumer import TRI_STATE_SELECTOR, has_tri_state_pattern
 
                             first = origins["edges/tool:ui_toggle"]["requestIds"][0]
                             answer = preceding_provider_find(wire, originals, first, journal, TRI_STATE_SELECTOR,
                                                              "three-state capability probe")
                             require(has_tri_state_pattern(answer), "three-state capability probe did not confirm the exact CheckBox and Toggle")
+                        elif side == "reference":
+                            replay_pinned_fallback_invokes(stages["tool:ui_invoke"], journal)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")
