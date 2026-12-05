@@ -71,6 +71,41 @@ def require_single_lifetime(originals, origins):
     return controls
 
 
+def retired_read_cases():
+    from .native_pattern_actions_consumer import LIST
+    from .native_provider_reads_consumer import TEXT_AUTOMATION_ID
+
+    return {"ui_read_text": {"automation_id": TEXT_AUTOMATION_ID},
+            "ui_get_selected_item": {"automation_id": LIST}}
+
+
+def retired_read_facts(originals):
+    from .native_provider_reads_consumer import require_envelope
+
+    stops = [ident for ident, pair in originals.items() if pair["request"]["params"]["name"] == "stop_debug"]
+    require(len(stops) == 1, "expected exactly one provider stop")
+    stop = originals[stops[0]]
+    ack = Call("stop_debug", {}, stop["request"], stop["response"])
+    require(not ack.error and ack.envelope.get("state") == "idle" and ack.body.get("success") is True,
+            "provider stop was not acknowledged")
+    cases = retired_read_cases()
+    expected = iter(cases.items())
+    actual = {}
+    for ident, pair in sorted(originals.items()):
+        if ident <= stops[0]:
+            continue
+        name, arguments = next(expected, (None, None))
+        params = pair["request"]["params"]
+        require(params == {"name": name, "arguments": arguments}, "unexpected call after provider stop")
+        answer = Call(name, arguments, pair["request"], pair["response"])
+        error = "No debug session is active. Start debugging first."
+        require(answer.error == error and "data" not in answer.envelope, "retired UI target answered a read")
+        require_envelope(answer, "idle", error=error)
+        actual[name] = pair
+    require(actual.keys() == cases.keys(), "both retired provider reads were not observed")
+    return actual
+
+
 def bind_stage_rows(rows, originals, decoy_journal, bound, *, fixture_journal=()):
     """Use each wire occurrence only in the stage it actually reached."""
     marks = {}
@@ -172,6 +207,10 @@ def review_capture(output, source):
                         origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
                                                   state(fixture, required=("main",)), fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
+                    retired = output / f"{label}-retired-reads.json"
+                    if retired.is_file():
+                        require(framework == "wpf" and load(retired) == retired_read_facts(originals),
+                                "saved retired reads differ from the original exchanges")
                     require(load(proof) == {"lifetime": lifetime, "stages": origins},
                             "saved stage identities differ from the original exchanges")
                 except ValueError as exc:

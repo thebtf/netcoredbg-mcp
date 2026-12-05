@@ -62,6 +62,36 @@ def test_named_action_cannot_borrow_the_nearby_regular_pattern_exchange():
         bind_stage_rows({key: {"calls": [earlier]}}, originals, marks, bound)
 
 
+@pytest.mark.parametrize("gap", [None, "premature", "stale-data", "failed-stop"])
+def test_retired_ui_target_cannot_answer_read_or_reuse_a_pre_stop_reply(gap):
+    from .native_provider_evidence import retired_read_cases, retired_read_facts
+    from .native_provider_reads_consumer import released_envelope
+
+    stop = exchange(10)
+    stop["request"]["params"] = {"name": "stop_debug", "arguments": {}}
+    stop["response"]["result"] = {"structuredContent": {"state": "idle", "data": {"success": True}}}
+    originals = {10: stop}
+    error = "No debug session is active. Start debugging first."
+    for i, (name, args) in enumerate(retired_read_cases().items(), 11):
+        pair = exchange(i)
+        pair["request"]["params"] = {"name": name, "arguments": args}
+        pair["response"]["result"] = {"structuredContent": released_envelope("idle", error=error)}
+        originals[i] = pair
+    if gap == "premature":
+        before = originals.pop(11)
+        before["request"]["id"] = before["response"]["id"] = 9
+        originals[9] = before
+    elif gap == "stale-data":
+        originals[11]["response"]["result"]["structuredContent"]["data"] = {"text": "old field"}
+    elif gap == "failed-stop":
+        stop["response"]["result"]["structuredContent"]["state"] = "running"
+    if gap is None:
+        assert list(retired_read_facts(originals)) == ["ui_read_text", "ui_get_selected_item"]
+    else:
+        with pytest.raises(ValueError):
+            retired_read_facts(originals)
+
+
 def test_two_occurrences_inside_one_stage_cannot_share_a_named_selector_sample():
     first, missing = exchange(10), exchange(12)
     for pair, args in ((first, {"property": "Name", "automation_id": "ScopedMarker"}),

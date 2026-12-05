@@ -242,10 +242,20 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     continue
                 try:
                     workplace = f"{profile}-{side}" if card in ("NCD-029", "NCD-035") else f"{profile}-{framework}-{side}"
+                    stop_observer = after_stop
+                    if provider_idle and framework == "wpf":
+                        from .native_provider_evidence import original_tool_pairs, retired_read_cases, retired_read_facts
+
+                        async def retain_retired_reads(wire, _):
+                            for tool, args in retired_read_cases().items():
+                                await wire.request("tools/call", {"name": tool, "arguments": args})
+                            save(output / f"{label}-retired-reads.json", retired_read_facts(original_tool_pairs(wire.frames)))
+
+                        stop_observer = retain_retired_reads
                     observed = asyncio.run(capture_side(
                         side, framework, paths, root / workplace, output, {}, profile, journey=callback, tools=tools,
                         at_idle=at_idle if first_provider else None,
-                        after_stop=after_stop, reopen=lifetime.reopen if lifetime is not None else None,
+                        after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
                         configured_bridge=profile == "configured-prior",
                         archive_held_invoke=first_provider and side == "candidate",
                     ))
