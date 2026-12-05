@@ -4,7 +4,9 @@ import json
 
 import pytest
 
-from .native_value_memory import AFTER_FULL, AFTER_PARTIAL, BEFORE, encoded, exact_effects, require_current_after_step
+from .native_value_memory import (
+    AFTER_FULL, AFTER_PARTIAL, BEFORE, encoded, exact_effects, require_current_after_step, require_explicit_evaluation,
+)
 
 
 def buffer_records():
@@ -45,6 +47,24 @@ def test_related_retired_token_must_reach_the_adapter_after_the_stop():
     records[3]["arguments"] = records[5]["arguments"]
     with pytest.raises(ValueError, match="adapter reads after the stop"):
         require_current_after_step(records)
+
+
+@pytest.mark.parametrize("defect", ["default-lookup", "early-evaluate", "different-frame"])
+def test_explicit_evaluation_rejects_an_unrelated_stop_or_frame(defect):
+    pause = {"kind": "request", "command": "pause", "sequence": 10, "arguments": '{"threadId":1}'}
+    gate = {"kind": "pause-stop-releasing", "sequence": 10}
+    evaluation = {"kind": "request", "command": "evaluate", "arguments": '{"frameId":1,"expression":"6 * 7"}'}
+    resume = {"kind": "request", "command": "continue", "arguments": '{"threadId":1}'}
+    records = [pause, gate, evaluation, resume]
+    require_explicit_evaluation(records, 1)
+    if defect == "default-lookup":
+        records.insert(2, {"kind": "request", "command": "stackTrace"})
+    elif defect == "early-evaluate":
+        records[1:3] = [evaluation, gate]
+    else:
+        evaluation["arguments"] = '{"frameId":2,"expression":"6 * 7"}'
+    with pytest.raises(ValueError):
+        require_explicit_evaluation(records, 1)
 
 
 @pytest.mark.parametrize("witness", [3, 7], ids=["refused", "partial"])

@@ -59,15 +59,31 @@ def require_current_after_step(records):
             "The retired and current replies do not match the two adapter reads after the stop")
 
 
+def require_explicit_evaluation(records, frame):
+    sequence = [(i, row) for i, row in enumerate(records) if row.get("kind") == "request"
+                and row.get("command") in ("pause", "stackTrace", "evaluate", "continue")]
+    require([row["command"] for _, row in sequence] == ["pause", "evaluate", "continue"],
+            "Explicit evaluation must pause, use the requested frame without a default lookup, and resume once")
+    (pause, pause_request), (evaluate, evaluate_request), (_, continued) = sequence
+    release = [i for i, row in enumerate(records) if row.get("kind") == "pause-stop-releasing"
+               and row.get("sequence") == pause_request["sequence"]]
+    require(len(release) == 1 and pause < release[0] < evaluate, "Evaluation ran before the held stop was released")
+    method = json.loads(evaluate_request["arguments"])
+    require(method.get("expression") == "6 * 7" and method.get("frameId") == frame
+            and json.loads(continued["arguments"]).get("threadId") == json.loads(pause_request["arguments"]).get("threadId") == 1,
+            "Explicit evaluation did not use the observed fixture frame and pause thread")
+
+
 class ValueMemory(ControlledInspection):
     def environment(self):
         return {
             "CONTROLLED_DAP_TRANSCRIPT": str(self.transcript),
             "CONTROLLED_DAP_NEXT_RESPONSE_RELEASE": str(self.release),
             "CONTROLLED_DAP_OPTIONS": ("--supports-configuration-done;--supports-terminate;--lifecycle-mode=all-stop;"
-                                       "--stop-reason=entry;--next-response=hold;--variables-response=paging"),
+                                       "--stop-reason=entry;--next-response=hold;--variables-response=paging;"
+                                       "--pause-response=ack-before-stopped-held"),
             "CONTROLLED_DAP_OUTPUT_SCRIPT": json.dumps({"acknowledgeLaunchBeforeConfiguration": True,
-                "initialStopRelease": str(self.initial_stop_release), "syntheticValueBuffer": True}),
+                "initialStopRelease": str(self.initial_stop_release), "syntheticValueBuffer": True, "continue": {}}),
         }
 
     async def capture(self, wire, family, program):
@@ -134,10 +150,38 @@ class ValueMemory(ControlledInspection):
         require(isinstance(stale.get("error"), str) and "data" not in stale, "Old synthetic reference disclosed bytes")
         current = data(await sample("read-current-buffer", read, "fixture-data-1", offset=-2, count=8), state="stopped")
         require(current["data"] == encoded(AFTER_PARTIAL), "The current reference did not retain the owned buffer")
+        await self.evaluate_explicit_frame(wire, family)
         self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")
         records = self.records()
         require_current_after_step(records)
         self.observed["write-effect-sequences"] = [row["sequence"] for row in exact_effects(records)]
+
+    async def evaluate_explicit_frame(self, wire, family):
+        stack = await wire.tool("explicit-frame-stack", "get_call_stack", levels=1)
+        frame = data(stack, state="stopped")["frames"][0]["id"]
+        continuation = await wire.request_tool("run-explicit-frame", "continue_execution", thread_id=1)
+        await self.until(family, lambda rows: any(row.get("kind") == "output-continue-acknowledged" for row in rows))
+        for ordinal in range(1, 21):
+            state = await wire.tool(f"explicit-running-{ordinal}", "get_debug_state")
+            if state.get("state") == "running":
+                break
+        else:
+            raise ValueError("The controlled fixture did not enter the running state")
+        before = len(self.records())
+        release = self.transcript.with_name(self.transcript.name + ".pause-stop.release")
+        pending = await wire.request_tool("explicit-frame-evaluation", "quick_evaluate", frame_id=frame, expression="6 * 7")
+        try:
+            rows = await self.until(family, lambda journal: any(row.get("kind") == "pause-stop-gated" for row in journal[before:]))
+            require(not any(row.get("kind") == "request" and row.get("command") in ("evaluate", "continue")
+                            for row in rows[before:]), "Evaluation reached the fixture before the pause was confirmed")
+        finally:
+            release.touch(exist_ok=False)
+        reply = await wire.take(pending)
+        require(data(reply, state="running")["result"] == "42", "Explicit frame did not evaluate and resume the controlled fixture")
+        await self.until(family, lambda rows: any(row.get("kind") == "output-continue-acknowledged" for row in rows[before:]))
+        require_explicit_evaluation(self.records()[before:], frame)
+        await wire.take(continuation)
+        self.observed["explicit-frame-evaluation"] = reply
 
 
 async def capture(platform):
