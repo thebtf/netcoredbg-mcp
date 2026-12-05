@@ -177,7 +177,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     sdk = shutil.which("dotnet")
     if sdk is None:
         raise ValueError("no .NET runtime for the fixture")
-    runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
+    fixture_major = 10 if card == "NCD-030" and stamp["journey"] == "selection-removal" else 8
+    runtime = fixture_runtime(
+        Path(sdk).resolve(strict=True), root / "fixture-runtime", major=fixture_major
+    )
     from .native_monitor_lifetime import Lifetime, verify as verify_lifetime
 
     errors, lifetime_results, primary_reference = {}, {}, {}

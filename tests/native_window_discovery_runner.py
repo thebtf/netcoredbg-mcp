@@ -38,7 +38,7 @@ from .native_window_discovery_receipt import (
 )
 
 
-def fixture_runtime(installed_dotnet, directory):
+def fixture_runtime(installed_dotnet, directory, *, major=8):
     directory.mkdir()
     cli = directory / installed_dotnet.name
     shutil.copyfile(installed_dotnet, cli)
@@ -49,10 +49,10 @@ def fixture_runtime(installed_dotnet, directory):
     ):
         versions = [
             p
-            for p in (installed_dotnet.parent / relative).glob("8.*")
+            for p in (installed_dotnet.parent / relative).glob(f"{major}.*")
             if p.is_dir() and all(x.isdecimal() for x in p.name.split("."))
         ]
-        require(versions, f".NET 8 runtime component missing: {relative}")
+        require(versions, f".NET {major} runtime component missing: {relative}")
         version = max(versions, key=lambda p: tuple(map(int, p.name.split("."))))
         shutil.copytree(version, directory / relative / version.name)
     result = subprocess.run(
