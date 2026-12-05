@@ -259,6 +259,34 @@ def test_avalonia_precedence_cannot_borrow_the_marker_only_scope(root):
             replay_read_rows(rows, journal, fixture, "avalonia", "primary", "candidate")
 
 
+@pytest.mark.parametrize("gap", [None, "missing-xpath", "missing-name"])
+def test_successful_text_is_not_a_substitute_for_competing_selector_arguments(gap):
+    from .native_provider_evidence import replay_read_rows
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"selected": [2]}}
+    args = {"automation_id": "ScopedMarker", "name": "Pattern item 2", "xpath": "//*[@AutomationId='PatternItem2']",
+            "root_id": "ProviderSelectorRoot"}
+    if gap:
+        args.pop(gap.removeprefix("missing-"))
+    facts = {"text": "Main marker", "source": "Name", "refused": False}
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_read_text", "arguments": args}
+    pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
+        "text": facts["text"], "source": facts["source"]}})
+    stage = "selector-precedence/tool:ui_read_text/id-first"
+    rows = {stage: {"calls": [pair], "facts": facts}}
+    samples = [{"label": "selector-precedence/ui_read_text/id-first", "nextRequest": 11,
+                "observation": {**fixture, "seq": 4}}]
+    verifier_args = (rows, (samples, state(fixture, required=("main",))), fixture, "avalonia", "primary", "candidate")
+    if gap is None:
+        assert replay_read_rows(*verifier_args) == {stage}
+    else:
+        with pytest.raises(ValueError, match="wrong competing selectors"):
+            replay_read_rows(*verifier_args)
+
+
 @pytest.mark.parametrize(("variant", "gap"), [(variant, gap) for variant in ("action", "property")
                                                  for gap in (None, "accepted", "next-step")] + [("action", "wrong-action")])
 def test_replayed_invalid_input_keeps_released_recovery_fields(variant, gap):
@@ -313,7 +341,7 @@ def test_ordinary_reads_require_fresh_unchanged_receiver_around_the_requests(gap
             require_unchanged_read_receiver(*arguments)
 
 
-@pytest.mark.parametrize("gap", [None, "success", "activation", "stale", "wrong-selector", "borrowed-window"])
+@pytest.mark.parametrize("gap", [None, "success", "activation", "between", "reused", "stale", "wrong-selector", "borrowed-window"])
 def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
     from .native_pattern_actions_consumer import FOREIGN_INVOKE_CASES
     from .native_provider_evidence import replay_foreign_invokes
@@ -323,7 +351,12 @@ def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
     fixture = {**provider_selection_fixture(), "seq": 1}
     bound = state(fixture, required=("main",))
     reason = "No element matches the requested selector in the bound window."
-    safety, origins, samples = {}, {}, []
+    safety, origins = {}, {}
+    samples = [{"label": "pattern-sample", "nextRequest": 10,
+                "observation": {**fixture, "seq": 19, "patternControls": {"invokeCount": 4}}}]
+    if gap == "reused":
+        samples.insert(0, {"label": "pattern-sample", "nextRequest": 8,
+                           "observation": {**fixture, "seq": 20, "patternControls": {"invokeCount": 2}}})
     for ident, (key, args) in enumerate(FOREIGN_INVOKE_CASES, 10):
         stage = f"candidate-safety/{key}-invoke"
         pair = exchange(ident)
@@ -339,7 +372,8 @@ def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
             changed = key == "foreign" and phase == "after"
             snapshot = {**fixture, "seq": ident * 2 + (0 if gap == "stale" and changed else offset),
                         "pid": 49 if gap == "borrowed-window" and changed else 47,
-                        "patternControls": {"invokeCount": 4 + (gap == "activation" and changed)}}
+                        "patternControls": {"invokeCount": 4 + (gap == "activation" and changed or
+                                                                  gap == "between" and key == "wrong-root")}}
             samples.append({"label": key + ":" + phase, "nextRequest": ident + offset, "observation": snapshot})
     if gap is None:
         assert replay_foreign_invokes(safety, origins, (samples, bound)) == {"foreign": 10, "wrong-root": 11}
@@ -436,6 +470,28 @@ def test_a_valid_diagnostic_refusal_does_not_qualify_the_three_state_cycle():
     assert replay_pattern_rows(*args) == rows.keys()
     with pytest.raises(ValueError, match="three real receiver transitions"):
         replay_pattern_rows(*args, qualifying=True)
+
+
+@pytest.mark.parametrize("gap", ["boolean-index", "missing-read-only"])
+def test_qualification_checks_operand_types_and_read_only_range(gap):
+    from .native_provider_evidence import replay_pattern_rows
+
+    if gap == "boolean-index":
+        tool = "ui_select_items"
+        denied = [([False, 2], "RePlAcE"), ([2, 1, 1], "ADD"), ([0, 99], None)]
+        args = [{"automation_id": "PatternList", "indices": indices, **({"mode": mode} if mode else {})}
+                for indices, mode in denied]
+        expected = "JSON operand types"
+    else:
+        tool = "ui_set_value"
+        args = [{"automation_id": "PatternRange", "value": value} for value in (-1, 0, 10, 10)]
+        expected = "missing or reordered range edge"
+    pairs = [exchange(10 + index) for index in range(len(args))]
+    for pair, arguments in zip(pairs, args, strict=True):
+        pair["request"]["params"] = {"name": tool, "arguments": arguments}
+    with pytest.raises(ValueError, match=expected):
+        replay_pattern_rows({"edges/tool:" + tool: {"calls": pairs, "facts": {}}}, ([], {}),
+                            "wpf", "primary", "candidate", qualifying=True)
 
 
 @pytest.mark.parametrize("profile", ["primary", "fallback"])

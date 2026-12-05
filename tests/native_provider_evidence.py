@@ -11,6 +11,16 @@ from .native_replacement_verify import load, require, sha256
 from .native_window_discovery_consumer import Call, compare_facts, require_fresh_pair, state
 
 
+def exact_json(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(exact_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(exact_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def stage_for(key):
     if key.startswith("selected-selectors/"):
         return "selected-selectors"
@@ -145,7 +155,7 @@ def bind_stage_rows(rows, originals, decoy_journal, bound, *, fixture_journal=()
         for pair in row["calls"]:
             ident = pair["request"].get("id")
             require(type(ident) is int and start <= ident < end and (not ids or ids[-1] < ident)
-                    and originals.get(ident) == pair,
+                    and exact_json(originals.get(ident), pair),
                     f"{key}: request or reply is not the original occurrence from its stage")
             ids.append(ident)
         require(ids, f"{key}: missing installed call")
@@ -389,7 +399,7 @@ def replay_winforms10_replacement(output):
         for i, ((indices, mode), pair) in enumerate(zip(batches, row["calls"], strict=True)):
             args = {"automation_id": LIST, "indices": indices, **({"mode": mode} if mode else {})}
             params = {"name": "ui_select_items", "arguments": args}
-            require(pair["request"]["params"] == params, "wrong WinForms ten selection request")
+            require(exact_json(pair["request"]["params"], params), "wrong WinForms ten selection request")
             answer = released_provider_call(pair)
             before, after = selection_controls((samples, bound), pair["request"]["id"], winforms_major=10)
             require(before["selected"] == path[i] and after["selected"] == path[i+1],
@@ -475,10 +485,12 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
         if not (edge or stage.startswith("tool:")) or name not in patterns.TOOLS:
             continue
         key = "cases" if edge else "observations"
-        if qualifying and edge and name == "ui_select_items":
-            expected = [{"name": name, "arguments": args} for args in patterns.edge_selection_requests(fallback)]
-            require([pair["request"]["params"] for pair in row["calls"]] == expected,
-                    "missing or reordered selection edge requests")
+        if qualifying and edge and name in ("ui_select_items", "ui_set_value"):
+            plan = patterns.edge_selection_requests(fallback) if name == "ui_select_items" else patterns.edge_range_requests(fallback)
+            expected = [{"name": name, "arguments": args} for args in plan]
+            group = "selection" if name == "ui_select_items" else "range"
+            require(exact_json([pair["request"]["params"] for pair in row["calls"]], expected),
+                    f"missing or reordered {group} edge requests, or incorrect JSON operand types")
         reconstructed = []
         for pair in row["calls"]:
             request = pair["request"]
@@ -635,12 +647,16 @@ def require_unchanged_read_receiver(samples, bound, fixture, scene, first_reques
                 "ordinary reads changed their bound receiver")
 
 
-def replay_read_rows(rows, journal, fixture, framework, profile, side):
+def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualifying=False):
     from . import native_provider_reads_consumer as reads
 
     samples, bound = journal
     marker, = [row for row in fixture["markers"] if row["windowRole"] == "main"]
     selected, = fixture["patternControls"]["selected"]
+    precedence = {f"selector-precedence/tool:{tool}/{key}": (tool, args)
+                  for key, (tool, args) in reads.selector_precedence_requests(framework, selected, marker["name"]).items()}
+    if qualifying and profile == "primary":
+        require(precedence.keys() <= rows.keys(), "missing concrete competing selector requests")
     replayed = set()
     by_marker = {"action": "read", "property": "Name", "automation_id": reads.TEXT_AUTOMATION_ID}
     by_missing = {"action": "read", "property": "Name", "automation_id": reads.ABSENT_AUTOMATION_ID}
@@ -703,8 +719,8 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
             require(arguments == empty_reads[stage] and fixture.get("emptyReadMarker") == {
                     "automationId": reads.EMPTY_READ_MARKER_ID, "text": ""}, f"{stage}: no exact present empty receiver")
         if stage.startswith("selector-precedence/"):
-            require(arguments.get("root_id") == reads.selector_precedence_root(framework),
-                    f"{stage}: precedence must observe both fixtures under the common root")
+            require(stage in precedence and exact_json([name, arguments], list(precedence[stage])),
+                    f"{stage}: wrong competing selectors or common root")
         answer = released_provider_call(pair)
         reads.require_envelope(answer, "running", error=answer.error)
         variant = stage.rsplit("/", 1)[-1]
@@ -800,7 +816,8 @@ def replay_foreign_invokes(safety, origins, journal):
     from .native_provider_reads_consumer import require_envelope
 
     samples, bound = journal
-    history, result = [], {}
+    history, positions, result = [], [], {}
+    previous_end = None
     for key, args in FOREIGN_INVOKE_CASES:
         stage = f"candidate-safety/{key}-invoke"
         require(stage in safety and stage in origins, f"missing original {key} refusal")
@@ -821,18 +838,34 @@ def replay_foreign_invokes(safety, origins, journal):
         reason = require_scoped_invoke_refusal(reply, args.get("root_id"))
         effects = []
         for phase, next_id in (("before", request), ("after", request + 1)):
-            marks = [mark for mark in samples if mark["label"] == key + ":" + phase]
-            require(len(marks) == 1 and marks[0]["nextRequest"] == next_id, "missing original foreign receiver bracket")
-            sample = marks[0]["observation"]
+            marks = [(index, mark) for index, mark in enumerate(samples) if mark["label"] == key + ":" + phase]
+            require(len(marks) == 1 and marks[0][1]["nextRequest"] == next_id, "missing original foreign receiver bracket")
+            index, mark = marks[0]
+            positions.append(index)
+            sample = mark["observation"]
             observed = state(sample, required=("main",))
             require(all(observed[field] == bound[field] for field in ("pid", "started", "windows", "input")),
                     "foreign receiver sample belongs to another window or lifetime")
             history.append(observed["seq"])
             effects.append(sample["patternControls"])
+        if previous_end is not None:
+            require(effects[0] == previous_end, "foreign receiver changed between adjacent refusal calls")
         require_effect(*effects, "ui_invoke", refused=True)
+        previous_end = effects[1]
         require(row["facts"] == {"refusal": reason}, "saved foreign invocation refusal differs from original reply")
         result[key] = request
-    require(all(first < later for first, later in zip(history, history[1:])), "foreign receiver samples were reordered")
+    first = positions[0]
+    require(first > 0 and positions == list(range(first, first + len(positions))),
+            "foreign receiver samples were not consecutive in their own journal")
+    prior = samples[first - 1]
+    previous_seq = prior["observation"].get("seq")
+    require(prior["label"] == "pattern-sample" and prior["nextRequest"] == min(result.values()) and
+            type(previous_seq) is int and history == list(range(previous_seq + 1, previous_seq + 1 + len(history))),
+            "foreign receiver samples did not follow the bound preceding command")
+    end = first + len(positions)
+    outside = (mark for index, mark in enumerate(samples) if not first <= index < end)
+    require(not set(history).intersection(mark["observation"].get("seq") for mark in outside),
+            "foreign receiver samples were reused from another stage")
     return result
 
 
@@ -961,7 +994,8 @@ def review_capture(output, source):
                                                                       wire, originals, lifetime, journal)
                     replayed = (selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
                                                                        qualifying=stamp.get("scope") == "qualification") |
-                                replay_read_rows(stages, journal, fixture, framework, profile, side))
+                                replay_read_rows(stages, journal, fixture, framework, profile, side,
+                                                 qualifying=stamp.get("scope") == "qualification"))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":

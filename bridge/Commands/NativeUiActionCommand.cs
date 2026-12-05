@@ -538,14 +538,26 @@ internal sealed class NativeUiActionCommand : IDisposable
     internal static string? RowOwnerRefusal(UIA3Automation automation, int processId, int[] containerId,
         AutomationElement row, ISelectionItemPattern pattern, NativeRootBoundary boundary, bool enumerated)
     {
+        try
+        {
+            return ObserveRowOwner(automation, processId, containerId, row, pattern, boundary, enumerated);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or COMException)
+        {
+            return "provider-owner-unreadable";
+        }
+    }
+
+    private static string? ObserveRowOwner(UIA3Automation automation, int processId, int[] containerId,
+        AutomationElement row, ISelectionItemPattern pattern, NativeRootBoundary boundary, bool enumerated)
+    {
         if (pattern is not FlaUI.UIA3.Patterns.SelectionItemPattern current) return "pattern";
         if (automation.WrapNativeElement(current.NativePattern.CurrentSelectionContainer) is { } owner)
         {
             if (!owner.Properties.ProcessId.TryGetValue(out var pid)) return "provider-pid-unreadable";
             if (pid != processId) return "provider-other-process";
-            var ownerId = NativeUiInvokeCommand.ReadRuntimeId(owner);
-            return ownerId.Length == 0 ? "provider-id-unreadable" :
-                ownerId.AsSpan().SequenceEqual(containerId) ? null : "provider-other-element";
+            return NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(containerId)
+                ? null : "provider-other-element";
         }
         if (!enumerated) return "provider-absent";
 

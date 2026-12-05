@@ -111,6 +111,13 @@ def require_tri_cycle(states):
 
 PRIMARY_SELECTION_EDGES = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD"), ([0, 99], None))
 FALLBACK_SELECTION_MODES = ("ADD", "RePlAcE", "")
+PRIMARY_RANGE_EDGES = (-1, 0, 10, 10)
+READ_ONLY_RANGE_EDGE = {"automation_id": "PatternReadOnlyRange", "value": 6}
+
+
+def edge_range_requests(fallback):
+    return [*({"automation_id": RANGE, "value": value} for value in (() if fallback else PRIMARY_RANGE_EDGES)),
+            READ_ONLY_RANGE_EDGE]
 
 
 def edge_selection_requests(fallback):
@@ -215,8 +222,9 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
 
     read_only_proven = False
     if not fallback:
-        for value in ((-1, 0, 10, 10) if not repair or recorder.framework == "avalonia" else ()):
-            reply, after = await checked("ui_set_value", {"automation_id": RANGE, "value": value})
+        for args in (edge_range_requests(False)[:-1] if not repair or recorder.framework == "avalonia" else ()):
+            value = args["value"]
+            reply, after = await checked("ui_set_value", args)
             require(not reply.error and reply.body.get("set") is (value >= 0) and reply.body.get("minimum") == 0 and
                     reply.body.get("maximum") == 10 and reply.body.get("automation_id") == RANGE, f"range bounds response: {reply.envelope}")
             require_receiver(before, after, "value", "valueChangedCount", before["value"] if value < 0 else value)
@@ -230,7 +238,7 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
             require(assembled and recorder.framework == "avalonia", "no independent read-only range capability")
             note("ui_set_value", progress, {"patternObserved": False, "providerFound": progress.body.get("found")})
     if fallback or read_only_proven:
-        reply, after = await checked("ui_set_value", {"automation_id": "PatternReadOnlyRange", "value": 6})
+        reply, after = await checked("ui_set_value", READ_ONLY_RANGE_EDGE)
         require(bool(reply.error) and after == before, "read-only/control-profile refusal missing, or receiver changed")
         if repair and not fallback and recorder.framework in ("wpf", "winforms"):
             require(reply.error == "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object.",
@@ -524,12 +532,16 @@ async def observe_foreign_invoke(wire, recorder, directory, bound, decoy):
     controls.sequence = read_observation(directory)["seq"]
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-foreign-invoke", witness[1], next_request=wire.next_id)
+    prior_controls = None
     for key, args in FOREIGN_INVOKE_CASES:
         previous = await controls.snapshot(bound, wire.next_id, label=key + ":before")
+        require(prior_controls is None or prior_controls == previous["patternControls"],
+                "receiver changed between consecutive refusal calls")
         answer = await call(wire, "ui_invoke", args)
         last = await controls.snapshot(bound, wire.next_id, label=key + ":after")
         error = require_scoped_invoke_refusal(answer, args.get("root_id"))
-        require_effect(previous["patternControls"], last["patternControls"], "ui_invoke", refused=True)
+        prior_controls = last["patternControls"]
+        require_effect(previous["patternControls"], prior_controls, "ui_invoke", refused=True)
         recorder.record(f"candidate-safety/{key}-invoke", "refused without affecting the bound or decoy receiver",
                         {"refusal": error}, [answer])
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)

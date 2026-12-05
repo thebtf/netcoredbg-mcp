@@ -171,8 +171,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var scanned = NativeSelectionTargets.CollectCompleteSelection(targets, row =>
         {
             if (!row.Patterns.SelectionItem.TryGetPattern(out var pattern)) return false;
-            var owner = containerId.Length == 0 ? "container-id-unreadable" :
-                NativeUiActionCommand.RowOwnerRefusal(automation, pid, containerId, row, pattern, boundary, enumerated: true);
+            var owner = NativeUiActionCommand.RowOwnerRefusal(automation, pid, containerId, row, pattern, boundary, enumerated: true);
             if (owner is "provider-other-element" or "ancestor-nested-selection") return false;
             if (!pattern.IsSelected.TryGetValue(out var selected)) return null;
             return !selected ? false : owner is null ? true : null;

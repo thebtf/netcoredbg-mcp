@@ -479,6 +479,26 @@ def selector_precedence_root(framework):
     return "ProviderSelectorRoot" if framework == "avalonia" else ROOT_ID
 
 
+def selector_precedence_requests(framework, index, marker_text):
+    root = selector_precedence_root(framework)
+    item_id, item_name = f"PatternItem{index}", f"Pattern item {index}"
+    item = {"name": item_name} if framework == "winforms" else {"automation_id": item_id}
+    xpath = f"//*[@Name='{item_name}']" if framework == "winforms" else f"//*[@AutomationId='{item_id}']"
+    by_id = {"automation_id": TEXT_AUTOMATION_ID, "name": item_name, "xpath": xpath, "root_id": root}
+    by_xpath = {"name": marker_text, "xpath": xpath, "root_id": root}
+    name_read = {"action": "read", "property": "Name"}
+    text_read = {"action": "read", "property": "Text"}
+    return {
+        "conflict-control": ("ui_property", {**name_read, **item, "root_id": root}),
+        "conflicting-id-and-name": ("ui_property", {**name_read, **by_id}),
+        "text-id-first": ("ui_property", {**text_read, **by_id}),
+        "id-first": ("ui_read_text", by_id),
+        "name-before-xpath": ("ui_property", {**name_read, **by_xpath}),
+        "text-xpath-first": ("ui_property", {**text_read, **by_xpath}),
+        "xpath-first": ("ui_read_text", by_xpath),
+    }
+
+
 def selected_xpath_cases(fallback):
     root = "PatternGroup"
     yield "xpath", {"automation_id": patterns.LIST, "root_id": root, "xpath": "//*[@AutomationId='AbsentList']"}
@@ -569,12 +589,8 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
     elif conflicts_only:
         require(not fallback, "conflicting XPath criteria require the bridge profile")
         sibling_index = initial["selected"][0]
-        sibling_id = f"PatternItem{sibling_index}"
         sibling_name = f"Pattern item {sibling_index}"
-        sibling_selector = {"name": sibling_name} if recorder.framework == "winforms" else {"automation_id": sibling_id}
-        xpath = (f"//*[@Name='{sibling_name}']" if recorder.framework == "winforms"
-                 else f"//*[@AutomationId='{sibling_id}']")
-        prop = "ui_property"
+        plan = selector_precedence_requests(recorder.framework, sibling_index, expected_text)
 
         def value(key, expected):
             return lambda a: require_property_from_fixture(property_facts(a), key, expected)
@@ -584,9 +600,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
             require_text_from_fixture(data, expected)
             return data
 
-        root = selector_precedence_root(recorder.framework)
-        by_id = {"automation_id": TEXT_AUTOMATION_ID, "name": sibling_name, "xpath": xpath, "root_id": root}
-        by_xpath = {"name": expected_text, "xpath": xpath, "root_id": root}
+        by_id = plan["id-first"][1]
 
         def conjunction_miss(answer):
             data = property_facts(answer)
@@ -597,14 +611,17 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
                         f"blocked response did not describe the original selector: {data}")
             return data
 
-        await record(prop, {"action": "read", "property": "Name", **sibling_selector, "root_id": root},
-                     value("Name", sibling_name), "conflict-control")
-        await record(prop, {"action": "read", "property": "Name", **by_id}, conjunction_miss, "conflicting-id-and-name")
-        await record(prop, {"action": "read", "property": "Text", **by_id}, value("Text", expected_text), "text-id-first")
-        await record("ui_read_text", by_id, lambda a: text_value(a, expected_text), "id-first")
-        await record(prop, {"action": "read", "property": "Name", **by_xpath}, value("Name", expected_text), "name-before-xpath")
-        await record(prop, {"action": "read", "property": "Text", **by_xpath}, value("Text", sibling_name), "text-xpath-first")
-        await record("ui_read_text", by_xpath, lambda a: text_value(a, sibling_name), "xpath-first")
+        validators = {
+            "conflict-control": value("Name", sibling_name),
+            "conflicting-id-and-name": conjunction_miss,
+            "text-id-first": value("Text", expected_text),
+            "id-first": lambda reply: text_value(reply, expected_text),
+            "name-before-xpath": value("Name", expected_text),
+            "text-xpath-first": value("Text", sibling_name),
+            "xpath-first": lambda reply: text_value(reply, sibling_name),
+        }
+        for key, (tool, args) in plan.items():
+            await record(tool, args, validators[key], key)
     elif not selected_only:
         named = {"name": expected_text, "control_type": TEXT_CONTROL_TYPE, "root_id": ROOT_ID}
         marker_xpath = f"//*[@AutomationId='{TEXT_AUTOMATION_ID}']"
