@@ -776,8 +776,7 @@ def rendered(record, notice=NOTICE):
             "description": None,
         }
         if "error" in response:
-            error = response["error"] or {}
-            entry["error"] = {"code": error.get("code"), "message": error.get("message")}
+            entry["error"] = response["error"]
         else:
             result = response.get("result") or {}
             entry["description"] = result.get("description")
@@ -816,8 +815,7 @@ def rendered(record, notice=NOTICE):
             "error": None,
         }
         if "error" in response:
-            error = response["error"] or {}
-            entry["error"] = {"code": error.get("code"), "message": error.get("message")}
+            entry["error"] = response["error"]
         else:
             for content in (response.get("result") or {}).get("contents") or []:
                 text = content.get("text")
@@ -937,12 +935,13 @@ def compare(reference, candidate, notice=NOTICE):
         if not row["description_match"]:
             findings.append(f"{expected['key']}: description differs")
         if expected["error"] or actual["error"]:
-            row["error"] = {"reference": expected["error"], "candidate": actual["error"]}
-            same = (
-                expected["error"] is not None
-                and actual["error"] is not None
-                and expected["error"]["code"] == actual["error"]["code"]
-            )
+            before, after = expected["error"], actual["error"]
+            row["error"] = {"reference": before, "candidate": after}
+            same = before is not None and after is not None and encoded(before) == encoded(after)
+            invalid_params = {"code": -32602, "message": "Invalid request parameters"}
+            if label == "invalid-argument-type" and before == {**invalid_params, "data": ""} and after == invalid_params:
+                row["documentedErrorChange"] = "released empty diagnostic omitted"
+                same = True
             empty = not expected["messages"] and not actual["messages"]
             row["boundary_match"] = same and empty
             row["body_match"] = row["boundary_match"]

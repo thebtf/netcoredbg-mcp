@@ -290,23 +290,38 @@ def test_a_candidate_that_answers_an_unknown_prompt_instead_of_refusing_fails():
     assert not report["complete"]
 
 
-def test_a_candidate_that_refuses_a_supported_request_with_the_wrong_code_fails():
-    def wrong_code(method, params, body):
-        if method == "prompts/get" and "error" in body and params["name"] == "investigate":
-            return {"error": {"code": -32000, "message": body["error"]["message"]}}
+@pytest.mark.parametrize("change", [
+    {"code": -32000},
+    {"message": "The debugger is offline"},
+    {"data": {"retry": True}},
+])
+def test_a_candidate_that_changes_a_missing_argument_refusal_fails(change):
+    def change_refusal(method, params, body):
+        if method == "prompts/get" and params["name"] == "investigate" and params.get("arguments") is None:
+            return {"error": {**body["error"], **change}}
         return body
 
     reference, _ = capture_now()
-    candidate, _ = capture_now(prefix=NOTICE, mutate=wrong_code)
+    candidate, _ = capture_now(prefix=NOTICE, mutate=change_refusal)
     report = compare(reference, candidate)
-    row = [item for item in report["prompts"] if item["label"] == "missing:symptom"]
-    row = row or [
-        item for item in report["prompts"] if "missing:" in (item["label"] or "")
-    ]
-    assert row, "a missing-required-argument request must be captured"
-    assert row[0]["error"]["candidate"]["code"] == -32000
-    assert row[0]["error"]["reference"]["code"] == 0
-    assert not report["complete"]
+    row, = [item for item in report["prompts"] if item["label"] == "investigate/omitted"]
+    assert not row["boundary_match"] and not report["complete"]
+    assert all(row["error"]["candidate"][key] == value for key, value in change.items())
+
+
+def test_invalid_prompt_argument_accounts_for_the_released_empty_diagnostic():
+    def released_diagnostic(method, params, body):
+        if method == "prompts/get" and params.get("arguments") == {"symptom": 5}:
+            return {"error": {**body["error"], "data": ""}}
+        return body
+
+    reference, _ = capture_now(mutate=released_diagnostic)
+    candidate, _ = capture_now(prefix=NOTICE)
+    report = compare(reference, candidate)
+    row, = [item for item in report["prompts"] if item["label"] == "invalid-argument-type"]
+    assert row["error"]["reference"]["data"] == ""
+    assert "data" not in row["error"]["candidate"]
+    assert row["boundary_match"] and report["complete"]
 
 
 def test_reference_notation_in_prose_is_not_read_as_a_tool_call():
