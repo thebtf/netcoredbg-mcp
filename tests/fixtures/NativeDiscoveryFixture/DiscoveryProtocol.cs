@@ -59,6 +59,7 @@ public static class DiscoveryContract
     public const string CloseChild = "close-child";
     public const string PatternSample = "pattern-sample";
     public const string AddPatternDuplicate = "add-pattern-duplicate";
+    public const string ExpandDuplicateBranches = "expand-duplicate-branches";
     public const string ReplacePatternButton = "replace-pattern-button";
     public const string OpenPatternDropdown = "open-pattern-dropdown";
     public const string HidePatternRoot = "hide-pattern-root";
@@ -577,6 +578,7 @@ public static class DiscoveryCommands
         DiscoveryContract.CloseChild,
         DiscoveryContract.PatternSample,
         DiscoveryContract.AddPatternDuplicate,
+        DiscoveryContract.ExpandDuplicateBranches,
         DiscoveryContract.ReplacePatternButton,
         DiscoveryContract.OpenPatternDropdown,
         DiscoveryContract.HidePatternRoot,
@@ -608,7 +610,11 @@ public static class DiscoveryCommands
         string text;
         try
         {
-            text = File.ReadAllText(Path.Combine(directory, fileName));
+            // The producer atomically replaces the published command while this handle is open.
+            using var source = new FileStream(Path.Combine(directory, fileName), FileMode.Open,
+                FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var reader = new StreamReader(source);
+            text = reader.ReadToEnd();
         }
         catch (IOException)
         {

@@ -226,6 +226,21 @@ def test_scope_refusal_must_identify_the_missing_target_not_an_unavailable_helpe
             require_scoped_invoke_refusal(answer, root)
 
 
+def test_winforms_selection_retains_only_the_observed_historical_undercount():
+    from .native_pattern_actions_consumer import selected_row_observation
+
+    row = {"index": 0, "name": "Pattern item 0", "automationId": "", "controlType": "ListItem",
+           "selected": True, "selected_count": 1, "method": "SelectionPattern"}
+    assert selected_row_observation(row, [0, 2], False, "winforms", "reference") == {
+        "reply": row, "receiver": [0, 2], "falseEmpty": False,
+        "difference": "released-provider-undercounted-selection",
+    }
+    with pytest.raises(ObservationError, match="missing primary selection evidence"):
+        selected_row_observation(row, [0, 2], False, "winforms", "candidate")
+    with pytest.raises(ObservationError, match="wrong first selected receiver"):
+        selected_row_observation(row, [1, 2], False, "winforms", "reference")
+
+
 def test_winforms_replacement_requires_native_and_managed_selection_to_agree():
     from .native_pattern_actions_consumer import require_selection_witness
 

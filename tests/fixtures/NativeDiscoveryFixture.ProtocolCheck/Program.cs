@@ -128,6 +128,14 @@ try
         command?.ToString() ?? "null");
     Check("already applied command is ignored",
         DiscoveryCommands.TryRead(directory, 3) is null, "reapplied");
+    if (OperatingSystem.IsWindows())
+    {
+        using var retiring = new FileStream(commandPath, FileMode.Open, FileAccess.Read,
+            FileShare.Read | FileShare.Delete, 4096, FileOptions.DeleteOnClose);
+        Check("a Windows command reader shares the retiring file with the publisher",
+            DiscoveryCommands.TryRead(directory, 2) is { Action: DiscoveryContract.OpenPopup, Sequence: 3 },
+            "reader denied a delete-sharing command handle");
+    }
     Check("snapshot restore is a known action",
         Run(() => File.WriteAllText(commandPath, """{"seq": 4, "action": "snapshot-restore"}""")) &&
         DiscoveryCommands.TryRead(directory, 3) is { Action: DiscoveryContract.SnapshotRestore },

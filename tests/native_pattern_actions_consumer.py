@@ -42,7 +42,8 @@ NO_XPATH = (
 
 
 class PatternOracle(Oracle):
-    commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root", "add-pattern-duplicate")
+    commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root",
+                "add-pattern-duplicate", "expand-duplicate-branches")
 
     def __init__(self, directory, framework, *, edges=False):
         super().__init__(directory)
@@ -295,13 +296,12 @@ async def observe_duplicate_actions(wire, recorder, directory, bound, decoy, *, 
                        ("ui_select_items", {"automation_id": LIST, "indices": [0]})):
         prerequisite = scoped if tool == "ui_toggle" else []
         if tool == "ui_collapse":
-            for root, own, other in roots:
-                expanded = await call(wire, "ui_expand", {"automation_id": BRANCH, "root_id": root})
-                sample = await oracle.snapshot(bound, wire.next_id)
-                require(not expanded.error and sample[other] == before[other], "scoped expansion changed the wrong receiver")
-                require_effect(before[own], sample[own], "ui_expand")
-                prerequisite.append(expanded)
-                before = sample
+            # Expansion has no public root selector. The fixture prepares both branches
+            # out of band so collapse would have an observable effect on either one.
+            sample = await oracle.snapshot(bound, wire.next_id, action="expand-duplicate-branches")
+            for key in ("patternControls", "otherPatternControls"):
+                require_effect(before[key], sample[key], "ui_expand")
+            before = sample
         require_observable_duplicate_attempt(before, tool, args)
         reply = await call(wire, tool, args)
         after = await oracle.snapshot(bound, wire.next_id)
@@ -573,7 +573,7 @@ def item_automation_id(framework, index):
     return "" if framework == "winforms" else f"PatternItem{index}"
 
 
-def selected_row_evidence(body, ordered_indices, fallback, framework):
+def selected_row_evidence(body, ordered_indices, fallback, framework, *, reported_count=None):
     if ordered_indices:
         first = ordered_indices[0]
         expected = {"index": first, "name": f"Pattern item {first}",
@@ -587,15 +587,23 @@ def selected_row_evidence(body, ordered_indices, fallback, framework):
     else:
         methods = ("SelectionPattern", "SelectionItemPatternScan") if ordered_indices else ("SelectionItemPatternScan",)
         require(body.get("selected") is bool(ordered_indices) and type(body.get("selected_count")) is int
-                and body["selected_count"] == len(ordered_indices) and body.get("method") in methods,
+                and body["selected_count"] == (len(ordered_indices) if reported_count is None else reported_count)
+                and body.get("method") in methods,
                 "missing primary selection evidence")
     return {key: value for key, value in body.items() if key != "rect"}
 
 
 def selected_row_observation(body, indices, fallback, framework, side):
     false_empty = bool(indices) and fallback and framework == "avalonia" and side == "reference" and body.get("index") == -1
-    reply = selected_row_evidence(body, [] if false_empty else indices, fallback, framework)
-    return {"reply": reply, "receiver": indices, "falseEmpty": false_empty}
+    undercount = (not fallback and framework == "winforms" and side == "reference"
+                  and len(indices) > 1 and body.get("method") == "SelectionPattern"
+                  and type(body.get("selected_count")) is int and body["selected_count"] == 1)
+    reply = selected_row_evidence(body, [] if false_empty else indices, fallback, framework,
+                                  reported_count=1 if undercount else None)
+    result = {"reply": reply, "receiver": indices, "falseEmpty": false_empty}
+    if undercount:
+        result["difference"] = "released-provider-undercounted-selection"
+    return result
 
 
 async def require_list_patterns(wire, oracle, bound, previous):

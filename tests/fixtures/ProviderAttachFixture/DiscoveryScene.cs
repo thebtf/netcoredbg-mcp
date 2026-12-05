@@ -423,6 +423,12 @@ internal sealed class DiscoveryScene
                 AddDuplicatePatterns(patternPanel);
                 patternPanel.UpdateLayout();
                 return true;
+            case DiscoveryContract.ExpandDuplicateBranches:
+                if (_patterns is null || _otherPatterns is null)
+                    return Refuse("two pattern groups are required");
+                _patterns.ExpandBranch();
+                _otherPatterns.ExpandBranch();
+                return true;
             case DiscoveryContract.SnapshotSample:
                 return _snapshotScene is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:

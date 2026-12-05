@@ -114,6 +114,8 @@ internal sealed class PatternScene
         _list.SelectionChanged += (_, _) => _events.SelectionChanged();
     }
 
+    internal void ExpandBranch() => _branch.IsExpanded = true;
+
     private sealed class HeldInvokeButton(string oracle, Guid token) : Button
     {
         internal const string Id = "PatternHeldInvoke";

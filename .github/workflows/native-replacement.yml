@@ -1475,6 +1475,10 @@ jobs:
           PROVIDER_SLICE: required-fields
         run: python -m tests.native_provider_argument_probe
 
+      - name: Verify atomic command replacement on Windows
+        if: env.PARITY_CARD == 'NCD-030' && inputs.provider_slice == 'duplicate-ids'
+        run: dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
+
       - name: Compare installed provider reads and actions on the selected owned fixtures
         if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'required-fields'
         env:
