@@ -5106,20 +5106,32 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public Task LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(cancelCaller: true);
+    public Task LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.Cancelled);
 
     [Fact]
-    public Task LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(cancelCaller: false);
+    public Task LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.Expired);
 
-    private static async Task ObserveHeldLegacyTraceEvaluationAsync(bool cancelCaller)
+    [Fact]
+    public Task LegacyCompat_Continue_ExplicitTraceDeadlineRemainsAuthoritative() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.ExplicitDeadline);
+
+    [Fact]
+    public Task LegacyCompat_Continue_ColdTraceReplyCanArriveAfterWarmDeadline() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.DelayedReply);
+
+    private enum TraceEvaluationGate { Cancelled, Expired, ExplicitDeadline, DelayedReply }
+
+    private static async Task ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate test)
     {
         var source = Path.GetFullPath(BreakpointSourcePath);
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
             FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
                 NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
-            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
-        var owner = new JsonObject { ["muxSessionId"] = "trace-continue-cancel-owner" };
+            AdditionalEnvironment: new Dictionary<string, string?>
+            {
+                ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source,
+                ["NETCOREDBG_EVALUATE_TIMEOUT"] = test == TraceEvaluationGate.ExplicitDeadline ? "0.5" : null,
+            }));
+        var owner = new JsonObject { ["muxSessionId"] = "trace-continue-gate-owner" };
         Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
         {
             ["file"] = source,
@@ -5141,7 +5153,12 @@ public sealed class ModernProtocolContractTests
             var pending = driver.CallToolRawAsync("continue_execution", new JsonObject(), owner,
                 new RequestId("cancel-continue-at-trace"), cancellation.Token, timeout: TimeSpan.FromSeconds(12));
             await driver.WaitForFixtureRecordAsync("evaluate-response-gated", deadline.Token);
-            if (cancelCaller)
+            if (test is TraceEvaluationGate.DelayedReply or TraceEvaluationGate.ExplicitDeadline)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(650), deadline.Token);
+                driver.ReleaseStackTraceResponse();
+            }
+            if (test == TraceEvaluationGate.Cancelled)
             {
                 Assert.False(pending.IsCompleted);
                 cancellation.Cancel();
@@ -5151,6 +5168,15 @@ public sealed class ModernProtocolContractTests
             {
                 var result = ModernMcpProcessDriver.RequireResult(await pending);
                 var body = Assert.IsType<JsonObject>(ModernMcpProcessDriver.LegacyPayload(result));
+                if (test == TraceEvaluationGate.DelayedReply)
+                {
+                    Assert.Equal("stopped", body["state"]?.GetValue<string>());
+                    Assert.Equal(3, body["location"]?["line"]?.GetValue<int>());
+                    var actionsAfterReply = await driver.ReadNativeActionsAsync();
+                    Assert.Single(actionsAfterReply, action => action.Command == "evaluate");
+                    Assert.Equal(2, actionsAfterReply.Count(action => action.Command == "continue"));
+                    return;
+                }
                 Assert.Equal("DAP_CONTINUE_PROTOCOL_ERROR", body["error"]?.GetValue<string>());
                 Assert.Equal("unknown", body["state"]?.GetValue<string>());
             }

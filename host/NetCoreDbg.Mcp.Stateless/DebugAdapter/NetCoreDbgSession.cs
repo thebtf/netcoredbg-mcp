@@ -35,6 +35,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private const int MaximumContinueReasonBytes = 1024;
     private const int MaximumBreakpointCount = 256;
     private static readonly TimeSpan ContinueTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan WarmTraceEvaluationTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan ColdTraceEvaluationTimeout = TimeSpan.FromSeconds(2);
+    private static readonly Lazy<TimeSpan?> TraceEvaluationOverride = new(static () =>
+        LegacyRuntimeSmokeValidation.ReadTraceEvaluationOverrideSeconds() is { } seconds
+            ? TimeSpan.FromSeconds(Math.Clamp(seconds, 0, 5)) : null);
     private static readonly Encoding HeaderEncoding = Encoding.ASCII;
     private static readonly DapSessionState LegacyLaunchRunningState = new("continued", null, null);
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -125,6 +130,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private long _activityContinued, _activityStopped, _activityStepStops, _activityOutput;
     private long _activityModuleNew, _activityModuleChanged, _activityModuleRemoved;
     private long _legacyBreakpointRevision;
+    private volatile bool _legacyTraceEvaluatorReady;
     private JsonElement? _legacyInvalidation;
     private JsonElement? _legacyMemoryEvent;
     private bool _legacyEventDetailsIncomplete;
@@ -1486,10 +1492,25 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         string inspectionContextId, int frameId, string expression, Action onWriteStarted, CancellationToken cancellationToken) =>
         EvaluateExpressionCoreAsync(inspectionContextId, frameId, expression, null, null, cancellationToken, onWriteStarted);
 
-    internal Task<DapEvaluateResult> EvaluateTracepointAsync(
+    internal async Task<DapEvaluateResult> EvaluateTracepointAsync(
         string inspectionContextId, int frameId, string expression, TaskCompletionSource<bool> admissionFinished,
-        long breakpointRevision, CancellationToken cancellationToken) =>
-        EvaluateExpressionCoreAsync(inspectionContextId, frameId, expression, admissionFinished, breakpointRevision, cancellationToken, null);
+        long breakpointRevision, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        try
+        {
+            // Initializing the stock expression evaluator can take longer than a steady-state evaluation.
+            var budget = TraceEvaluationOverride.Value ?? (_legacyTraceEvaluatorReady ? WarmTraceEvaluationTimeout : ColdTraceEvaluationTimeout);
+            if (budget == TimeSpan.Zero) deadline.Cancel();
+            else deadline.CancelAfter(budget);
+            var result = await EvaluateExpressionCoreAsync(inspectionContextId, frameId, expression, admissionFinished,
+                breakpointRevision, deadline.Token, null).ConfigureAwait(false);
+            if (result.Outcome is DapEvaluateOutcome.Success or DapEvaluateOutcome.Failed)
+                _legacyTraceEvaluatorReady = true;
+            return result;
+        }
+        finally { admissionFinished.TrySetResult(false); }
+    }
 
     private async Task<DapEvaluateResult> EvaluateExpressionCoreAsync(
         string inspectionContextId, int frameId, string expression, TaskCompletionSource<bool>? admissionFinished,

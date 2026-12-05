@@ -41,6 +41,7 @@ CONTROLS = {
         "LegacyCompat_FunctionBreakpoints_ReplaceFullSetAndPersistAcrossStops",
         "LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities",
         "LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume",
+        "LegacyCompat_Continue_ColdTraceReplyCanArriveAfterWarmDeadline",
     ),
     "AC-039-2": (
         "LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal",
@@ -48,6 +49,7 @@ CONTROLS = {
         "LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery",
         "LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes",
         "LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes",
+        "LegacyCompat_Continue_ExplicitTraceDeadlineRemainsAuthoritative",
     ),
 }
 

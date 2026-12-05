@@ -3525,10 +3525,8 @@ internal static partial class Program
 
                 if (mayContinue && condition is not null)
                 {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation);
-                    timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
                     TraceProgress("condition");
-                    var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, condition, revision, observationRevision, timeout.Token).ConfigureAwait(false);
+                    var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, condition, revision, observationRevision, operation).ConfigureAwait(false);
                     TraceProgress("classified-condition", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
                     if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
                     mayContinue = result is { Outcome: DapEvaluateOutcome.Success, Type: "bool", Result: "false" };
@@ -3543,10 +3541,8 @@ internal static partial class Program
                     else
                     {
                         point.LastHit = now;
-                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation);
-                        timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
                         TraceProgress("expression");
-                        var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, point.Expression, revision, observationRevision, timeout.Token).ConfigureAwait(false);
+                        var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, point.Expression, revision, observationRevision, operation).ConfigureAwait(false);
                         TraceProgress("evaluated-expression", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
                         if (result is null) { mayContinue = false; break; }
                         if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
