@@ -121,7 +121,12 @@ internal sealed partial class NativeUiInvokeBridgeClient
             NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
             return;
         var stage = NativeUiActionContract.ReadText(reply, "stage");
-        if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "row-container" or "aggregate-read")
+        if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "aggregate-read" or
+            "row-container-pattern" or "row-container-provider-pid-unreadable" or
+            "row-container-provider-other-process" or "row-container-provider-other-element" or
+            "row-container-provider-absent" or "row-container-ancestor-unresolved" or
+            "row-container-ancestor-outside-root" or "row-container-ancestor-missing-selection" or
+            "row-container-ancestor-nested-selection")
             Console.Error.WriteLine($"native-ui-selection: {stage}");
     }
 
