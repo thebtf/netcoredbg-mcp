@@ -33,6 +33,9 @@ PROBES = (
 )
 
 
+PROMPT_ARGUMENT_PROBE = {'name': 'investigate', 'arguments': {'symptom': 5}}
+
+
 async def observe(wire, modern):
     meta = {'_meta': META} if modern else {}
     if modern:
@@ -63,6 +66,7 @@ async def observe(wire, modern):
     for label, name, arguments in PROBES:
         calls[label] = await wire.call('tools/call', {**meta, 'name': name, 'arguments': arguments})
     calls['unknown-method'] = await wire.call('encoding_unknown_method', meta)
+    calls['invalid-prompt-argument'] = await wire.call('prompts/get', {**meta, **PROMPT_ARGUMENT_PROBE})
     return {'protocol': MODERN if modern else PROTOCOL, 'tools': tools, 'calls': calls}
 
 
@@ -85,6 +89,17 @@ def outcome(exchange):
         require(isinstance(decoded, dict) and decoded == result['structuredContent'], 'structured result differs from text')
     return {'channel': 'tool-error' if result['isError'] else 'tool-result', 'keys': sorted(result),
             'blockKeys': sorted(blocks[0]), 'resultType': result.get('resultType'), 'decoded': decoded}
+
+
+def invalid_prompt_error(call, modern):
+    params = {**({'_meta': META} if modern else {}), **PROMPT_ARGUMENT_PROBE}
+    require(call['request'].get('method') == 'prompts/get' and call['request'].get('params') == params,
+            'malformed prompt observation used a different request')
+    error = {'code': -32602, 'message': 'Invalid request parameters'}
+    if not modern:
+        error['data'] = ''
+    require(outcome(call) == {'channel': 'protocol-error', 'error': error}, 'malformed prompt refusal differs on the wire')
+    return error
 
 
 RETAINED_READS = frozenset(('get_debug_state', 'get_output_tail', 'get_modules', 'get_progress', 'list_breakpoints',
@@ -208,7 +223,11 @@ def compare(peers):
         if mismatch:
             differences.append({'probe': label, 'encodingKeys': mismatch})
         rows[label]['sameDecodedBody'] = left.get('decoded', left.get('error')) == right.get('decoded', right.get('error'))
+    prompt_errors = {side: invalid_prompt_error(facts[side]['calls']['invalid-prompt-argument'], False)
+                     for side in ('reference', 'candidate')}
+    prompt_errors['modern'] = invalid_prompt_error(modern['calls']['invalid-prompt-argument'], True)
     return {'schemaDifferences': schema_delta, 'encodingDifferences': differences, 'calls': rows,
+            'promptArgumentErrors': prompt_errors,
             'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected),
             'annotationDifferences': hint_delta, 'stateChangeDifferences': state_change_differences(native),
             'effectiveAnnotationDifferences': [name for name, pair in hint_delta.items()

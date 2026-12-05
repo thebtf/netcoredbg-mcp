@@ -188,6 +188,26 @@ def test_encoding_uses_the_wire_channel_not_an_application_error_key():
         see(result={"content": content, "structuredContent": None, "isError": False})
 
 
+@pytest.mark.parametrize("modern", [False, True])
+def test_bad_prompt_requests_keep_their_dialect_error_shape(modern):
+    from tests.native_protocol_encoding import META, invalid_prompt_error
+
+    params = {'name': 'investigate', 'arguments': {'symptom': 5}}
+    if modern:
+        params['_meta'] = META
+    error = {'code': -32602, 'message': 'Invalid request parameters'}
+    expected = error if modern else {**error, 'data': ''}
+
+    def observe(data):
+        call = {'request': {'id': 10, 'method': 'prompts/get', 'params': params},
+                'response': {'jsonrpc': '2.0', 'id': 10, 'error': data}}
+        return invalid_prompt_error(call, modern)
+
+    assert observe(expected) == expected
+    with pytest.raises(ValueError, match="malformed prompt refusal differs"):
+        observe({**error, 'data': ''} if modern else error)
+
+
 def test_list_replay_follows_the_returned_cursor_and_preserves_absent_hints():
     from tests.native_protocol_encoding import listed_annotations
     frames = exchange(1, 'tools/list', {}, result={'tools': [{'name': 'read', 'annotations': {'readOnlyHint': True}}], 'nextCursor': 'opaque'})

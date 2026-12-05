@@ -96,7 +96,7 @@ def answer_prompt(catalog, name, arguments, prefix=""):
     arguments = arguments or {}
     for value in arguments.values():
         if not isinstance(value, str):
-            return {"error": {"code": -32602, "message": "Invalid request parameters"}}
+            return {"error": {"code": -32602, "message": "Invalid request parameters", "data": ""}}
     missing = [key for key, required in declared.items() if required and key not in arguments]
     if missing:
         return {"error": {"code": 0, "message": f"Missing required arguments: {set(missing)}"}}
@@ -309,19 +309,19 @@ def test_a_candidate_that_changes_a_missing_argument_refusal_fails(change):
     assert all(row["error"]["candidate"][key] == value for key, value in change.items())
 
 
-def test_invalid_prompt_argument_accounts_for_the_released_empty_diagnostic():
-    def released_diagnostic(method, params, body):
+def test_invalid_prompt_argument_requires_the_released_empty_diagnostic():
+    def omit_diagnostic(method, params, body):
         if method == "prompts/get" and params.get("arguments") == {"symptom": 5}:
-            return {"error": {**body["error"], "data": ""}}
+            return {"error": {key: value for key, value in body["error"].items() if key != "data"}}
         return body
 
-    reference, _ = capture_now(mutate=released_diagnostic)
-    candidate, _ = capture_now(prefix=NOTICE)
+    reference, _ = capture_now()
+    candidate, _ = capture_now(prefix=NOTICE, mutate=omit_diagnostic)
     report = compare(reference, candidate)
     row, = [item for item in report["prompts"] if item["label"] == "invalid-argument-type"]
     assert row["error"]["reference"]["data"] == ""
     assert "data" not in row["error"]["candidate"]
-    assert row["boundary_match"] and report["complete"]
+    assert not row["boundary_match"] and not report["complete"]
 
 
 def test_reference_notation_in_prose_is_not_read_as_a_tool_call():

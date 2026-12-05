@@ -938,10 +938,6 @@ def compare(reference, candidate, notice=NOTICE):
             before, after = expected["error"], actual["error"]
             row["error"] = {"reference": before, "candidate": after}
             same = before is not None and after is not None and encoded(before) == encoded(after)
-            invalid_params = {"code": -32602, "message": "Invalid request parameters"}
-            if label == "invalid-argument-type" and before == {**invalid_params, "data": ""} and after == invalid_params:
-                row["documentedErrorChange"] = "released empty diagnostic omitted"
-                same = True
             empty = not expected["messages"] and not actual["messages"]
             row["boundary_match"] = same and empty
             row["body_match"] = row["boundary_match"]

@@ -209,7 +209,22 @@ internal static partial class Program
                             : null;
                     }
 
-                    await next(context, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await next(context, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (NativePrompts.InvalidPromptArgumentsException error) when (sessions.LegacyCompat &&
+                        context.JsonRpcMessage is JsonRpcRequest { Method: RequestMethods.PromptsGet } request &&
+                        ToolCatalog.IsReleasedEncoding(request.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion))
+                    {
+                        // The SDK exception formatter only projects object-valued diagnostic data.
+                        await context.Server.SendMessageAsync(new JsonRpcError
+                        {
+                            Id = request.Id,
+                            Context = new JsonRpcMessageContext { RelatedTransport = request.Context?.RelatedTransport },
+                            Error = new JsonRpcErrorDetail { Code = (int)error.ErrorCode, Message = error.Message, Data = string.Empty },
+                        }, cancellationToken).ConfigureAwait(false);
+                    }
                 });
                 filters.AddOutgoingFilter(next => async (context, cancellationToken) =>
                 {
