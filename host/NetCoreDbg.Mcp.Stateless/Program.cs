@@ -221,7 +221,6 @@ internal static partial class Program
                         await context.Server.SendMessageAsync(new JsonRpcError
                         {
                             Id = request.Id,
-                            Context = new JsonRpcMessageContext { RelatedTransport = request.Context?.RelatedTransport },
                             Error = new JsonRpcErrorDetail { Code = (int)error.ErrorCode, Message = error.Message, Data = string.Empty },
                         }, cancellationToken).ConfigureAwait(false);
                     }
