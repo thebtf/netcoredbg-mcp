@@ -5130,7 +5130,7 @@ public sealed class ModernProtocolContractTests
             {
                 ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source,
                 ["NETCOREDBG_EVALUATE_TIMEOUT"] = test == TraceEvaluationGate.ExplicitDeadline ? "0.5" : null,
-            }));
+            }, InheritEnvironmentVariables: false));
         var owner = new JsonObject { ["muxSessionId"] = "trace-continue-gate-owner" };
         Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
         {
@@ -5151,8 +5151,14 @@ public sealed class ModernProtocolContractTests
             await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
             _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
             var pending = driver.CallToolRawAsync("continue_execution", new JsonObject(), owner,
-                new RequestId("cancel-continue-at-trace"), cancellation.Token, timeout: TimeSpan.FromSeconds(12));
-            await driver.WaitForFixtureRecordAsync("evaluate-response-gated", deadline.Token);
+                new RequestId("continue-at-trace-gate"), cancellation.Token, timeout: TimeSpan.FromSeconds(12));
+            var gated = driver.WaitForFixtureRecordAsync("evaluate-response-gated", deadline.Token);
+            if (await Task.WhenAny(gated, pending) == pending)
+            {
+                var early = ModernMcpProcessDriver.RequireResult(await pending);
+                Assert.Fail($"Continue returned before sending the trace evaluation: {ModernMcpProcessDriver.LegacyPayload(early)?.ToJsonString()}");
+            }
+            await gated;
             if (test is TraceEvaluationGate.DelayedReply or TraceEvaluationGate.ExplicitDeadline)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(650), deadline.Token);
