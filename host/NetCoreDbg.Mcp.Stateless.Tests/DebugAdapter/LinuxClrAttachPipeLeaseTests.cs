@@ -214,8 +214,138 @@ public sealed class LinuxClrAttachPipeLeaseTests
         Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_DirectoryDescriptorStatFails_KeepsThePinForRollback(bool needsDisposeRetry)
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var statFailure = new IOException("Directory descriptor stat failed.");
+        var probes = 0;
+        var opens = 0;
+
+        var failure = Record.Exception(() => Open(fixture.Source,
+            beforeDirectoryOpen: _ => ++opens,
+            beforeDirectoryStat: (_, byDescriptor) =>
+            {
+                Assert.True(byDescriptor);
+                if (++probes <= (needsDisposeRetry ? 2 : 1)) throw statFailure;
+            }));
+
+        if (needsDisposeRetry)
+        {
+            Assert.NotNull(failure);
+            Assert.Same(statFailure, Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions[0]);
+            var retained = RetainedLease(failure);
+            Assert.False(Matches(retained));
+            retained.Dispose();
+        }
+        else
+        {
+            Assert.Same(statFailure, failure);
+        }
+        Assert.Equal(1, opens);
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
     [Fact]
-    public void Open_DirectoryPinFailsOnce_RollsBackTheCreatedDirectory()
+    public void Open_DirectoryDescriptorStatFailsAfterRename_PreservesTheReplacement()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var statFailure = new IOException("Directory descriptor stat failed.");
+        var moved = Path.Combine(fixture.Root, "original-lease");
+
+        var failure = Record.Exception(() => Open(fixture.Source, beforeDirectoryStat: (path, byDescriptor) =>
+        {
+            if (Directory.Exists(moved)) return;
+            Assert.True(byDescriptor);
+            Directory.Move(path, moved);
+            CheckNative(MakeDirectory(path, PrivateMode));
+            throw statFailure;
+        }));
+
+        Assert.NotNull(failure);
+        Assert.Same(statFailure, Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions[0]);
+        var retained = RetainedLease(failure);
+        var destination = Destination(retained);
+        Assert.False(Matches(retained));
+        Assert.Throws<IOException>(retained.Dispose);
+        Assert.Empty(Names(destination));
+        Assert.Empty(Names(moved));
+        Directory.Delete(destination);
+        Directory.Move(moved, destination);
+        retained.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Theory]
+    [InlineData(UnixFileMode.None)]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserExecute)]
+    public void Open_CreatedDirectoryMissingOwnerPermissions_RejectsAdmissionAndRemovesEmptyDirectory(UnixFileMode mode)
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        string? destination = null;
+
+        try
+        {
+            var failure = Assert.Throws<IOException>(() => Open(fixture.Source, beforeDirectoryStat: (path, _) =>
+            {
+                if (destination is not null) return;
+                destination = path;
+                if (OperatingSystem.IsLinux()) File.SetUnixFileMode(path, mode);
+            }));
+
+            Assert.Contains("newly created private CLR FIFO lease directory", failure.Message);
+            Assert.NotNull(destination);
+            Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+        }
+        finally
+        {
+            if (Directory.Exists(destination)) File.SetUnixFileMode(destination!, OwnerOnly);
+        }
+    }
+
+    [Fact]
+    public void Open_DirectoryPinAndPathStatBothFail_DoesNotAdoptAnUnidentifiedEntryOnRetry()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var pinFailure = new IOException("Directory descriptor open failed.", new Win32Exception(TooManyOpenFiles));
+        var statFailure = new IOException("Directory path stat failed.");
+
+        var failure = Record.Exception(() => Open(fixture.Source, beforeDirectoryOpen: _ => throw pinFailure,
+            beforeDirectoryStat: (_, byDescriptor) =>
+            {
+                Assert.False(byDescriptor);
+                throw statFailure;
+            }));
+
+        Assert.NotNull(failure);
+        var errors = Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions;
+        var admission = Assert.IsType<IOException>(errors[0]);
+        Assert.Equal(new Exception[] { pinFailure, statFailure },
+            Assert.IsType<AggregateException>(admission.InnerException).InnerExceptions);
+        var retained = RetainedLease(failure);
+        var destination = Destination(retained);
+        Assert.False(Matches(retained));
+        Assert.Contains("identity was not captured", Assert.Throws<IOException>(retained.Dispose).ToString());
+        Assert.Empty(Names(destination));
+        Directory.Delete(destination);
+        retained.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_DirectoryPinFailsOnce_RollsBackTheCreatedDirectory(bool restrictedMode)
     {
         if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
         using var fixture = new TempFixture();
@@ -228,9 +358,44 @@ public sealed class LinuxClrAttachPipeLeaseTests
             if (++attempts != 1) return;
             Assert.Empty(Names(path));
             throw pinFailure;
+        }, beforeDirectoryStat: (path, byDescriptor) =>
+        {
+            if (restrictedMode && !byDescriptor && OperatingSystem.IsLinux())
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         }));
 
         Assert.Same(pinFailure, failure);
+        Assert.Equal(2, attempts);
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Open_RollbackOpensReplacementAfterPathStat_DiscardsThatPinAndPreservesTheReplacement()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var pinFailure = new IOException("Directory descriptor open failed.", new Win32Exception(TooManyOpenFiles));
+        var moved = Path.Combine(fixture.Root, "original-lease");
+        var opens = 0;
+
+        var failure = Record.Exception(() => Open(fixture.Source, beforeDirectoryOpen: path =>
+        {
+            if (++opens == 1) throw pinFailure;
+            Directory.Move(path, moved);
+            CheckNative(MakeDirectory(path, PrivateMode));
+        }));
+
+        Assert.NotNull(failure);
+        var retained = RetainedLease(failure);
+        var destination = Destination(retained);
+        Assert.False(Matches(retained));
+        Assert.Equal(2, opens);
+        Assert.Empty(Names(destination));
+        Assert.Empty(Names(moved));
+        Directory.Delete(destination);
+        Directory.Delete(moved);
+        retained.Dispose();
         Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
     }
 
@@ -387,18 +552,25 @@ public sealed class LinuxClrAttachPipeLeaseTests
         .Select(path => Path.GetFileName(path)!).Order(StringComparer.Ordinal).ToArray();
 
     private static IDisposable Open(string path, Action<string>? beforeAdmissionRecheck = null,
-        Action<string>? beforeDirectoryOpen = null)
+        Action<string>? beforeDirectoryOpen = null, Action<string, bool>? beforeDirectoryStat = null)
     {
         try
         {
             return (IDisposable)LeaseType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [path, ProcessId, StartTicks, beforeAdmissionRecheck, beforeDirectoryOpen])!;
+                .Invoke(null, [path, ProcessId, StartTicks, beforeAdmissionRecheck, beforeDirectoryOpen, beforeDirectoryStat])!;
         }
         catch (TargetInvocationException failure) when (failure.InnerException is not null)
         {
             ExceptionDispatchInfo.Throw(failure.InnerException);
             throw;
         }
+    }
+
+    private static IDisposable RetainedLease(Exception failure)
+    {
+        Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxClrAttachPipeAdmissionCleanupException",
+            failure.GetType().FullName);
+        return (IDisposable)failure.GetType().GetProperty("Lease", NonPublicInstance)!.GetValue(failure)!;
     }
 
     private static string Destination(IDisposable lease) =>

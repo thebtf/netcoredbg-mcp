@@ -155,15 +155,23 @@ internal sealed partial class NetCoreDbgSession
     internal async Task RetirePassiveAttachAsync()
     {
         var disconnect = DisconnectAttachOnceAsync();
-        using var exitObservation = _attachReplyLifetime is not null && AttachMayHaveDispatched ? new CancellationTokenSource() : null;
+        if (disconnect is null)
+        {
+            await StopForOwnerAsync(CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+        using var exitObservation = AttachMayHaveDispatched ? new CancellationTokenSource() : null;
         var targetExit = exitObservation is null ? null : WaitForAttachTargetExitAsync(exitObservation.Token);
         try
         {
             if (targetExit is not null && ReferenceEquals(await Task.WhenAny(disconnect, targetExit).ConfigureAwait(false), targetExit))
             {
                 await targetExit.ConfigureAwait(false);
-                // Only confirmed exit of this target can abandon a committed stock attach exchange.
-                _attachReplyLifetime!.Cancel();
+                // Let a correlated exchange settle if it can; an original target that is
+                // known dead cannot be detached later by a custom adapter withholding a reply.
+                try { _ = await disconnect.WaitAsync(_stopTimeout).ConfigureAwait(false); }
+                catch (TimeoutException) when (!disconnect.IsCompleted) { _attachReplyLifetime!.Cancel(); }
+                catch (Exception) when (disconnect.IsCompleted) { /* Observed below. */ }
             }
 
             var acknowledged = false;

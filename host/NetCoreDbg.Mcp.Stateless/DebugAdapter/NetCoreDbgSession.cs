@@ -898,7 +898,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             if (!HasAttachTarget || _attachClosing) throw new InvalidOperationException("The provisional attach owner is unavailable.");
             if (_attachHandshake is not null) throw new InvalidOperationException("Attach was already admitted and cannot be replayed.");
-            if (_passiveAdapterStage is not null) _attachReplyLifetime = new CancellationTokenSource();
+            _attachReplyLifetime = new CancellationTokenSource();
             operation = _attachHandshake = AttachPreparedCoreAsync(breakpoints, functionBreakpoints, cancellationToken);
         }
         return operation.WaitAsync(cancellationToken);
@@ -972,12 +972,13 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    private Task<bool> DisconnectAttachOnceAsync()
+    private Task<bool>? DisconnectAttachOnceAsync()
     {
         lock (_cleanupGate)
         {
+            // A prior retirement reached resource cleanup. Retry it without touching DAP again.
+            if (_cleanupTask is not null) return null;
             if (!HasAttachTarget) throw new InvalidOperationException("The provisional attach owner is unavailable.");
-            if (_cleanupTask is not null) throw new InvalidOperationException("The provisional attach owner is already being disposed.");
             CloseProviderGrants();
             _attachClosing = true;
             return _attachDisconnect ??= DisconnectAttachCoreAsync();
@@ -3395,6 +3396,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
         try
         {
+            // The reader sets its terminal error before sweeping registered requests.
+            if (Volatile.Read(ref _readerFailure) is { } terminalReaderFailure)
+                throw new IOException("The debugger DAP reader is no longer available.", terminalReaderFailure);
             using var deadline = stepOver is null && continueExecution is null && breakpointUpdate is null && pause is null
                 ? CreateDeadline(timeout, cancellationToken) : null;
             await WriteMessageAsync(new

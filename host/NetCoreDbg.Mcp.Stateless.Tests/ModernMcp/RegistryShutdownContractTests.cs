@@ -3473,12 +3473,12 @@ public sealed class RegistryShutdownContractTests
             Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
             if (targetExitsBeforeReply)
             {
-                var slot = harness.OwnedSlot(harness.LegacySessionId);
-                Assert.NotNull(slot);
+                var token = harness.LegacySessionId;
+                Assert.NotNull(harness.OwnedSlot(token));
                 using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));
                 await FixtureProcess.StopOwnedTargetAsync(target);
                 await harness.StopAsync(CancellationToken.None).WaitAsync(observation.Token);
-                Assert.Null(harness.OwnedSlot(harness.LegacySessionId));
+                Assert.Null(harness.OwnedSlot(token));
                 await adapter.WaitForExitAsync(observation.Token);
                 Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command is "disconnect" or "terminate");
                 return;

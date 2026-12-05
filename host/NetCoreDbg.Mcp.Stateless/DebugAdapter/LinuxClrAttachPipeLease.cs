@@ -61,7 +61,8 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     internal string TemporaryDirectory { get; }
 
     internal static LinuxClrAttachPipeLease Open(string attestedClrTempDirectory, int processId, ulong kernelStartTicks,
-        Action<string>? beforeAdmissionRecheckForTest = null, Action<string>? beforeDirectoryOpenForTest = null)
+        Action<string>? beforeAdmissionRecheckForTest = null, Action<string>? beforeDirectoryOpenForTest = null,
+        Action<string, bool>? beforeDirectoryStatForTest = null)
     {
         if (!LinuxRegularJsonFile.Supported)
             throw new PlatformNotSupportedException("The CLR FIFO lease requires Linux x64 or arm64.");
@@ -74,7 +75,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         var lease = new LinuxClrAttachPipeLease(attestedClrTempDirectory, components, prefix, uid, source, sourceIdentity);
         try
         {
-            lease.CreateLinks(beforeDirectoryOpenForTest);
+            lease.CreateLinks(beforeDirectoryOpenForTest, beforeDirectoryStatForTest);
             beforeAdmissionRecheckForTest?.Invoke(lease.TemporaryDirectory);
             if (!lease.OriginalsAndLinksMatch())
                 throw new IOException("The original CLR FIFOs or their private links changed during admission.");
@@ -82,7 +83,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         }
         catch (Exception failure)
         {
-            try { lease.Cleanup(beforeDirectoryOpenForTest); }
+            try { lease.Cleanup(beforeDirectoryOpenForTest, beforeDirectoryStatForTest); }
             catch (Exception cleanup)
             {
                 throw new LinuxClrAttachPipeAdmissionCleanupException(lease, cleanup, failure);
@@ -95,7 +96,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     {
         lock (gate)
         {
-            if (disposed || destination is not { } directory) return false;
+            if (disposed || !input.Linked || !output.Linked || destination is not { } directory) return false;
             try
             {
                 using var currentSource = OpenSourceDirectory(sourceComponents, uid, out var currentSourceIdentity);
@@ -112,7 +113,8 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
 
     public void Dispose() => Cleanup();
 
-    private void Cleanup(Action<string>? beforeDirectoryOpenForTest = null)
+    private void Cleanup(Action<string>? beforeDirectoryOpenForTest = null,
+        Action<string, bool>? beforeDirectoryStatForTest = null)
     {
         lock (gate)
         {
@@ -124,7 +126,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
                 {
                     RemoveLink(directory, input, ref failures);
                     RemoveLink(directory, output, ref failures);
-                    if (failures is null) RemoveDirectory(directory);
+                    if (failures is null) RemoveDirectory(directory, beforeDirectoryStatForTest);
                 }
             }
             catch (IOException failure) { (failures ??= []).Add(failure); }
@@ -143,7 +145,8 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         source.Dispose();
     }
 
-    private void CreateLinks(Action<string>? beforeDirectoryOpenForTest)
+    private void CreateLinks(Action<string>? beforeDirectoryOpenForTest,
+        Action<string, bool>? beforeDirectoryStatForTest)
     {
         Pin(input);
         Pin(output);
@@ -153,12 +156,28 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         if (MakeDirectory(source, directoryName, OwnerOnly) != 0)
             throw NativeError("Could not create the private CLR FIFO lease directory.");
         createdDirectory = true;
-        var identity = ReadDirectoryEntry();
-        if (!IsPrivateDirectory(identity) || !identity.SameDevice(sourceIdentity) ||
-            (identity.Mask & (BirthTime | ChangeTime)) == 0)
+        SafeFileHandle directory;
+        try { directory = OpenDirectory(beforeDirectoryOpenForTest); }
+        catch (IOException openFailure)
+        {
+            try
+            {
+                beforeDirectoryStatForTest?.Invoke(TemporaryDirectory, false);
+                createdDirectoryIdentity = ReadDirectoryEntry();
+            }
+            catch (IOException statFailure)
+            {
+                throw new IOException("Could not pin or identify the newly created CLR FIFO lease directory.",
+                    new AggregateException(openFailure, statFailure));
+            }
+            throw;
+        }
+
+        // Keep the descriptor even if its first stat fails. A later name lookup cannot replace this evidence.
+        destination = directory;
+        var identity = ReadPinnedDirectory(directory, beforeDirectoryStatForTest);
+        if (!IsPrivateDirectory(identity) || (identity.Mask & (BirthTime | ChangeTime)) == 0)
             throw new IOException("Could not identify the newly created private CLR FIFO lease directory.");
-        createdDirectoryIdentity = identity;
-        var directory = PinDirectory(identity, beforeDirectoryOpenForTest);
         Link(input, directory);
         Link(output, directory);
     }
@@ -178,32 +197,26 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         }
         if (createdDirectoryIdentity is not { } expected)
             throw new IOException("The CLR FIFO lease directory identity was not captured at creation. The entry was preserved.");
-        CheckDirectoryIdentity(expected, current);
-        return PinDirectory(expected, beforeDirectoryOpenForTest);
+        if (!MatchesUnpinnedDirectory(expected, current))
+            throw new IOException("The unpinned CLR FIFO lease directory changed. The entry was preserved.");
+        return destination = OpenDirectory(beforeDirectoryOpenForTest);
     }
 
-    private SafeFileHandle PinDirectory(StatInfo expected, Action<string>? beforeDirectoryOpenForTest)
+    private SafeFileHandle OpenDirectory(Action<string>? beforeDirectoryOpenForTest)
     {
         beforeDirectoryOpenForTest?.Invoke(TemporaryDirectory);
-        var directory = OpenChild(source, directoryName);
-        try
-        {
-            CheckDirectoryIdentity(expected, ReadStat(directory, mask: DirectoryStat));
-            destination = directory;
-            return directory;
-        }
-        catch
-        {
-            directory.Dispose();
-            throw;
-        }
+        return OpenChild(source, directoryName);
     }
 
-    private void CheckDirectoryIdentity(StatInfo expected, StatInfo current)
+    private StatInfo ReadPinnedDirectory(SafeFileHandle directory, Action<string, bool>? beforeDirectoryStatForTest)
     {
-        if (!IsPrivateDirectory(current) || !current.SameInode(expected) || !current.MatchesCreationStamp(expected))
-            throw new IOException("The unpinned CLR FIFO lease directory changed. The entry was preserved.");
+        beforeDirectoryStatForTest?.Invoke(TemporaryDirectory, true);
+        return ReadStat(directory, mask: DirectoryStat);
     }
+
+    private bool MatchesUnpinnedDirectory(StatInfo expected, StatInfo current) =>
+        IsRemovableDirectory(expected) && IsRemovableDirectory(current) && current.SameInode(expected) &&
+        current.MatchesCreationStamp(expected);
 
     private void Pin(Endpoint endpoint)
     {
@@ -259,14 +272,24 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         catch (IOException failure) { (failures ??= []).Add(failure); }
     }
 
-    private void RemoveDirectory(SafeFileHandle directory)
+    private void RemoveDirectory(SafeFileHandle directory, Action<string, bool>? beforeDirectoryStatForTest)
     {
         if (!IsSafeSource(ReadStat(source), uid))
             throw new IOException("The CLR FIFO source directory no longer permits safe lease cleanup.");
-        var pinned = ReadStat(directory);
+        var pinned = ReadPinnedDirectory(directory, beforeDirectoryStatForTest);
+        if (createdDirectoryIdentity is { } expected)
+        {
+            if (!MatchesUnpinnedDirectory(expected, pinned))
+            {
+                destination = null;
+                directory.Dispose();
+                throw new IOException("The unpinned CLR FIFO lease directory changed. The entry was preserved.");
+            }
+            createdDirectoryIdentity = null;
+        }
         using var current = OpenChild(source, directoryName);
         var entry = ReadStat(current);
-        if (!IsPrivateDirectory(pinned) || !IsPrivateDirectory(entry) || !entry.SameInode(pinned))
+        if (!IsRemovableDirectory(pinned) || !IsRemovableDirectory(entry) || !entry.SameInode(pinned))
             throw new IOException("The CLR FIFO lease directory was replaced. The replacement was preserved.");
         if (UnlinkAt(source, directoryName, AtRemoveDirectory) != 0)
             throw NativeError("Could not remove the owned CLR FIFO lease directory.");
@@ -275,8 +298,13 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     private bool IsFifo(StatInfo info) => info.Type == FifoType && info.Uid == uid &&
         info.Permissions is OwnerOnly or OwnerReadWrite && info.SameDevice(sourceIdentity);
 
-    private bool IsPrivateDirectory(StatInfo info) =>
-        info.Type == DirectoryType && info.Uid == uid && info.Permissions == OwnerOnly;
+    private bool IsOwnedDirectory(StatInfo info) =>
+        info.Type == DirectoryType && info.Uid == uid && info.SameDevice(sourceIdentity);
+
+    private bool IsPrivateDirectory(StatInfo info) => IsOwnedDirectory(info) && info.Permissions == OwnerOnly;
+
+    private bool IsRemovableDirectory(StatInfo info) => IsOwnedDirectory(info) &&
+        (input.Linked || output.Linked ? info.Permissions == OwnerOnly : (info.Permissions & ~OwnerOnly) == 0);
 
     private static bool IsSharedTemp(StatInfo info) => info.Uid == 0 && info.Permissions == SharedStickyTemp;
 
