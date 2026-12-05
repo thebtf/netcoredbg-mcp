@@ -1408,10 +1408,10 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
                 "BuildHost",
                 BindingFlags.Static | BindingFlags.NonPublic,
                 binder: null,
-                types: [registryType],
+                types: [registryType, typeof(Microsoft.Extensions.Logging.ILoggerProvider)],
                 modifiers: null);
             Assert.NotNull(buildHost);
-            host = Assert.IsAssignableFrom<IHost>(buildHost!.Invoke(null, [registry]));
+            host = Assert.IsAssignableFrom<IHost>(buildHost!.Invoke(null, [registry, null]));
             await host.StartAsync(cancellationToken).ConfigureAwait(false);
 
             var getThreadsAsync = registryType.GetMethod(
@@ -1712,11 +1712,16 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
     {
         var parameters = method.GetParameters();
         var exposesOperation = parameters.Any(static parameter => parameter.ParameterType == typeof(string));
-        var exposesPayload = parameters.Any(static parameter => ExposesArbitraryPayload(parameter.ParameterType));
+        var exposesPayload = parameters.Any(static parameter => ExposesArbitraryPayload(parameter.ParameterType)
+            && !IsObservationSink(parameter.ParameterType));
         var exposesGenericResult = ExposesArbitraryPayload(method.ReturnType) || ExposesDapResponse(method.ReturnType);
 
         return exposesOperation && (exposesPayload || exposesGenericResult);
     }
+
+    private static bool IsObservationSink(Type type) => typeof(Delegate).IsAssignableFrom(type)
+        && type.GetMethod(nameof(Action.Invoke)) is { } invoke
+        && invoke.ReturnType == typeof(void) && invoke.GetParameters().All(static parameter => !parameter.ParameterType.IsByRef);
 
     private static bool ExposesArbitraryPayload(Type type) =>
         type == typeof(object) || type == typeof(JsonElement) || type == typeof(JsonDocument) ||

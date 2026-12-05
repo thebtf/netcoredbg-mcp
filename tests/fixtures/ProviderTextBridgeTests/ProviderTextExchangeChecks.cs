@@ -36,7 +36,7 @@ internal static class ProviderTextExchangeChecks
         });
         check("text extraction: oversized strings and additional private fields never prove a read", () =>
         {
-            var exact = new string('x', DiscoveryResponseJson.MaximumFrameBytes);
+            var exact = new string('x', DiscoveryResponseJson.MaximumObservationFrameBytes);
             require(ReferenceEquals(NativeTextObservation.Complete(exact), exact));
             try { NativeTextObservation.Complete(exact + "y"); throw new InvalidOperationException(); } catch (NativeTextLimitException) { }
             var value = new JsonObject { ["source"] = "ValuePattern", ["text"] = "測試😀" };

@@ -31,7 +31,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         try
         {
             var data = tool == NativeTextObservation.State ? SnapshotCommands.SelectedTextState(field) :
-                ElementCommands.ExtractResolvedText(field, DiscoveryResponseJson.MaximumFrameBytes + 1,
+                ElementCommands.ExtractResolvedText(field, DiscoveryResponseJson.MaximumObservationFrameBytes + 1,
                     () => DescendantText(field, pid, boundary, walk));
             _ = NativeTextObservation.Complete((string?)data["text"]);
             return Current() && field.Properties.IsPassword.TryGetValue(out var password) && !password ? ToolOutcome.Success(data, null, scope) : ToolOutcome.Refused(RefusedTargetChanged);
@@ -62,7 +62,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                         if (!ScopedDiscoveryXPath.WithinRoot(node, field, pid, n => !boundary.IsContentOfRoot(n)) ||
                             !node.Properties.IsPassword.TryGetValue(out var nowProtected) || nowProtected ||
                             !NativeUiInvokeCommand.ReadRuntimeId(node).AsSpan().SequenceEqual(id)) throw new InvalidOperationException("Text descendant changed.");
-                        if (name.Length > DiscoveryResponseJson.MaximumFrameBytes - text.Length - (text.Length == 0 ? 0 : 1)) throw new NativeTextLimitException();
+                        if (name.Length > DiscoveryResponseJson.MaximumObservationFrameBytes - text.Length - (text.Length == 0 ? 0 : 1)) throw new NativeTextLimitException();
                         if (name.Length != 0 && text.Length != 0) text.Append(' ');
                         text.Append(name);
                     }

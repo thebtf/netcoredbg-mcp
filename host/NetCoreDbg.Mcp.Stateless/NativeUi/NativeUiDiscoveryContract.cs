@@ -15,7 +15,7 @@ internal interface INativeUiProcessIdentity
 internal static class NativeUiDiscoveryContract
 {
     internal const int MaximumRequestBytes = 8_192;
-    internal const int MaximumHelperBytes = FlaUIBridge.Commands.DiscoveryResponseJson.MaximumFrameBytes;
+    internal const int MaximumHelperBytes = FlaUIBridge.Commands.DiscoveryResponseJson.MaximumObservationFrameBytes;
     internal const int MaximumResultBytes = 1_048_576;
     internal const int MaximumNodes = 4_096;
     private static readonly string[] NodeFields = ["automationId", "name", "controlType", "runtimeId", "supportsInvoke"];

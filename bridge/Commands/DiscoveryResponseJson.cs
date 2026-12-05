@@ -15,7 +15,6 @@ internal static class DiscoveryResponseJson
     // 32 levels x (object + children array) = 64, plus the nested rectangle object of a
     // node, plus the private envelope, its response object and the data wrapper.
     internal const int MaximumDepth = 96;
-    internal const int MaximumFrameBytes = 262_144;
 
     internal static readonly JsonSerializerOptions SerializerOptions = new() { MaxDepth = MaximumDepth };
 
@@ -23,6 +22,22 @@ internal static class DiscoveryResponseJson
 
     internal static byte[] SerializeToUtf8Bytes<T>(T value) =>
         JsonSerializer.SerializeToUtf8Bytes(value, SerializerOptions);
+
+    internal const int MaximumObservationFrameBytes = 262_144;
+    internal const int MaximumSnapshotFrameBytes = 1_048_576;
+    internal const string SnapshotPipePrefix = "native-ui-snapshot-";
+
+    internal static byte[] SerializeObservation(string nonce, string correlationId, JsonObject observation, bool snapshot)
+    {
+        var limit = snapshot ? MaximumSnapshotFrameBytes : MaximumObservationFrameBytes;
+        var bytes = SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
+        return bytes.Length <= limit ? bytes : SerializeToUtf8Bytes(new
+        {
+            nonce,
+            correlationId,
+            response = new { status = "refused", code = "UI_DISCOVERY_LIMIT_EXCEEDED" },
+        });
+    }
 
     internal static string Serialize<T>(T value) => JsonSerializer.Serialize(value, SerializerOptions);
 

@@ -306,7 +306,7 @@ internal static class LegacyRuntimeSmokeValidation
             ["failure_modes"] = ArrayOf(["stale_process", "missing_artifact", "redacted_evidence", "diagnostic JSON not observed", "diagnostic JSON condition not satisfied"])
         },
         ["semantic_probe"] = new JsonObject { ["required_fields"] = ArrayOf(Required["semantic_probe"]), ["optional_fields"] = ArrayOf(["backend_result", "metrics", "route"]), ["failure_modes"] = ArrayOf(["unknown_probe", "selector_blocked", "unsafe_evidence"]), ["probe_kinds"] = ArrayOf(Probes) },
-        ["tracepoint_guardrail"] = new JsonObject { ["required_fields"] = ArrayOf(Required["tracepoint_guardrail"]), ["optional_fields"] = ArrayOf(["owner", "ttl_seconds", "evidence_refs"]), ["mode_values"] = ArrayOf(["allow", "block", "unsafe"]), ["failure_modes"] = ArrayOf(["unsafe_expression", "unbounded_log", "cleanup_unowned"]), ["cleanup_operations"] = ArrayOf(["debug.tracepoint.remove", "debug.trace_log.clear"]), ["runtime_limits"] = native ? null : new JsonObject { ["max_trace_entries"] = EnvInt("NETCOREDBG_MAX_TRACE_ENTRIES", 1000), ["evaluate_timeout_seconds"] = EnvDouble("NETCOREDBG_EVALUATE_TIMEOUT", 0.5), ["rate_limit_interval_seconds"] = EnvDouble("NETCOREDBG_RATE_LIMIT_INTERVAL", 0.1) } },
+        ["tracepoint_guardrail"] = new JsonObject { ["required_fields"] = ArrayOf(Required["tracepoint_guardrail"]), ["optional_fields"] = ArrayOf(["owner", "ttl_seconds", "evidence_refs"]), ["mode_values"] = ArrayOf(["allow", "block", "unsafe"]), ["failure_modes"] = ArrayOf(["unsafe_expression", "unbounded_log", "cleanup_unowned"]), ["cleanup_operations"] = ArrayOf(["debug.tracepoint.remove", "debug.trace_log.clear"]), ["runtime_limits"] = native ? null : new JsonObject { ["max_trace_entries"] = EnvInt("NETCOREDBG_MAX_TRACE_ENTRIES", 1000), ["evaluate_timeout_seconds"] = ReadTraceEvaluationOverrideSeconds() ?? 0.5, ["rate_limit_interval_seconds"] = EnvDouble("NETCOREDBG_RATE_LIMIT_INTERVAL") ?? 0.1 } },
         ["evidence_pack_manifest"] = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.evidence_pack", ["schema_version"] = "1.0", ["file_name"] = "pack-manifest.json", ["required_fields"] = ArrayOf(["schema", "schema_version", "pack_id", "run_id", "evidence_dir", "sources", "rollups"]), ["source_required_fields"] = ArrayOf(["id", "kind", "classification", "status"]), ["source_ref_fields"] = ArrayOf(["artifact_path"]), ["rollup_fields"] = ArrayOf(["cleanup", "freshness", "redaction", "limits"]), ["ref_policy"] = "refs are relative to evidence_dir and must stay inside it" }
     };
     private static string NormalizePythonNumber(string value)
@@ -334,10 +334,12 @@ internal static class LegacyRuntimeSmokeValidation
         var number = BigInteger.Parse(normalized.Replace("_", ""), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
         return JsonNode.Parse(number.ToString(CultureInfo.InvariantCulture))!;
     }
-    private static double EnvDouble(string name, double fallback)
+    internal static double? ReadTraceEvaluationOverrideSeconds() => EnvDouble("NETCOREDBG_EVALUATE_TIMEOUT");
+
+    private static double? EnvDouble(string name)
     {
         var value = Environment.GetEnvironmentVariable(name);
-        if (value is null) return fallback;
+        if (value is null) return null;
         var normalized = NormalizePythonNumber(value);
         const string digits = @"[0-9](?:_?[0-9])*";
         var pattern = $@"\A[+-]?(?:(?:{digits}(?:\.(?:{digits})?)?|\.{digits})(?:[eE][+-]?{digits})?|inf(?:inity)?|nan)\z";

@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using NetCoreDbg.Mcp.CodeSearch.Core;
 using NetCoreDbg.Mcp.Host;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
@@ -58,6 +59,21 @@ internal static partial class Program
             await LinuxFileObservationWire.RunAsync().ConfigureAwait(false);
             return;
         }
+
+        var legacyCompat = arguments.Contains("--legacy-compat", StringComparer.Ordinal);
+        NativeLegacyLogging? diagnostics;
+        try
+        {
+            diagnostics = legacyCompat ? new NativeLegacyLogging(Environment.GetEnvironmentVariable("LOG_LEVEL"),
+                Environment.GetEnvironmentVariable("LOG_FILE"), Console.Error) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            await Console.Error.WriteLineAsync("Cannot open LOG_FILE for appending.").ConfigureAwait(false);
+            Environment.ExitCode = 1;
+            return;
+        }
+        using var loggingLifetime = diagnostics;
         if (await NativeCommandLine.HandleAsync(arguments).ConfigureAwait(false))
             return;
 
@@ -74,7 +90,6 @@ internal static partial class Program
             return;
         }
 
-        var legacyCompat = arguments.Contains("--legacy-compat", StringComparer.Ordinal);
         var debuggerPath = Environment.GetEnvironmentVariable("NETCOREDBG_PATH");
         var sessions = new DebugSessionRegistry(
             legacyCompat ? LegacyDebuggerDiscovery.Resolve(debuggerPath) : debuggerPath,
@@ -83,16 +98,20 @@ internal static partial class Program
         {
             ProjectRootResolver = ProjectRootResolver.FromHostArguments(arguments, Environment.CurrentDirectory),
             LegacyCompat = legacyCompat,
+            LegacyTraceDiagnostics = diagnostics?.CreateLogger("NetCoreDbg.Mcp.LegacyTrace"),
         };
-        var host = BuildHost(sessions);
+        var host = BuildHost(sessions, diagnostics);
         await host.RunAsync().ConfigureAwait(false);
     }
 
-    private static IHost BuildHost(DebugSessionRegistry sessions)
+    private static IHost BuildHost(DebugSessionRegistry sessions, ILoggerProvider? legacyLogging)
     {
         var builder = global::Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
-        builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+        if (legacyLogging is null)
+            builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+        else
+            builder.Logging.SetMinimumLevel(LogLevel.Trace).AddProvider(legacyLogging);
         builder.Services.AddSingleton(sessions);
         builder.Services.AddHostedService(_ => new SessionDisposer(sessions));
         var projectSearch = new NativeCodeSearch(sessions.ProjectRootResolver, sessions.ShutdownToken, useModernResultEnvelope: true);
@@ -117,9 +136,32 @@ internal static partial class Program
             .WithCallToolHandler(async (context, cancellationToken) =>
             {
                 if (sessions.LegacyCompat)
-                    return NativeCodeSearch.IsNativeTool(context.Params.Name) || context.Params.Name == "search_source"
-                        ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
-                        : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                {
+                    var name = context.Params.Name;
+                    var version = context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion;
+                    var releasedProtocol = version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
+                    try
+                    {
+                        var search = NativeCodeSearch.IsNativeTool(name) || name == "search_source";
+                        var legacy = search
+                            ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
+                            : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false);
+                        if (releasedProtocol) cancellationToken.ThrowIfCancellationRequested();
+                        if (context.JsonRpcRequest.Context?.ProtocolVersion != "2026-07-28" &&
+                            (IsLegacySnapshotTool(name) || IsLegacyEventTool(name)))
+                        {
+                            legacy.StructuredContent = null;
+                            legacy.ResultType = null;
+                        }
+                        return legacy;
+                    }
+                    catch (OperationCanceledException) when (releasedProtocol && cancellationToken.IsCancellationRequested &&
+                        !sessions.ShutdownToken.IsCancellationRequested)
+                    {
+                        // Signal the wheel's terminal error before the SDK starts writing the ordinary response.
+                        throw new McpProtocolException("Request cancelled", (McpErrorCode)0);
+                    }
+                }
                 if (!NativeCodeSearch.IsNativeTool(context.Params.Name))
                     return await sessions.CallAsync(context, cancellationToken).ConfigureAwait(false);
 
@@ -138,6 +180,14 @@ internal static partial class Program
                         }
                         && TryReadCancelledRequestId(parameters["requestId"], out var requestId))
                     {
+                        if (sessions.LegacyCompat)
+                        {
+                            // Cancel the MCP-owned token before waking any narrower server-side operation.
+                            await next(context, cancellationToken).ConfigureAwait(false);
+                            sessions.CancelStepOver(requestId);
+                            sessions.CancelUiInvoke(requestId);
+                            return;
+                        }
                         sessions.CancelStepOver(requestId);
                         sessions.CancelUiInvoke(requestId);
                     }
@@ -426,6 +476,7 @@ internal static partial class Program
         private readonly Func<IntPtr, IntPtr, bool>? _launchTerminateForTest;
         private readonly Func<IntPtr, uint, uint>? _launchWaitForTest;
         internal bool LegacyCompat { get; init; }
+        internal ILogger? LegacyTraceDiagnostics { get; init; }
         private readonly SemaphoreSlim _legacyGate = new(1, 1);
         private readonly LegacyOutputEvidence _legacyOutputEvidence = new();
         private readonly LegacyRuntimeSmokeFacade _legacySmoke = new();
@@ -1023,7 +1074,7 @@ internal static partial class Program
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
                     {
-                        Volatile.Write(ref _legacyWpfScope, null);
+                        RetireLegacyWpfScope();
                         _legacyHasOwner = false;
                         _legacyOwner = null;
                     }
@@ -1036,8 +1087,8 @@ internal static partial class Program
                     }
                     if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
-                if (name is StartDebug or StopDebug or RestartDebug or TerminateDebug or AttachDebug)
-                    Volatile.Write(ref _legacyWpfScope, null);
+                if (name is StartDebug or StopDebug or TerminateDebug or AttachDebug)
+                    RetireLegacyWpfScope();
                 if (providerWrite || name is "ui_clipboard_read" or "ui_clipboard_write")
                 {
                     var response = providerWrite ? BeginProviderWrite(arguments, muxId, context.JsonRpcRequest.Id, cancellationToken) :
@@ -1052,15 +1103,41 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     if (name == "ui_text" && InvalidTextRead(arguments, state) is { } invalidText) return invalidText;
                     if (name == "ui_text" && _legacySessionId is null) return LegacyError("No debug session is active. Start debugging first.", state);
+                    if (name == "ui_diff")
+                    {
+                        // The released diff reads only this session's saved captures: it never opens
+                        // or reads a window, so it answers the same with no launch, before start and
+                        // after stop. Only the current owner's scope is visible.
+                        return LegacyUiDiff(LegacySnapshotArguments(arguments), state, CurrentSnapshotStore(muxId));
+                    }
+                    if (IsLegacyEventTool(name) &&
+                        LegacyEventInputResult(name, LegacySnapshotArguments(arguments), state, CurrentEventStore(muxId)) is { } pureEvent)
+                        return pureEvent;
                     if (InvalidResize(name, arguments, state) is { } invalidSize) return invalidSize;
                     if ((IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front") && state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                         return WindowStateReply(state, null, "No debug session is active. Start debugging first.");
                     if ((_legacyAttachSession is not null && name != "ui_text") || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
-                        return LegacyDiscoveryInputResult(name, arguments, state) ?? LegacyError("An owned local launch is required.", state);
-                    if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != muxId)
-                        Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
-                    if (Interlocked.CompareExchange(ref scope.Busy, 1, 0) != 0)
+                    {
+                        // A bad field list or an existing name is answered from data alone; only a
+                        // real capture needs a current owned target.
+                        if (LegacyDiscoveryInputResult(name, arguments, state) is { } refused) return refused;
+                        if (name == "ui_snapshot" && LegacySnapshotInputResult(name, arguments["snapshot"].GetString(),
+                            LegacySnapshotArguments(arguments), state, CurrentSnapshotStore(muxId)) is { } snapshotRefusal)
+                            return snapshotRefusal;
+                        return LegacyError("An owned local launch is required.", state);
+                    }
+                    LegacyWpfScope scope;
+                    lock (_lifetimeGate)
+                    {
+                        if (_shutdownRequested) return LegacyError("The debug session is shutting down.", state);
+                        if (_legacyWpfScope is { } existing && existing.SessionId == id && existing.Owner == muxId)
+                            scope = existing;
+                        else
+                            Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Retire();
+                    }
+                    var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+                    if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
                     _legacyGate.Release();
                     gateHeld = false;
@@ -1069,7 +1146,7 @@ internal static partial class Program
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug,
                             context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
                     }
-                    finally { Volatile.Write(ref scope.Busy, 0); }
+                    finally { if (!monitorRead) scope.Exit(); }
                 }
                 if (_legacyAttachClosing && mutation && name != StopDebug)
                     return LegacyError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
@@ -1702,6 +1779,7 @@ internal static partial class Program
                     if (_legacySessionId is { } previous)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        RetireLegacyWpfScope();
                         if (_sessions.TryGetValue(previous, out var restartSession)) restartSession.VetoQuickPause();
                         _legacySessionGeneration++;
                         _legacyStopping = true;
@@ -2814,9 +2892,6 @@ internal static partial class Program
                         return LegacyError("Call get_call_stack for the current stopped context first.");
                     if (name is GetVariables or SetVariable)
                     {
-                        if (name == GetVariables && arguments.TryGetValue("filter", out var filter) && filter.ValueKind != JsonValueKind.Null)
-                            return LegacyError("Variable filtering is not supported.");
-                        arguments.Remove("filter");
                         if (!arguments.Remove("variables_reference", out var reference)
                             || !JsonIntegerInput.TryRead(reference, out var referenceNumber)
                             || referenceNumber is < 1 or > int.MaxValue)
@@ -2979,18 +3054,19 @@ internal static partial class Program
                         ? LegacyResponseWithMessage(memory.Data!, state, "Memory write completed. Debuggee state may have changed.")
                         : LegacyBoundedUtilityResponse(memory.Data!, state);
                 }
+                var legacyStop = name is StepOver or StepInto or StepOut or ContinueExecution ? new LegacyExecutionObservation() : null;
                 var result = name switch
                 {
                     GetThreads => await GetThreadsAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetCallStack => await GetCallStackAsync(request, cancellationToken).ConfigureAwait(false),
-                    StepOver => await StepOverAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
-                    StepInto => await StepIntoAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
-                    StepOut => await StepOutAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
+                    GetCallStack => await GetCallStackAsync(request, cancellationToken, includeLegacySource: true).ConfigureAwait(false),
+                    StepOver => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Over, cancellationToken, legacyStop).ConfigureAwait(false),
+                    StepInto => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Into, cancellationToken, legacyStop).ConfigureAwait(false),
+                    StepOut => await StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Out, cancellationToken, legacyStop).ConfigureAwait(false),
                     PauseExecution => await PauseAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
                     GetOutput => await GetOutputAsync(request, cancellationToken).ConfigureAwait(false),
                     GetOutputTail => await GetOutputAsync(request, cancellationToken, tail: true).ConfigureAwait(false),
                     GetScopes => await GetScopesAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetVariables => await GetVariablesAsync(request, cancellationToken).ConfigureAwait(false),
+                    GetVariables => await GetVariablesAsync(request, cancellationToken, legacy: true).ConfigureAwait(false),
                     EvaluateExpression => await EvaluateExpressionAsync(request, cancellationToken).ConfigureAwait(false),
                     SetVariable => await SetVariableAsync(request, cancellationToken).ConfigureAwait(false),
                     ConfigureExceptions => await ConfigureExceptionsAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
@@ -3003,7 +3079,8 @@ internal static partial class Program
                     GetStepInTargets => await GetStepInTargetsAsync(request, cancellationToken).ConfigureAwait(false),
                     AddBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: false, breakpointLines).ConfigureAwait(false),
                     RemoveBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: true, breakpointLines).ConfigureAwait(false),
-                    ContinueExecution => await ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
+                    ContinueExecution => await ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken, legacyStop,
+                        traceResumePending, traceResumeRevision).ConfigureAwait(false),
                     _ => throw new InvalidOperationException(),
                 };
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -3020,7 +3097,7 @@ internal static partial class Program
                     && result.StructuredContent is { } breakpointContent && breakpointContent.TryGetProperty("kind", out var breakpointKind)
                     && breakpointKind.GetString() is ("breakpoint_added" or "breakpoint_removed"))
                     _legacyUnconfirmedBreakpointFiles.Remove(breakpointFile!);
-                if (traceResumePending is not null)
+                if (traceResumePending is not null && ReferenceEquals(_legacyTraceResumePending, traceResumePending))
                 {
                     if (result.IsError != true && result.StructuredContent is { } resumeContent
                         && resumeContent.TryGetProperty("kind", out var resumeKind)
@@ -3144,7 +3221,9 @@ internal static partial class Program
                         _legacyCurrentFrameId = frames[0].GetProperty("id").GetInt32();
                         _legacyResources.SignalSession(sessionId, "state");
                     }
-                    return LegacyResponse(new { frames }, observedState);
+                    return content.TryGetProperty("source_context", out var sourceContext)
+                        ? LegacyResponse(new { frames, source_context = sourceContext }, observedState)
+                        : LegacyResponse(new { frames }, observedState);
                 }
                 if (name == GetScopes && kind == "scopes_success")
                     return LegacyResponse(content.GetProperty("scopes").EnumerateArray().Select(static scope => new
@@ -3222,10 +3301,10 @@ internal static partial class Program
                     return LegacyResponse(new { total_lines = content.GetProperty("totalLines"), returned_lines = content.GetProperty("returnedLines"), output = content.GetProperty("output") }, observedState);
                 if (name == PauseExecution && kind == "pause_acknowledged")
                     return LegacyResponse(new { success = true, threadId = content.GetProperty("threadId") }, observedState);
-                if ((name == StepInto && kind == "step_into_success") || (name == StepOut && kind == "step_out_success"))
-                    return LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null);
-                if (name == StepOver && kind == "step_over_success")
-                    return LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null);
+                if ((name == StepInto && kind == "step_into_success") || (name == StepOut && kind == "step_out_success")
+                    || (name == StepOver && kind == "step_over_success"))
+                    return LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null,
+                        CurrentLegacyLocation(sessionId, legacyStop!));
                 if ((name == StepInto && kind == "step_into_terminal") || (name == StepOut && kind == "step_out_terminal"))
                     return LegacyExecution("terminated", null, null, false,
                         content.TryGetProperty("exitCode", out var stepExit) ? stepExit.GetInt32() : null);
@@ -3233,7 +3312,8 @@ internal static partial class Program
                     return LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null);
                 if (name == ContinueExecution && kind == "continue_stopped")
                     return LegacyExecution("stopped", content.GetProperty("reason").GetString(),
-                        content.TryGetProperty("threadId", out var thread) ? thread.GetInt32() : null, false, null);
+                        content.TryGetProperty("threadId", out var thread) ? thread.GetInt32() : null, false, null,
+                        CurrentLegacyLocation(sessionId, legacyStop!));
                 if (name == ContinueExecution && kind == "continue_terminal")
                     return LegacyExecution("terminated", null, null, false,
                         content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null);
@@ -3337,7 +3417,8 @@ internal static partial class Program
             return await evaluation.ConfigureAwait(false);
         }
 
-        private async Task ProcessLegacyTraceAsync(long generation)
+        private async Task<(DapContinueResult? Next, bool Unknown)> ProcessLegacyTraceAsync(long generation,
+            DapExecutionStop? requestedStop = null, CancellationToken traceToken = default)
         {
             NetCoreDbgSession? session = null;
             SessionSlot? slot = null;
@@ -3348,24 +3429,37 @@ internal static partial class Program
             var revision = 0L;
             var counted = false;
             var close = false;
+            var callerClassifies = requestedStop is not null;
+            var diagnostic = callerClassifies && LegacyTraceDiagnostics?.IsEnabled(LogLevel.Debug) == true
+                ? LegacyTraceDiagnostics : null;
+            var stage = "admit";
+            var stageStarted = diagnostic is null ? 0L : Stopwatch.GetTimestamp();
+            void TraceProgress(string next, string? failure = null)
+            {
+                if (diagnostic is null) return;
+                var elapsed = (long)Stopwatch.GetElapsedTime(stageStarted).TotalMilliseconds;
+                diagnostic.Log(LogLevel.Debug, default, (stage, elapsed, failure), null,
+                    static (value, _) => $"Stage {value.stage}: {value.elapsed} ms{(value.failure is null ? string.Empty : $"; {value.failure}")}");
+                stage = next;
+                stageStarted = Stopwatch.GetTimestamp();
+            }
             try
             {
                 while (true)
                 {
                     Task? pendingResume;
-                    await _legacyGate.WaitAsync().ConfigureAwait(false);
+                    await _legacyGate.WaitAsync(traceToken).ConfigureAwait(false);
                     try
                     {
-                        pendingResume = _legacyTraceResumePending?.Task;
+                        pendingResume = callerClassifies ? null : _legacyTraceResumePending?.Task;
                         if (pendingResume is null)
                         {
                             if (_legacySessionGeneration != generation || _legacyStarting || _legacyStopping || _legacyTracepoints.Count == 0
                                 || _legacySessionId is not { } id || _legacyBreakpointObserverSession is not { } current
-                                || !_slots.TryGetValue(id, out slot) || current.CaptureStoppedContext() is not { } stopped
+                                || !_slots.TryGetValue(id, out slot) || current.CaptureLegacyTraceStop(requestedStop) is not { } stopped
                                 || stopped.State.StopReason != "breakpoint" || stopped.State.CurrentThreadId is not { } thread
-                                || _legacyTraceLastContext == stopped.Context) return;
-                            lease = slot.TryAcquire();
-                            if (lease is null) return;
+                                || _legacyTraceLastContext == stopped.Context) return default;
+                            if (!callerClassifies && (lease = slot.TryAcquire()) is null) return default;
                             session = current;
                             sessionId = id;
                             threadId = thread;
@@ -3381,23 +3475,28 @@ internal static partial class Program
                     await pendingResume.ConfigureAwait(false);
                 }
 
-                using var operation = CancellationTokenSource.CreateLinkedTokenSource(lease.AbortToken);
-                await session.WaitForExecutionSettlementAsync().WaitAsync(operation.Token).ConfigureAwait(false);
-                if (!session.IsStoppedContextCurrent(threadId, context)) return;
-                var stack = await session.GetCallStackAsync(threadId, 0, 1, true, operation.Token).ConfigureAwait(false);
+                var operation = lease?.AbortToken ?? traceToken;
+                TraceProgress("execution-settlement");
+                await session.WaitForExecutionSettlementAsync().WaitAsync(operation).ConfigureAwait(false);
+                TraceProgress("breakpoint-attribution");
+                await session.WaitForLegacyHitObservationAsync().WaitAsync(operation).ConfigureAwait(false);
+                if (!session.IsStoppedContextCurrent(threadId, context)) return default;
+                TraceProgress("stack");
+                var stack = await session.GetCallStackAsync(threadId, 0, 1, true, operation).ConfigureAwait(false);
+                TraceProgress("classify");
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != context
                     || stack.Frames[0].Source is not { } source || stack.Frames[0].Line is < 1 or > int.MaxValue
-                    || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(source, out var file, requireExistingFile: false)) return;
+                    || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(source, out var file, requireExistingFile: false)) return default;
                 var frame = stack.Frames[0];
                 LegacyTracepoint[] points;
                 string? condition = null;
                 var observationRevision = 0L;
                 var mayContinue = true;
-                await _legacyGate.WaitAsync(operation.Token).ConfigureAwait(false);
+                await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
                 try
                 {
-                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context) || revision != _legacyTraceRevision) return;
-                    if (!IsLegacyTraceSourceConfirmed(file)) return;
+                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context) || revision != _legacyTraceRevision) return default;
+                    if (!IsLegacyTraceSourceConfirmed(file)) return default;
                     mayContinue = !_legacyTracePauseVeto;
                     points = WithLegacyBreakpointState(() =>
                     {
@@ -3405,20 +3504,20 @@ internal static partial class Program
                         return _legacyTracepoints.Where(point => LegacyTraceObservationCurrent(point) && _legacyBreakpointPathComparer.Equals(point.File, file)
                             && (point.DapLine ?? point.Line) == frame.Line).ToArray();
                     });
-                    if (points.Length == 0) return;
+                    if (points.Length == 0) return default;
                     var physicalLine = points[0].Line;
                     if (points.Any(point => point.Line != physicalLine) || !session.LegacyBreakpointEventsComplete
-                        || _legacyFunctionBreakpoints.Count != 0) return;
+                        || _legacyFunctionBreakpoints.Count != 0) return default;
                     foreach (var point in _legacyTracepoints)
                         if (_legacyBreakpointPathComparer.Equals(point.File, file)
-                            && (!LegacyTraceObservationCurrent(point) || ((point.DapLine ?? point.Line) == frame.Line && point.Line != physicalLine))) return;
+                            && (!LegacyTraceObservationCurrent(point) || ((point.DapLine ?? point.Line) == frame.Line && point.Line != physicalLine))) return default;
                     foreach (var groupPoint in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
                     {
                         var sameFile = _legacyBreakpointPathComparer.Equals(groupPoint.File, file);
                         if (!sameFile && !_legacyBreakpointPathComparer.Equals(Path.GetFileName(groupPoint.File), Path.GetFileName(file))) continue;
-                        if (!groupPoint.Verified) return;
+                        if (!groupPoint.Verified) return default;
                         if ((groupPoint.DapLine ?? groupPoint.Line) != frame.Line) continue;
-                        if (!sameFile || groupPoint.Line != physicalLine) return;
+                        if (!sameFile || groupPoint.Line != physicalLine) return default;
                         mayContinue = false;
                     }
                     foreach (var user in _legacyBreakpoints)
@@ -3426,9 +3525,9 @@ internal static partial class Program
                         var sameFile = _legacyBreakpointPathComparer.Equals(user.File, file);
                         if (!sameFile && !_legacyBreakpointPathComparer.Equals(Path.GetFileName(user.File), Path.GetFileName(file))) continue;
                         if (!_legacyBreakpointObservations.TryGetValue(user.Incarnation, out var observed) || !observed.Verified)
-                            return;
+                            return default;
                         if ((observed.DapLine ?? user.Line) != frame.Line) continue;
-                        if (!sameFile || user.Line != physicalLine) return;
+                        if (!sameFile || user.Line != physicalLine) return default;
                         if (string.IsNullOrEmpty(user.Condition) || !string.IsNullOrEmpty(user.HitCondition))
                             mayContinue = false;
                         else condition = user.Condition;
@@ -3439,10 +3538,10 @@ internal static partial class Program
 
                 if (mayContinue && condition is not null)
                 {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
-                    timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
-                    var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, condition, revision, observationRevision, timeout.Token).ConfigureAwait(false);
-                    if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return; }
+                    TraceProgress("condition");
+                    var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, condition, revision, observationRevision, operation).ConfigureAwait(false);
+                    TraceProgress("classified-condition", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
+                    if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
                     mayContinue = result is { Outcome: DapEvaluateOutcome.Success, Type: "bool", Result: "false" };
                 }
 
@@ -3455,11 +3554,11 @@ internal static partial class Program
                     else
                     {
                         point.LastHit = now;
-                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
-                        timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
-                        var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, point.Expression, revision, observationRevision, timeout.Token).ConfigureAwait(false);
+                        TraceProgress("expression");
+                        var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, point.Expression, revision, observationRevision, operation).ConfigureAwait(false);
+                        TraceProgress("evaluated-expression", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
                         if (result is null) { mayContinue = false; break; }
-                        if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return; }
+                        if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
                         if (result.Outcome != DapEvaluateOutcome.Success) { mayContinue = false; value = "<error: evaluation failed>"; }
                         else value = result.Result ?? string.Empty;
                         if (Encoding.UTF8.GetByteCount(value) > 16 * 1024) value = "<result exceeds limit>";
@@ -3467,18 +3566,19 @@ internal static partial class Program
                     entries.Add(new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency, point.File, point.Line, point.Expression, value, threadId, point.Id));
                 }
 
-                await _legacyGate.WaitAsync(operation.Token).ConfigureAwait(false);
+                await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
                 Task<DapContinueResult>? continuation = null;
                 try
                 {
-                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context)) return;
+                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context)) return default;
                     if (revision != _legacyTraceRevision || _legacyTracePauseVeto) mayContinue = false;
                     if (mayContinue && _legacyBreakpointGate.Wait(0))
                     {
                         try
                         {
                             var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation.Token);
+                            TraceProgress("trace-only-resume");
+                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation, classifyLegacyTrace: callerClassifies);
                             await admitted.Task.ConfigureAwait(false);
                         }
                         finally { _legacyBreakpointGate.Release(); }
@@ -3494,13 +3594,19 @@ internal static partial class Program
                 if (continuation is not null)
                 {
                     var result = await continuation.ConfigureAwait(false);
+                    TraceProgress("resumed", result.RequiresDrain ? "drain-required" : null);
                     close = result.RequiresDrain;
+                    return (result, false);
                 }
+                return default;
             }
             catch (Exception exception)
             {
+                TraceProgress("failed", exception.GetBaseException().GetType().Name);
                 close |= session?.RequiresInspectionDrain() == true || exception is DapContinueCanceledException { RequiresDrain: true }
                     || exception is not OperationCanceledException;
+                if (callerClassifies && exception is OperationCanceledException && traceToken.IsCancellationRequested) throw;
+                return (null, close);
             }
             finally
             {
@@ -3511,7 +3617,7 @@ internal static partial class Program
                     finally { _legacyGate.Release(); }
                 }
                 lease?.Dispose();
-                if (close && slot is not null) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (!callerClassifies && close && slot is not null) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
             }
         }
 
@@ -4584,7 +4690,7 @@ internal static partial class Program
             return Read("NETCOREDBG_MAX_VARS_PER_SNAPSHOT", 200, 256, out variables) && valid;
         }
 
-        private CallToolResult LegacyBoundedUtilityResponse(object data, string state)
+        private static CallToolResult LegacyBoundedUtilityResponse(object data, string state)
         {
             var result = LegacyResponse(data, state);
             return result.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
@@ -4660,21 +4766,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (close)
-                {
-                    var cleanup = slot.CloseAndDrainAsync();
-                    if (slot.IsAttached)
-                    {
-                        _ = cleanup.ContinueWith(static task => { _ = task.Exception; }, CancellationToken.None,
-                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                        await Task.WhenAny(cleanup, Task.Delay(StopTimeout)).ConfigureAwait(false);
-                        if (cleanup.IsFaulted) _ = cleanup.Exception;
-                    }
-                    else
-                    {
-                        try { await cleanup.ConfigureAwait(false); } catch (Exception) { }
-                    }
-                }
+                if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -5340,17 +5432,56 @@ internal static partial class Program
             return LegacyError(error ?? "Native operation did not complete successfully.", state);
         }
 
-        private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode) =>
-            Result(new
+        private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode,
+            LegacyExecutionLocation? location = null) =>
+            Result(new LegacyExecutionContent(state, reason, threadId, timedOut, exitCode,
+                timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
+                LegacyActions(state), location), false);
+
+        private LegacyExecutionLocation? CurrentLegacyLocation(string sessionId, LegacyExecutionObservation observation) =>
+            observation.Location is { } location && _sessions.TryGetValue(sessionId, out var current)
+                && ReferenceEquals(current, observation.Session) && current.IsExecutionStopCurrent(observation.Stop) ? location : null;
+
+        private sealed record LegacyExecutionContent(string state, string? reason, int? thread_id, bool timed_out,
+            int? exit_code, string message, string[] next_actions,
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LegacyExecutionLocation? location);
+
+        private sealed record LegacyExecutionLocation(string? file, long line, string function,
+            IReadOnlyList<FrameSourceLine>? source_context);
+
+        private static IReadOnlyList<FrameSourceLine>? ReadLegacyFrameSource(PinnedFrameSourceRoot? root, DapStackFrame frame,
+            CancellationToken deadline, CancellationToken caller)
+        {
+            try { return root?.TryRead(frame.Source, frame.Line, deadline); }
+            catch (OperationCanceledException) when (!caller.IsCancellationRequested) { return null; }
+        }
+
+        private sealed class LegacyExecutionObservation
+        {
+            public NetCoreDbgSession? Session { get; private set; }
+            public DapExecutionStop Stop { get; private set; }
+            public LegacyExecutionLocation? Location { get; private set; }
+
+            public async Task ReadAsync(NetCoreDbgSession session, DapExecutionStop stop, PinnedFrameSourceRoot? root,
+                CancellationToken operationToken, CancellationToken callerToken)
             {
-                state,
-                reason,
-                thread_id = threadId,
-                timed_out = timedOut,
-                exit_code = exitCode,
-                message = timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
-                next_actions = LegacyActions(state)
-            }, false);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
+                deadline.CancelAfter(TimeSpan.FromSeconds(2));
+                try
+                {
+                    var frame = await session.GetExecutionFrameAsync(stop, deadline.Token).ConfigureAwait(false);
+                    if (frame is not null)
+                    {
+                        Session = session;
+                        Stop = stop;
+                        Location = new LegacyExecutionLocation(frame.Source, frame.Line, frame.Name,
+                            ReadLegacyFrameSource(root, frame, deadline.Token, callerToken));
+                    }
+                }
+                catch (OperationCanceledException) when (!callerToken.IsCancellationRequested) { }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or TimeoutException) { }
+            }
+        }
         private ProjectRootResolver? _projectRootResolver;
         internal ProjectRootResolver ProjectRootResolver
         {
@@ -5471,7 +5602,9 @@ internal static partial class Program
             try { _provisionDiagnostic(message); }
             catch (Exception exception) when (exception is IOException or ObjectDisposedException)
             {
-                RecordStartCleanupFailure(exception);
+                // The diagnostic destination is not a cleanup resource: a failed write says
+                // nothing about the debugger or staging directory and must not make every
+                // later start report DEBUG_SESSION_CLEANUP_UNCONFIRMED.
             }
         }
 
@@ -5655,6 +5788,7 @@ internal static partial class Program
             }
 
             NetCoreDbgSession? session = null;
+            PinnedFrameSourceRoot? frameSource = null;
             NativeShimStage? shimStage = null;
             NativeSceneSessionBinding? binding = null;
             SessionSlot? registeredSlot = null;
@@ -5671,6 +5805,7 @@ internal static partial class Program
                     if (projectRoot is null)
                         return Error("start_debug_project_unavailable", "START_DEBUG_PROJECT_UNAVAILABLE");
                 }
+                if (LegacyCompat) frameSource = PinnedFrameSourceRoot.TryOpen(projectRoot);
                 DapLaunchProfileResult profile;
                 if (resolvedLaunch is not null) profile = resolvedLaunch.Profile;
                 else
@@ -5806,6 +5941,21 @@ internal static partial class Program
                         ReportProvisioningDiagnostic($"Debugger shim stage is owned at {JsonSerializer.Serialize(shimStage.RootPath)} until debugger cleanup is confirmed.");
                 }
                 var launchDebuggerPath = shimStage?.ExecutablePath ?? debuggerPath;
+                if (cleanupAuthority.IsLegacy && IntelNet8Debugger.IsPackaged)
+                {
+                    try
+                    {
+                        if (IntelNet8Debugger.Select(debuggerPath, program!, launchOptions?.Environment, startupCancellation.Token) is { } companion)
+                        {
+                            launchDebuggerPath = companion;
+                            ReportProvisioningDiagnostic("Using the packaged Intel debugger for the target's .NET 8 framework request.");
+                        }
+                    }
+                    catch (InvalidDataException)
+                    {
+                        return Error("debugger_package_invalid", "DEBUGGER_PACKAGE_INVALID");
+                    }
+                }
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
                 adapterStartAttempted?.Invoke();
@@ -5825,12 +5975,14 @@ internal static partial class Program
                 _beforePublishForTest?.Invoke(session);
                 binding.AttachSession(session);
                 var output = new OutputLifetime(session.OutputBuffer, LegacyCompat ? session : null);
+                var ownedFrameSource = frameSource;
                 SessionSlot? slot = null;
                 slot = new SessionSlot(
                     StopTimeout,
                     session.StopForOwnerAsync,
-                    () => DisposeSlotResourcesAsync(session, binding),
-                    () => RemoveSlot(token, session, binding, slot!, output));
+                    () => DisposeSlotResourcesAsync(session, binding, ownedFrameSource),
+                    () => RemoveSlot(token, session, binding, slot!, output))
+                { FrameSource = ownedFrameSource };
                 lock (_lifetimeGate)
                 {
                     if (_shutdownRequested)
@@ -5853,6 +6005,7 @@ internal static partial class Program
                     _ownedSlots.Add(token, (slot, output, session));
                     registeredSlot = slot;
                     registeredToken = token;
+                    frameSource = null;
                     session.RetirementRequested += retiringSession => OnRetirementRequested(token, retiringSession);
                 }
 
@@ -5901,17 +6054,31 @@ internal static partial class Program
             catch (Exception exception)
             {
                 var cleanupComplete = true;
+                if (LegacyCompat)
+                    ReportProvisioningDiagnostic(NativeStartupDiagnostic.Describe(exception));
                 if (exception is NativeShimStageCleanupException stageFailure)
+                {
                     RetainShimStage(stageFailure.Stage, cleanupAuthority);
+                    cleanupComplete = false;
+                }
                 else if (exception is DapStartupCleanupException startupCleanup)
                 {
                     if (startupCleanup.RetainedSession is not null) shimStage = null;
                     RecordStartupCleanupException(startupCleanup, cleanupAuthority);
+                    // The typed failure exists precisely because the cleanup did not settle;
+                    // disposing a session that was never assigned cannot confirm otherwise.
+                    cleanupComplete = false;
+                }
+                else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchJobCleanupException launchJobCleanup)
+                {
+                    RecordStartCleanupFailure(launchJobCleanup.CleanupFailure);
+                    cleanupComplete = false;
                 }
                 else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException failedLaunch)
                 {
                     if (shimStage is not null) { failedLaunch.Owner.AttachStage(shimStage); shimStage = null; }
                     RecordFailedLaunchCleanup(failedLaunch, cleanupAuthority);
+                    cleanupComplete = false;
                 }
                 else if (exception is NetCoreDbgSession.FailedConstructedLaunchCleanupException failedConstructed)
                 {
@@ -5921,6 +6088,7 @@ internal static partial class Program
                         _failedConstructedOwners.Add(failedConstructed.Owner);
                         _failedConstructedAuthorities.Add(failedConstructed.Owner, cleanupAuthority);
                     }
+                    cleanupComplete = false;
                 }
 
                 if (registeredSlot is not null)
@@ -5957,11 +6125,19 @@ internal static partial class Program
                     throw;
                 }
 
-                return exception is DapLaunchRefusedException && cleanupComplete
+                if (!SettleRemainingShimStage()) cleanupComplete = false;
+                if (LegacyCompat && NativeStartupDiagnostic.LegacyRefusal(exception, cleanupComplete) is { } refusal)
+                    return Error("start_debug_dap_refused", refusal);
+                // The start was attempted and failed. Without confirmed cleanup the host still
+                // owns resources, so "no such session" would be a false statement about what
+                // happened; the cleanup outcome is reported instead.
+                if (!cleanupComplete)
+                    return Error("debug_session_cleanup_unconfirmed", "DEBUG_SESSION_CLEANUP_UNCONFIRMED");
+                return exception is DapLaunchRefusedException
                     ? Error("dap_launch_refused", "DAP_LAUNCH_REFUSED")
-                    : exception is DapBreakpointOptionsUnsupportedException && cleanupComplete
+                    : exception is DapBreakpointOptionsUnsupportedException
                     ? Error("dap_breakpoint_options_unsupported", "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED")
-                    : exception is DapBreakpointsException breakpointFailure && cleanupComplete
+                    : exception is DapBreakpointsException breakpointFailure
                     ? breakpointFailure.IsRefused
                         ? Error("dap_breakpoints_refused", "DAP_BREAKPOINTS_REFUSED")
                         : Error("dap_breakpoints_protocol_error", "DAP_BREAKPOINTS_PROTOCOL_ERROR")
@@ -5971,11 +6147,8 @@ internal static partial class Program
             {
                 try
                 {
-                    if (shimStage is not null)
-                    {
-                        try { shimStage.Cleanup(); }
-                        catch (Exception) { RetainShimStage(shimStage, cleanupAuthority); }
-                    }
+                    frameSource?.Dispose();
+                    SettleRemainingShimStage();
                     startupCancellation?.Dispose();
                 }
                 finally
@@ -5989,6 +6162,14 @@ internal static partial class Program
                         }
                     }
                 }
+            }
+
+            bool SettleRemainingShimStage()
+            {
+                if (shimStage is not { } stage) return true;
+                shimStage = null;
+                try { stage.Cleanup(); return true; }
+                catch (Exception) { RetainShimStage(stage, cleanupAuthority); return false; }
             }
         }
 
@@ -6319,7 +6500,8 @@ internal static partial class Program
         }
         private async ValueTask<CallToolResult> GetCallStackAsync(
             CallToolRequestParams request,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool includeLegacySource = false)
         {
             if (!TryReadCallStackArguments(request.Arguments, out var arguments))
             {
@@ -6360,11 +6542,19 @@ internal static partial class Program
                     return Error("dap_stack_trace_refused", "DAP_STACK_TRACE_REFUSED");
                 }
 
-                var serialized = JsonSerializer.Serialize(new CallStackSuccessContent(
-                    "call_stack_success",
-                    callStack.Frames,
-                    callStack.TotalFrames,
-                    callStack.InspectionContextId));
+                IReadOnlyList<FrameSourceLine>? sourceContext = null;
+                if (includeLegacySource && slot.FrameSource is { } sourceRoot && callStack.Frames.Count != 0
+                    && callStack.Frames[0] is { Source.Length: > 0, Line: > 0 } top)
+                {
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(2));
+                    sourceContext = ReadLegacyFrameSource(sourceRoot, top, deadline.Token, cancellationToken);
+                }
+                var result = new CallStackSuccessContent("call_stack_success", callStack.Frames, callStack.TotalFrames,
+                    callStack.InspectionContextId, sourceContext);
+                var serialized = JsonSerializer.Serialize(result);
+                if (sourceContext is not null && Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedCallStackBytes)
+                    serialized = JsonSerializer.Serialize(result with { source_context = null });
                 if (Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedCallStackBytes)
                 {
                     closeAfterLease = true;
@@ -6875,16 +7065,17 @@ internal static partial class Program
         private ValueTask<CallToolResult> GetScopesAsync(CallToolRequestParams request, CancellationToken cancellationToken) =>
             GetInspectionAsync(request, scopes: true, cancellationToken);
 
-        private ValueTask<CallToolResult> GetVariablesAsync(CallToolRequestParams request, CancellationToken cancellationToken) =>
-            GetInspectionAsync(request, scopes: false, cancellationToken);
+        private ValueTask<CallToolResult> GetVariablesAsync(CallToolRequestParams request, CancellationToken cancellationToken, bool legacy = false) =>
+            GetInspectionAsync(request, scopes: false, cancellationToken, allowFilter: legacy);
 
         private async ValueTask<CallToolResult> GetInspectionAsync(
             CallToolRequestParams request,
             bool scopes,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool allowFilter = false)
         {
             var tool = scopes ? GetScopes : GetVariables;
-            if (!TryReadInspectionArguments(request.Arguments, scopes, out var arguments))
+            if (!TryReadInspectionArguments(request.Arguments, scopes, allowFilter, out var arguments))
             {
                 return InvalidArguments(tool);
             }
@@ -6926,7 +7117,7 @@ internal static partial class Program
                 else
                 {
                     var result = await session.GetVariablesAsync(arguments.InspectionContextId, arguments.Id,
-                        arguments.Start, arguments.Count, operation.Token).ConfigureAwait(false);
+                        arguments.Start, arguments.Count, operation.Token, arguments.Filter).ConfigureAwait(false);
                     if (result.IsRefused)
                     {
                         return Error("dap_variables_refused", "DAP_VARIABLES_REFUSED");
@@ -7148,7 +7339,8 @@ internal static partial class Program
             CallToolRequestParams request,
             RequestId requestId,
             DapStepKind kind,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            LegacyExecutionObservation? legacyStop = null)
         {
             var tool = kind switch
             {
@@ -7204,6 +7396,8 @@ internal static partial class Program
 
                 if (stepOver.Outcome == DapStepOverOutcome.Succeeded)
                 {
+                    if (legacyStop is not null && stepOver.Stop is { } stopped)
+                        await legacyStop.ReadAsync(session, stopped, slot.FrameSource, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                     return Result(new StepOverSuccessContent(kind switch
                     {
                         DapStepKind.Into => "step_into_success",
@@ -7267,10 +7461,68 @@ internal static partial class Program
             }
         }
 
+        private async Task<long?> SettleLegacyContinueAdmissionAsync(NetCoreDbgSession session, DapContinueResult result,
+            TaskCompletionSource<bool>? pending, long pauseRevision)
+        {
+            await _legacyGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var current = ReferenceEquals(_legacyBreakpointObserverSession, session) && !_legacyStopping;
+                if (pending is not null && ReferenceEquals(_legacyTraceResumePending, pending))
+                {
+                    if (current && pauseRevision == _legacyTracePauseRevision
+                        && (result.Outcome is DapContinueOutcome.Stopped or DapContinueOutcome.Terminal
+                            || result.Outcome == DapContinueOutcome.TimedOut && result.Acknowledged))
+                        _legacyTracePauseVeto = false;
+                    _legacyTraceResumePending = null;
+                    pending.TrySetResult(true);
+                }
+                return current && _legacyTracepoints.Count != 0 ? _legacySessionGeneration : null;
+            }
+            finally { _legacyGate.Release(); }
+        }
+
+        private async Task<(DapContinueResult Outcome, bool Unknown)> FollowLegacyTraceContinuesAsync(long generation,
+            NetCoreDbgSession session, DapContinueResult result, long started, CancellationToken operationToken)
+        {
+            var remaining = TimeSpan.FromSeconds(30) - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) return (result, false);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
+            deadline.CancelAfter(remaining);
+            while (result is { Outcome: DapContinueOutcome.Stopped, Reason: "breakpoint", Stop: { } stop })
+            {
+                DapContinueResult? next;
+                bool unknown;
+                try
+                {
+                    (next, unknown) = await ProcessLegacyTraceAsync(generation, stop, deadline.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException exception) when (!operationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+                {
+                    if (session.RequiresInspectionDrain() || exception is DapContinueCanceledException { RequiresDrain: true })
+                        return (result, true);
+                    if (session.IsExecutionStopCurrent(stop)) return (result, false);
+                    return (new DapContinueResult(DapContinueOutcome.TimedOut, stop.ThreadId, Acknowledged: true), false);
+                }
+                if (unknown) return (result, true);
+                if (next is { Outcome: not DapContinueOutcome.Refused })
+                {
+                    result = next;
+                    continue;
+                }
+                if (session.IsExecutionStopCurrent(stop)) return (result, false);
+                return (DapContinueResult.Refused, false);
+            }
+            return (result, false);
+        }
+
         private async ValueTask<CallToolResult> ContinueAsync(
             CallToolRequestParams request,
             RequestId requestId,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            LegacyExecutionObservation? legacyStop = null,
+            TaskCompletionSource<bool>? pendingResume = null,
+            long pauseRevision = 0)
         {
             if (!TryReadContinueArguments(request.Arguments, out var arguments))
             {
@@ -7302,8 +7554,29 @@ internal static partial class Program
                     return NotFound();
                 }
 
-                var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token).ConfigureAwait(false);
+                var started = Stopwatch.GetTimestamp();
+                var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token,
+                    classifyLegacyTrace: legacyStop is not null).ConfigureAwait(false);
                 closeAfterLease = continued.RequiresDrain;
+                if (legacyStop is not null)
+                {
+                    var generation = await SettleLegacyContinueAdmissionAsync(session, continued, pendingResume, pauseRevision).ConfigureAwait(false);
+                    if (generation is { } ownerGeneration && continued is { Reason: "breakpoint", Stop: not null })
+                    {
+                        var result = await FollowLegacyTraceContinuesAsync(ownerGeneration, session, continued, started,
+                            operation.Token).ConfigureAwait(false);
+                        if (result.Unknown)
+                        {
+                            closeAfterLease = true;
+                            operation.Token.ThrowIfCancellationRequested();
+                            return Error("dap_continue_protocol_error", "DAP_CONTINUE_PROTOCOL_ERROR");
+                        }
+                        continued = result.Outcome;
+                        closeAfterLease = continued.RequiresDrain;
+                    }
+                }
+                if (legacyStop is not null && continued.Stop is { } stopped)
+                    await legacyStop.ReadAsync(session, stopped, slot.FrameSource, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                 return continued.Outcome switch
                 {
                     DapContinueOutcome.Refused => Error("dap_continue_refused", "DAP_CONTINUE_REFUSED"),
@@ -7323,6 +7596,7 @@ internal static partial class Program
             }
             catch (OperationCanceledException) when (callerCancellation.IsCancellationRequested)
             {
+                closeAfterLease |= session.RequiresInspectionDrain();
                 throw;
             }
             catch (OperationCanceledException) when (lease.AbortToken.IsCancellationRequested)
@@ -7339,17 +7613,30 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task DrainAfterUncertainOperationAsync(SessionSlot slot)
+        {
+            try
+            {
+                var cleanup = slot.CloseAndDrainAsync();
+                if (!slot.IsAttached)
                 {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
+                    await cleanup.ConfigureAwait(false);
+                    return;
+                }
+                // Attached cleanup retains the slot until the independent target exits. An MCP
+                // error must not wait for, or terminate, that target to report an unknown result.
+                try { await cleanup.WaitAsync(StopTimeout).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    _ = cleanup.ContinueWith(static task => { _ = task.Exception; }, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 }
             }
+            catch (Exception) { }
         }
 
         private async ValueTask<CallToolResult> PauseAsync(
@@ -7964,6 +8251,7 @@ internal static partial class Program
                 cancelProvision = !_startShutdownDisposed;
                 shutdownToken = _startShutdownDisposed ? cancellationToken : _startShutdown.Token;
             }
+            RetireLegacyWpfScope();
             var provisionCancellation = cancelProvision ? _provisionShutdown.CancelAsync() : Task.CompletedTask;
 
             var closes = slots.ToDictionary(static slot => slot, slot => slot.CloseAndDrainAsync(shutdownToken));
@@ -8307,10 +8595,12 @@ internal static partial class Program
 
         private async ValueTask DisposeSlotResourcesAsync(
             NetCoreDbgSession session,
-            NativeSceneSessionBinding binding)
+            NativeSceneSessionBinding binding,
+            PinnedFrameSourceRoot? frameSource = null)
         {
             try
             {
+                frameSource?.Dispose();
                 await binding.DisposeAsync().ConfigureAwait(false);
             }
             finally
@@ -8451,6 +8741,7 @@ internal static partial class Program
 
             internal bool IsClosing { get { lock (_gate) return _closed; } }
             internal bool IsAttached => _attachDrain is not null;
+            internal PinnedFrameSourceRoot? FrameSource { get; init; }
 
             internal bool TryGrantProviderWrite(Func<bool> grant)
             {
@@ -9347,13 +9638,14 @@ internal static partial class Program
         private static bool TryReadInspectionArguments(
             IDictionary<string, JsonElement>? arguments,
             bool scopes,
+            bool allowFilter,
             out InspectionArguments result)
         {
             result = null!;
             var idName = scopes ? "frameId" : "variablesReference";
             if (arguments is null
                 || arguments.Keys.Any(name => name != "debugSessionId" && name != "inspectionContextId" && name != idName
-                    && (scopes || name is not ("start" or "count")))
+                    && (scopes || name is not ("start" or "count") && !(allowFilter && name == "filter")))
                 || !arguments.TryGetValue("debugSessionId", out var sessionIdElement)
                 || sessionIdElement.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(sessionIdElement.GetString())
@@ -9389,7 +9681,14 @@ internal static partial class Program
                 count = (int)value;
             }
 
-            result = new InspectionArguments(sessionIdElement.GetString()!, contextElement.GetString()!, id, start, count);
+            string? filter = null;
+            if (arguments.TryGetValue("filter", out var filterElement) && filterElement.ValueKind != JsonValueKind.Null)
+            {
+                if (filterElement.ValueKind != JsonValueKind.String || (filter = filterElement.GetString()) is not ("named" or "indexed"))
+                    return false;
+            }
+
+            result = new InspectionArguments(sessionIdElement.GetString()!, contextElement.GetString()!, id, start, count, filter);
             return true;
         }
 
@@ -9610,7 +9909,7 @@ internal static partial class Program
         private sealed record ThreadsSuccessContent(string kind, IReadOnlyList<DapThread> threads);
         private sealed record CompositeArguments(string SessionId, int MaxFrames, int VariableFrames, int OutputEntries, int InnerExceptions);
         private sealed record CallStackArguments(string SessionId, int? ThreadId, uint StartFrame, uint Levels, bool IncludeInspectionContext);
-        private sealed record InspectionArguments(string SessionId, string InspectionContextId, int Id, int? Start, int? Count);
+        private sealed record InspectionArguments(string SessionId, string InspectionContextId, int Id, int? Start, int? Count, string? Filter = null);
         private sealed record TargetedStepArguments(string SessionId, int? ThreadId, int? TargetId, string? InspectionContextId);
         private sealed record ScopesSuccessContent(string kind, string inspectionContextId, IReadOnlyList<DapScope> scopes);
         private sealed record VariablesSuccessContent(string kind, string inspectionContextId, IReadOnlyList<DapVariable> variables);
@@ -9623,7 +9922,8 @@ internal static partial class Program
             string kind,
             IReadOnlyList<DapStackFrame> frames,
             [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] uint? totalFrames,
-            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? inspectionContextId = null);
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? inspectionContextId = null,
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<FrameSourceLine>? source_context = null);
         private sealed record StepOverSuccessContent(string kind, int threadId);
         private sealed record StepOverTerminalContent(
             string kind,
@@ -9675,6 +9975,13 @@ internal static partial class Program
                 Tool("ui_clipboard_write", "Write Unicode text to the system clipboard and report its UTF-16 length.", """{"properties":{"text":{"title":"Text","type":"string"}},"required":["text"],"title":"ui_clipboard_writeArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_text", "Read one selected element, observe or assert its selection, or replace an exact provider value with verified readback. Replacement requires replacement_mode=provider_value; no keyboard or pointer input.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"replacement_mode":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Replacement Mode"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"selection_end":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Selection End"},"selection_start":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Selection Start"},"text":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Text"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action"],"title":"ui_textArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_query", "Read selected fields of matching elements in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["fields"],"title":"ui_queryArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_snapshot", "Capture a named field-limited UI snapshot.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"},"max_results":{"default":20,"title":"Max Results","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"snapshot":{"title":"Snapshot","type":"string"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["snapshot","fields"],"title":"ui_snapshotArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_diff", "Diff two named UI snapshots.", """{"properties":{"after":{"title":"After","type":"string"},"before":{"title":"Before","type":"string"},"fields":{"items":{"type":"string"},"title":"Fields","type":"array"}},"required":["before","after","fields"],"title":"ui_diffArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool("ui_events", "Start, read, or stop a bounded selector-scoped UI event buffer.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"buffer_id":{"title":"Buffer Id","type":"string"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"type":"null"}],"default":null,"title":"Fields"},"max_events":{"default":20,"title":"Max Events","type":"integer"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action","buffer_id"],"title":"ui_eventsArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_start", "Start a selector-scoped semantic UI monitor.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"fields":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"type":"null"}],"default":null,"title":"Fields"},"max_events":{"default":20,"title":"Max Events","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["monitor_id"],"title":"ui_monitor_startArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_poll", "Poll a semantic UI monitor once and return cursor-filtered events.", """{"properties":{"after_cursor":{"default":0,"title":"After Cursor","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"}},"required":["monitor_id"],"title":"ui_monitor_pollArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_wait", "Wait for a semantic UI monitor event or return a bounded timeout.", """{"properties":{"after_cursor":{"default":0,"title":"After Cursor","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"},"poll_interval_ms":{"default":100,"title":"Poll Interval Ms","type":"integer"},"timeout_ms":{"default":1000,"title":"Timeout Ms","type":"integer"}},"required":["monitor_id"],"title":"ui_monitor_waitArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_monitor_events", "Return retained semantic UI monitor history without polling.", """{"properties":{"after_cursor":{"default":0,"title":"After Cursor","type":"integer"},"monitor_id":{"title":"Monitor Id","type":"string"}},"required":["monitor_id"],"title":"ui_monitor_eventsArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_find_element", "Find an element by selector inside the selected owned window. Observe the element before an action.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_find_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_wait_for", "Wait for a matching element in the selected owned window.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"timeout":{"default":5,"title":"Timeout","type":"number"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_wait_forArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_maximize_window", "Maximize a top-level window via WindowPattern.\n\n        Args:\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_maximize_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
@@ -9714,37 +10021,37 @@ internal static partial class Program
                 Tool("debuggee_activity", "Observe DAP events and trace entries during a bounded running-session window.", """{"type":"object","properties":{"window_ms":{"type":"integer","minimum":1,"maximum":30000,"default":1000}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("verify_debug_freshness", "Compare recorded DAP process metadata, observed inventories, workspace and artifact paths; a recorded PID does not prove liveness or process identity.", """{"type":"object","properties":{"expected_process_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"expected_process_name":{"type":["string","null"]},"expected_workspace":{"type":["string","null"]},"expected_sources":{"type":["array","null"],"items":{"type":"string"}},"expected_modules":{"type":["array","null"],"items":{"type":"string"}},"expected_artifacts":{"type":["array","null"],"items":{"type":"string"}},"require_active_process":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("get_threads", "Get threads from the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}"""),
-                Tool("get_call_stack", "Read up to 256 frames from a stopped thread.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"]},"levels":{"type":"integer","minimum":1,"maximum":256}},"additionalProperties":false}"""),
-                Tool("add_breakpoint", "Set a source breakpoint; requested options require advertised adapter support and are not proof of enforcement.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"condition":{"type":["string","null"]},"hit_condition":{"type":["string","null"]}},"required":["file","line"],"additionalProperties":false}"""),
+                Tool("get_call_stack", "Read up to 256 frames from a stopped thread.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]},"levels":{"default":20,"type":"integer","minimum":1,"maximum":256}},"additionalProperties":false}"""),
+                Tool("add_breakpoint", "Set a source breakpoint; requested options require advertised adapter support and are not proof of enforcement.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"condition":{"default":null,"type":["string","null"]},"hit_condition":{"default":null,"type":["string","null"]}},"required":["file","line"],"additionalProperties":false}"""),
                 Tool("remove_breakpoint", "Remove a requested source breakpoint.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["file","line"],"additionalProperties":false}"""),
-                Tool("add_function_breakpoint", "Set a function breakpoint; adapter support for function breakpoints is required while active. Conditions may be ignored by the adapter.", """{"type":"object","properties":{"function_name":{"type":"string"},"condition":{"type":["string","null"]},"hit_condition":{"type":["string","null"]}},"required":["function_name"],"additionalProperties":false}"""),
+                Tool("add_function_breakpoint", "Set a function breakpoint; adapter support for function breakpoints is required while active. Conditions may be ignored by the adapter.", """{"type":"object","properties":{"function_name":{"type":"string"},"condition":{"default":null,"type":["string","null"]},"hit_condition":{"default":null,"type":["string","null"]}},"required":["function_name"],"additionalProperties":false}"""),
                 Tool("remove_function_breakpoint", "Remove a requested function breakpoint by exact name.", """{"type":"object","properties":{"function_name":{"type":"string"}},"required":["function_name"],"additionalProperties":false}"""),
-                Tool("list_breakpoints", "List requested source breakpoints and observed verification and hit counts; global listing also includes function breakpoints.", """{"type":"object","properties":{"file":{"type":["string","null"]}},"additionalProperties":false}"""),
+                Tool("list_breakpoints", "List requested source breakpoints and observed verification and hit counts; global listing also includes function breakpoints.", """{"type":"object","properties":{"file":{"default":null,"type":["string","null"]}},"additionalProperties":false}"""),
                 Tool("add_tracepoint", "Add an owner-guarded source tracepoint; ambiguous hits remain stopped and uncertain evaluations are not retried.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"expression":{"type":"string"}},"required":["file","line","expression"],"additionalProperties":false}"""),
                 Tool("remove_tracepoint", "Remove a tracepoint while preserving a coincident user breakpoint.", """{"type":"object","properties":{"tracepoint_id":{"type":"string"}},"required":["tracepoint_id"],"additionalProperties":false}"""),
-                Tool("instrumentation_group_create", "Create a named group of source breakpoints and tracepoints.", """{"type":"object","properties":{"name":{"type":"string"},"breakpoints":{"type":["array","null"],"items":{"type":"object"}},"tracepoints":{"type":["array","null"],"items":{"type":"object"}}},"required":["name"],"additionalProperties":false}"""),
+                Tool("instrumentation_group_create", "Create a named group of source breakpoints and tracepoints.", """{"type":"object","properties":{"name":{"type":"string"},"breakpoints":{"default":null,"type":["array","null"],"items":{"type":"object"}},"tracepoints":{"default":null,"type":["array","null"],"items":{"type":"object"}}},"required":["name"],"additionalProperties":false}"""),
                 Tool("instrumentation_group_inspect", "Inspect a named group's breakpoint hits and trace logs.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("instrumentation_group_clear", "Remove only the named group's instrumentation.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("get_trace_log", "Read bounded process-local trace entries; entries are retained across stop.", """{"type":"object","properties":{"since":{"type":["number","null"]},"tracepoint_id":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("mark_trace_cursor", "Mark a process-local trace-log boundary, optionally filtered by tracepoint.", """{"type":"object","properties":{"tracepoint_id":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("get_trace_delta", "Read entries after a trace cursor or monotonic timestamp; stale marks report lost retention.", """{"type":"object","properties":{"cursor":{"type":["object","number","null"]},"limit":{"type":["integer","null"]},"tracepoint_id":{"type":["string","null"]}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("get_trace_log", "Read bounded process-local trace entries; entries are retained across stop.", """{"type":"object","properties":{"since":{"default":null,"type":["number","null"]},"tracepoint_id":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("mark_trace_cursor", "Mark a process-local trace-log boundary, optionally filtered by tracepoint.", """{"type":"object","properties":{"tracepoint_id":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("get_trace_delta", "Read entries after a trace cursor or monotonic timestamp; stale marks report lost retention.", """{"type":"object","properties":{"cursor":{"type":["object","number","null"]},"limit":{"default":null,"type":["integer","null"]},"tracepoint_id":{"default":null,"type":["string","null"]}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("clear_trace_log", "Clear retained trace entries with owner permission.", """{"type":"object","properties":{},"additionalProperties":false}"""),
-                Tool("clear_breakpoints", "Clear source breakpoints for one file, or all source and function breakpoints. Uncertain writes are not retried.", """{"type":"object","properties":{"file":{"type":["string","null"]}},"additionalProperties":false}"""),
+                Tool("clear_breakpoints", "Clear source breakpoints for one file, or all source and function breakpoints. Uncertain writes are not retried.", """{"type":"object","properties":{"file":{"default":null,"type":["string","null"]}},"additionalProperties":false}"""),
                 Tool("debug_hygiene_preflight", "Clear scoped direct instrumentation and report remaining points; group owners are preserved and unconfirmed writes are not retried.", """{"type":"object","properties":{"file":{"type":["string","null"]},"clear_breakpoints":{"type":"boolean","default":true},"clear_trace_log":{"type":"boolean","default":true},"clear_exception_filters":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("get_scopes", "Get scopes for the current stopped stack frame, or an explicit frame ID. Select a fresh stack after execution.", """{"type":"object","properties":{"frame_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
-                Tool("get_variables", "Get variables for a reference in the current stopped context. Filtering is unsupported; paging is nonnegative.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"filter":{"type":"null"},"start":{"type":["integer","null"],"minimum":0,"maximum":2147483647},"count":{"type":["integer","null"],"minimum":0,"maximum":2147483647}},"required":["variables_reference"],"additionalProperties":false}"""),
-                Tool("evaluate_expression", "Evaluate in the current stopped context. Expressions may mutate the debuggee; mux ownership is required and uncertain writes are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
-                Tool("quick_evaluate", "Pause a running owned session, evaluate once and resume only the same observed pause stop. Uncertain actions are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
+                Tool("get_scopes", "Get scopes for the current stopped stack frame, or an explicit frame ID. Select a fresh stack after execution.", """{"type":"object","properties":{"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
+                Tool("get_variables", "Get variables for a reference in the current stopped context. The adapter can filter named or indexed children before paging.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"filter":{"default":null,"type":["string","null"],"enum":["named","indexed",null]},"start":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647},"count":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("evaluate_expression", "Evaluate in the current stopped context. Expressions may mutate the debuggee; mux ownership is required and uncertain writes are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
+                Tool("quick_evaluate", "Pause a running owned session, evaluate once and resume only the same observed pause stop. Uncertain actions are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
                 Tool("set_variable", "Set a variable in the selected stopped context; select a fresh stack afterwards. Uncertain writes must not be retried automatically.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"name":{"type":"string"},"value":{"type":"string"}},"required":["variables_reference","name","value"],"additionalProperties":false}"""),
-                Tool("configure_exceptions", "Replace exception filters with owner permission. Omitted or null filters select an empty list.", """{"type":"object","properties":{"filters":{"type":["array","null"],"items":{"type":"string"}}},"additionalProperties":false}"""),
-                Tool("get_exception_info", "Read exception information for the observed stopped context and optional thread.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
-                Tool("get_stop_context", "Read the implicit stopped context with bounded frames, first-scope locals, observed breakpoint hit counts and recent output. Pending or unavailable hit counts are refused.", """{"type":"object","properties":{"include_variables":{"type":"boolean"},"include_output_tail":{"type":"integer","minimum":0,"maximum":100}},"additionalProperties":false}"""),
-                Tool("get_exception_context", "Read the implicit exception context. Inner exception evaluation defaults to depth 5, may execute code and requires mux ownership; uncertain outcomes are not retried. Available scopes are included for selected frames within native bounds.", """{"type":"object","properties":{"max_frames":{"type":"integer","minimum":1,"maximum":20},"include_variables_for_frames":{"type":"integer","minimum":0,"maximum":5},"max_inner_exceptions":{"type":"integer","minimum":0,"maximum":5}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = false, IdempotentHint = false, DestructiveHint = true }),
+                Tool("configure_exceptions", "Replace exception filters with owner permission. Omitted or null filters select an empty list.", """{"type":"object","properties":{"filters":{"default":null,"type":["array","null"],"items":{"type":"string"}}},"additionalProperties":false}"""),
+                Tool("get_exception_info", "Read exception information for the observed stopped context and optional thread.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
+                Tool("get_stop_context", "Read the implicit stopped context with bounded frames, first-scope locals, observed breakpoint hit counts and recent output. Pending or unavailable hit counts are refused.", """{"type":"object","properties":{"include_variables":{"default":true,"type":"boolean"},"include_output_tail":{"default":10,"type":"integer","minimum":0,"maximum":100}},"additionalProperties":false}"""),
+                Tool("get_exception_context", "Read the implicit exception context. Inner exception evaluation defaults to depth 5, may execute code and requires mux ownership; uncertain outcomes are not retried. Available scopes are included for selected frames within native bounds.", """{"type":"object","properties":{"max_frames":{"default":10,"type":"integer","minimum":1,"maximum":20},"include_variables_for_frames":{"default":1,"type":"integer","minimum":0,"maximum":5},"max_inner_exceptions":{"default":5,"type":"integer","minimum":0,"maximum":5}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = false, IdempotentHint = false, DestructiveHint = true }),
                 Tool("create_snapshot", "Capture all current-frame scope variables in a process-local snapshot; requires mux ownership. Oversized snapshots are refused.", """{"type":"object","properties":{"name":{"type":"string","maxLength":1024}},"required":["name"],"additionalProperties":false}"""),
                 Tool("list_snapshots", "List process-local snapshots in creation order.", """{"type":"object","properties":{},"additionalProperties":false}"""),
                 Tool("diff_snapshots", "Compare named process-local snapshots in sorted name order.", """{"type":"object","properties":{"name1":{"type":"string"},"name2":{"type":"string"}},"required":["name1","name2"],"additionalProperties":false}"""),
-                Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
-                Tool("summarize_object", "Summarize a bounded object graph in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"max_depth":{"type":"integer"},"max_properties":{"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"default":5,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("summarize_object", "Summarize a bounded object graph in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"max_depth":{"default":2,"type":"integer"},"max_properties":{"default":50,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
                 Tool("get_modules", "Read the bounded module event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}"""),
                 Tool("get_progress", "Read the bounded progress event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}"""),
                 Tool("get_loaded_sources", "Query and refresh loaded sources when the debugger supports it.", """{"type":"object","properties":{},"additionalProperties":false}"""),
@@ -9752,18 +10059,18 @@ internal static partial class Program
                 Tool("write_memory", "Write base64 bytes to debuggee memory with owner permission when supportsWriteMemoryRequest is advertised. Uncertain writes must not be retried automatically.", """{"type":"object","properties":{"memory_reference":{"type":"string","minLength":1},"data":{"type":"string"},"offset":{"type":"integer","minimum":-2147483648,"maximum":2147483647,"default":0},"allow_partial":{"type":"boolean","default":false}},"required":["memory_reference","data"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("disassemble", "Disassemble memory when the adapter advertises supportsDisassembleRequest.", """{"type":"object","properties":{"memory_reference":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":-2147483648,"maximum":2147483647,"default":0},"instruction_offset":{"type":"integer","minimum":-2147483648,"maximum":2147483647,"default":0},"instruction_count":{"type":"integer","minimum":1,"maximum":2147483647,"default":64},"resolve_symbols":{"type":"boolean","default":true}},"required":["memory_reference"],"additionalProperties":false}"""),
                 Tool("get_locations", "Resolve a location reference when the adapter advertises supportsLocationsRequest.", """{"type":"object","properties":{"location_reference":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["location_reference"],"additionalProperties":false}"""),
-                Tool("get_step_in_targets", "Query targets for the selected stopped frame; mux ownership is required.", """{"type":"object","properties":{"frame_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
-                Tool("step_over", "Step one stopped thread; uncertain outcomes are not retried.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"]}},"additionalProperties":false}"""),
-                Tool("step_into", "Step into using a stopped thread; target_id requires the selected stopped context. Uncertain outcomes are not retried.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"target_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
-                Tool("step_out", "Step out using a stopped thread; uncertain outcomes are not retried.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
-                Tool("pause_execution", "Request pause; acknowledgement does not itself prove a stopped event.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
-                Tool("get_output", "Read captured output. Clearing the whole buffer requires mux ownership; filtered reads do not clear it.", """{"type":"object","properties":{"clear":{"type":"boolean"},"category":{"type":["string","null"]}},"additionalProperties":false}"""),
-                Tool("get_output_tail", "Read the tail of captured output.", """{"type":"object","properties":{"lines":{"type":"integer","minimum":-9223372036854775808,"maximum":9223372036854775807},"category":{"type":["string","null"]}},"additionalProperties":false}"""),
+                Tool("get_step_in_targets", "Query targets for the selected stopped frame; mux ownership is required.", """{"type":"object","properties":{"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
+                Tool("step_over", "Step one stopped thread; uncertain outcomes are not retried.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]}},"additionalProperties":false}"""),
+                Tool("step_into", "Step into using a stopped thread; target_id requires the selected stopped context. Uncertain outcomes are not retried.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"target_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
+                Tool("step_out", "Step out using a stopped thread; uncertain outcomes are not retried.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
+                Tool("pause_execution", "Request pause; acknowledgement does not itself prove a stopped event.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
+                Tool("get_output", "Read captured output. Clearing the whole buffer requires mux ownership; filtered reads do not clear it.", """{"type":"object","properties":{"clear":{"default":false,"type":"boolean"},"category":{"default":null,"type":["string","null"]}},"additionalProperties":false}"""),
+                Tool("get_output_tail", "Read the tail of captured output.", """{"type":"object","properties":{"lines":{"default":50,"type":"integer","minimum":-9223372036854775808,"maximum":9223372036854775807},"category":{"default":null,"type":["string","null"]}},"additionalProperties":false}"""),
                 Tool("get_build_diagnostics", "Read the latest legacy pre-build result. Output retention and interrupted attempts can make diagnostic counts unavailable.", """{"type":"object","properties":{"include_warnings":{"type":"boolean","default":true}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, DestructiveHint = false }),
-                Tool("search_output", "Search shared retained output with case-insensitive Python re syntax. Counts all lines and returns at most 50 matches; bounded failures return errors.", """{"type":"object","properties":{"pattern":{"type":"string"},"context_lines":{"type":"integer","default":2},"category":{"type":["string","null"]}},"required":["pattern"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true }),
+                Tool("search_output", "Search shared retained output with case-insensitive Python re syntax. Counts all lines and returns at most 50 matches; bounded failures return errors.", """{"type":"object","properties":{"pattern":{"type":"string"},"context_lines":{"type":"integer","default":2},"category":{"default":null,"type":["string","null"]}},"required":["pattern"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true }),
                 Tool("output_checkpoint", "Create an owner-guarded output checkpoint, including before start; successful stop clears it.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", new ToolAnnotations { IdempotentHint = true }),
-                Tool("output_assert_since", "Assert required and forbidden patterns since an owner-guarded checkpoint. Regex matching uses case-sensitive Python re syntax by default. Discarded output fails; bounded work returns errors.", """{"type":"object","properties":{"checkpoint":{"type":"string"},"required":{"type":["array","null"],"items":{"type":"string"}},"forbidden":{"type":["array","null"],"items":{"type":"string"}},"regex":{"type":"boolean","default":true},"max_matches":{"type":"integer","default":20}},"required":["checkpoint"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true }),
-                Tool("continue_execution", "Continue one stopped thread and observe the next stop, terminal event, or timeout; uncertain writes are not retried.", """{"type":"object","properties":{"thread_id":{"type":["integer","null"]}},"additionalProperties":false}"""),
+                Tool("output_assert_since", "Assert required and forbidden patterns since an owner-guarded checkpoint. Regex matching uses case-sensitive Python re syntax by default. Discarded output fails; bounded work returns errors.", """{"type":"object","properties":{"checkpoint":{"type":"string"},"required":{"default":null,"type":["array","null"],"items":{"type":"string"}},"forbidden":{"default":null,"type":["array","null"],"items":{"type":"string"}},"regex":{"type":"boolean","default":true},"max_matches":{"type":"integer","default":20}},"required":["checkpoint"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true }),
+                Tool("continue_execution", "Continue one stopped thread and observe the next stop, terminal event, or timeout; uncertain writes are not retried.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]}},"additionalProperties":false}"""),
                 NativeCodeSearchCatalog.Definition("find_code_symbol"),
                 NativeCodeSearchCatalog.Definition("find_code_references"),
                 NativeCodeSearchCatalog.Definition("get_source_context"),

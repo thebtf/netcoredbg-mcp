@@ -11,7 +11,7 @@ internal static class NativeTextObservation
 
     // A provider may return fewer characters than requested. Read one extra so a truncated prefix
     // is never published as a complete string or a selection offset. The wire still enforces bytes.
-    internal static string? Complete(string? text) => text?.Length > DiscoveryResponseJson.MaximumFrameBytes
+    internal static string? Complete(string? text) => text?.Length > DiscoveryResponseJson.MaximumObservationFrameBytes
         ? throw new NativeTextLimitException() : text;
 
     internal static JsonObject Range(int? start, int? end, string? text, int count)

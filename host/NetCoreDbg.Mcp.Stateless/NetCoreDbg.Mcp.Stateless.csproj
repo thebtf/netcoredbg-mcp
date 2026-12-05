@@ -35,6 +35,7 @@
     <ProjectReference Include="../../tools/enc_compiler/EncCompiler.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="DebuggerReleases/*.json" LogicalName="Samsung.netcoredbg.%(Filename).json" />
     <EmbeddedResource Include="../../LICENSE" LogicalName="NetCoreDbg.Mcp.Stateless.LICENSE" />
     <None Include="../../scripts/build-netcoredbg-enc.ps1" Link="scripts/build-netcoredbg-enc.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
@@ -43,5 +44,13 @@
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/native-scene-artifact.schema.json" Link="NativeScene/native-scene-artifact.schema.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.native-scene-artifact.schema.json" />
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/parity-corpus.json" Link="NativeScene/parity-corpus.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.parity-corpus.json" />
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/parity-corpus-v2.json" Link="NativeScene/parity-corpus-v2.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.parity-corpus-v2.json" />
+    <EmbeddedResource Include="IntelNet8Debugger.json" LogicalName="NetCoreDbg.Mcp.Stateless.IntelNet8Debugger.json" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
+    <DefineConstants>$(DefineConstants);NETCOREDBG_INTEL_NET8_BUNDLE</DefineConstants>
+  </PropertyGroup>
+  <Target Name="PublishIntelNet8Debugger" AfterTargets="Publish"
+          Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
+    <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/../../tools/native-bundle/prepare_intel_net8_debugger.py&quot; &quot;$(PublishDir)&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
+  </Target>
 </Project>

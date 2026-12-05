@@ -1,0 +1,80 @@
+"""Reject incorrect target and value witnesses without starting products locally."""
+
+import asyncio
+import json
+
+import pytest
+
+from .native_inspection_runner import InspectionWire
+from .native_value_runner import NUMBERS, fixture_rows, require_collection, require_object_depth, require_snapshot_effect, running_evaluation_outcome
+
+
+def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection():
+    class SnapshotWire(InspectionWire):
+        def __init__(self):
+            super().__init__(None)
+            self.params = None
+
+        async def begin(self, method, params):
+            assert method == "tools/call"
+            self.params = params
+            return 1
+
+        async def receive(self):
+            return {"id": 1, "result": {"content": [{"type": "text", "text": '{"data":{"name":"before"}}'}]}}
+
+    wire = SnapshotWire()
+    result = asyncio.run(wire.tool("before-snapshot", "create_snapshot", name="before"))
+    assert (wire.params, result) == ({"name": "create_snapshot", "arguments": {"name": "before"}}, {"data": {"name": "before"}})
+
+
+@pytest.mark.parametrize(("field", "other"), [("nonce", "other-trial"), ("birthUnixTicks", 17_000_000_000_000_000), ("pid", 7002)])
+def test_copied_value_witness_from_a_different_target_is_refused(field, other):
+    original = {"sequence": 1, "nonce": "original", "pid": 7001, "birthUnixTicks": 18_000_000_000_000_000,
+                "phase": "after", "value": 73}
+    target = (7001, 1_800_000_000.0)
+    assert fixture_rows(json.dumps(original).encode() + b"\n", "original", target) == [original]
+    with pytest.raises(ValueError, match="original owned birth"):
+        fixture_rows(json.dumps({**original, field: other}).encode() + b"\n", "original", target)
+
+
+@pytest.mark.parametrize("ignored_limit", ["depth", "properties"])
+def test_object_summary_cannot_report_limits_without_enforcing_them(ignored_limit):
+    root = {"path": "Child", "value": "{Model}"}
+    label = {"path": "Child.Label", "value": '"NCD040-child"'}
+    leaf = {"path": "Child.Branch.Number", "value": "17"}
+    default = {"depth_reached": 2, "properties": [root, label, leaf]}
+    shallow = {"depth_reached": 1, "properties": [root, label]}
+    limited = {"truncated": True, "properties": [root]}
+    require_object_depth(default, shallow, limited)
+    target = shallow if ignored_limit == "depth" else limited
+    target["properties"] = default["properties"]
+    with pytest.raises(ValueError, match="Object depth or property limits"):
+        require_object_depth(default, shallow, limited)
+
+
+def test_historical_timeout_cannot_count_as_native_running_evaluation_success():
+    timeout = {"error": "Program did not pause within 5 seconds", "state": "running"}
+    assert running_evaluation_outcome(timeout, "reference") == "released-pause-timeout"
+    with pytest.raises(ValueError, match="Expected a successful inspection reply"):
+        running_evaluation_outcome(timeout, "candidate")
+    with pytest.raises(ValueError, match="Expected a successful inspection reply"):
+        running_evaluation_outcome({**timeout, "state": "stopped"}, "reference")
+
+
+def test_mutated_value_cannot_retroactively_change_the_before_snapshot():
+    snapshots = [{"name": name, "frame": "NativeValueApp.Program.Inspect"} for name in ("before", "after")]
+    row = {"name": "selectedValue", "old_value": "41", "new_value": "73"}
+    diff = {"snapshot1": "before", "snapshot2": "after", "changed": [row], "added": [], "removed": []}
+    require_snapshot_effect(diff, snapshots)
+    with pytest.raises(ValueError, match="old and new selected values"):
+        require_snapshot_effect({**diff, "changed": [{**row, "old_value": "73"}]}, snapshots)
+
+
+def test_ignoring_nondefault_collection_sample_cannot_pass_even_with_correct_statistics():
+    rows = [{"value": str(item)} for item in NUMBERS]
+    summary = {"count": len(NUMBERS), "sum": 32, "min": -4, "max": 13, "duplicate_count": 2,
+               "first_items": rows[:5], "last_items": rows[-5:]}
+    require_collection(summary, 5)
+    with pytest.raises(ValueError, match="Collection sample"):
+        require_collection(summary, 2)

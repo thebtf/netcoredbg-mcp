@@ -184,7 +184,7 @@ internal static partial class Program
                 return Reply(ProviderTextWire.Blocked("process_identity_unavailable"));
             }
             if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != owner)
-                Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, owner));
+                Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, owner))?.Retire();
             var generation = _legacySessionGeneration;
             bool Current() => ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope);
             async Task<bool> Admit(Func<bool> commit, CancellationToken token)

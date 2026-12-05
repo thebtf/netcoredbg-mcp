@@ -69,7 +69,7 @@ internal static partial class NativeUiFallbackReader
         {
             if (field.GetCurrentPattern(UIA_PatternIds.UIA_TextPatternId) is not IUIAutomationTextPattern textPattern) return null;
             var range = textPattern.DocumentRange;
-            var value = NativeTextObservation.Complete(range.GetText(DiscoveryResponseJson.MaximumFrameBytes + 1));
+            var value = NativeTextObservation.Complete(range.GetText(DiscoveryResponseJson.MaximumObservationFrameBytes + 1));
             if (string.IsNullOrEmpty(value)) return value;
             var found = range.FindText(value, 0, 0);
             return found is not null && found.Compare(range) != 0 ? value : null;
@@ -91,7 +91,7 @@ internal static partial class NativeUiFallbackReader
                     var name = child.CurrentName ?? string.Empty;
                     if (id is null || !Within(child, field) || !TryReadInt(child, UIA_PropertyIds.UIA_IsPasswordPropertyId, out var nowProtected) || nowProtected != 0 ||
                         ReadRuntimeId(child) is not { } live || !id.AsSpan().SequenceEqual(live)) throw new InvalidOperationException();
-                    if (name.Length > DiscoveryResponseJson.MaximumFrameBytes - text.Length - (text.Length == 0 ? 0 : 1)) throw new NativeTextLimitException();
+                    if (name.Length > DiscoveryResponseJson.MaximumObservationFrameBytes - text.Length - (text.Length == 0 ? 0 : 1)) throw new NativeTextLimitException();
                     if (name.Length != 0 && text.Length != 0) text.Append(' ');
                     text.Append(name);
                 }
