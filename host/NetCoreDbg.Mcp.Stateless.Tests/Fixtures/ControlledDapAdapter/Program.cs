@@ -9,6 +9,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Unicode;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 
 if (args is ["--controlled-dap-history-child"]) return;
 
@@ -666,6 +667,7 @@ internal sealed class ControlledDapAdapter
                 arguments = JsonSerializer.Serialize(_processArguments),
                 processId = Environment.ProcessId,
                 processStartTimeUtcTicks = self.StartTime.ToUniversalTime().Ticks,
+                linuxStartTicks = OperatingSystem.IsLinux() ? (long?)ControlledLinuxBirth.Read(self.Id) : null,
                 simpleControlledTree = _options.SpawnDescendant && !_options.SpawnWindowedDescendant
                     && !_options.PublishSecondWindowedDescendantAfterRelease,
             }, cancellationToken);
@@ -1504,7 +1506,13 @@ internal sealed class ControlledDapAdapter
                 await RecordAsync(new { kind = "history-child-exited", processId = helper.Id }, cancellationToken);
             }
             _descendant = StartDescendant(_options.SpawnWindowedDescendant);
-            await RecordAsync(new { kind = "descendant", processId = _descendant.Id, processStartTimeUtcTicks = _descendant.StartTime.ToUniversalTime().Ticks }, cancellationToken);
+            await RecordAsync(new
+            {
+                kind = "descendant",
+                processId = _descendant.Id,
+                processStartTimeUtcTicks = _descendant.StartTime.ToUniversalTime().Ticks,
+                linuxStartTicks = OperatingSystem.IsLinux() ? (long?)ControlledLinuxBirth.Read(_descendant.Id) : null,
+            }, cancellationToken);
         }
 
         if (_holdLaunchResponse)

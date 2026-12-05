@@ -2485,6 +2485,7 @@ internal sealed record FixtureTranscriptEntry(
     string? RawPayload,
     int? ProcessId,
     long? ProcessStartTimeUtcTicks,
+    long? LinuxStartTicks,
     bool? SimpleControlledTree,
     int? ContentLength,
     int? PayloadByteCount,
@@ -2508,6 +2509,8 @@ internal sealed record FixtureTranscriptEntry(
             root.TryGetProperty("rawPayload", out var rawPayload) ? rawPayload.GetString() : null,
             root.TryGetProperty("processId", out var processId) ? processId.GetInt32() : null,
             root.TryGetProperty("processStartTimeUtcTicks", out var processStartTimeUtcTicks) && processStartTimeUtcTicks.TryGetInt64(out var ticks) ? ticks : null,
+            root.TryGetProperty("linuxStartTicks", out var linuxStartTicks) && linuxStartTicks.ValueKind == JsonValueKind.Number &&
+                linuxStartTicks.TryGetInt64(out var startTicks) ? startTicks : null,
             root.TryGetProperty("simpleControlledTree", out var simpleControlledTree) ? simpleControlledTree.GetBoolean() : null,
             root.TryGetProperty("contentLength", out var contentLength) ? contentLength.GetInt32() : null,
             root.TryGetProperty("payloadByteCount", out var payloadByteCount) ? payloadByteCount.GetInt32() : null,

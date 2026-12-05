@@ -9,8 +9,10 @@ internal sealed class LegacyExecutionProgress(McpServer server, ProgressToken to
 {
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
     private readonly TaskCompletionSource _acknowledged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _finishedWaiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal void Acknowledge() => _acknowledged.TrySetResult();
+    internal void FinishWaiting() => _finishedWaiting.TrySetResult();
 
     internal Task StartAsync(string tool, CancellationToken cancellationToken) =>
         ReportAsync(0, tool + "...", cancellationToken);
@@ -23,37 +25,34 @@ internal sealed class LegacyExecutionProgress(McpServer server, ProgressToken to
         {
             var started = Stopwatch.GetTimestamp();
             await ReportAsync(30, "Waiting for stop event...", cancellationToken).ConfigureAwait(false);
-            while (!completion.IsCompleted)
+            var stop = Task.WhenAny(_finishedWaiting.Task, completion);
+            using var timerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            while (!stop.IsCompleted && !cancellationToken.IsCancellationRequested)
             {
-                try
+                var tick = Task.Delay(HeartbeatInterval, timerCancellation.Token);
+                if (await Task.WhenAny(stop, tick).ConfigureAwait(false) != tick || stop.IsCompleted || tick.IsCanceled)
                 {
-                    await completion.WaitAsync(HeartbeatInterval, cancellationToken).ConfigureAwait(false);
-                }
-                catch (TimeoutException) when (!completion.IsCompleted && !cancellationToken.IsCancellationRequested)
-                {
-                    var elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
-                    await ReportAsync(30, FormattableString.Invariant($"Still waiting... ({elapsed:0}s)"), cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
+                    timerCancellation.Cancel();
                     break;
                 }
+                var elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
+                await ReportAsync(30, FormattableString.Invariant($"Still waiting... ({elapsed:0}s)"), cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
 
         var result = await completion.ConfigureAwait(false);
-        if (result.IsError == true || result.StructuredContent is not { } content)
+        if (!_acknowledged.Task.IsCompletedSuccessfully || result.IsError == true || result.StructuredContent is not { } content)
             return result;
         var kind = content.GetProperty("kind").GetString();
         var terminal = kind switch
         {
             "continue_stopped" => "Program stopped: " + (content.GetProperty("reason").GetString() ?? "unknown"),
             "step_over_success" or "step_into_success" or "step_out_success" => "Program stopped: step",
-            "continue_terminal" or "step_over_terminal" or "step_into_terminal" or "step_out_terminal" =>
+            "continue_terminal" or "step_into_terminal" or "step_out_terminal" =>
                 $"Program terminated (exit code: {(content.TryGetProperty("exitCode", out var exit) ? exit.GetRawText() : "None")})",
-            "continue_timed_out" or "step_over_timed_out" or "step_into_timed_out" or "step_out_timed_out"
-                when _acknowledged.Task.IsCompletedSuccessfully => "Timed out waiting (30s) — program still running",
+            "continue_timed_out" or "step_into_timed_out" or "step_out_timed_out" =>
+                "Timed out waiting (30s) — program still running",
             _ => null,
         };
         if (terminal is not null)
@@ -69,5 +68,6 @@ internal sealed class LegacyExecutionProgress(McpServer server, ProgressToken to
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (IOException) { }
     }
 }

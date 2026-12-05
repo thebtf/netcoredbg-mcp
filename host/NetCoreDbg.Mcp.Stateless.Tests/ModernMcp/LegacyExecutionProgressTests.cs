@@ -1,5 +1,9 @@
+using System.Reflection;
+using System.Text;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
+using NetCoreDbg.Mcp.Host.Tests;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
 using Xunit.Abstractions;
@@ -10,6 +14,67 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 [Trait("Coverage", "Exclude")]
 public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task CancelledCallerCannotLeaveAnIncompleteFrameOrSendWhileQueued()
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var gate = host.GetType("NetCoreDbg.Mcp.Stateless.OutboundMcpFrameGate", throwOnError: true)!;
+        var instance = Activator.CreateInstance(gate, nonPublic: true)!;
+        var wrap = gate.GetMethod("Wrap", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var wire = new DuplexChannel();
+        await using var stdout = new HeldFirstWrite();
+        await using var sender = new StreamServerTransport(wire.ServerInputStream, stdout);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var caller = new CancellationTokenSource();
+        using var queued = new CancellationTokenSource();
+        McpMessageHandler Send(JsonRpcMessage message) => (McpMessageHandler)wrap.Invoke(instance,
+            [(McpMessageHandler)((_, ct) => sender.SendMessageAsync(message, ct))])!;
+        var notification = Send(new JsonRpcNotification { Method = NotificationMethods.ProgressNotification });
+        var abandoned = Send(new JsonRpcNotification { Method = "abandoned" });
+        var reply = Send(new JsonRpcResponse { Id = new RequestId("operation"), Result = new JsonObject() });
+        var first = notification(null!, caller.Token);
+        try
+        {
+            await stdout.PayloadWritten.Task.WaitAsync(deadline.Token);
+            var blocked = abandoned(null!, queued.Token);
+            caller.Cancel();
+            queued.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked.WaitAsync(deadline.Token));
+        }
+        finally { stdout.Release.TrySetResult(); }
+        await first.WaitAsync(deadline.Token);
+        await reply(null!, deadline.Token);
+        var frames = Encoding.UTF8.GetString(stdout.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, frames.Length);
+        Assert.Equal(NotificationMethods.ProgressNotification, JsonNode.Parse(frames[0])?["method"]?.GetValue<string>());
+        Assert.Equal("operation", JsonNode.Parse(frames[1])?["id"]?.GetValue<string>());
+    }
+
+    [Fact]
+    public void LinuxBirthUsesKernelStartTimeEvenWhenTheNameContainsClosingParentheses()
+    {
+        var prefix = "47 (adapter ) test) S " + string.Join(" ", Enumerable.Repeat("0", 18));
+        Assert.Equal(7351, ControlledLinuxBirth.Parse(prefix + " 7351 12 341"));
+        Assert.Throws<InvalidDataException>(() => ControlledLinuxBirth.Parse(prefix + " -1 7351 12"));
+    }
+
+    private sealed class HeldFirstWrite : MemoryStream
+    {
+        private bool _held;
+        internal TaskCompletionSource PayloadWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await base.WriteAsync(buffer, cancellationToken);
+            if (_held) return;
+            _held = true;
+            PayloadWritten.TrySetResult();
+            await Release.Task;
+        }
+    }
+
     [Theory]
     [InlineData("continue_execution", "continue", "continue-ack-held-stop", "continue-acknowledged", true)]
     [InlineData("step_over", "next", "post-ack-ignored-stops", "next-final-stop-gated", false)]

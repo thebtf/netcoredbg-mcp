@@ -167,6 +167,8 @@ internal static partial class Program
             })
             .WithMessageFilters(filters =>
             {
+                if (sessions.LegacyCompat)
+                    filters.AddOutgoingFilter(new OutboundMcpFrameGate().Wrap);
                 filters.AddIncomingFilter(next => async (context, cancellationToken) =>
                 {
                     if (context.JsonRpcMessage is JsonRpcNotification
@@ -3117,9 +3119,10 @@ internal static partial class Program
                         ? LegacyResponseWithMessage(memory.Data!, state, "Memory write completed. Debuggee state may have changed.")
                         : LegacyBoundedUtilityResponse(memory.Data!, state);
                 }
-                var legacyStop = name is StepOver or StepInto or StepOut or ContinueExecution ? new LegacyExecutionObservation() : null;
-                var executionProgress = legacyStop is not null && LegacyCompat && context.Params.ProgressToken is { } executionToken
+                var isExecution = name is StepOver or StepInto or StepOut or ContinueExecution;
+                var executionProgress = isExecution && LegacyCompat && context.Params.ProgressToken is { } executionToken
                     ? new LegacyExecutionProgress(context.Server, executionToken) : null;
+                var legacyStop = isExecution ? new LegacyExecutionObservation { Progress = executionProgress } : null;
                 if (executionProgress is not null)
                     await executionProgress.StartAsync(name, cancellationToken).ConfigureAwait(false);
                 Action? onAcknowledged = executionProgress is null ? null : executionProgress.Acknowledge;
@@ -5544,6 +5547,7 @@ internal static partial class Program
 
         private sealed class LegacyExecutionObservation
         {
+            public LegacyExecutionProgress? Progress { get; init; }
             public NetCoreDbgSession? Session { get; private set; }
             public DapExecutionStop Stop { get; private set; }
             public LegacyExecutionLocation? Location { get; private set; }
@@ -7483,6 +7487,7 @@ internal static partial class Program
                 var stepOver = arguments.TargetId is { } target
                     ? await session.StepIntoTargetAsync(arguments.ThreadId, target, arguments.InspectionContextId!, operation.Token, onAcknowledged).ConfigureAwait(false)
                     : await session.StepForOptionalThreadAsync(arguments.ThreadId, kind, operation.Token, onAcknowledged).ConfigureAwait(false);
+                legacyStop?.Progress?.FinishWaiting();
                 if (stepOver.Outcome == DapStepOverOutcome.Unsupported)
                     return Error("dap_step_targets_unsupported", "DAP_STEP_TARGETS_UNSUPPORTED");
                 if (stepOver.Outcome == DapStepOverOutcome.Refused)
@@ -7676,6 +7681,7 @@ internal static partial class Program
                         closeAfterLease = continued.RequiresDrain;
                     }
                 }
+                legacyStop?.Progress?.FinishWaiting();
                 if (legacyStop is not null && continued.Stop is { } stopped)
                     await legacyStop.ReadAsync(session, stopped, slot.FrameSource, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                 return continued.Outcome switch
