@@ -574,6 +574,7 @@ internal sealed class ControlledDapAdapter
 
     private readonly AdapterOptions _options;
     private readonly JsonElement _outputScript;
+    private readonly SyntheticValueBuffer? _syntheticBuffer;
     private int _outputBatchIndex;
     private int _stepLocationReference = 42;
     private bool StepLocationReferences => _outputScript.ValueKind == JsonValueKind.Object
@@ -649,6 +650,9 @@ internal sealed class ControlledDapAdapter
         {
             using var document = JsonDocument.Parse(outputScript);
             _outputScript = document.RootElement.Clone();
+            if (_outputScript.ValueKind == JsonValueKind.Object
+                && _outputScript.TryGetProperty("syntheticValueBuffer", out var buffer) && buffer.ValueKind == JsonValueKind.True)
+                _syntheticBuffer = new SyntheticValueBuffer();
         }
     }
 
@@ -838,6 +842,15 @@ internal sealed class ControlledDapAdapter
             payloadByteCount = request.PayloadByteCount,
         }, cancellationToken);
 
+        if (_syntheticBuffer is { } buffer && command is ("readMemory" or "writeMemory" or "disassemble"))
+        {
+            var before = buffer.Bytes;
+            var result = buffer.Run(command, root.GetProperty("arguments"));
+            await RecordAsync(new { kind = "synthetic-buffer", sequence, command, before, after = buffer.Bytes, success = result.Success }, cancellationToken);
+            await WriteResponseAsync(sequence, command, result.Body, cancellationToken, success: result.Success);
+            return false;
+        }
+
         switch (command)
         {
             case "initialize":
@@ -879,6 +892,12 @@ internal sealed class ControlledDapAdapter
                 };
                 if (_options.VariablesResponseMode == "paging")
                     initializeCapabilities["supportsVariablePaging"] = true;
+                if (_syntheticBuffer is not null)
+                {
+                    initializeCapabilities["supportsReadMemoryRequest"] = true;
+                    initializeCapabilities["supportsWriteMemoryRequest"] = true;
+                    initializeCapabilities["supportsDisassembleRequest"] = true;
+                }
                 if (!_options.OmitDelayedStackTraceLoading)
                 {
                     initializeCapabilities["supportsDelayedStackTraceLoading"] = _options.SupportsDelayedStackTraceLoading;
@@ -2344,6 +2363,7 @@ internal sealed class ControlledDapAdapter
         var threadId = ReadRequiredNextThreadId(root);
         var differentThreadId = threadId == int.MaxValue ? int.MinValue : threadId + 1;
         if (StepLocationReferences) _stepLocationReference++;
+        _syntheticBuffer?.Advance();
         switch (_options.NextResponseMode)
         {
             case "success":

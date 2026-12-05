@@ -100,7 +100,7 @@ class ControlledInspection:
             else:
                 self.release.unlink(missing_ok=True)
 
-    async def capture(self, wire, family, program):
+    async def start_peer(self, wire, family, program):
         started = await wire.tool("controlled-start", "start_debug", program=str(program), pre_build=False, stop_at_entry=True)
         require(started.get("data", {}).get("success") is True, "Controlled inspection did not start")
         await self.until(family, lambda rows: any(row.get("kind") == "initial-stop-gated" for row in rows))
@@ -123,6 +123,9 @@ class ControlledInspection:
         require(pid == startup.get("processId") and abs(startup["processStartTimeUtcTicks"] / 10_000_000 - 62_135_596_800 - birth) < 1,
                 "The controlled transcript did not come from the original adapter birth")
         require(not any(row.get("kind") == "descendant" for row in rows), "Expected a controlled adapter without a debuggee")
+
+    async def capture(self, wire, family, program):
+        await self.start_peer(wire, family, program)
 
         for label, name, arguments in (
             ("controlled-progress-initial", "get_progress", {}), ("controlled-threads", "get_threads", {}),
