@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import cast
 
 from .installed_reference_consumer import CLIENT, PROTOCOL, Wire
+from .native_inspection_runner import InspectionWire
+from .native_inspection_runner import data as inspection_data
 from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
@@ -114,10 +116,120 @@ def verify_root(body, data, root):
     )
 
 
-async def observe(side, entry, env, directory, output, fixtures):
+def verify_diagnostics(result, source, expected, *, filtered):
+    require(
+        result.get("success") is False
+        and result.get("state") == "failed"
+        and result.get("command") == "build"
+        and result.get("configuration") == "Debug"
+        and type(result.get("exitCode")) is int
+        and result["exitCode"] != 0,
+        "Diagnostics did not observe a completed compiler rejection",
+    )
+    project = source.with_suffix(".csproj")
+    require(
+        Path(result.get("projectPath", "")).resolve() == project
+        and Path(result.get("workingDirectory", "")).resolve() == project.parent
+        and isinstance(result.get("commandLine"), list)
+        and str(project) in result["commandLine"],
+        "Diagnostics selected the wrong project or omitted its actual command",
+    )
+    rows = result.get("diagnostics", [])
+    expected_rows = {row for row in expected if not filtered or row[0] == "error"}
+    actual_rows = set()
+    for row in rows:
+        require(
+            Path(row.get("file", "")).resolve() == source
+            and Path(row.get("project", "")).resolve() == project
+            and type(row.get("column")) is int
+            and row["column"] > 0,
+            "A diagnostic did not identify its actual source coordinate",
+        )
+        actual_rows.add((row.get("severity"), row.get("code"), row.get("line"), row.get("message")))
+    require(actual_rows == expected_rows, "Diagnostic content, severity or source line differed")
+    for kind in ("error", "warning"):
+        count = result.get(f"{kind}Count")
+        require(
+            type(count) is int
+            and count > 0
+            and (
+                filtered and kind == "warning" or count == sum(r["severity"] == kind for r in rows)
+            ),
+            f"Wrong reported {kind} count for the recorded compiler rows",
+        )
+
+
+async def exercise_diagnostics(wire, project, output):
+    source = project / "Probe.cs"
+    expected = {
+        ("warning", "CS1030", 1, "#warning: 'native-diagnostics-warning'"),
+        ("error", "CS1029", 3, "#error: 'native-diagnostics-error'"),
+    }
+    source.write_text(
+        "#warning native-diagnostics-warning\n\n"
+        "#error native-diagnostics-error\nSystem.Console.WriteLine(17);\n",
+        encoding="utf-8",
+    )
+    (project / "Probe.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+        "<OutputType>Exe</OutputType></PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+    (project / "NuGet.Config").write_text(
+        "<configuration><packageSources><clear /></packageSources></configuration>",
+        encoding="utf-8",
+    )
+    save(
+        output / "fixture.json", {p.name: p.read_text(encoding="utf-8") for p in project.iterdir()}
+    )
+    initial = inspection_data(await wire.tool("before-build", "get_build_diagnostics"))
+    require(
+        initial.get("message") == "No build has been performed yet.",
+        "A fresh peer reused older build data",
+    )
+    program = project / "bin/Debug/net8.0/Probe.dll"
+    started = await wire.tool(
+        "failed-build",
+        "start_debug",
+        program=str(program),
+        cwd=str(project),
+        pre_build=True,
+        build_project=str(source.with_suffix(".csproj")),
+        build_configuration="Debug",
+        stop_at_entry=False,
+    )
+    require(
+        isinstance(started.get("error"), str) and not program.exists(),
+        "Expected compile failure before launch",
+    )
+    full = inspection_data(await wire.tool("all-diagnostics", "get_build_diagnostics"))
+    filtered = inspection_data(
+        await wire.tool("errors-only", "get_build_diagnostics", include_warnings=False)
+    )
+    verify_diagnostics(full, source, expected, filtered=False)
+    verify_diagnostics(filtered, source, expected, filtered=True)
+    require(
+        all(
+            full.get(k) == filtered.get(k)
+            for k in ("errorCount", "warningCount", "stdout", "stderr", "exitCode")
+        )
+        and filtered.get("warningHint")
+        and "native-diagnostics-error" in full["stdout"] + full["stderr"]
+        and "native-diagnostics-warning" in full["stdout"] + full["stderr"],
+        "Hiding warning rows changed metadata or the actual failed build output",
+    )
+
+
+async def observe(side, entry, env, directory, output, fixtures, *, diagnostics=False):
     output.mkdir()
     family = Family()
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
+    if diagnostics:
+        project = directory / "build-project"
+        project.mkdir()
+        command.extend(("--project", str(project)))
+    else:
+        project = None
     failure, eof, forced = None, False, False
     with (output / "stderr.log").open("xb") as err:
         peer = await asyncio.create_subprocess_exec(
@@ -129,16 +241,23 @@ async def observe(side, entry, env, directory, output, fixtures):
             stderr=err,
             limit=1024 * 1024,
         )
-        wire = Wire(peer, frames=[])
+        wire = InspectionWire(peer) if diagnostics else Wire(peer, frames=[])
         try:
             init = await wire.request(
                 "initialize",
-                {"protocolVersion": PROTOCOL, "clientInfo": CLIENT, "capabilities": {"roots": {}}},
+                {
+                    "protocolVersion": PROTOCOL,
+                    "clientInfo": CLIENT,
+                    "capabilities": {} if diagnostics else {"roots": {}},
+                },
             )
             require(init.get("protocolVersion") == PROTOCOL, "Wrong negotiated installed dialect")
             await wire.send(method="notifications/initialized", params={})
             async with family.monitor_shutdown():
-                await exercise(wire, fixtures)
+                if isinstance(wire, InspectionWire) and project is not None:
+                    await exercise_diagnostics(wire, project, output)
+                else:
+                    await exercise(wire, fixtures)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -179,27 +298,29 @@ async def observe(side, entry, env, directory, output, fixtures):
         and not cleanup["remaining"],
         f"{side}: ordinary client did not reach natural EOF and complete cleanup",
     )
+    images = [Path(row["image"]) for row in cleanup["observed"] if row["image"]]
+    require(
+        not any(path.stem.lower() == "netcoredbg" for path in images),
+        "Project operations unexpectedly launched the debugger",
+    )
     if side == "candidate":
-        images = [Path(row["image"]) for row in cleanup["observed"] if row["image"]]
         require(
             any(path.resolve() == entry.resolve() for path in images)
-            and not any(
-                path.stem.lower() == "netcoredbg"
-                or path.name.lower().startswith(("python", "pypy"))
-                for path in images
-            ),
-            "Native navigation did not stay on the installed standalone route",
+            and not any(path.name.lower().startswith(("python", "pypy")) for path in images),
+            "Project operations did not stay on the installed native route",
         )
 
 
-async def capture(platform):
+async def capture(platform, *, diagnostics=False):
     root, inputs = prepare(platform, fixture=None)
     output = root / "evidence"
     sdk = Path(inputs["buildSdk"])
-    fixtures = [
-        (root / f"root-{tag}", stage(root / f"root-{tag}", tag)) for tag in ("alpha", "beta")
-    ]
-    save(output / "fixtures.json", {str(path): files for path, files in fixtures})
+    fixtures = []
+    if not diagnostics:
+        fixtures = [
+            (root / f"root-{tag}", stage(root / f"root-{tag}", tag)) for tag in ("alpha", "beta")
+        ]
+        save(output / "fixtures.json", {str(path): files for path, files in fixtures})
     native = Path(inputs["host"])
     setup_dir = root / "stock-setup"
     setup_dir.mkdir()
@@ -227,12 +348,20 @@ async def capture(platform):
         if side == "reference":
             env["NETCOREDBG_PATH"] = str(stock)
         try:
-            await observe(side, entry, env, directory, output / side, fixtures)
+            await observe(
+                side, entry, env, directory, output / side, fixtures, diagnostics=diagnostics
+            )
         except (ValueError, OSError) as exc:
             failures.append(str(exc))
     save(
         output / "summary.json",
-        {"card": "NCD-041", "diagnostic": "two-source-roots-no-target", "failures": failures},
+        {
+            "card": "NCD-041",
+            "diagnostic": "failed-build-diagnostics"
+            if diagnostics
+            else "two-source-roots-no-target",
+            "failures": failures,
+        },
     )
     require(not failures, "; ".join(failures))
 
@@ -240,4 +369,8 @@ async def capture(platform):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    asyncio.run(capture(parser.parse_args().platform))
+    parser.add_argument(
+        "--diagnostics", action="store_true", help="compare one failed prebuild without a target"
+    )
+    options = parser.parse_args()
+    asyncio.run(capture(options.platform, diagnostics=options.diagnostics))
