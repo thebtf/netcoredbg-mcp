@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import ntpath
+import posixpath
 import re
 import time
 from pathlib import Path
@@ -151,8 +152,14 @@ def heartbeats(output):
     return [int(match[1]) for line in output.splitlines() if (match := HEARTBEAT.fullmatch(line))]
 
 
+def _recorded_path(path):
+    drive, _ = ntpath.splitdrive(path)
+    return ntpath if drive and ntpath.isabs(path) else posixpath
+
+
 def same_source(actual, expected):
-    return isinstance(actual, str) and os.path.normcase(os.path.normpath(actual)) == os.path.normcase(expected)
+    path = _recorded_path(expected)
+    return isinstance(actual, str) and path.normcase(path.normpath(actual)) == path.normcase(expected)
 
 
 async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
@@ -198,7 +205,8 @@ async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
                 await asyncio.sleep(active.SETTLE_INTERVAL)
         raise ValueError(f"owned fixture did not settle at {uri}")
 
-    await setup("start_debug", program=prepared["program"], cwd=str(Path(prepared["buildProject"]).parent),
+    project = prepared["buildProject"]
+    await setup("start_debug", program=prepared["program"], cwd=_recorded_path(project).dirname(project),
                 pre_build=True, build_project=prepared["buildProject"], build_configuration="Debug")
     await until(active.OUTPUT, lambda text: active.READY in text.splitlines())
     await setup("add_breakpoint", file=prepared["source"], line=prepared["breakpointLine"])

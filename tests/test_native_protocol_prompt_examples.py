@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -58,8 +58,7 @@ def frame(direction, message):
     return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message}) + "\n"}
 
 
-@pytest.fixture
-def evidence(tmp_path):
+def build_evidence(tmp_path):
     prepared = {"program": str(tmp_path / "bin" / "NativePauseApp.dll"), "source": str(tmp_path / "Program.cs"),
                 "buildProject": str(tmp_path / "NativePauseApp.csproj"), "breakpointLine": 45}
     stopped = {"state": "stopped", "stopReason": "breakpoint", "currentThreadId": 7,
@@ -86,7 +85,7 @@ def evidence(tmp_path):
     frames.append(frame("sent", {"method": "notifications/initialized", "params": {}}))
     add("prompts/get", {"name": "debug"}, prompt_result(GUIDE))
     add("prompts/get", {"name": "debug-mistakes"}, prompt_result(MISTAKES))
-    tool("start_debug", "running", program=prepared["program"], cwd=str(Path(prepared["buildProject"]).parent),
+    tool("start_debug", "running", program=prepared["program"], cwd=str(tmp_path),
          pre_build=True, build_project=prepared["buildProject"], build_configuration="Debug")
     resource("debug://output", "NATIVE_PAUSE_READY\n")
     tool("add_breakpoint", "running", file=prepared["source"], line=45)
@@ -140,6 +139,11 @@ def evidence(tmp_path):
     }
 
 
+@pytest.fixture
+def evidence(tmp_path):
+    return build_evidence(tmp_path)
+
+
 def replace_frame(evidence, direction, request_id, change):
     for entry in evidence["frames"]:
         message = json.loads(entry["text"])
@@ -161,6 +165,11 @@ def replace_payload(evidence, request_id, change):
 
 def verify(evidence):
     return asyncio.run(prompt_console.verify(evidence, evidence["promptExamples"]["prepared"]))
+
+
+@pytest.mark.parametrize("root", [PurePosixPath("/home/runner/owned"), PureWindowsPath("D:/a/owned")])
+def test_archive_replay_uses_runner_path_flavor(root):
+    assert verify(build_evidence(root))["cleanEof"]
 
 
 def test_replay_binds_rendered_locations_to_the_consuming_requests(evidence):
