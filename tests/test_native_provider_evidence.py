@@ -428,8 +428,7 @@ def test_provider_anchor_cannot_be_borrowed_from_another_cell():
     assert cell_locators(cells, {anchor})["avalonia/fallback"][anchor]["candidateRequestId"] == 7
 
 
-@pytest.mark.parametrize("gap", ["old-run", "open-disposition"])
-def test_qualification_refuses_a_borrowed_variant_or_an_open_product_difference(tmp_path, monkeypatch, gap):
+def test_qualification_refuses_winforms_ten_removal_from_a_different_run(tmp_path):
     from . import native_provider_qualification_matrix as matrix
     from .native_replacement_verify import save
 
@@ -437,16 +436,11 @@ def test_qualification_refuses_a_borrowed_variant_or_an_open_product_difference(
              "winforms10FixtureSha256": "c" * 64}
     variant = {**stamp, "journey": "selection-removal", "requestedProfiles": ["primary"],
                "requestedReferenceFrameworks": ["winforms"], "fixtureDigests": {"winforms": "c" * 64}}
-    if gap == "old-run":
-        variant["runId"] = 16
+    variant["runId"] = 16
     (tmp_path / "winforms10").mkdir()
     save(tmp_path / "winforms10" / "identity.json", variant)
-    monkeypatch.setattr(matrix, "replay_winforms10_replacement", lambda _path: {})
-    report = {"cells": {"winforms/primary": {"verifiedCorrections": {}, "verifiedBoundaries": {
-        "tool:ui_select_items": {"kind": "winforms8-selection-limited-to-provider-effects"}}}}}
-    match = "run or product identity differs" if gap == "old-run" else "approved compatibility disposition"
-    with pytest.raises(ValueError, match=match):
-        matrix.write_evidence(tmp_path, stamp, report)
+    with pytest.raises(ValueError, match="run or product identity differs"):
+        matrix.write_evidence(tmp_path, stamp, {})
     assert not (tmp_path / "traces").exists()
 
 

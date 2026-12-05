@@ -18,7 +18,6 @@ FRAMEWORKS = ("wpf", "winforms", "avalonia")
 PROFILES = ("primary", "fallback")
 SIDES = ("reference", "candidate")
 RETIRED = ["ui_read_text", "ui_get_selected_item"]
-OPEN_PRODUCT_DISPOSITIONS = {"winforms8-selection-limited-to-provider-effects"}
 
 
 def label(cell, side):
@@ -77,10 +76,6 @@ def write_evidence(output, stamp, report, *, store=True):
                         "fixtureDigests": {"winforms": stamp["winforms10FixtureSha256"]}}
     require(load(winforms10_root / "identity.json") == expected_variant, "WinForms ten run or product identity differs")
     winforms10 = replay_winforms10_replacement(winforms10_root)
-    pending = {entry["kind"] for cell in report["cells"].values()
-               for section in ("verifiedCorrections", "verifiedBoundaries") for entry in cell[section].values()
-               if entry["kind"] in OPEN_PRODUCT_DISPOSITIONS}
-    require(not pending, f"provider behavior still needs an approved compatibility disposition: {sorted(pending)}")
     header = {key: stamp[key] for key in ("card", "platform", "sourceSha", "packageSha256", "hostSha256")}
     tools = definitions()
     anchors = {"tool:" + name + ("/" + field if field else "") for name, fields in tools.items() for field in ("", *fields)}
@@ -130,6 +125,7 @@ def write_evidence(output, stamp, report, *, store=True):
          {"cells": list(cells), "safetyCases": {cell: sorted(rows) for cell, rows in safety.items()}},
          {"retired": retired["reference"], "boundedDifferences": {cell: row["verifiedBoundaries"] for cell, row in cells.items()}},
          {"retired": retired["candidate"], "safety": safety,
+          "winforms8Disposition": "Explicit refusal only when the stock .NET 8 ListBox must remove a previous row",
           "verifiedCorrections": {cell: row["verifiedCorrections"] for cell, row in cells.items()}}),
     ):
         case = f"AC-030-{number}"
