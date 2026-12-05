@@ -54,6 +54,16 @@ public static class Program
                 return;
             }
 
+            if (args.Length > 0 && string.Equals(args[0], "--native-ui-action-pipe", StringComparison.Ordinal))
+            {
+                if (TryParseNativeScenePipeArguments(args, out var actionPipe, out var actionNonce, out var actionProcessId))
+                {
+                    await RunNativeUiActionPipeAsync(actionPipe, actionNonce, actionProcessId);
+                }
+
+                return;
+            }
+
             RunStdin();
         }
         finally
@@ -217,6 +227,58 @@ public static class Program
         catch (Exception)
         {
             // The host distinguishes pre-commit refusal from a lost post-commit outcome; never retry here.
+        }
+    }
+
+    /// <summary>
+    /// The action exchange: one prepare frame, then — only for a prepared command — one
+    /// commit frame. The commit names the action again and must match the prepared one, so
+    /// neither pipe frame alone can dispatch. A read-only exchange can never reach this path.
+    /// </summary>
+    private static async Task RunNativeUiActionPipeAsync(string pipeName, string nonce, int processId)
+    {
+        const int maximumActionFrameBytes = 8_192;
+        using var pipe = new NamedPipeServerStream(
+            pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        try
+        {
+            await pipe.WaitForConnectionAsync();
+            var payload = await ReadFrameAsync(pipe, maximumActionFrameBytes);
+            if (payload is null || JsonNode.Parse(payload) is not JsonObject envelope || envelope.Count != 3 ||
+                !string.Equals(envelope["nonce"]?.GetValue<string>(), nonce, StringComparison.Ordinal) ||
+                string.IsNullOrWhiteSpace(envelope["correlationId"]?.GetValue<string>()) ||
+                envelope["request"] is not JsonObject request)
+            {
+                return;
+            }
+
+            var correlationId = envelope["correlationId"]!.GetValue<string>();
+            var prepared = NativeUiActionCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var command);
+            using (command)
+            {
+                await WriteInvokeResponseAsync(pipe, nonce, correlationId, prepared);
+                if (command is null)
+                    return;
+
+                payload = await ReadFrameAsync(pipe, maximumActionFrameBytes);
+                if (payload is null || JsonNode.Parse(payload) is not JsonObject commit || commit.Count != 3 ||
+                    !string.Equals(commit["nonce"]?.GetValue<string>(), nonce, StringComparison.Ordinal) ||
+                    !string.Equals(commit["correlationId"]?.GetValue<string>(), correlationId, StringComparison.Ordinal) ||
+                    commit["request"] is not JsonObject action || action.Count != 2 ||
+                    !string.Equals(NativeUiActionContract.ReadText(action, "operation"),
+                        NativeUiActionContract.OperationCommit, StringComparison.Ordinal) ||
+                    !command.HoldsPreparedIdentity(action["elementRuntimeId"]))
+                {
+                    return;
+                }
+
+                await WriteInvokeResponseAsync(pipe, nonce, correlationId, command.Execute());
+            }
+        }
+        catch (Exception)
+        {
+            // The host separates a pre-commit refusal from a lost post-commit outcome; never retry here.
         }
     }
 

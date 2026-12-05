@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -254,6 +255,19 @@ def state(raw: Any, *, required: tuple[str, ...]) -> dict:
     }
 
 
+def publish_fixture_command(staging: Path, destination: Path) -> None:
+    deadline = time.monotonic() + 0.25
+    while True:
+        try:
+            staging.replace(destination)
+            return
+        except PermissionError as error:
+            # WinError 5 can precede the rename even when the previous reader shares delete.
+            if getattr(error, "winerror", None) != 5 or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 class Oracle:
     """The fixture's command/observation channel for one peer."""
 
@@ -273,7 +287,7 @@ class Oracle:
         )
         staging = self.directory / "command.tmp"
         staging.write_bytes(payload)
-        staging.replace(self.directory / "command.json")
+        publish_fixture_command(staging, self.directory / "command.json")
         return self.sequence
 
     def peek(self, *, required: tuple[str, ...] = ROLES) -> dict:
@@ -1002,7 +1016,7 @@ class DecoyOracle:
         payload = json.dumps({"seq": sequence, "action": "sample"}, sort_keys=True).encode("utf-8")
         staging = self.directory / "decoy.command.tmp"
         staging.write_bytes(payload)
-        staging.replace(self.path)
+        publish_fixture_command(staging, self.path)
         self.sequence = sequence
         return sequence
 

@@ -73,9 +73,8 @@ public sealed class LegacyDiscoveryFocusTests
         // it does not serve, so the set stays closed against arbitrary desktop actions.
         foreach (var type in new[] { FallbackDiscovery, BridgeCommandType.Value })
         {
-            var tools = (string[])Field(type, "Tools")!;
             foreach (var name in new[] { "ui_focus", "ui_get_focused_element" })
-                Assert.Contains(name, tools);
+                Assert.True(AdmitsTool(type, name));
             Assert.False(AdmitsTool(type, "ui_set_focus"));
             Assert.False(AdmitsTool(type, "ui_bring_to_front"));
             Assert.False(AdmitsTool(type, "ui_close_window"));
@@ -463,9 +462,6 @@ public sealed class LegacyDiscoveryFocusTests
         type.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)
         ?? throw new InvalidOperationException($"{type.Name}.{name} is missing.");
 
-    private static object? Field(Type type, string name) =>
-        type.GetField(name, BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)!
-            .GetValue(null);
 
     /// <summary>A private static member of the bridge's released focus command.</summary>
     private static MethodInfo? BridgeField(string typeName, string member) =>

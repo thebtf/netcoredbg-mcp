@@ -22,6 +22,10 @@
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
     <Compile Include="../../bridge/Commands/NativeTextObservation.cs" Link="NativeUi/NativeTextObservation.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiPropertyContract.cs" Link="NativeUi/NativeUiPropertyContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiActionContract.cs" Link="NativeUi/NativeUiActionContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiReadContract.cs" Link="NativeUi/NativeUiReadContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiSelectionContract.cs" Link="NativeUi/NativeUiSelectionContract.cs" />
     <Compile Include="../../bridge/Commands/ActivationWindowPair.cs" Link="NativeUi/ActivationWindowPair.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />
