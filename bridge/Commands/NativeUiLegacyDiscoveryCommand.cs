@@ -37,9 +37,6 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private const int MaximumSelectorScalars = 256;
     private const int MaximumRuntimeIdLength = 64;
 
-    private static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement, NativeTextObservation.Extract, NativeTextObservation.State];
-
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
 
@@ -110,6 +107,9 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 ToolTree => ObserveTree(windows, scope, boundProcessId, envelope.Arguments),
                 ToolFind => ObserveFind(boundProcessId, envelope.Identity, windows, scope, envelope.Arguments, scope.Hwnd == envelope.Hwnd),
                 ToolQuery => ObserveQuery(automation, boundProcessId, windows, scope, envelope.Arguments, snapshot),
+                NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiPropertyContract.ToolText => ObserveText(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeTextObservation.Extract or NativeTextObservation.State => ObserveTextField(envelope.Tool, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
@@ -155,6 +155,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return Refused(RefusedUnreadable);
         if (outcome.Target is { } target)
             response["target"] = target;
+        if (outcome.NamedObservation is { } comparison)
+            response["namedObservation"] = comparison;
         return response;
     }
 
@@ -171,7 +173,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             !Integer(request["processId"], out var pid) || pid != boundProcessId ||
             Text(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd <= 0 ||
-            Text(request, "tool") is not { } tool || !Tools.Contains(tool, StringComparer.Ordinal) ||
+            Text(request, "tool") is not { } tool || !NativeUiReadContract.SupportsObservation(tool) ||
             request["arguments"] is not JsonObject arguments)
         {
             return false;
@@ -526,6 +528,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private static ToolOutcome ObserveFind(
         int pid, string identity, List<AutomationElement> windows, WindowScope scope, JsonObject arguments, bool originalWindow)
     {
+        var uniqueForInvoke = arguments["_uniqueForInvoke"] is JsonValue flag && flag.TryGetValue<bool>(out var strict) && strict;
+        if (uniqueForInvoke) arguments.Remove("_uniqueForInvoke");
         if (!TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath, out _, out _))
             return ToolOutcome.Refused(RefusedUnreadable);
         if (selector.Count == 0 && xpath is null)
@@ -551,12 +555,13 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             if (selector.Count != 0)
             {
                 element = FirstBoundMatch(searchRoot, AutomationIdOf(selector), NameOf(selector),
-                    ControlTypeOf(selector), pid, boundary, walk);
+                    ControlTypeOf(selector), pid, boundary, walk, requireUnique: uniqueForInvoke);
             }
             else
             {
                 var matches = ScopedDiscoveryXPath.Select(searchRoot, pid, xpath!, node => !boundary.IsContentOfRoot(node));
                 matchCount = matches.Count;
+                if (uniqueForInvoke && matches.Count > 1) return ToolOutcome.Failed("The invocation selector is ambiguous.");
                 element = matches.Count == 0 ? null : matches[0];
                 if (matches.Count > 1)
                 {
@@ -616,7 +621,25 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         // Authority for an action is admitted only by an exact AutomationId-only
         // resolution that is unique across the entire selected root.
         var target = originalWindow && TryBuildTarget(pid, identity, scope, windows, element, out var proven) ? proven : null;
-        return ToolOutcome.Success(info, target, null) with { Window = scope };
+        var comparison = originalWindow && target is null && !string.IsNullOrWhiteSpace(Text(info, "name")) && Text(info, "automationId") == ""
+            ? ObserveEmptyId(identity, scope, element) : null;
+        return ToolOutcome.Success(info, target, null) with { Window = scope, NamedObservation = comparison };
+    }
+
+    private static JsonObject? ObserveEmptyId(string identity, WindowScope scope, AutomationElement element)
+    {
+        try
+        {
+            if (!element.Properties.AutomationId.TryGetValue(out var id) || id != "") return null;
+            return new JsonObject
+            {
+                ["processIdentity"] = identity,
+                ["hwnd"] = scope.HwndText,
+                ["rootRuntimeId"] = RuntimeId(scope.RuntimeId),
+                ["elementRuntimeId"] = RuntimeId(NativeUiInvokeCommand.ReadRuntimeId(element)),
+            };
+        }
+        catch (Exception) { return null; } // The read still succeeds without an identity for later comparison.
     }
 
     /// <summary>
@@ -628,7 +651,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static AutomationElement? FirstBoundMatch(
         AutomationElement root, string? automationId, string? name, ControlType? controlType, int pid,
-        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null)
+        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false, bool requireReadable = false)
     {
         // Released search is FindFirstDescendant, so the root itself is traversed
         // but never returned as its own match.
@@ -639,17 +662,26 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         if (!walk.TryAdmit())
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
         PushBoundChildren(root, pending, pid, boundary, walk);
+        AutomationElement? found = null;
         while (pending.Count != 0)
         {
             var current = pending.Pop();
-            if (MatchesBoundSelector(current, automationId, name, controlType))
-                return current;
-            onMiss?.Invoke(current);
+            if (requireReadable ? MatchesActionSelector(current, automationId, name, controlType) : MatchesBoundSelector(current, automationId, name, controlType))
+            {
+                if (!requireUnique) return current;
+                if (found is not null)
+                {
+                    if (requireReadable) throw new System.Reflection.AmbiguousMatchException("The invocation selector is ambiguous.");
+                    throw new InvalidOperationException("The invocation selector is ambiguous.");
+                }
+                found = current;
+            }
+            else onMiss?.Invoke(current);
 
             PushBoundChildren(current, pending, pid, boundary, walk);
         }
 
-        return null;
+        return found;
     }
 
     /// <summary>
@@ -693,6 +725,23 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         if (name is not null && !string.Equals(element.Name, name, StringComparison.Ordinal))
             return false;
         return controlType is null || element.ControlType == controlType.Value;
+    }
+
+    private static bool MatchesActionSelector(AutomationElement element, string? id, string? name, ControlType? type)
+    {
+        if (type.HasValue)
+        {
+            if (!element.Properties.ControlType.TryGetValue(out var observed)) return false;
+            if (observed != type.Value) return false;
+        }
+        // An unlabeled element cannot match a nonempty name. UIA reports provider read failures
+        // separately; do not catch those here or a possibly matching element could be skipped.
+        if (name is not null && !string.Equals(name, element.Properties.Name.ValueOrDefault, StringComparison.Ordinal))
+            return false;
+        if (id is null) return true;
+        if (!element.Properties.AutomationId.TryGetValue(out var actual)) return false;
+        if (actual is null) throw new InvalidOperationException("Unreadable AutomationId.");
+        return id == actual;
     }
 
     private static string? AutomationIdOf(JsonObject selector) =>
@@ -1328,6 +1377,37 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
     }
 
+    internal static AutomationElement? UniqueActionIdDescendant(AutomationElement scope, string id, int pid,
+        NativeRootBoundary boundary, int windowCount) =>
+        FirstBoundMatch(scope, id, null, null, pid, boundary, DiscoveryWalk.For(windowCount), requireUnique: true, requireReadable: true);
+
+    // The private legacy named action resolves its own selector on both sides of the commit boundary.
+    internal static AutomationElement? ResolveNamedInvoke(UIA3Automation automation, AutomationElement root, int pid,
+        IntPtr hwnd, JsonObject args)
+    {
+        if (!TryReadElementArguments(args, out var selector, out var rootId, out _, out _, out _) ||
+            NameOf(selector) is not { } name) return null;
+        var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+        var handles = windows.Select(ElementCommands.SafeHandle).ToArray();
+        if (handles.Contains(IntPtr.Zero) || !handles.Contains(hwnd)) return null;
+        var boundary = new NativeRootBoundary(windows, root);
+        var searchRoot = root;
+        if (rootId is not null)
+        {
+            var descendant = FirstBoundMatch(root, rootId, null, null, pid, boundary, DiscoveryWalk.For(windows.Count), requireUnique: true, requireReadable: true);
+            if ((root.Properties.AutomationId.TryGetValue(out var rootAutomationId) && rootAutomationId == rootId) ||
+                (root.Properties.Name.TryGetValue(out var rootName) && rootName == rootId))
+            {
+                if (descendant is not null) throw new System.Reflection.AmbiguousMatchException("The search root is ambiguous.");
+            }
+            else if (descendant is not null) searchRoot = descendant;
+            else return null;
+        }
+        var element = FirstBoundMatch(searchRoot, AutomationIdOf(selector), name, ControlTypeOf(selector), pid, boundary,
+            DiscoveryWalk.For(windows.Count), requireUnique: true, requireReadable: true);
+        return element is not null && ElementCommands.TryResolveOwningTopLevelHwnd(element, handles, out var owner) && owner == hwnd ? element : null;
+    }
+
     private static bool TryBuildTarget(
         int pid, string identity, WindowScope scope, List<AutomationElement> windows, AutomationElement element,
         out JsonObject target)
@@ -1560,6 +1640,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         WindowScope? Window,
         string? Refusal)
     {
+        internal JsonObject? NamedObservation { get; init; }
+
         internal static ToolOutcome Success(JsonObject data, JsonObject? target, WindowScope? window) =>
             new(data, target, null, window, null);
 

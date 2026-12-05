@@ -135,8 +135,12 @@ internal static class NativeUiDiscoveryContract
     internal static bool IsLegacyObservation(JsonObject result, JsonObject request, string processIdentity, long mainHwnd,
         long? attestedOwnedWindow = null)
     {
-        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "error" or "errorType")))
+        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "namedObservation" or "observedElement" or "error" or "errorType")))
             return false;
+        var named = result.ContainsKey("namedObservation");
+        if (named && (result.ContainsKey("error") || result.ContainsKey("target") || result.ContainsKey("observedElement"))) return false;
+        if (result.ContainsKey("observedElement") && (Text(request, "tool") != "ui_find_element" ||
+            result.ContainsKey("error") || result.ContainsKey("target") || !IsRuntimeId(result["observedElement"]))) return false;
         if (result.ContainsKey("errorType") && (!result.ContainsKey("error") || Text(request, "tool") != "ui_find_element" ||
             Text(result, "errorType") != "element_not_found")) return false;
         if (result.ContainsKey("error"))
@@ -160,9 +164,11 @@ internal static class NativeUiDiscoveryContract
                 return false;
             implicitAlternate = true;
         }
-        if (!result.ContainsKey("target")) return true;
+        if (named && (Text(window, "hwnd") != mainHwnd.ToString(CultureInfo.InvariantCulture) ||
+            !Boolean(data["found"], out var found) || !found || Text(data, "automationId") != "" || string.IsNullOrWhiteSpace(Text(data, "name")))) return false;
+        if (!named && !result.ContainsKey("target")) return true;
         if (implicitAlternate) return false;
-        return Text(request, "tool") == "ui_find_element" && result["target"] is JsonObject target && target.Count == 4 &&
+        return Text(request, "tool") == "ui_find_element" && result[named ? "namedObservation" : "target"] is JsonObject target && target.Count == 4 &&
             Text(target, "processIdentity") == processIdentity && Text(target, "hwnd") == Text(window, "hwnd") &&
             JsonNode.DeepEquals(target["rootRuntimeId"], window["runtimeId"]) && IsRuntimeId(target["elementRuntimeId"]);
     }

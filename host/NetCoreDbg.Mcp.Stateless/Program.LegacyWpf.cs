@@ -41,20 +41,18 @@ internal static partial class Program
                 Snapshots.Dispose();
             }
             internal JsonObject? Window;
+            internal JsonObject? Selection;
+            internal JsonObject? NamedObservation;
+            internal int[]? ObservedElement;
+            internal bool FindRequested;
             internal JsonObject? TextWindow;
             internal bool WindowExplicitlySelected;
             internal NativeSceneSessionBinding.InitialStateRoot? InitialStateWindow;
-
-            internal LegacyWpfSelection? Selection;
             internal NativeUi.LegacyUiSnapshotStore Snapshots { get; } = new();
             internal NativeUi.LegacyUiEventBufferStore Events { get; } = new();
         }
 
-        private sealed record LegacyWpfSelection(string AutomationId, JsonObject Target, JsonObject Element);
-
-        private static bool IsLegacyDiscoveryTool(string name) => name is
-            "ui_get_window_tree" or "ui_switch_window" or "ui_find_element" or "ui_query" or "ui_wait_for" or
-            "ui_focus" or "ui_get_focused_element";
+        private static bool IsLegacyDiscoveryTool(string name) => name == "ui_wait_for" || FlaUIBridge.Commands.NativeUiReadContract.Supports(name);
 
         private static CallToolResult WindowStateReply(string state, JsonObject? data, string? error = null)
         {
@@ -84,7 +82,7 @@ internal static partial class Program
         }
 
         private static bool IsLegacyWpfTool(string name) =>
-            IsLegacyDiscoveryTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
+            IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front";
 
@@ -102,9 +100,11 @@ internal static partial class Program
                 if (titled && title.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return false;
                 return name is "ui_move_window" or "ui_resize_window" ? args.Count == (titled ? 3 : 2) && ReadWindowTransform(name, args, out _) : args.Count == (titled ? 1 : 0);
             }
+            if (IsLegacyActionTool(name))
+                return ValidLegacyActionArguments(name, args);
             if (name == "ui_invoke")
-                return args.Count == 1 && args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
-                    IsValidUiInvokeAutomationId(id.GetString()!);
+                return FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke,
+                    JsonSerializer.SerializeToNode(args)!.AsObject(), out _);
             if (name == "ui_take_screenshot")
                 return args.Keys.All(key => key is "format" or "max_width") && args.TryGetValue("format", out var format) &&
                     format.ValueKind == JsonValueKind.String && format.GetString() == "png" && TryReadLegacyWpfWidth(args, out _);
@@ -125,6 +125,11 @@ internal static partial class Program
                         _ => false,
                     });
             if (name == "ui_query" && !args.ContainsKey("fields")) return false;
+            if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty or
+                FlaUIBridge.Commands.NativeUiPropertyContract.ToolText)
+                return ValidReadArguments(name, args);
+            if (name == FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem)
+                return ValidSelectedItemArguments(args);
             if (IsLegacyEventTool(name)) return ValidLegacyEventArguments(name, args);
             if (name == "ui_get_focused_element") return args.Count == 0;
             if (name == "ui_focus" && (!args.TryGetValue("action", out var action) ||
@@ -142,6 +147,44 @@ internal static partial class Program
                     pair.Value.TryGetDouble(out var timeout) && double.IsFinite(timeout),
                 _ => false,
             });
+        }
+
+        /// <summary>
+        /// The released argument surface of the two read tools. <c>ui_property</c> takes
+        /// the read action and a property name; <c>ui_read_text</c> takes only the
+        /// selector, so a <c>control_type</c> it does not publish is refused here rather
+        /// than silently dropped.
+        /// </summary>
+        private static bool ValidReadArguments(string name, Dictionary<string, JsonElement> args)
+        {
+            foreach (var (key, value) in args)
+            {
+                if (!FlaUIBridge.Commands.NativeUiPropertyContract.Publishes(name, key) ||
+                    value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                    return false;
+            }
+
+            return name != FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty ||
+                args.TryGetValue("action", out var action) && action.ValueKind == JsonValueKind.String;
+        }
+
+        /// <summary>
+        /// The released <c>ui_get_selected_item</c> surface: an AutomationId, an optional
+        /// scoping root and an optional XPath. It takes no <c>name</c> and no
+        /// <c>control_type</c>, so those are refused here rather than dropped.
+        /// </summary>
+        private static bool ValidSelectedItemArguments(Dictionary<string, JsonElement> args)
+        {
+            foreach (var (key, value) in args)
+            {
+                if (!FlaUIBridge.Commands.NativeUiSelectionContract.Publishes(key) ||
+                    value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                    return false;
+            }
+
+            return args.TryGetValue("automation_id", out var automationId) &&
+                automationId.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrEmpty(automationId.GetString());
         }
 
         private static bool IsLegacyUiFields(JsonElement value) => value.ValueKind == JsonValueKind.Array &&
@@ -512,6 +555,14 @@ internal static partial class Program
                 return LegacyError("At least one search criterion must be provided.", state);
             if (name == "ui_query" && FlaUIBridge.Commands.LegacyQueryProjection.InvalidFields(JsonSerializer.SerializeToNode(args)!.AsObject()) is { } invalid)
                 return LegacyResponse(invalid, state);
+            // The released property read refuses these three inputs before it touches a
+            // backend, so they are data payloads for both routes and never clear a
+            // selection. The text read has no such refusal: its backend raises, and the
+            // raised text is the profile's own.
+            if (name == FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty &&
+                FlaUIBridge.Commands.NativeUiPropertyContract.PropertyInputPayload(
+                    JsonSerializer.SerializeToNode(args)!.AsObject()) is { } invalidProperty)
+                return LegacyResponse(invalidProperty, state);
             return null;
         }
 
@@ -569,7 +620,14 @@ internal static partial class Program
             foreach (var key in new[] { "max_depth", "max_children", "max_results" })
                 if (args.TryGetValue(key, out var raw) && JsonIntegerInput.TryRead(raw, out var integer))
                     arguments[key] = integer;
-            if (name is "ui_switch_window" or "ui_find_element") scope.Selection = null;
+            if (name is "ui_switch_window" or "ui_find_element")
+            {
+                scope.Selection = null;
+                scope.ObservedElement = null;
+                scope.NamedObservation = null;
+                // A failed switch/find cannot discard an old pin and grant an unpinned action.
+                scope.FindRequested = true;
+            }
             if (LegacyDiscoveryInputResult(name, args, state) is { } invalid) return invalid;
             if (name == "ui_focus" && FocusInputResult(args, state) is { } focusInvalid) return focusInvalid;
             arguments.Remove("timeout");
@@ -594,10 +652,20 @@ internal static partial class Program
                 return LegacyError(result["error"]?.GetValue<string>() ?? "No observation was returned.", state);
             if (name == "ui_switch_window" || scope.Window is null && !implicitFocus)
                 scope.Window = result["window"]!.DeepClone().AsObject();
-            if (name == "ui_switch_window") scope.WindowExplicitlySelected = true;
-            if (name == "ui_find_element" && result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
-                data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
-                scope.Selection = new(id, target, data);
+            if (name == "ui_switch_window")
+            {
+                scope.WindowExplicitlySelected = true;
+                scope.FindRequested = false;
+            }
+            if (name == "ui_find_element")
+            {
+                scope.NamedObservation = result["namedObservation"] as JsonObject;
+                if (result["observedElement"] is JsonArray ids)
+                    scope.ObservedElement = FlaUIBridge.Commands.NativeUiActionContract.ReadPreparedRuntimeId(ids);
+                if (result["target"] is JsonObject target && data["found"]?.GetValue<bool>() == true &&
+                    data["automationId"]?.GetValue<string>() is { } id && IsValidUiInvokeAutomationId(id))
+                    scope.Selection = target;
+            }
             if (name == "ui_focus") return LegacyResponse(FocusResponse(data, args), state);
             return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
         }
@@ -605,6 +673,8 @@ internal static partial class Program
         private static CallToolResult RefuseLegacyDiscovery(LegacyWpfScope scope, string state, JsonObject result)
         {
             scope.Selection = null;
+            scope.NamedObservation = null;
+            scope.ObservedElement = null;
             return LegacyError(result["message"]?.GetValue<string>() ?? "The selected window is no longer observable.", state);
         }
 
@@ -656,6 +726,67 @@ internal static partial class Program
             return LegacyError($"Element not found within {seconds.ToString("0.0################", CultureInfo.InvariantCulture)}s. Last error: {lastError}", state);
         }
 
+        private static async Task<CallToolResult> InvokeLegacySelectorAsync(Dictionary<string, JsonElement> args, string state,
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
+        {
+            var selectors = JsonSerializer.SerializeToNode(args)!.AsObject();
+            if (!FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke, selectors, out var request) ||
+                !FlaUIBridge.Commands.NativeUiActionContract.HasCriterion(request))
+                return LegacyError("At least one search criterion must be provided.", state);
+            if (scope.FindRequested && scope.Selection is null && scope.NamedObservation is null && scope.ObservedElement is not { Length: > 0 })
+                return LegacyError("The previous find did not establish a current invokable element.", state);
+            if (!binding.ActionsUseConfiguredBridge)
+            {
+                if (scope.Selection is not null || scope.NamedObservation is not null) return LegacyError("The observed provider is unavailable.", state);
+                if (!string.IsNullOrEmpty(request.XPath)) return LegacyError(
+                    "XPath search requires FlaUI backend. Use automationId/name/controlType for invoke on pywinauto.", state);
+                var fallback = await binding.ActAsync(request.Kind, request, current, token, scope.Window, scope.ObservedElement).ConfigureAwait(false);
+                if (LegacyActionCompletionIssue(request.Kind, fallback, current(), state) is { } issue) return issue;
+                return FlaUIBridge.Commands.NativeUiActionContract.ReadStatus(fallback) switch
+                {
+                    "succeeded" when fallback["result"] is JsonObject data && current() => RememberUiAction(LegacyResponse(data.DeepClone(), state)),
+                    "succeeded" => RememberUiAction(LegacyUncertainError(AcknowledgedUiAction, "unknown")),
+                    "blocked" when fallback["result"] is JsonObject blocked => LegacyResponse(FlaUIBridge.Commands.NativeUiActionContract.BlockedEnvelope(request, blocked), state),
+                    "failed" => LegacyError(RaisedText(fallback, false), state),
+                    _ => LegacyError(RefusalText(fallback), state),
+                };
+            }
+
+            if (scope.ObservedElement is not null) return LegacyError("The observed provider is unavailable.", state);
+            selectors["_uniqueForInvoke"] = true;
+            await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
+            if (scope.InitialStateWindow is not { } original) return LegacyError("The original window is unavailable.", state);
+            var found = await binding.ObserveLegacyDiscoveryAsync("ui_find_element", selectors, scope.Window ?? original.Window,
+                original, current, token).ConfigureAwait(false);
+            selectors.Remove("_uniqueForInvoke");
+            var named = found["namedObservation"] as JsonObject;
+            var target = named ?? found["target"] as JsonObject;
+            if (!current() || found["kind"]?.GetValue<string>() != "legacy_discovery" ||
+                target is null || found["data"] is not JsonObject element || element["found"]?.GetValue<bool>() != true ||
+                element["automationId"]?.GetValue<string>() is not { } id || (named is null ? !IsValidUiInvokeAutomationId(id) :
+                    id != "" || selectors["automation_id"] is not null || selectors["xpath"] is not null ||
+                    string.IsNullOrWhiteSpace(request.Name) || request.Name != element["name"]?.GetValue<string>()) ||
+                (!string.IsNullOrEmpty(request.AutomationId) && id != request.AutomationId))
+                return LegacyError(found["error"]?.GetValue<string>() ?? found["message"]?.GetValue<string>() ??
+                    "The selector does not identify a unique invokable element in the original window.", state);
+            if ((scope.Selection ?? scope.NamedObservation) is { } pinned &&
+                ((named is null) != (scope.NamedObservation is null) || !JsonNode.DeepEquals(target, pinned)))
+                return LegacyError("The invocation target changed since the previous find.", state);
+            var result = await binding.InvokeAsync(id, current, token, target, observed: true, legacyNamedSelector: string.IsNullOrWhiteSpace(request.Name) ? null : selectors).ConfigureAwait(false);
+            if (result["kind"]?.GetValue<string>() != "ui_invoke_observed_success")
+            {
+                var message = result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.";
+                return result["outcome"]?.GetValue<string>() is "unknown" or "invoked"
+                    ? RememberUiAction(LegacyUncertainError(message, state), message) : LegacyError(message, state);
+            }
+            var payload = new JsonObject();
+            foreach (var key in new[] { "found", "automationId", "name", "controlType", "className", "rect" })
+                payload[key] = element[key]?.DeepClone();
+            payload["invoked"] = true;
+            payload["method"] = "InvokePattern";
+            return RememberUiAction(LegacyResponse(payload, state));
+        }
+
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, RequestId requestId, CancellationToken cancellationToken)
         {
@@ -679,6 +810,16 @@ internal static partial class Program
                     await scope.WindowSample.WaitAsync(cancellation.Token).ConfigureAwait(false);
                     ownsWindowSample = true;
                     if (!Current()) return LegacyError("The selected window is no longer observable.", state);
+                }
+                if (IsLegacyActionTool(name))
+                {
+                    // The action route needs no prior find: each action publishes its own
+                    // selector and binds the element it resolves, once.
+                    var bridgeRoute = binding.ActionsUseConfiguredBridge;
+                    if (LegacyActionInputResult(name, args, state, bridgeRoute) is { } invalid)
+                        return invalid;
+                    return await CallLegacyActionAsync(name, args, state, binding, Current, bridgeRoute, scope.Window,
+                        cancellation.Token).ConfigureAwait(false);
                 }
                 if (name == "ui_text") return await ReadTextAsync(args, state, scope, binding, session, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_bring_to_front")
@@ -727,6 +868,8 @@ internal static partial class Program
                 }
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                if (name == "ui_invoke")
+                    return await InvokeLegacySelectorAsync(args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
 
                 if (IsLegacyEventTool(name))
                     return await CallLegacyEventAsync(name, args, state, scope, binding, Current, cancellation.Token)
@@ -736,21 +879,8 @@ internal static partial class Program
                         cancellation.Token).ConfigureAwait(false);
                 if (scope.Selection is not { } selected || !Current())
                     return LegacyError("Find the element in the original window first.", state);
-                if (name == "ui_invoke")
-                {
-                    if (selected.AutomationId != args["automation_id"].GetString())
-                        return LegacyError("The selector differs from the observed element.", state);
-                    var result = await binding.InvokeAsync(selected.AutomationId, Current, cancellation.Token, selected.Target,
-                        observed: true).ConfigureAwait(false);
-                    if (result["kind"]?.GetValue<string>() != "ui_invoke_observed_success")
-                        return LegacyError(result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.", state);
-                    var data = selected.Element.DeepClone().AsObject();
-                    data["invoked"] = true;
-                    data["method"] = "InvokePattern";
-                    return LegacyResponse(data, state);
-                }
                 if (!TryReadLegacyWpfWidth(args, out var maxWidth)) return LegacyError("Invalid screenshot width.", state);
-                var image = await binding.CaptureObservedWindowPngAsync(selected.Target, maxWidth, Current, cancellation.Token).ConfigureAwait(false);
+                var image = await binding.CaptureObservedWindowPngAsync(selected, maxWidth, Current, cancellation.Token).ConfigureAwait(false);
                 if (image is null || !Current()) return LegacyError("No PNG is available for the originally observed window.", state);
                 var source = image["provenance"]!;
                 var metadata = JsonSerializer.Serialize(new
