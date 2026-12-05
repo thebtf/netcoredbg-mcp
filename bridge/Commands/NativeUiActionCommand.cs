@@ -108,7 +108,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                 case ResolutionStatus.Ambiguous:
                     return Refused(NativeUiActionContract.RefusedAmbiguous);
                 case ResolutionStatus.Unreadable:
-                    return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+                    return SelectionRefusal("resolve");
             }
 
             var element = resolution.Element!;
@@ -132,7 +132,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         }
         catch (Exception)
         {
-            return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            return SelectionRefusal("prepare-read");
         }
         finally
         {
@@ -183,7 +183,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         catch (Exception)
         {
             // Nothing was dispatched before the provider call, so this is a refusal.
-            return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            return SelectionRefusal("commit-read");
         }
 
         return response;
@@ -391,14 +391,15 @@ internal sealed class NativeUiActionCommand : IDisposable
             if (!targets[i].Patterns.SelectionItem.TryGetPattern(out var pattern))
                 return Refused(NativeUiActionContract.RefusedPatternUnsupported);
             var key = SelectionRuntimeKey(targets[i]);
-            if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out var selected) ||
-                (expected[i] && !BelongsToContainer(pattern)))
-                return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out var selected))
+                return SelectionRefusal("row-read");
+            if (expected[i] && !BelongsToContainer(pattern))
+                return SelectionRefusal("row-container");
             hasSelectionToClear |= selected && !expected[i];
             before[i] = new(key, pattern, selected);
         }
         if (!CheckAggregate(beforeDispatch: true))
-            return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            return SelectionRefusal("aggregate-read");
 
         var clearWithProvider = false;
         if (hasSelectionToClear && container.FrameworkType == FrameworkType.WinForms && container.ControlType == ControlType.List &&
@@ -788,6 +789,13 @@ internal sealed class NativeUiActionCommand : IDisposable
 
     private static bool RuntimeIdMatches(JsonNode? node, int[] runtimeId) => node is JsonArray values &&
         values.Count == runtimeId.Length && values.Select(value => value!.GetValue<int>()).SequenceEqual(runtimeId);
+
+    private static JsonObject SelectionRefusal(string stage) => new()
+    {
+        ["status"] = "refused",
+        ["code"] = NativeUiActionContract.RefusedSelectionUnreadable,
+        ["stage"] = stage,
+    };
 
     private static JsonObject Refused(string code) => new() { ["status"] = "refused", ["code"] = code };
 

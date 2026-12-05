@@ -43,6 +43,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
             await WriteRequestAsync(authorizationNonce, correlationId, request, deadline.Token).ConfigureAwait(false);
             var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
                 .ConfigureAwait(false);
+            TraceSelectionRefusal(request, prepared);
             var status = NativeUiActionContract.ReadStatus(prepared);
             if (status is "refused" or "blocked" || (status == "failed" && NativeUiActionContract.ReadMessage(prepared) is { Length: > 0 }))
                 return prepared;
@@ -71,6 +72,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
 
             var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
                 .ConfigureAwait(false);
+            TraceSelectionRefusal(request, response);
             return NativeUiActionContract.ReadStatus(response) switch
             {
                 "succeeded" when response["result"] is JsonObject => response,
@@ -110,6 +112,17 @@ internal sealed partial class NativeUiInvokeBridgeClient
         }
 
         return response;
+    }
+
+    private static void TraceSelectionRefusal(JsonObject request, JsonObject reply)
+    {
+        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1" ||
+            NativeUiActionContract.ReadText(request, "action") != "select_items" ||
+            NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
+            return;
+        var stage = NativeUiActionContract.ReadText(reply, "stage");
+        if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "row-container" or "aggregate-read")
+            Console.Error.WriteLine($"native-ui-selection: {stage}");
     }
 
     private static JsonObject Refused(string code) => new() { ["status"] = "refused", ["code"] = code };

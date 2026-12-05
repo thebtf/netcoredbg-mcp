@@ -121,7 +121,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     stamp["journey"] = ("assembled-provider-matrix" if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
-                        and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal")
+                        and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection")
                         else env.get("PARITY_STATE_CASE"))
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
     if previous_bridge is not None:

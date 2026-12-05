@@ -1024,8 +1024,8 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
-    action_repair = scope in ("action-repair", "selection-removal")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "avalonia-selection", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
+    action_repair = scope in ("action-repair", "selection-removal", "avalonia-selection")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins", "first-named")
     controls_only = scope == "winforms-controls"
@@ -1048,7 +1048,8 @@ if __name__ == "__main__":
         tools = ("ui_get_selected_item",)
     if action_repair:
         run("NCD-030", ("ui_select_items",), partial(journey, action_repair=True),
-            profiles=("primary",), frameworks=("winforms",), reference_frameworks=())
+            profiles=("primary",), frameworks=("avalonia" if scope == "avalonia-selection" else "winforms",),
+            reference_frameworks=())
         raise SystemExit(0)
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel", "first-named") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=FRAMEWORKS if scope in ("all", "pattern-edges", "edge-repair", "first-named") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),

@@ -861,7 +861,8 @@ def can_invoke_released_button(report, selector):
 
 
 async def observe_action_repair(wire, recorder, directory, bound, decoy, check_envelope):
-    require(recorder.framework == "winforms" and recorder.side == "candidate", "only the changed WinForms peer is admitted")
+    require(recorder.framework in ("winforms", "avalonia") and recorder.side == "candidate",
+            "only the changed native provider is admitted")
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
@@ -869,10 +870,28 @@ async def observe_action_repair(wire, recorder, directory, bound, decoy, check_e
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-patterns", witness[1], next_request=wire.next_id)
     try:
-        await observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope)
+        if recorder.framework == "winforms":
+            await observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope)
+        else:
+            await observe_avalonia_selection(wire, recorder, oracle, bound, previous, check_envelope)
     finally:
         foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
         witness_log(decoy.directory, "after-patterns", foreign, next_request=wire.next_id)
+
+
+async def observe_avalonia_selection(wire, recorder, oracle, bound, before, check_envelope):
+    result = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [0]})
+    after = await oracle.sample(bound, wire.next_id)
+    check_envelope(result, "running", error=result.error)
+    if result.error:
+        require(result.error == "The complete bounded selector or element identity could not be read." and
+                after == before, "unexpected selection refusal or changed receiver")
+    else:
+        primary_selection_observation(result, before, after, [0], "replace", "candidate",
+                                      legacy_winforms=False)
+    recorder.record("tool:ui_select_items", "Avalonia replacement checked against the owned list",
+                    {"changed": after["selected"] == [0], "refusal": result.error,
+                     "before": before, "after": after}, [result])
 
 
 def require_selection_witness(sample, expected):
