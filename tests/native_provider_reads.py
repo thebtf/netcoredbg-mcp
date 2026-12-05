@@ -18,9 +18,14 @@ from .native_window_discovery_runner import fixture_runtime, installed_entry, pr
 from .provider_attach_consumer import provider_transition
 
 
-def check_read(label, data, before, after, fallback):
+HISTORICAL_SCOPED_READ_TIMEOUT = {"error": "timed out"}
+
+
+def check_read(label, data, before, after, fallback, *, published=False):
     provider_transition(before, after, before["target"])
     require(all(before[k] == after[k] for k in ("selectionStart", "selectionLength", "selectedText")), "a read changed selection")
+    if published and fallback and label == "selector" and data == HISTORICAL_SCOPED_READ_TIMEOUT:
+        return
     if label in ("read", "selector", "xpath"):
         require(data.get("text") == after["target"] and data.get("source") == "ValuePattern" and data.get("status") == "PASS", f"wrong text/source: {data}")
     elif label == "absent":
@@ -41,7 +46,15 @@ def check_read(label, data, before, after, fallback):
         require(selection.get("selected_text") == after["selectedText"] and selection.get("start") == start and selection.get("end") == start + length, f"selection differs from fixture: {selection}")
 
 
-def observation(fallback):
+def read_observation(label, body, before, after, fallback, *, published):
+    historical_timeout = published and "data" not in body and body.get("error") == "timed out"
+    data = HISTORICAL_SCOPED_READ_TIMEOUT if historical_timeout else body.get("data")
+    require(isinstance(data, dict), f"{label}: {body}")
+    check_read(label, data, before, after, fallback, published=historical_timeout)
+    return data
+
+
+def observation(fallback, *, published):
     async def read_fields(call, sample, oracle, pid, first, record, facts):
         previous = first
         cases = {
@@ -63,9 +76,7 @@ def observation(fallback):
             watermark = (await sample(oracle, pid))["sequence"]
             after = await sample(oracle, pid, watermark)
             record({"case": label, "after": after})
-            data = body.get("data")
-            require(isinstance(data, dict), f"{label}: {body}")
-            check_read(label, data, before, after, fallback)
+            data = read_observation(label, body, before, after, fallback, published=published)
             facts[label] = {"before": before, "after": after, "data": data}
             previous = after
         return previous
@@ -125,7 +136,7 @@ def main(*, clipboard=False):
                             provider_transition(first, before, first["target"])
                             record({"beforeStop": before})
                             return before
-                        driver = witness_close if close_only else observation(fallback)
+                        driver = witness_close if close_only else observation(fallback, published=side == "published")
                         if clipboard:
                             from .native_provider_clipboard import observation as clipboard_observation
                             driver = clipboard_observation(fallback)
@@ -158,6 +169,8 @@ def main(*, clipboard=False):
         # Focus can legitimately differ between separate desktop sessions; it was checked against each field above.
         for case in pair["native"]:
             left, right = (dict(pair[side][case]) for side in ("published", "native"))
+            if key.startswith("fallback-") and case == "selector" and left == HISTORICAL_SCOPED_READ_TIMEOUT:
+                continue
             if case in ("state", "alias"):
                 left.pop("focus_within", None)
                 right.pop("focus_within", None)

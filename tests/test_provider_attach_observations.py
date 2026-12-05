@@ -57,6 +57,20 @@ class ProviderTransitionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_read("exact", {"status": "PASS", "matched": True}, before, after, True)
 
+    def test_historical_scoped_read_timeout_does_not_pass_for_native_or_changed_witness(self):
+        from .native_provider_reads import read_observation
+
+        before = {**self.before, "selectionStart": 1, "selectionLength": 4, "selectedText": "rigi"}
+        after = {**before, "sequence": 9}
+        error = {"error": "timed out"}
+        self.assertEqual(read_observation("selector", error, before, after, True, published=True), error)
+        for args, fallback, published in ((error, True, False), (error, False, True),
+                                          ({"data": error}, True, True)):
+            with self.subTest(args=args, fallback=fallback, published=published), self.assertRaises(ValueError):
+                read_observation("selector", args, before, after, fallback, published=published)
+        with self.assertRaises(ValueError):
+            read_observation("selector", error, before, {**after, "target": "changed"}, True, published=True)
+
     def test_clipboard_rejects_stale_or_unbound_hosted_admission(self):
         from .native_provider_clipboard import require_host_admission
 

@@ -19,7 +19,7 @@ from .native_provider_fields import (
     check_stop,
     field_result,
 )
-from .native_provider_reads import check_read
+from .native_provider_reads import read_observation
 from .native_replacement_verify import require, save, sha256
 from .native_target_binding_consumer import require_runner
 from .provider_attach_consumer import provider_transition
@@ -151,8 +151,15 @@ def text(group, key, rows, facts):
             and before["case"] == after["case"] == label,
             f"uncorrelated field request {key}/{label}",
         )
-        data = result_body(reply)["data"]
         a, b = before["before"], after["after"]
+        body = result_body(reply)
+        data = (
+            body["data"]
+            if writes
+            else read_observation(
+                label, body, a, b, fallback, published=key.startswith("published-")
+            )
+        )
         require(
             facts[label]["data"] == data
             and facts[label]["before"] == a
@@ -186,8 +193,6 @@ def text(group, key, rows, facts):
             if writes:
                 reason = next(reason for case, _, reason in CASES if case == label)
                 field_result(data, a, b, expected["text"], reason)
-            else:
-                check_read(label, data, a, b, fallback)
         cases[label] = {"request": request, "response": reply, "before": before, "after": after}
         last = b
     if writes:
