@@ -1,7 +1,9 @@
 """Compare actual Open and Save acceptance on two installed MCP peers."""
 
+import argparse
 import asyncio
 import json
+from functools import partial
 
 from .native_replacement_verify import require
 from .native_window_discovery_consumer import (
@@ -23,7 +25,7 @@ class DialogOracle:
         self.sequence = 0
         self.birth = None
 
-    async def command(self, wire, action, phase, label):
+    async def command(self, wire, action, phase, label, *, retain_receiver_error=False):
         self.sequence += 1
         staged = self.directory / (self.basename + "-command.tmp")
         staged.write_bytes(json.dumps({"seq": self.sequence, "action": action}).encode("utf-8"))
@@ -44,7 +46,8 @@ class DialogOracle:
                     self.birth = birth
                     if raw.get("phase") in phases or raw.get("commandError") or raw.get("error"):
                         witness_log(self.directory, label, raw, next_request=wire.next_id)
-                        require(not raw.get("commandError") and not raw.get("error"), f"fixture {label}: {raw}")
+                        require(not raw.get("commandError") and (retain_receiver_error or not raw.get("error")),
+                                f"fixture {label}: {raw}")
                         if raw.get("phase") == "open":
                             require(raw.get("dialogVisible") is True and isinstance(raw.get("dialogHandle"), str)
                                     and raw["dialogHandle"].isdigit() and raw["dialogHandle"] != self.owner,
@@ -75,7 +78,7 @@ def unchanged_dialog(before, after):
             after.get("dialogResult") is None, "the refused call changed or accepted a live dialog")
 
 
-async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, probe=False):
     recorder = Recorder(framework, side)
     launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
         "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}, "pre_build": False, "stop_at_entry": False})
@@ -88,22 +91,27 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
     own = DialogOracle(oracle_dir, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
 
     for kind, (filename, _, _) in FILES.items():
+        if probe and side == "candidate" and kind == "open":
+            continue
         opened = await own.command(wire, f"{kind}-file-dialog", "open", f"{kind}:before")
         path = str(oracle_dir / filename)
         args = {"path": path} if kind == "open" else {"path": path, "accept_button": "Save"}
         answer = await call(wire, TOOL, args)
         phase = "closed" if not answer.error else ("open", "closed")
-        closed = await own.command(wire, "sample-file-dialog", phase, f"{kind}:after")
+        closed = await own.command(wire, "sample-file-dialog", phase, f"{kind}:after", retain_receiver_error=probe)
+        if probe and kind == "open":
+            require(closed.get("phase") == "closed", "the frozen Open did not close; no next dialog can be admitted")
+            continue  # Raw frames and the actual returned path are retained, not graded as a success.
         require(not answer.error, f"{side} refused {kind}: {answer.error}")
         require_accepted(kind, path, opened, closed, answer.body)
         if side == "candidate":
             require(answer.body["editMethod"] in ("set_value(id=1148)", "set_value(edit within id=1148)") and
                     answer.body["buttonMethod"] in ("invoke(id=1)", f"invoke(name={kind.title()})"),
                     "native dialog did not use the bounded provider methods")
-        recorder.record(f"tool:{TOOL}" if kind == "open" else f"{TOOL}/save", f"The real dialog accepted the exact {kind} path",
+        recorder.record(f"tool:{TOOL}" if probe or kind == "open" else f"{TOOL}/save", f"The real dialog accepted the exact {kind} path",
                         {"kind": kind, "accepted": True, "observedMarker": closed[FILES[kind][1]]}, [answer])
 
-    if side == "candidate":
+    if side == "candidate" and not probe:
         # The frozen keyboard fallback can address the foreground despite missing authority. These
         # negative native probes do not run that historical fallback against the foreign window.
         await own.command(wire, "open-file-dialog", "open", "refusals:opened")
@@ -132,4 +140,8 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
 
 
 if __name__ == "__main__":
-    run("NCD-034", (TOOL,), journey, profiles=("primary",), scope="file-dialogs", decoy_environment=PROFILE)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe", action="store_true", help="capture the frozen Open result and isolate Save")
+    args = parser.parse_args()
+    run("NCD-034", (TOOL,), partial(journey, probe=args.probe), profiles=("primary",),
+        scope="file-dialog-probe" if args.probe else "file-dialogs", decoy_environment=PROFILE)

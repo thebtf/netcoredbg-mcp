@@ -43,7 +43,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
             await WriteRequestAsync(authorizationNonce, correlationId, request, deadline.Token).ConfigureAwait(false);
             var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
                 .ConfigureAwait(false);
-            TraceSelectionRefusal(request, prepared);
+            TraceProviderRefusal(request, prepared);
             var status = NativeUiActionContract.ReadStatus(prepared);
             if (status is "refused" or "blocked" || (status == "failed" && NativeUiActionContract.ReadMessage(prepared) is { Length: > 0 }))
                 return prepared;
@@ -72,7 +72,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
 
             var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
                 .ConfigureAwait(false);
-            TraceSelectionRefusal(request, response);
+            TraceProviderRefusal(request, response);
             return NativeUiActionContract.ReadStatus(response) switch
             {
                 "succeeded" when response["result"] is JsonObject => response,
@@ -114,13 +114,18 @@ internal sealed partial class NativeUiInvokeBridgeClient
         return response;
     }
 
-    private static void TraceSelectionRefusal(JsonObject request, JsonObject reply)
+    private static void TraceProviderRefusal(JsonObject request, JsonObject reply)
     {
-        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1" ||
-            NativeUiActionContract.ReadText(request, "action") != "select_items" ||
-            NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
-            return;
+        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1") return;
+        var action = NativeUiActionContract.ReadText(request, "action");
         var stage = NativeUiActionContract.ReadText(reply, "stage");
+        if (action == "file_dialog" && stage is ("file-dialog-prepare-owner" or "file-dialog-prepare-controls" or
+            "file-dialog-commit-owner" or "file-dialog-other-window" or "file-dialog-commit-controls" or
+            "file-dialog-no-owned-modal" or "file-dialog-no-filename-combo" or "file-dialog-no-writable-filename" or
+            "file-dialog-no-requested-button"))
+            Console.Error.WriteLine($"native-ui-file-dialog: {stage}");
+        if (action != "select_items" || NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
+            return;
         if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "aggregate-read" or
             "row-container-pattern" or "row-container-provider-pid-unreadable" or
             "row-container-provider-other-process" or "row-container-provider-other-element" or

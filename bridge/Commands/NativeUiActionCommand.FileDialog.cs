@@ -33,12 +33,12 @@ internal sealed partial class NativeUiActionCommand
             return Refused(NativeUiActionContract.RefusedInvalidArguments);
         if (!NativeUiInvokeCommand.IsRootBound(root, pid, ownerHwnd) ||
             FileDialogGetAncestor(ownerHwnd, DialogRootAncestor) != ownerHwnd)
-            return Refused(NativeUiActionContract.RefusedTargetChanged);
+            return DialogTargetRefusal("file-dialog-prepare-owner");
 
         var failure = ResolveFileDialog(windows, pid, ownerHwnd, request.AcceptButton!, out var fields);
         if (failure is not null) return failure;
         if (fields is null || !FileDialogControlsHold(fields, fields.Target, windows, pid, ownerHwnd))
-            return Refused(NativeUiActionContract.RefusedTargetChanged);
+            return DialogTargetRefusal("file-dialog-prepare-controls");
         target = fields.Target;
         return null;
     }
@@ -56,10 +56,12 @@ internal sealed partial class NativeUiActionCommand
 
         try
         {
-            if (!OwnerHolds(root) || ResolveFileDialog(windows, pid, _hwnd, _request.AcceptButton!, out var before) is not null ||
-                before is null || !NoOtherOwnedDialogWindow(_hwnd, target.Hwnd) ||
-                !FileDialogControlsHold(before, target, windows, pid, _hwnd) || !OwnerHolds(root))
-                return Refused(NativeUiActionContract.RefusedTargetChanged);
+            if (!OwnerHolds(root)) return DialogTargetRefusal("file-dialog-commit-owner");
+            if (ResolveFileDialog(windows, pid, _hwnd, _request.AcceptButton!, out var before) is { } failure)
+                return failure;
+            if (!NoOtherOwnedDialogWindow(_hwnd, target.Hwnd)) return DialogTargetRefusal("file-dialog-other-window");
+            if (before is null || !FileDialogControlsHold(before, target, windows, pid, _hwnd) || !OwnerHolds(root))
+                return DialogTargetRefusal("file-dialog-commit-controls");
 
             attempted = true;
             before.Value.SetValue(path);
@@ -106,11 +108,13 @@ internal sealed partial class NativeUiActionCommand
         IValuePattern? value = null;
         AutomationElement? button = null;
         bool usesStandardButton = false;
+        var noMatch = "file-dialog-no-owned-modal";
         foreach (var window in windows)
         {
             var hwnd = ElementCommands.SafeHandle(window);
             if (hwnd == ownerHwnd || hwnd == IntPtr.Zero || !IsOwnedFileDialog(window, hwnd, pid, ownerHwnd)) continue;
 
+            noMatch = "file-dialog-no-filename-combo";
             var boundary = new NativeRootBoundary(windows, window);
             var walker = window.Automation.TreeWalkerFactory.GetRawViewWalker();
             var pending = new Queue<(AutomationElement Element, bool InsideCombo)>();
@@ -177,6 +181,7 @@ internal sealed partial class NativeUiActionCommand
             }
 
             if (candidateCombo is null) continue;
+            noMatch = "file-dialog-no-writable-filename";
             if (edits > 1) return Refused(NativeUiActionContract.RefusedAmbiguous);
             var candidateValue = editValue ?? ReadWritableDialogValue(candidateCombo);
             if (candidateValue is null) continue;
@@ -192,7 +197,8 @@ internal sealed partial class NativeUiActionCommand
             usesStandardButton = standardButton is not null;
         }
 
-        if (dialog is null || button is null) return Refused(NativeUiActionContract.RefusedTargetChanged);
+        if (dialog is null) return DialogTargetRefusal(noMatch);
+        if (button is null) return DialogTargetRefusal("file-dialog-no-requested-button");
         if (!button.Patterns.Invoke.TryGetPattern(out var invoke))
             return Refused(NativeUiActionContract.RefusedPatternUnsupported);
         var target = new DialogTarget(ElementCommands.SafeHandle(dialog), NativeUiInvokeCommand.ReadRuntimeId(dialog),
@@ -201,6 +207,13 @@ internal sealed partial class NativeUiActionCommand
         selected = new DialogFields(dialog, combo!, field!, button, value!, invoke, target);
         return null;
     }
+
+    private static JsonObject DialogTargetRefusal(string stage) => new()
+    {
+        ["status"] = "refused",
+        ["code"] = NativeUiActionContract.RefusedTargetChanged,
+        ["stage"] = stage,
+    };
 
     private static bool FileDialogControlsHold(DialogFields fields, DialogTarget expected,
         List<AutomationElement> windows, int pid, IntPtr ownerHwnd) =>

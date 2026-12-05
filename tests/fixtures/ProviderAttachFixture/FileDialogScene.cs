@@ -45,6 +45,7 @@ internal sealed class FileDialogScene
     private bool _closePosted;
     private string? _outcome;
     private string? _acceptedPath;
+    private string? _returnedPath;
     private string? _markerRead;
     private string? _markerWritten;
     private string? _commandError;
@@ -178,7 +179,7 @@ internal sealed class FileDialogScene
         _editStateHash = null;
         _dialogDestroyed = false;
         _closePosted = false;
-        _outcome = _acceptedPath = _markerRead = _markerWritten = _error = null;
+        _outcome = _acceptedPath = _returnedPath = _markerRead = _markerWritten = _error = null;
         _phase = "opening";
         // Let the command tick return so the same dispatcher can publish inside the native dialog's modal loop.
         _owner.Dispatcher.BeginInvoke(new Action(ShowDialog));
@@ -224,7 +225,8 @@ internal sealed class FileDialogScene
                 return;
             }
 
-            var accepted = FileDialogContract.CanonicalMatch(dialog.FileName, _expectedPath!);
+            _returnedPath = dialog.FileName;
+            var accepted = FileDialogContract.CanonicalMatch(_returnedPath, _expectedPath!);
             if (accepted is null)
             {
                 _outcome = "rejected";
@@ -368,6 +370,7 @@ internal sealed class FileDialogScene
             ["savePath"] = _outputPath,
             ["outcome"] = _outcome,
             ["acceptedPath"] = _acceptedPath,
+            ["returnedPath"] = _returnedPath,
             ["markerRead"] = _markerRead,
             ["markerWritten"] = _markerWritten,
             ["closeSeq"] = _closeSeq,
