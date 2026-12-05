@@ -71,8 +71,10 @@ def main(*, clipboard=False):
     require(scratch == Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / f"native-replacement-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}", "unexpected scratch")
     output = scratch / "provider-fields"
     if clipboard:
-        isolation = json.loads((output / "isolation.json").read_text(encoding="utf-8-sig"))
-        require(isolation.get("batch") is True and isolation.get("distinctLogon") is True and isolation.get("station") == os.environ["PROVIDER_CLIPBOARD_STATION"], "private station evidence required")
+        admission = json.loads((output / "host-admission.json").read_text(encoding="utf-8-sig"))
+        from .native_provider_clipboard import require_host_admission
+
+        require_host_admission(admission, os.environ)
     else:
         output.mkdir()
     package, debugger, wheel = (Path(os.environ[key]).resolve(strict=True) for key in ("PARITY_PACKAGE", "PARITY_DEBUGGER", "PROVIDER_REFERENCE_WHEEL"))
@@ -126,6 +128,8 @@ def main(*, clipboard=False):
                     except UnsafeToContinue:
                         raise
                     except Exception as error:
+                        if clipboard:
+                            raise
                         failures[label] = repr(error)
                         save(output / f"{label}-failure.json", {"error": repr(error)})
                         print(f"PROVIDER_READ_FAILED {label}: {error!r}", flush=True)

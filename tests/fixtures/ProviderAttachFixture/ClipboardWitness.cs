@@ -21,13 +21,14 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
         var attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT");
         var temp = Environment.GetEnvironmentVariable("RUNNER_TEMP");
         if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" || Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
+            Environment.GetEnvironmentVariable("GITHUB_JOB") != "parity" ||
             Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") != "thebtf/netcoredbg-mcp" || !ulong.TryParse(run, out _) || !uint.TryParse(attempt, out _) ||
             temp is null || !Path.GetFullPath(root).StartsWith(Path.Combine(Path.GetFullPath(temp), $"native-replacement-{run}-{attempt}") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Clipboard witness requires its own disposable hosted run.");
-        var station = Environment.GetEnvironmentVariable("PROVIDER_CLIPBOARD_STATION");
-        if (station is null || !System.Text.RegularExpressions.Regex.IsMatch(station, @"\AService-0x[0-9a-f]+-[0-9a-f]+\$\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
-            !IsCurrentStation(station))
-            throw new InvalidOperationException("A verified private clipboard station is required.");
+        if (Environment.GetEnvironmentVariable("PROVIDER_CLIPBOARD_STATION") != "WinSta0" ||
+            !int.TryParse(Environment.GetEnvironmentVariable("PROVIDER_CLIPBOARD_SESSION"), out var session) ||
+            !IsHostedConsole(session))
+            throw new InvalidOperationException("The fixture did not join its admitted disposable console session.");
         if (!OpenClipboard(IntPtr.Zero)) throw new InvalidOperationException("Initial clipboard is busy.");
         try { if (!EmptyFormats()) throw new InvalidOperationException("Initial clipboard is not empty."); }
         finally { CloseClipboard(); }
@@ -129,19 +130,28 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
 
     [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool CloseClipboard();
-    private static bool IsCurrentStation(string expected)
+    private static bool IsHostedConsole(int expectedSession)
     {
-        var handle = GetProcessWindowStation();
-        var name = new System.Text.StringBuilder(256);
-        var groups = System.Security.Principal.WindowsIdentity.GetCurrent();
-        using (groups)
-        {
-            var batch = groups.Groups?.Any(sid => sid.Value == "S-1-5-3") == true;
-            var interactive = groups.Groups?.Any(sid => sid.Value == "S-1-5-4") == true;
-            return batch && !interactive && handle != IntPtr.Zero && GetUserObjectInformationW(handle, 2, name, name.Capacity * 2, out _) &&
-                name.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase);
-        }
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        var groups = identity.Groups;
+        return expectedSession > 0 && process.SessionId == expectedSession &&
+            WTSGetActiveConsoleSessionId() == (uint)expectedSession && Environment.UserInteractive &&
+            groups is not null && !groups.Any(sid => sid.Value == "S-1-5-3") &&
+            groups.Any(sid => sid.Value == "S-1-5-4") &&
+            HasName(GetProcessWindowStation(), "WinSta0") && HasName(GetThreadDesktop(GetCurrentThreadId()), "Default");
     }
+
+    private static bool HasName(IntPtr handle, string expected)
+    {
+        var name = new System.Text.StringBuilder(256);
+        return handle != IntPtr.Zero && GetUserObjectInformationW(handle, 2, name, name.Capacity * sizeof(char), out _) &&
+            name.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [DllImport("kernel32.dll")] private static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint threadId);
 
     [DllImport("user32.dll")] private static extern IntPtr GetProcessWindowStation();
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern bool GetUserObjectInformationW(IntPtr handle, int info, System.Text.StringBuilder name, int size, out int needed);

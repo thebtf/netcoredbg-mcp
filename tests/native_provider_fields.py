@@ -91,22 +91,20 @@ def check_stop(stopped, *, launched, published):
 async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published, clipboard):
     async def call(name, args):
         record({"method": "tools/call", "name": name, "arguments": args})
-        async with asyncio.timeout(45):
-            response = await session.call_tool(name, args)
-        if not clipboard: record({"name": name, "result": response.model_dump(mode="json", by_alias=True, exclude_none=True)})
-        require(response.isError is not True, f"{name} protocol refusal")
-        body = response.structuredContent
-        if body is None:
-            body = json.loads(response.content[0].text)
-        body = body.get("result", body)
-        if clipboard:
-            if name == "ui_clipboard_read" and "text" in body.get("data", {}):
-                key = f"{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
-                require(body["data"]["text"] in ("", f"provider-seed-{key}", f"測試 😀 e\u0301 {key}"), "unexpected clipboard text; not recorded")
-            if name.startswith("ui_clipboard"):
-                require("error" not in body or body["error"] == "FlaUI bridge required for Clipboard (STA threading)", "unexpected clipboard error; details not persisted")
-                record({"name": name, "data": body.get("data"), "error": body.get("error")})
-        return body
+        try:
+            async with asyncio.timeout(45):
+                response = await session.call_tool(name, args)
+            if not clipboard:
+                record({"name": name, "result": response.model_dump(mode="json", by_alias=True, exclude_none=True)})
+            require(response.isError is not True, f"{name} protocol refusal")
+            body = response.structuredContent
+            if body is None:
+                body = json.loads(response.content[0].text)
+            return body.get("result", body)
+        except Exception:
+            if clipboard and name in ("ui_clipboard_read", "ui_clipboard_write"):
+                raise ValueError(f"{name} failed; unverified reply not recorded") from None
+            raise
 
     if launched:
         started = await call("start_debug", {"program": str(fixture), "cwd": str(fixture.parent), "pre_build": False,
@@ -160,7 +158,23 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
         await asyncio.to_thread(target.wait, 10)
 
 
-CLIPBOARD_ENV = ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "PROVIDER_CLIPBOARD_STATION")
+CLIPBOARD_ENV = ("GITHUB_ACTIONS", "GITHUB_JOB", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+                 "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "PROVIDER_CLIPBOARD_SESSION", "PROVIDER_CLIPBOARD_STATION")
+
+
+def process_session(process):
+    import ctypes
+    from ctypes import wintypes
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).ProcessIdToSessionId
+    query.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+    query.restype = wintypes.BOOL
+    session = wintypes.DWORD()
+    if not query(process.pid, ctypes.byref(session)):
+        if not process.is_running():
+            return None
+        raise ctypes.WinError(ctypes.get_last_error())
+    return session.value if process.is_running() else None
 
 
 async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True, clipboard=False):
@@ -194,7 +208,15 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                         for p in [peer, *children]:
                             if p not in inventory:
                                 try:
-                                    inventory[p] = {"pid": p.pid, "birth": p.create_time(), "image": p.exe()}
+                                    row = {"pid": p.pid, "birth": p.create_time(), "image": p.exe()}
+                                    if clipboard and (p == peer or (bridge and Path(row["image"]) == bridge)):
+                                        actual = process_session(p)
+                                        if actual is None:
+                                            continue
+                                        row["session"] = actual
+                                        require(actual == int(child_env["PROVIDER_CLIPBOARD_SESSION"]),
+                                                "clipboard peer or helper belongs to another session")
+                                    inventory[p] = row
                                 except psutil.NoSuchProcess:
                                     pass
                     async def watch():

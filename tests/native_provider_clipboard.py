@@ -1,4 +1,4 @@
-"""Installed clipboard scenarios. Only invoked inside the verified hosted batch station."""
+"""Synthetic clipboard comparisons on an admitted disposable hosted console."""
 from __future__ import annotations
 
 import os
@@ -6,6 +6,24 @@ import os
 from .native_provider_reads import main as run_installed
 from .native_replacement_verify import require
 from .provider_attach_consumer import provider_transition
+
+
+def require_host_admission(admission, env):
+    session = int(env["PROVIDER_CLIPBOARD_SESSION"])
+    require(
+        session > 0
+        and admission["job"] == env["GITHUB_JOB"] == "parity"
+        and admission["sourceSha"] == env["GITHUB_SHA"]
+        and admission["runId"] == int(env["GITHUB_RUN_ID"])
+        and admission["runAttempt"] == int(env["GITHUB_RUN_ATTEMPT"])
+        and admission["sessionId"] == admission["consoleSessionId"] == session
+        and admission["station"] == env["PROVIDER_CLIPBOARD_STATION"] == "WinSta0"
+        and admission["desktop"] == "Default" and admission["clientProtocol"] == 0
+        and admission["topologyEligible"] is True and admission["interactiveToken"] is True
+        and admission["userInteractive"] is True and admission["batchToken"] is False
+        and admission["clipboardOpened"] is False and admission["accessorIdentitiesProven"] is False,
+        "same-job disposable clipboard admission required",
+    )
 
 
 def observation(fallback):
@@ -42,6 +60,7 @@ def observation(fallback):
             else:
                 require("error" not in body and body.get("data") == data, f"{label} result differs from expected synthetic value")
                 outcome = body["data"]
+            record({"name": name, "reply": outcome})
             after = await ask(next_state)
             facts[label] = {"data": outcome, "before": before["clipboard"], "after": after["clipboard"]}
 

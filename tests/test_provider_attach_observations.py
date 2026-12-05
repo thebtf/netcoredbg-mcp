@@ -57,6 +57,23 @@ class ProviderTransitionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_read("exact", {"status": "PASS", "matched": True}, before, after, True)
 
+    def test_clipboard_rejects_stale_or_unbound_hosted_admission(self):
+        from .native_provider_clipboard import require_host_admission
+
+        env = {"GITHUB_JOB": "parity", "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "4",
+               "GITHUB_RUN_ATTEMPT": "2", "PROVIDER_CLIPBOARD_SESSION": "3",
+               "PROVIDER_CLIPBOARD_STATION": "WinSta0"}
+        proof = dict(job="parity", sourceSha="a" * 40, runId=4, runAttempt=2, sessionId=3,
+                     consoleSessionId=3, station="WinSta0", desktop="Default", clientProtocol=0,
+                     topologyEligible=True, interactiveToken=True, userInteractive=True, batchToken=False,
+                     clipboardOpened=False, accessorIdentitiesProven=False)
+        require_host_admission(proof, env)
+        for key, value in (("runAttempt", 1), ("sourceSha", "b" * 40), ("job", "clipboard-preflight"),
+                           ("sessionId", 4), ("consoleSessionId", 4), ("clientProtocol", 2),
+                           ("clipboardOpened", True), ("topologyEligible", False)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                require_host_admission({**proof, key: value}, env)
+
     def test_release_stop_ack_is_not_native_detach_evidence(self):
         from .native_provider_fields import check_stop
 
