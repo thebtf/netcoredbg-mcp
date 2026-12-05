@@ -2,12 +2,13 @@ using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 
 [Collection(NetCoreDbgSessionProcessCollection.Name)]
 [Trait("Coverage", "Exclude")]
-public sealed class LegacyExecutionProgressTests
+public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData("continue_execution", "continue", "continue-ack-held-stop", "continue-acknowledged", true)]
@@ -22,6 +23,20 @@ public sealed class LegacyExecutionProgressTests
         await using var driver = await ModernMcpProcessDriver.StartFirstWireAsync(token, options: new ModernMcpStartOptions(
             HostArguments: ["--legacy-compat"],
             FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: mode)));
+        try
+        {
+            await RunJourneyAsync(driver, tool, command, held, checkHeartbeat, token);
+        }
+        catch (Exception failure)
+        {
+            output.WriteLine(failure.ToString());
+            throw;
+        }
+    }
+
+    private static async Task RunJourneyAsync(ModernMcpFirstWireDriver driver, string tool, string command,
+        string held, bool checkHeartbeat, CancellationToken token)
+    {
         var initialized = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("initialize", new JsonObject
         {
             ["protocolVersion"] = "2025-11-25",
