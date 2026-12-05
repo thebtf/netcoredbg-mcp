@@ -3,6 +3,7 @@
 import argparse
 from functools import partial
 
+from .native_provider_evidence import exact_json, original_tool_pairs
 from .native_replacement_verify import require
 from .native_virtualized_item_consumer import GRID, PROFILE, GridOracle, grid_sample
 from .native_window_discovery_consumer import (
@@ -10,6 +11,7 @@ from .native_window_discovery_consumer import (
     MARKER_ID,
     ROOT_ID,
     SELECTED_GRID_ID,
+    Call,
     DecoyOracle,
     ObservationError,
     Recorder,
@@ -23,6 +25,31 @@ from .native_window_read_pair import run
 TOOL = "ui_grid"
 SELECTOR = {"automation_id": SELECTED_GRID_ID, "name": SELECTED_GRID_ID, "root_id": ROOT_ID}
 ALPHA = f"{SELECTED_GRID_ID} Alpha"
+MISSING_COLUMN = "NoSuchGridColumn"
+INVALID_ACTION = "ROWS"
+ALIASES = {
+    "rows": "visible_rows",
+    "cells": "snapshot",
+    "cell_values": "snapshot",
+    "selected": "selected_rows",
+    "selection": "selected_rows",
+    "state": "get_state",
+}
+ACCEPTED_ACTIONS = [
+    "visible_rows", "rows", "snapshot", "cells", "cell_values", "selected_rows", "selected", "selection",
+    "ensure_visible", "viewport", "select_range", "select_row", "click_row", "right_click_row", "double_click_row",
+    "assert_range", "get_state", "state",
+]
+
+
+def alias_groups():
+    return (
+        ((INVALID_ACTION,), SELECTOR),
+        (("visible_rows", "rows"), SELECTOR),
+        (("snapshot", "cells", "cell_values"), {"automation_id": GRID, "columns": ["Name", "Note", MISSING_COLUMN]}),
+        (("selected_rows", "selected", "selection"), {**SELECTOR, "columns": ["Label"]}),
+        (("get_state", "state"), {**SELECTOR, "identity": {"column": "Label"}}),
+    )
 
 
 def action_body(reply, action, canonical, status="PASS"):
@@ -62,6 +89,76 @@ def visible_rows(data, label=ALPHA):
             visible[0]["row_index"] == 0 and label in visible[0]["cells"].values(),
             f"unexpected Grid snapshot: {data}")
     return visible
+
+
+def named_cell_facts(data):
+    visible = rows(data, "visible_rows")
+    require(data.get("row_count") == 160 and rect(data.get("grid_bounds")) and
+            all(row["row_index"] != 120 for row in visible), "snapshot included a non-visible fixture row")
+    require(all(MISSING_COLUMN not in row["cells"] and
+                all(isinstance(cell, dict) and cell.get("column") != MISSING_COLUMN for cell in row["cell_values"])
+                for row in visible), "snapshot fabricated a value for the absent named column")
+    for index, note in ((0, "Item: Virtual row 0, Column Display Index: 1"), (1, "Note 1")):
+        # Row 0's model Note is empty, but stock WPF exposes this cell's UIA Name.
+        # The released bridge falls back to that name; no column named MISSING_COLUMN exists.
+        matches = [row for row in visible if row["row_index"] == index]
+        require(len(matches) == 1 and matches[0].get("automation_id") == f"VirtualRow{index}",
+                f"snapshot did not read the exact visible fixture row {index}")
+        row = matches[0]
+        expected = {"Name": f"Virtual row {index}", "Note": note}
+        require(row["cells"] == expected and
+                [(cell.get("column"), cell.get("text")) for cell in row["cell_values"]] == list(expected.items()),
+                f"row {index}: the real Note cell did not preserve its released text: {row}")
+    return {"row_count": data["row_count"], "visible_rows": visible}
+
+
+def replay_aliases(frames, first_request):
+    """Rebuild the paired evidence only from the original MCP exchanges."""
+    originals = original_tool_pairs(frames)
+    ident = first_request
+    evidence = {}
+    for actions, arguments in alias_groups():
+        canonical = actions[0]
+        calls, payloads = [], []
+        for action in actions:
+            request = {"name": TOOL, "arguments": {"action": action, **arguments}}
+            pair = originals.get(ident)
+            if pair is None or not exact_json(pair["request"].get("params"), request):
+                raise ValueError(f"request {ident}: missing exact Grid {action} exchange")
+            reply = Call(TOOL, request["arguments"], pair["request"], pair["response"])
+            calls.append(reply)
+            if action == INVALID_ACTION:
+                data = reply.body
+                require(reply.error is None and exact_json(data, {
+                    "status": "FAIL", "reason": "unknown grid action", "action": INVALID_ACTION,
+                    "accepted_actions": ACCEPTED_ACTIONS, "aliases": ALIASES,
+                    "next_step": "Use one of the accepted ui_grid actions.",
+                }), f"unknown action did not return the frozen Grid catalog: {data}")
+            else:
+                data = action_body(reply, action, canonical)
+            payloads.append({key: value for key, value in data.items() if key != "requested_action"})
+            ident += 1
+        data = payloads[0]
+        require(all(exact_json(data, payload) for payload in payloads[1:]),
+                f"Grid aliases {actions[1:]} changed the {canonical} payload")
+        if canonical == "visible_rows":
+            facts = {"rows": visible_rows(data), "row_count": data["row_count"]}
+        elif canonical == "snapshot":
+            facts = named_cell_facts(data)
+        elif canonical == "selected_rows":
+            facts = {"selected_rows": selected_row(data)}
+        elif canonical == "get_state":
+            strategy = {"kind": "configured_column", "column": "Label", "derived": True}
+            require(data.get("identity_strategy") == strategy and
+                    visible_rows(data) == evidence["visible_rows"][0]["rows"] and
+                    selected_row(data) == evidence["selected_rows"][0]["selected_rows"],
+                    f"grid state did not retain the visible rows, selection and identity: {data}")
+            facts = {"identity_strategy": strategy, "visible_rows": visible_rows(data),
+                     "selected_rows": selected_row(data)}
+        else:
+            facts = data
+        evidence[canonical] = facts, calls
+    return evidence
 
 
 async def viewport_proof(wire, recorder):
@@ -104,33 +201,34 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, incl
             grid_sample(foreign_before[1])["target"]["containerId"] is None,
             "the read precondition requires a visible anchor and an unrealized offscreen row")
 
-    first = await call(wire, TOOL, {"action": "visible_rows", **SELECTOR})
-    first_data = action_body(first, "visible_rows", "visible_rows")
-    visible = visible_rows(first_data)
+    first_request = wire.next_id
+    for actions, arguments in alias_groups():
+        for action in actions:
+            await call(wire, TOOL, {"action": action, **arguments})
+    evidence = replay_aliases(wire.frames, first_request)
+    catalog, catalog_calls = evidence[INVALID_ACTION]
+    recorder.record("ui_grid/action-catalog", "Unknown action returned the frozen ordered action list and aliases",
+                    catalog, catalog_calls)
+    visible, visible_calls = evidence["visible_rows"]
     default = await call(wire, TOOL, {"action": "rows", "xpath": f"//*[@AutomationId='{MARKER_ID}']"})
-    require(visible_rows(action_body(default, "rows", "visible_rows")) == visible,
+    require(visible_rows(action_body(default, "rows", "visible_rows")) == visible["rows"],
             "XPath incorrectly changed the default DataGrid resolution")
-    recorder.record(f"tool:{TOOL}", "Visible cells came from the owned selected grid", {"rows": visible}, [first, default])
+    recorder.record(f"tool:{TOOL}", "Visible rows matched under the literal alias and default selector",
+                    visible, [*visible_calls, default])
 
-    snapshot = await call(wire, TOOL, {"action": "cell_values", **SELECTOR, "columns": ["Label"]})
-    snap_rows = visible_rows(action_body(snapshot, "cell_values", "snapshot"))
-    require(snap_rows[0]["cells"].get("Label") == ALPHA, "the snapshot did not return its explicitly requested Label cell")
-    recorder.record("ui_grid/snapshot", "Named column exposed the fixture cell", {"rows": snap_rows}, [snapshot])
-
-    selection = await call(wire, TOOL, {"action": "selection", **SELECTOR, "columns": ["Label"]})
-    chosen = selected_row(action_body(selection, "selection", "selected_rows"))
+    snapshot, snapshot_calls = evidence["snapshot"]
+    recorder.record("ui_grid/snapshot", "Both snapshot aliases distinguished a real empty Note from a missing column",
+                    snapshot, snapshot_calls)
+    selection, selection_calls = evidence["selected_rows"]
+    chosen = selection["selected_rows"]
     empty = await call(wire, TOOL, {"action": "selected_rows", "automation_id": EMPTY_GRID_ID})
     require(rows(action_body(empty, "selected_rows", "selected_rows"), "selected_rows") == [],
             "the adjacent unselected grid was reported as selected")
-    recorder.record("ui_grid/selected", "Selected and unselected grids remained distinct", {"selected": chosen, "empty": []}, [selection, empty])
+    recorder.record("ui_grid/selected", "Both selection aliases matched the selected grid, distinct from the empty grid",
+                    {**selection, "empty": []}, [*selection_calls, empty])
 
-    state = await call(wire, TOOL, {"action": "state", **SELECTOR, "identity": {"column": "Label"}})
-    read_state = action_body(state, "state", "get_state")
-    strategy = read_state.get("identity_strategy")
-    require(strategy == {"kind": "configured_column", "column": "Label", "derived": True} and
-            selected_row(read_state) == chosen and visible_rows(read_state) == snap_rows,
-            f"grid state did not retain the selected rows and column evidence: {read_state}")
-    recorder.record("ui_grid/state", "Grid state combined the same snapshot and selection", {"identity_strategy": strategy}, [state])
+    state, state_calls = evidence["get_state"]
+    recorder.record("ui_grid/state", "State alias retained the same visible rows, selection and identity", state, state_calls)
 
     hit = await call(wire, TOOL, {"action": "assert_range", **SELECTOR, "start_index": 0, "end_index": 0})
     good = action_body(hit, "assert_range", "assert_range")
