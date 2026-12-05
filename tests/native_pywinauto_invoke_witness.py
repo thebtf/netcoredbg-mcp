@@ -9,6 +9,7 @@ from ctypes import wintypes
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
+from site import addsitedir
 
 
 SELECTORS = (
@@ -26,7 +27,7 @@ def require(condition, message):
 
 def require_reference_site(path):
     env = os.environ
-    require(sys.platform == "win32" and env.get("GITHUB_ACTIONS") == "true" and
+    require(sys.flags.isolated and sys.flags.no_site and sys.platform == "win32" and env.get("GITHUB_ACTIONS") == "true" and
             env.get("RUNNER_ENVIRONMENT") == "github-hosted" and env.get("RUNNER_OS") == "Windows" and
             env.get("RUNNER_ARCH") == "X64" and env.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp" and
             re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", "")), "isolated hosted Windows required")
@@ -89,14 +90,16 @@ def main():
     selector = json.loads(arguments)
     require(pid > 0 and hwnd > 0 and re.fullmatch(r"[0-9]{1,19}", started) and selector in SELECTORS,
             "not an admitted exact fallback selector")
-    sys.path.insert(0, str(site))
+    addsitedir(str(site))
     setattr(sys, "coinit_flags", 0)
     pywinauto = import_module("pywinauto")
     controls = import_module("pywinauto.controls.uia_controls")
     installed = version("pywinauto")
-    origin = pywinauto.__file__
-    require(installed == "0.6.9" and isinstance(origin, str) and Path(origin).resolve().is_relative_to(site),
-            "unexpected installed UIA reference dependencies")
+    require(installed == "0.6.9" and version("pywin32") == "311", "unexpected installed UIA reference versions")
+    for module in (pywinauto, import_module("win32api")):
+        origin = module.__file__
+        require(isinstance(origin, str) and Path(origin).resolve().is_relative_to(site),
+                "UIA reference dependency loaded outside the hash-locked site")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel.OpenProcess.restype = wintypes.HANDLE

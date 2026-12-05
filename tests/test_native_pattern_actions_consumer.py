@@ -13,6 +13,36 @@ BASE = {
 }
 
 
+def test_fallback_witness_processes_reference_site_pth_before_uia_import(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    site = tmp_path / "site-packages"
+    (site / "win32").mkdir(parents=True)
+    (site / "pywin32.pth").write_text("win32\n", encoding="ascii")
+    (site / "win32/win32api.py").write_text("PTH_SENTINEL = 'pinned pywin32'\n", encoding="ascii")
+    (site / "pywinauto.py").write_text("from win32api import PTH_SENTINEL\nraise RuntimeError(PTH_SENTINEL)\n", encoding="ascii")
+    witness = Path(__file__).with_name("native_pywinauto_invoke_witness.py")
+    probe = """
+import runpy, sys
+from pathlib import Path
+witness, site_packages = sys.argv[1:]
+main = runpy.run_path(witness)['main']
+main.__globals__['require_reference_site'] = lambda _: Path(site_packages)
+sys.argv = [witness, site_packages, '47', '200', '500', '{"automation_id":"PatternInvoke"}']
+try:
+    main()
+except RuntimeError as exc:
+    assert str(exc) == 'pinned pywin32'
+else:
+    raise AssertionError('witness did not enter the pinned UIA import')
+"""
+    result = subprocess.run([sys._base_executable, "-I", "-S", "-c", probe, str(witness), str(site)],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_retained_observer_owns_replies_and_does_not_outlive_the_journey(monkeypatch, cancel):

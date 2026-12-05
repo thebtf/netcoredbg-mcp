@@ -1123,7 +1123,7 @@ async def inspect_pinned_fallback_receiver(bound, selector, site_packages):
 
     require_runner(os.environ["GITHUB_SHA"])
     script = Path(__file__).with_name("native_pywinauto_invoke_witness.py")
-    args = (sys._base_executable, "-I", str(script), str(site_packages), str(bound["pid"]), bound["started"],
+    args = (sys._base_executable, "-I", "-S", str(script), str(site_packages), str(bound["pid"]), bound["started"],
             bound["windows"]["main"]["hwnd"], json.dumps(selector))
 
     def collect():
