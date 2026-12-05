@@ -307,6 +307,29 @@ def test_avalonia_readback_needs_the_row_and_consistent_samples(gap):
             avalonia_selected_row_correction(*args)
 
 
+@pytest.mark.parametrize("gap", [None, "different-runtime", "different-native-selection"])
+def test_winforms_selection_cannot_borrow_a_runtime_or_native_row_mask(gap):
+    from .native_provider_evidence import selection_controls
+    from .native_window_discovery_consumer import state
+
+    fixture = provider_selection_fixture()
+    samples = []
+    for i, indices in enumerate(([2], [0, 2])):
+        snapshot = {**fixture, "seq": i + 1, "winFormsAssemblyMajor": 8, "nativeListSelection": indices,
+                    "patternControls": {"selected": indices, "selectionChangedCount": i}}
+        samples.append({"label": "pattern-sample", "nextRequest": 10 + i, "observation": snapshot})
+    if gap == "different-runtime":
+        samples[-1]["observation"]["winFormsAssemblyMajor"] = 10
+    elif gap == "different-native-selection":
+        samples[-1]["observation"]["nativeListSelection"] = [2]
+    bound = state(samples[0]["observation"], required=("main",))
+    if gap is None:
+        assert [sample["selected"] for sample in selection_controls((samples, bound), 10, winforms_major=8)] == [[2], [0, 2]]
+    else:
+        with pytest.raises(ValueError, match="managed/native selection disagrees"):
+            selection_controls((samples, bound), 10, winforms_major=8)
+
+
 def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
     from .native_provider_evidence import review_capture
     from .native_replacement_verify import save

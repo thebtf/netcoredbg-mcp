@@ -160,7 +160,7 @@ def bind_stage_rows(rows, originals, decoy_journal, bound, *, fixture_journal=()
     return origins
 
 
-def selection_controls(journal, request_id):
+def selection_controls(journal, request_id, *, winforms_major=None):
     samples, bound = journal
     controls, sequences = [], []
     for next_id in (request_id, request_id + 1):
@@ -174,6 +174,10 @@ def selection_controls(journal, request_id):
             require(all(observed[key] == bound[key] for key in ("pid", "started", "windows", "input")),
                     "selection receiver is not the bound fixture")
             require(snapshot["patternControls"] == control, "selection changed between samples with no request")
+            if winforms_major is not None:
+                require(snapshot.get("winFormsAssemblyMajor") == winforms_major
+                        and snapshot.get("nativeListSelection") == control["selected"],
+                        "WinForms runtime or managed/native selection disagrees")
             seqs.append(snapshot["seq"])
         require(all(left < right for left, right in zip(seqs, seqs[1:])), "selection samples were repeated or reordered")
         controls.append(control)
@@ -273,6 +277,62 @@ def avalonia_selected_row_correction(key, reference, candidate, journals):
             ids.append(ident)
         locators[side] = ids
     return {"kind": "optional-avalonia-false-empty-corrected", "requestIds": locators}
+
+
+def winforms8_selection_boundary(key, reference, candidate, journals):
+    from .native_pattern_actions_consumer import LIST, primary_selection_observation, selected_row_observation
+    from .native_provider_reads_consumer import require_envelope
+
+    edges = key.startswith("edges/")
+    readback = key == "tool:ui_get_selected_item"
+    paths = {"reference": [[2], [0, 2], [0, 2], [0, 1, 2]], "candidate": [[2]] * 4}
+    if readback:
+        name = "ui_get_selected_item"
+        arguments = [{"automation_id": LIST, "root_id": "PatternGroup"}] * 4
+    else:
+        name = "ui_select_items"
+        if edges:
+            batches = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD"), ([0, 99], None))
+            paths = {"reference": [[0, 1, 2]] * 4, "candidate": [[2], [0, 2], [0, 1, 2], [0, 1, 2]]}
+        else:
+            batches = (([0], None), ([2], "add"), ([1], "replace"))
+        arguments = [{"automation_id": LIST, "indices": indices, **({"mode": mode} if mode else {})}
+                     for indices, mode in batches]
+    locators = {}
+    for side, row in (("reference", reference), ("candidate", candidate)):
+        facts = row["facts"]["cases" if edges else "observations"]
+        require(len(row["calls"]) == len(facts) == len(arguments), "wrong WinForms selection case count")
+        path = paths[side]
+        ids = []
+        for i, (args, pair, sample) in enumerate(zip(arguments, row["calls"], facts, strict=True)):
+            require(pair["request"]["params"] == {"name": name, "arguments": args}, "wrong WinForms selection request")
+            ident = pair["request"]["id"]
+            answer = Call(name, args, pair["request"], pair["response"])
+            before, after = selection_controls(journals[side], ident, winforms_major=8)
+            require(before["selected"] == path[i] and after["selected"] == path[i if readback else i + 1],
+                    "WinForms receiver did not enter the observed selection state")
+            if readback:
+                require_envelope(answer, "running")
+                require(before == after, "WinForms selected-row read changed a control")
+                expected = selected_row_observation(answer.body, before["selected"], False, "winforms", side)
+            elif edges and i == 2:
+                error = ("FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. "
+                         "(Parameter 'Index 99 out of range (0..2)')")
+                require_envelope(answer, "running", error=error)
+                require(before == after and "data" not in answer.envelope, "WinForms invalid batch changed a control")
+                expected = {"error": error, "selected": after["selected"]}
+            else:
+                expected = primary_selection_observation(answer, before, after, args["indices"],
+                                                         args.get("mode", "replace").lower(), side, legacy_winforms=True)
+                error = expected["reply"].get("error")
+                require_envelope(answer, "running", error=error)
+                require(not error or "data" not in answer.envelope, "a refused WinForms selection returned data")
+                if not edges:
+                    expected["receiver"] = expected.pop("selected")
+            require(expected == sample, "WinForms selection facts differ from the wire or receiver")
+            ids.append(ident)
+        locators[side] = ids
+    return {"kind": "winforms8-selection-limited-to-provider-effects", "requestIds": locators}
 
 
 def fallback_conflict_boundary(reference, candidate):
@@ -416,6 +476,14 @@ def review_capture(output, source):
                               and key in ("selected-selectors/xpath", "tool:ui_get_selected_item")):
                             try:
                                 corrections[key] = avalonia_selected_row_correction(key, left[key], right[key], journals)
+                            except ValueError:
+                                pass
+                            else:
+                                del differences[key]
+                        elif (profile == "primary" and framework == "winforms"
+                              and key in ("tool:ui_select_items", "tool:ui_get_selected_item", "edges/tool:ui_select_items")):
+                            try:
+                                boundaries[key] = winforms8_selection_boundary(key, left[key], right[key], journals)
                             except ValueError:
                                 pass
                             else:
