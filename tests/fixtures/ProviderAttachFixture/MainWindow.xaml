@@ -8,8 +8,11 @@
         <TextBlock Text="Provider attach fixture" FontSize="16" FontWeight="Bold"
                    AutomationProperties.AutomationId="providerAttachHeading"/>
         <TextBlock Text="Target field" Margin="0,14,0,3"/>
-        <TextBox x:Name="TargetBox" Width="480" HorizontalAlignment="Left"
-                 AutomationProperties.AutomationId="providerAttachTarget"/>
+        <GroupBox BorderThickness="0" AutomationProperties.AutomationId="providerTextRoot">
+            <TextBox x:Name="TargetBox" Width="480" HorizontalAlignment="Left"
+                     AutomationProperties.AutomationId="providerAttachTarget"
+                     AutomationProperties.Name="Provider proof target"/>
+        </GroupBox>
         <TextBlock Text="Sibling field" Margin="0,14,0,3"/>
         <TextBox x:Name="SiblingBox" Width="480" HorizontalAlignment="Left"
                  AutomationProperties.AutomationId="providerAttachSibling"/>

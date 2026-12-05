@@ -2308,6 +2308,135 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    private static IDisposable? AcquireProviderLease(object session) => (IDisposable?)session.GetType()
+        .GetMethod("AcquireProviderTextTarget", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(session, null);
+
+    private static T ProviderLeaseField<T>(IDisposable lease, string name) => Assert.IsType<T>(lease.GetType()
+        .GetProperty(name, BindingFlags.Instance | BindingFlags.Public)!.GetValue(lease));
+
+    [Fact]
+    public async Task ProviderTextTarget_PackagedHelperRejectsInvalidControlWithoutDesktopOrTargetMutation()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var bridge = Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe");
+        var packaged = File.Exists(bridge);
+        if (Environment.GetEnvironmentVariable("NCD_REQUIRE_PROVIDER_HELPER") == "1") Assert.True(packaged, bridge);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SupportsTerminate: true, SuppressLifecycleEvents: true));
+        harness.EnableLegacyCompat();
+        using var target = harness.Fixture.StartOwnedTarget();
+        const string owner = "provider-package-owner";
+        var args = new JsonObject { ["action"] = "set_text", ["control_type"] = "NotARealControlType", ["text"] = "", ["replacement_mode"] = "provider_value" };
+        async Task<JsonObject> Write(string id, string who) => Content(await harness.CallLegacyWithMetaAsync("ui_text", args, id, who).WaitAsync(ObservationTimeout));
+        try
+        {
+            Assert.Equal("no_active_session", (string?)(await Write("inactive", owner))["data"]?["reason"]);
+            var attached = Content(await harness.CallLegacyWithMetaAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "pkg-attach", owner).WaitAsync(ObservationTimeout));
+            Assert.True((bool?)attached["data"]?["success"]);
+            Assert.Contains("owned by another", (string?)(await Write("foreign", "another-owner"))["error"]);
+            args.Remove("replacement_mode");
+            Assert.Equal("replacement_mode_required", (string?)(await Write("mode", owner))["data"]?["reason"]);
+            args["replacement_mode"] = "provider_value";
+            // Only the real helper parser rejects this nonempty enum name; it never opens a UI provider.
+            for (var i = 0; i < 2; i++)
+            {
+                var data = (await Write($"parser-{i}", owner))["data"];
+                Assert.Equal(packaged ? "invalid_request" : "provider_helper_unavailable", (string?)data?["reason"]);
+                Assert.Equal("not_started", (string?)data?["effect_state"]);
+            }
+            _ = await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "pkg-detach", owner).WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal("no_active_session", (string?)(await Write("retired", owner))["data"]?["reason"]);
+            Assert.False(target.HasExited);
+        }
+        finally
+        {
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(async () => await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "pkg-cleanup", owner).WaitAsync(ObservationTimeout));
+        }
+    }
+
+    [Fact]
+    public async Task ProviderTextTarget_AttachIsProvisionalUntilAcknowledgedAndDisconnectDoesNotClaimExit()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        object? observer = null;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SupportsTerminate: true,
+            SuppressLifecycleEvents: true), holdLaunchResponse: true, beforeAttachInitializeForTest: session => observer = session);
+        harness.EnableLegacyCompat();
+        using var target = harness.Fixture.StartOwnedTarget();
+        using var timeout = new CancellationTokenSource(ObservationTimeout);
+        var attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "provider-attach");
+        try
+        {
+            await harness.Fixture.WaitForTranscriptKindAsync("launch-response-gated", timeout.Token);
+            Assert.NotNull(observer);
+            Assert.Null(AcquireProviderLease(observer));
+            harness.Fixture.ReleaseThreadsResponse();
+            Assert.True(Content(await attach.WaitAsync(ObservationTimeout))["data"]?["success"]?.GetValue<bool>());
+            using var lease = AcquireProviderLease(observer);
+            Assert.NotNull(lease);
+            Assert.Equal(target.Id, ProviderLeaseField<int>(lease, "ProcessId"));
+            Assert.Equal(target.StartTime.ToFileTimeUtc(), ProviderLeaseField<long>(lease, "CreationFileTime"));
+            Assert.True(ProviderLeaseField<bool>(lease, "IsCurrent"));
+            var ordinary = observer.GetType().GetMethod("TryGetNativeUiInvokeTargetIdentity", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.False(Assert.IsType<bool>(ordinary.Invoke(observer, new object?[] { null })));
+            _ = await harness.CallLegacyAsync("stop_debug", new JsonObject(), "provider-detach").WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.False(ProviderLeaseField<bool>(lease, "IsCurrent"));
+            Assert.Null(AcquireProviderLease(observer));
+            Assert.False(ProviderLeaseField<bool>(lease, "HasExited"));
+            using var exitWitness = OpenControlledWitness(target.Id, target.StartTime.ToUniversalTime().Ticks);
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            Assert.Equal(0u, WaitForSingleObject(exitWitness, 5000));
+            Assert.True(ProviderLeaseField<bool>(lease, "HasExited"));
+        }
+        finally
+        {
+            harness.Fixture.ReleaseThreadsResponse();
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(async () => await harness.CallLegacyAsync("stop_debug", new JsonObject(), "provider-attach-cleanup").WaitAsync(ObservationTimeout));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProviderTextTarget_LaunchUsesOnlyTheSingleAdmittedChild(bool extraChild)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string flag = "CONTROLLED_DAP_EXITED_LAUNCH_CHILD";
+        var previous = Environment.GetEnvironmentVariable(flag);
+        object? observer = null;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SpawnDescendant: true, LifecycleMode: "all-stop"),
+            beforePublishForTest: session => observer = session);
+        harness.EnableLegacyCompat();
+        try
+        {
+            Environment.SetEnvironmentVariable(flag, extraChild ? "1" : null);
+            var start = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
+            { ["program"] = harness.ProgramPath, ["pre_build"] = false }, "provider-launch").WaitAsync(ObservationTimeout));
+            Assert.True(start["data"]?["success"]?.GetValue<bool>());
+            using var timeout = new CancellationTokenSource(ObservationTimeout);
+            await harness.Fixture.WaitForEventAsync("process", timeout.Token);
+            _ = await harness.CallLegacyAsync("get_threads", new JsonObject(), "provider-barrier").WaitAsync(ObservationTimeout);
+            Assert.NotNull(observer);
+            using var lease = AcquireProviderLease(observer);
+            if (extraChild) { Assert.Null(lease); return; }
+            Assert.NotNull(lease);
+            var child = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), x => x.Kind == "descendant");
+            Assert.Equal(child.ProcessId, ProviderLeaseField<int>(lease, "ProcessId"));
+            Assert.Equal(new DateTime(child.ProcessStartTimeUtcTicks!.Value, DateTimeKind.Utc).ToFileTimeUtc(),
+                ProviderLeaseField<long>(lease, "CreationFileTime"));
+            Assert.True(ProviderLeaseField<bool>(lease, "IsCurrent"));
+            _ = await harness.CallLegacyAsync("stop_debug", new JsonObject(), "provider-stop").WaitAsync(ObservationTimeout);
+            Assert.False(ProviderLeaseField<bool>(lease, "IsCurrent"));
+            Assert.True(ProviderLeaseField<bool>(lease, "HasExited"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(flag, previous);
+            await Record.ExceptionAsync(async () => await harness.CallLegacyAsync("stop_debug", new JsonObject(), "provider-launch-cleanup").WaitAsync(ObservationTimeout));
+        }
+    }
+
     [Fact]
     public async Task LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry()
     {
