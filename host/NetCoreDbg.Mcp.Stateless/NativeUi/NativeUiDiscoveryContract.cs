@@ -6,6 +6,12 @@ using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
+internal interface INativeUiProcessIdentity
+{
+    int ProcessId { get; }
+    string ProcessIdentity { get; }
+}
+
 internal static class NativeUiDiscoveryContract
 {
     internal const int MaximumRequestBytes = 8_192;
@@ -27,7 +33,7 @@ internal static class NativeUiDiscoveryContract
         return true;
     }
 
-    internal static bool IsObservation(JsonObject result, NativeSceneTargetIdentity target, long hwnd, int maxDepth, int maxChildren)
+    internal static bool IsObservation(JsonObject result, INativeUiProcessIdentity target, long hwnd, int maxDepth, int maxChildren)
     {
         if (result.Count != 8 || Text(result, "kind") != "ui_window_tree" || Text(result, "scope") != "main_window" ||
             Text(result, "atomicity") != "unproven" ||
@@ -134,7 +140,8 @@ internal static class NativeUiDiscoveryContract
         if (result.ContainsKey("errorType") && (!result.ContainsKey("error") || Text(request, "tool") != "ui_find_element" ||
             Text(result, "errorType") != "element_not_found")) return false;
         if (result.ContainsKey("error"))
-            return !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
+            return Text(request, "tool") is not (FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State) &&
+                !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
         if (result["data"] is not JsonObject data || result["window"] is not JsonObject window || !IsWindowIdentity(window))
             return false;
         var implicitAlternate = false;

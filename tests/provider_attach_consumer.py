@@ -105,6 +105,24 @@ def values(report: dict[str, Any]) -> tuple[str, str]:
     return report["target"], report["sibling"]
 
 
+def provider_transition(before: dict[str, Any], after: dict[str, Any], target: str) -> dict[str, Any]:
+    """Compare two fresh observations from one fixture; counters contain no input payload."""
+    for key in ("pid", "processStartTicks", "hwnd"):
+        if not before.get(key) or before[key] != after[key]:
+            raise ValueError(f"provider receiver changed: {key}")
+    if after["sequence"] <= before["sequence"]:
+        raise ValueError("stale provider observation")
+    if after["target"] != target or after["sibling"] != before["sibling"]:
+        raise ValueError("provider field value mismatch")
+    for key in ("keyEvents", "textInputEvents", "siblingChanges"):
+        for sample in (before, after):
+            if type(sample.get(key)) is not int or sample[key] < 0:
+                raise ValueError(f"missing provider counter: {key}")
+        if after[key] != before[key]:
+            raise ValueError(f"unexpected provider side effect: {key}")
+    return {"before": before, "after": after}
+
+
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -189,14 +207,15 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
         after_refusal = await launched_observation(
             args.root, original, None, after=await response_sequence(args.root, original.pid),
         )
-        assert values(after_refusal) == values(before), after_refusal
+        missing_mode = provider_transition(before, after_refusal, before["target"])
         written = await call(session, "ui_text", explicit)
         assert written["data"] == {
             "status": "PASS", "effect_state": "completed", "verified": True, "reason": "verified",
         }, written
-        await launched_observation(
-            args.root, original, explicit["text"], after=after_refusal["sequence"],
+        changed = await launched_observation(
+            args.root, original, explicit["text"], after=await response_sequence(args.root, original.pid),
         )
+        assignment = provider_transition(after_refusal, changed, explicit["text"])
         first_owners = await launch_owners(session, args.debugger)
         (args.root / "helper.request").touch()
         restarted = await call(session, "restart_debug", {"rebuild": False})
@@ -217,7 +236,7 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
         after_refusal = await launched_observation(
             args.root, current, None, after=await response_sequence(args.root, current.pid),
         )
-        assert values(after_refusal) == values(ambiguous), after_refusal
+        restart_refusal = provider_transition(ambiguous, after_refusal, ambiguous["target"])
         owners = await launch_owners(session, args.debugger)
         stopped = await call(session, "stop_debug", {})
         assert stopped["state"] == "idle", stopped
@@ -240,6 +259,7 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
         "owned_cleanup": True, "inactive_refused": True,
         "launch_pid": original.pid, "restart_pid": current.pid,
         "exited_helper_pid": ambiguous["exitedHelperPid"],
+        "observations": {"missing_mode": missing_mode, "assignment": assignment, "restart_refusal": restart_refusal},
     }
 
 
@@ -294,7 +314,7 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 refused_snapshot = await observe(
                     args.root, fixture, after=await response_sequence(args.root, fixture.pid),
                 )
-                assert values(refused_snapshot) == values(before), refused_snapshot
+                missing_mode = provider_transition(before, refused_snapshot, before["target"])
                 text = "updated by the installed provider"
                 written = await call(mcp, "ui_text", {
                     **target, "text": text, "replacement_mode": "provider_value",
@@ -305,9 +325,9 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 }, written
                 # Allow the app to publish its own first Dispatcher observation after UIA.
                 changed = await observe(
-                    args.root, fixture, after=refused_snapshot["sequence"], target=text,
+                    args.root, fixture, after=await response_sequence(args.root, fixture.pid), target=text,
                 )
-                assert values(changed) == (text, before["sibling"]), changed
+                assignment = provider_transition(refused_snapshot, changed, text)
                 print("PROVIDER_ATTACH_ASSIGNMENT_VERIFIED", flush=True)
                 stopped = await call(mcp, "stop_debug", {})
                 refusal = stopped.get("error", "")
@@ -325,14 +345,14 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
                 after_disconnect = await observe(
                     args.root, fixture, after=changed["sequence"], lifecycle="post-disconnect",
                 )
-                assert values(after_disconnect) == values(changed), after_disconnect
+                disconnect = provider_transition(changed, after_disconnect, text)
         await asyncio.to_thread(adapter.wait, 8)
         assert not adapter.is_running(), adapter
         (args.root / "post-close.marker").touch()
         survived = await observe(
             args.root, fixture, after=after_disconnect["sequence"], lifecycle="post-close",
         )
-        assert values(survived) == values(changed), survived
+        closed = provider_transition(after_disconnect, survived, text)
         (args.root / "exit.request").touch()
         await observe(args.root, fixture, after=survived["sequence"], exiting=True)
         assert await asyncio.to_thread(fixture.wait, 10) == 0
@@ -361,6 +381,8 @@ async def main(args: argparse.Namespace) -> dict[str, Any]:
             "owner_pid": fixture.pid,
             "after_disconnect_sequence": after_disconnect["sequence"],
             "after_close_sequence": survived["sequence"],
+            "observations": {"missing_mode": missing_mode, "assignment": assignment,
+                             "disconnect": disconnect, "close": closed},
         }
     finally:
         if fixture.poll() is None:
