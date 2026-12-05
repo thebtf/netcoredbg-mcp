@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
+  ${{ inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
+      inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
       inputs.scope == 'provider-fields' && 'Installed provider fields / NCD-033' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
@@ -319,25 +320,25 @@ jobs:
 
   clipboard-preflight:
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Read existing batch entitlement without changing policy or opening the clipboard
+      - name: Verify the disposable console session without opening the clipboard
         shell: pwsh
         run: |
           $env:PARITY_MODE = 'provider-clipboard'
           $env:PARITY_SCRATCH = Join-Path $env:RUNNER_TEMP "native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           New-Item -ItemType Directory -Path $env:PARITY_SCRATCH | Out-Null
-          & ./tests/Invoke-IsolatedClipboardProof.ps1 -Preflight
+          & ./tests/Invoke-IsolatedClipboardProof.ps1 -HostedAdmission
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: clipboard-admission-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/provider-fields/admission.json
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/provider-fields/host-admission.json
           if-no-files-found: warn
 
   bootstrap-preflight:

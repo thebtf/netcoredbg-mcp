@@ -1,7 +1,7 @@
-param([switch]$Worker, [switch]$Preflight, [string]$Manifest)
+param([switch]$Worker, [switch]$HostedAdmission, [string]$Manifest)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-if ($Worker -and $Preflight) { throw 'Inspection and worker modes are mutually exclusive.' }
+if ($Worker -and $HostedAdmission) { throw 'Inspection and worker modes are mutually exclusive.' }
 
 function Get-IdentityFacts
 {
@@ -70,6 +70,81 @@ if ([IO.Path]::GetFullPath($env:PARITY_SCRATCH) -ine [IO.Path]::GetFullPath($scr
 }
 $out = Join-Path $scratch 'provider-fields'
 New-Item -ItemType Directory -Path $out | Out-Null
+if ($HostedAdmission)
+{
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_JOB -cne 'clipboard-preflight' -or
+        $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or
+        $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
+        $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$' -or !$env:ImageVersion)
+    { throw 'Not the exact dedicated hosted admission job.' }
+    $source = (git rev-parse HEAD).Trim()
+    if ($source -cne $env:GITHUB_SHA) { throw 'The checked-out source does not match the hosted run.' }
+    $f = Get-IdentityFacts
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class HostedClipboardSessionProbe
+{
+    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern bool GetUserObjectInformationW(IntPtr h, int index, StringBuilder name, int size, out int needed);
+    [DllImport("wtsapi32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool WTSQuerySessionInformationW(IntPtr server, uint session, int kind, out IntPtr data, out uint size);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
+
+    public static uint ActiveConsole() => WTSGetActiveConsoleSessionId();
+    public static string Station() => ObjectName(GetProcessWindowStation());
+    public static string Desktop() => ObjectName(GetThreadDesktop(GetCurrentThreadId()));
+
+    static string ObjectName(IntPtr handle)
+    {
+        const int UoiName = 2;
+        var name = new StringBuilder(256);
+        if (handle == IntPtr.Zero || !GetUserObjectInformationW(handle, UoiName, name, name.Capacity * sizeof(char), out _))
+            throw new InvalidOperationException("Window station or thread desktop not observed.");
+        return name.ToString();
+    }
+
+    public static ushort ClientProtocol(uint session)
+    {
+        const int WtsClientProtocolType = 16;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, session, WtsClientProtocolType, out var data, out var size))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            if (data == IntPtr.Zero || size != sizeof(ushort)) throw new InvalidOperationException("Unexpected protocol metadata.");
+            return unchecked((ushort)Marshal.ReadInt16(data));
+        }
+        finally { WTSFreeMemory(data); }
+    }
+}
+'@
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    try { $session = $process.SessionId } finally { $process.Dispose() }
+    $console = [HostedClipboardSessionProbe]::ActiveConsole()
+    $protocol = [HostedClipboardSessionProbe]::ClientProtocol([uint32]$session)
+    $station = [HostedClipboardSessionProbe]::Station()
+    $desktop = [HostedClipboardSessionProbe]::Desktop()
+    $eligible = $session -gt 0 -and $session -eq $console -and $protocol -eq 0 -and
+        $f.interactive -and !$f.batch -and [Environment]::UserInteractive -and
+        $station -ieq 'WinSta0' -and $desktop -ieq 'Default'
+    @{
+        sourceSha = $source; runId = [long]$env:GITHUB_RUN_ID; runAttempt = [int]$env:GITHUB_RUN_ATTEMPT
+        runnerImage = $env:ImageVersion; sessionId = $session; consoleSessionId = $console
+        clientProtocol = $protocol; interactiveToken = $f.interactive; batchToken = $f.batch
+        userInteractive = [Environment]::UserInteractive; station = $station; desktop = $desktop
+        topologyEligible = $eligible; clipboardOpened = $false; accessorIdentitiesProven = $false
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'host-admission.json')
+    if (!$eligible) { throw 'No existing hosted local interactive session was positively identified.' }
+    Write-Host 'Hosted console topology observed. Clipboard and actual accessors were not exercised.'
+    return
+}
 $account = [Security.Principal.WindowsIdentity]::GetCurrent()
 try { $owner = @{ account = $account.User.Value } } finally { $account.Dispose() }
 $policy = Join-Path $scratch 'original-user-rights.inf'
@@ -98,10 +173,6 @@ try
 $hasDirectGrant = $allowed -contains $owner.account
 $denyApplies = @($subjects | Where-Object { $denied -contains $_ }).Count -ne 0
 @{ existingDirectBatchRight = $hasDirectGrant; explicitDeny = $denyApplies; clipboardOpened = $false } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'admission.json')
-if ($Preflight) {
-    Write-Host "CLIPBOARD_PREFLIGHT directBatchEntitlement=$hasDirectGrant denyApplies=$denyApplies; inspected policy only, no task registered and no clipboard API used."
-    return
-}
 if (!$hasDirectGrant -or $denyApplies)
 { throw 'CLIPBOARD_ISOLATION_UNAVAILABLE: no existing direct batch entitlement or a denial applies. No rights, task or clipboard changed.' 
 }
