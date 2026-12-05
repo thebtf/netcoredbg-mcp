@@ -652,7 +652,7 @@ async def capture(platform, *, profile, prepared=None):
         directory = root / side
         directory.mkdir()
         environment = private_env(directory, platform, sdk, entry, side == "candidate")
-        if profile == "candidate-prefix":
+        if side == "candidate" and profile != "programmable":
             environment["LOG_LEVEL"] = "DEBUG"
         copytree(stock.parent, directory / "stock")
         adapter = directory / "stock" / stock.name

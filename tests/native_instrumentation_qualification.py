@@ -47,6 +47,7 @@ CONTROLS = {
         "LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry",
         "LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery",
         "LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes",
+        "LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes",
     ),
 }
 

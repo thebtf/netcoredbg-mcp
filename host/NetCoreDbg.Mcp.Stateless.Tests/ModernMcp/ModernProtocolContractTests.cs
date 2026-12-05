@@ -5106,7 +5106,12 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public async Task LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes()
+    public Task LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(cancelCaller: true);
+
+    [Fact]
+    public Task LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(cancelCaller: false);
+
+    private static async Task ObserveHeldLegacyTraceEvaluationAsync(bool cancelCaller)
     {
         var source = Path.GetFullPath(BreakpointSourcePath);
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -5136,9 +5141,19 @@ public sealed class ModernProtocolContractTests
             var pending = driver.CallToolRawAsync("continue_execution", new JsonObject(), owner,
                 new RequestId("cancel-continue-at-trace"), cancellation.Token, timeout: TimeSpan.FromSeconds(12));
             await driver.WaitForFixtureRecordAsync("evaluate-response-gated", deadline.Token);
-            Assert.False(pending.IsCompleted);
-            cancellation.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pending);
+            if (cancelCaller)
+            {
+                Assert.False(pending.IsCompleted);
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pending);
+            }
+            else
+            {
+                var result = ModernMcpProcessDriver.RequireResult(await pending);
+                var body = Assert.IsType<JsonObject>(ModernMcpProcessDriver.LegacyPayload(result));
+                Assert.Equal("DAP_CONTINUE_PROTOCOL_ERROR", body["error"]?.GetValue<string>());
+                Assert.Equal("unknown", body["state"]?.GetValue<string>());
+            }
             await driver.WaitForFixtureRecordAsync("disconnect-response", deadline.Token);
             var actions = await driver.ReadNativeActionsAsync();
             Assert.Single(actions, action => action.Command == "continue");
