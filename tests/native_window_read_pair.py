@@ -115,7 +115,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
-    require(env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states", "file-dialogs") and mode_ok
+    require(env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states", "file-dialogs", "grid-reads") and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
             or after_stop or qualifying or lifetime_only), "candidate-only slice cannot share a qualification or foreground run")

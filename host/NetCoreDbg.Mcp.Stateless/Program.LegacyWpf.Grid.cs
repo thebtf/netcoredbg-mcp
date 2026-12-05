@@ -24,8 +24,28 @@ internal static partial class Program
             var end = GridIndex(args, "end_index");
             if (NativeUiGridContract.Refusal(action, arguments, start, end) is { } refusal)
                 return LegacyResponse(refusal, state);
+            if (arguments["identity"] is JsonObject identity)
+                arguments["identity"] = NormalizeGridIdentity(identity);
             observation = NativeUiGridContract.Observation(action, arguments, start, end);
             return null;
+        }
+
+        private static JsonObject NormalizeGridIdentity(JsonObject identity)
+        {
+            var normalized = new JsonObject();
+            if (identity["column"] is { } column && LegacyRuntimeSmokeV2.Truth(column))
+                normalized["column"] = LegacyRuntimeSmokeV2.PyString(column);
+            var columns = identity["columns"];
+            if (columns is JsonArray values)
+            {
+                var names = new JsonArray();
+                foreach (var item in values)
+                    if (LegacyRuntimeSmokeV2.Truth(item)) names.Add(LegacyRuntimeSmokeV2.PyString(item));
+                normalized["columns"] = names;
+            }
+            else if (LegacyRuntimeSmokeV2.Truth(columns))
+                normalized["columns"] = LegacyRuntimeSmokeV2.PyString(columns);
+            return normalized;
         }
 
         private static long? GridIndex(Dictionary<string, JsonElement> args, string key) =>

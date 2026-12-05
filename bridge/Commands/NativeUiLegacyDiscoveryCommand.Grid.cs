@@ -31,8 +31,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             MatchesBoundSelector(grid, automationId, name, controlType);
         if (!Current()) return ToolOutcome.Refused(RefusedTargetChanged);
 
-        var data = GridCommands.ReadOwnedGrid(grid, new GridCommands.GridReadScope(pid, boundary, windows.Count),
-            NativeUiGridContract.Text(arguments, "action")!, arguments);
+        var readScope = new GridCommands.GridReadScope(pid, boundary, windows.Count);
+        var action = NativeUiGridContract.Text(arguments, "action")!;
+        var data = action == "viewport"
+            ? GridCommands.ReadOwnedViewport(grid, readScope, arguments)
+            : GridCommands.ReadOwnedGrid(grid, readScope, action, arguments);
         return Current() ? ToolOutcome.Success(data, null, null) : ToolOutcome.Refused(RefusedTargetChanged);
     }
 

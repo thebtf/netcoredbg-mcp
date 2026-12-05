@@ -46,7 +46,7 @@ internal static class NativeUiGridContract
     internal static string CanonicalAction(string action) => Aliases.GetValueOrDefault(action, action);
 
     private static bool IsReadAction(string action) => action is
-        "visible_rows" or "snapshot" or "selected_rows" or "get_state" or "assert_range";
+        "visible_rows" or "snapshot" or "selected_rows" or "get_state" or "assert_range" or "viewport";
 
     internal static JsonObject? Refusal(string action, JsonObject args, long? start, long? end)
     {
@@ -94,9 +94,7 @@ internal static class NativeUiGridContract
             return WithActions(new JsonObject
             {
                 ["status"] = "BLOCKED",
-                ["reason"] = canonical == "viewport"
-                    ? "grid viewport evidence is not available in the draft native capability"
-                    : "grid action is not supported by the draft native read-only capability",
+                ["reason"] = "grid action is not supported by the draft native read-only capability",
             }, action);
 
         if (canonical != "assert_range") return null;
@@ -125,8 +123,16 @@ internal static class NativeUiGridContract
         // ResolveGrid never applies XPath. It counts for the public selector check but does not narrow the grid search.
         if ((canonical is "snapshot" or "selected_rows" or "get_state") && args["columns"] is { } columns)
             observation["columns"] = columns.DeepClone();
-        if (canonical == "get_state" && args["identity"] is { } identity)
+        if ((canonical is "get_state" or "viewport") && args["identity"] is { } identity)
             observation["identity"] = identity.DeepClone();
+        if (canonical == "viewport")
+        {
+            foreach (var key in new[] { "phase", "probe_name" })
+                if (Text(args, key) is { } text) observation[key] = text;
+            if (args["expect"] is JsonObject expect && expect[ViewportExpectation] is JsonValue flag &&
+                flag.TryGetValue<bool>(out var required) && required)
+                observation["expect"] = new JsonObject { [ViewportExpectation] = true };
+        }
         if (canonical == "assert_range")
         {
             observation["start_index"] = (int)start!.Value;
@@ -148,7 +154,10 @@ internal static class NativeUiGridContract
                 pair.Value is JsonValue value && value.TryGetValue<string>(out var text) && text.Length != 0,
             "columns" => (action is "snapshot" or "selected_rows" or "get_state") && pair.Value is JsonArray columns &&
                 columns.All(static column => column is JsonValue item && item.TryGetValue<string>(out _)),
-            "identity" => action == "get_state" && pair.Value is JsonObject,
+            "identity" => action is "get_state" or "viewport" && pair.Value is JsonObject,
+            "phase" or "probe_name" => action == "viewport" && pair.Value is JsonValue textValue && textValue.TryGetValue<string>(out _),
+            "expect" => action == "viewport" && pair.Value is JsonObject { Count: 1 } expected &&
+                expected[ViewportExpectation] is JsonValue requested && requested.TryGetValue<bool>(out var preserve) && preserve,
             "start_index" or "end_index" => action == "assert_range",
             _ => false,
         });
