@@ -11,6 +11,7 @@ run-name: >-
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.card == 'NCD-039' && inputs.scope == 'preflight' && 'Instrumentation contracts without a desktop / NCD-039' ||
       inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stock' && 'Installed stock instrumentation / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-ownership' && 'Controlled instrumentation ownership / NCD-039' ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -65,6 +66,7 @@ on:
             inspection-windows-path,
             inspection-adapter,
             instrumentation-stock,
+            instrumentation-ownership,
             values-stock,
             values-buffer,
             values-controls,
@@ -115,7 +117,7 @@ permissions:
 jobs:
   instrumentation-preflight:
     name: Instrumentation contracts / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && inputs.scope == 'preflight'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'preflight' || inputs.scope == 'instrumentation-ownership')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 8
     strategy:
@@ -133,10 +135,18 @@ jobs:
             8.0.x
             10.0.x
       - name: Check published defaults and controlled console instrumentation
+        if: inputs.scope == 'preflight'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
           --filter 'FullyQualifiedName~LegacyCompat_InstrumentationCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_ReplaceFullSetAndPersistAcrossStops|FullyQualifiedName~LegacyCompat_BreakpointInspection_StartupVerificationAndRestart|FullyQualifiedName~LegacyCompat_InstrumentationGroups_ConfirmedStopOrRestartClearsOnlyGroupOwners|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyCompat_Continue_ReportsUserStopAfterInternalTrace|FullyQualifiedName~LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume|FullyQualifiedName~LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Tracepoint_PauseBeforeBreakpointStopPreventsContinue|FullyQualifiedName~LegacyCompat_Tracepoint_PauseDuringEvaluationPreventsContinue|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession'
+
+      - name: Check ownership, partial adapter outcomes and breakpoint capabilities
+        if: inputs.scope == 'instrumentation-ownership'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearQuarantinesDirectSourceMutations|FullyQualifiedName~LegacyCompat_InstrumentationGroups_IncompatibleOwnerAdmissionPreservesFirst|FullyQualifiedName~LegacyCompat_InstrumentationGroups_SharedConditionalBreakpointIsPreservedOrRefused|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_CancelledStartupRemainsCancelled'
 
   instrumentation-stock:
     name: Installed stock instrumentation / ${{ matrix.platform }}
