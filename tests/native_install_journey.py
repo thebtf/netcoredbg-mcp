@@ -355,6 +355,23 @@ class Family:
         key = (pid, birth)
         return key in self.seen and self.seen[key]['target'] and self.state[key]['round'] > self.opened
 
+    @contextlib.asynccontextmanager
+    async def monitor_shutdown(self):
+        async def watch():
+            while True:
+                await asyncio.sleep(.05)
+                self.sample()
+
+        self.sample()
+        observer = asyncio.create_task(watch())
+        try:
+            yield
+        finally:
+            observer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await observer
+            self.sample()
+
     async def closed(self):
         """Retained rows and the pids still alive under their own birth, or incomplete.
 
@@ -363,6 +380,7 @@ class Family:
         """
         deadline = time.monotonic() + 5
         while True:
+            self.sample()
             alive, confirmed = [], True
             for pid, birth in self.seen:
                 try:
@@ -635,7 +653,8 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                         require(report.get('success') is True, f'{label}: no successful pre-build: {report}')
                                     markers.append(marker)
                                 finally:
-                                    stopped = await call('stop_debug')
+                                    async with family.monitor_shutdown():
+                                        stopped = await call('stop_debug')
                                     require(stopped.get('success') is True, f'{label}: stop not confirmed: {stopped}')
                         family.sample()
         finally:

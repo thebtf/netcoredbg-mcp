@@ -579,9 +579,50 @@ def test_cleanup_does_not_report_a_reused_pid_as_the_old_lifetime():
     tree.born(0, Fake(11, 100, image='/usr/bin/netcoredbg'))
     family.sample()
     tree.processes[11] = Fake(11, 900, image='/usr/bin/netcoredbg')  # new lifetime, same number
+    tree.children[0].clear()  # The new lifetime belongs to a different parent.
     closed = asyncio.run(family.closed())
     assert closed['remaining'] == []  # the 100 lifetime is gone
     assert closed['complete'] is True
+
+
+def test_unavailable_final_census_cannot_confirm_cleanup():
+    final = False
+
+    def lineage(_):
+        if final:
+            raise journey.LineageIncompleteError('final census unavailable')
+        return []
+
+    family = Tree().family(lineage=lineage)
+    family.sample()
+    final = True
+    closed = asyncio.run(family.closed())
+    assert closed['remaining'] == [] and not closed['complete']
+
+
+def test_shutdown_monitor_retains_a_lifetime_that_exits_before_final_census():
+    async def observe():
+        tree = Tree()
+        seen = asyncio.Event()
+        descendants = tree.lineage()
+
+        def lineage(pid):
+            children = descendants(pid)
+            if 11 in children:
+                seen.set()
+            return children
+
+        family = tree.family(lineage=lineage)
+        async with family.monitor_shutdown():
+            tree.born(0, Fake(11, 100, image='/usr/bin/fixture'))
+            await asyncio.wait_for(seen.wait(), .5)
+            tree.died(11)
+            tree.children[0].clear()
+        result = await family.closed()
+        assert result['complete'] and result['remaining'] == []
+        assert [(row['pid'], row['birth']) for row in result['observed']] == [(11, 100)]
+
+    asyncio.run(observe())
 
 
 def test_missing_birth_during_final_read_is_not_a_proven_reuse_or_exit():

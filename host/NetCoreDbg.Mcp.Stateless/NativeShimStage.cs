@@ -509,19 +509,64 @@ internal sealed class NativeShimStage
     {
         if (string.IsNullOrEmpty(component) || component is "." or ".." || component.IndexOfAny(['\\', '/', ':']) >= 0 || component.Length > 32766)
             throw new IOException("Invalid relative staging component.");
-        var text = Marshal.StringToHGlobalUni(component);
+        var access = directory ? (create ? 0x00010000u : 0u) | 0x00100000 | 0x80 | 0x20 | 0x01
+            : 0x40000000u | 0x00100000 | 0x80 | (deleteAccess ? 0x00010000u : 0u);
+        const uint share = 1 | 2;
+        return OpenRelativeName(parent, component, access, share, create ? 2u : 1u, directory);
+    }
+
+    internal static SafeFileHandle OpenScopedSourceDirectory(string path)
+    {
+        var volume = Path.GetPathRoot(path);
+        if (volume is not { Length: 3 } || volume[1] != ':' || volume.Length == path.Length || GetDriveTypeWindows(volume) != 3)
+            throw new IOException("Workspace source requires a directory on a fixed drive.");
+        using var root = OpenPath(volume, 0x80 | 0x20, 1 | 2 | 4, directory: true);
+        RequireDirectoryHandle(root);
+        var directory = OpenRelativeName(root, path[volume.Length..], 0x00100000 | 0x80 | 0x20,
+            1 | 2 | 4, 1, directory: true);
+        try { RequireDirectoryHandle(directory); return directory; }
+        catch { directory.Dispose(); throw; }
+    }
+
+    internal static void VerifyScopedSourceDirectoryAlias(SafeFileHandle directory, string alternative)
+    {
+        using var claimed = OpenScopedSourceDirectory(alternative);
+        RequireSameHandle(directory, claimed, directory: true);
+    }
+
+    internal static FileStream OpenScopedSourceFile(SafeFileHandle directory, string relative)
+    {
+        var handle = OpenRelativeName(directory, relative, 0x80000000u | 0x00100000 | 0x80,
+            1 | 2 | 4, 1, directory: false);
+        try
+        {
+            if (GetFileTypeWindows(handle) != 1 || !GetFileInformationByHandle(handle, out var info)
+                || (info.Attributes & (0x400 | 0x10)) != 0 || info.NumberOfLinks != 1)
+                throw new IOException("Workspace source is not an admitted regular file.");
+            return new FileStream(handle, FileAccess.Read, 8192, isAsync: false);
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    private static SafeFileHandle OpenRelativeName(SafeFileHandle parent, string relative, uint access, uint share,
+        uint disposition, bool directory)
+    {
+        if (relative.Length is 0 or > 32766) throw new IOException("Invalid relative file name.");
+        var text = Marshal.StringToHGlobalUni(relative);
         var namePointer = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
         try
         {
-            var name = new UnicodeString { Length = checked((ushort)(component.Length * 2)), MaximumLength = checked((ushort)((component.Length + 1) * 2)), Buffer = text };
+            var name = new UnicodeString { Length = checked((ushort)(relative.Length * 2)), MaximumLength = checked((ushort)((relative.Length + 1) * 2)), Buffer = text };
             Marshal.StructureToPtr(name, namePointer, false);
-            var attributes = new ObjectAttributes { Length = Marshal.SizeOf<ObjectAttributes>(), RootDirectory = parent.DangerousGetHandle(), ObjectName = namePointer, Attributes = 0x40 | 0x1000 };
-            // Files are written through the creation handle; no DELETE access is retained.
-            var access = directory ? (create ? 0x00010000u : 0u) | 0x00100000 | 0x80 | 0x20 | 0x01
-                : 0x40000000u | 0x00100000 | 0x80 | (deleteAccess ? 0x00010000u : 0u);
-            const uint share = 1 | 2; // Prevent replacement until the creation handle is closed.
+            var attributes = new ObjectAttributes
+            {
+                Length = Marshal.SizeOf<ObjectAttributes>(),
+                RootDirectory = parent.DangerousGetHandle(),
+                ObjectName = namePointer,
+                Attributes = 0x40 | 0x1000,
+            };
             var options = 0x00200000u | 0x20u | (directory ? 0x01u : 0x40u);
-            var status = NtCreateFile(out var handle, access, ref attributes, out _, IntPtr.Zero, 0, share, create ? 2u : 1u, options, IntPtr.Zero, 0);
+            var status = NtCreateFile(out var handle, access, ref attributes, out _, IntPtr.Zero, 0, share, disposition, options, IntPtr.Zero, 0);
             if (status < 0)
             {
                 handle?.Dispose();
@@ -668,6 +713,10 @@ internal sealed class NativeShimStage
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileWindows(string path, uint access, uint share, IntPtr security,
         uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", EntryPoint = "GetDriveTypeW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetDriveTypeWindows(string rootPath);
+    [DllImport("kernel32.dll", EntryPoint = "GetFileType", ExactSpelling = true)]
+    private static extern uint GetFileTypeWindows(SafeFileHandle handle);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle file, out ByHandleFileInformation information);
