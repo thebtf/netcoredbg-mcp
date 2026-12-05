@@ -15,12 +15,13 @@ internal sealed partial class NetCoreDbgSession
 
     private LinuxClrAttachTarget? _linuxAttachTarget;
     private LinuxClrAttachPipeLease? _linuxAttachPipes;
-    private volatile bool _linuxPassiveAdapterStopped;
+    private bool _qualifiedPassiveAdapter;
+    private volatile bool _passiveAdapterStopped;
 
     internal static bool SupportsProcessBoundAttach => OperatingSystem.IsWindows() ||
         OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
-    internal bool LinuxPassiveAdapterStopped => _linuxPassiveAdapterStopped;
+    internal bool PassiveAdapterStopped => _passiveAdapterStopped;
 
     private bool HasAttachTarget => _attachTarget is not null || _linuxAttachTarget is not null;
 
@@ -68,6 +69,7 @@ internal sealed partial class NetCoreDbgSession
                 _attachProcessId = processId,
                 _linuxAttachTarget = target,
                 _linuxAttachPipes = pipes,
+                _qualifiedPassiveAdapter = true,
             };
             adapter = null;
             target = null;
@@ -125,13 +127,18 @@ internal sealed partial class NetCoreDbgSession
         }
     }
 
+    private bool LivePassiveTargetRemainsUnowned() => _linuxAttachTarget is { } linux
+        ? linux.IsCurrent()
+        : _attachTarget is { } windows && WindowsNativeSceneProcess.IsAlive(windows) &&
+            _processTreeOwnership is WindowsProcessTreeOwnership job && job.ConfirmsOutside(windows);
+
     internal async Task RetirePassiveAttachAsync()
     {
         var acknowledged = false;
         try { acknowledged = await DisconnectAttachOnceAsync(CancellationToken.None).ConfigureAwait(false); }
         catch (Exception) { /* The target's lifetime remains the only fallback authority. */ }
 
-        if (_linuxAttachTarget is { } linux && acknowledged && AttachFrameWritten && !AttachStreamUncertain)
+        if (_qualifiedPassiveAdapter && acknowledged && AttachFrameWritten && !AttachStreamUncertain && LivePassiveTargetRemainsUnowned())
         {
             // The stock adapter has no reliable CLR-detach acknowledgement. Its own clean
             // exit can settle the MCP session without claiming to know the target's CLR state.
@@ -139,8 +146,8 @@ internal sealed partial class NetCoreDbgSession
             {
                 _input.Dispose();
                 await _process.WaitForExitAsync().WaitAsync(_stopTimeout).ConfigureAwait(false);
-                if (_process.ExitCode == 0 && !linux.IsExited && linux.IsCurrent())
-                    _linuxPassiveAdapterStopped = true;
+                if (_process.ExitCode == 0 && LivePassiveTargetRemainsUnowned())
+                    _passiveAdapterStopped = true;
             }
             catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException)
             {
@@ -148,7 +155,7 @@ internal sealed partial class NetCoreDbgSession
             }
         }
 
-        if (AttachMayHaveDispatched && !_linuxPassiveAdapterStopped)
+        if (AttachMayHaveDispatched && !_passiveAdapterStopped)
             await WaitForAttachTargetExitAsync().ConfigureAwait(false);
         await StopForOwnerAsync(CancellationToken.None).ConfigureAwait(false);
     }

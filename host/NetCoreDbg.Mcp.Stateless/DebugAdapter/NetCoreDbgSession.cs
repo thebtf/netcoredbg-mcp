@@ -807,7 +807,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             beforeAttachInitializeForTest?.Invoke(session);
             await session.InitializeProtocolAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
             if (!WindowsNativeSceneProcess.IsAlive(target)) throw new InvalidOperationException("The requested process exited before attach preparation completed.");
-            ((WindowsProcessTreeOwnership)session._processTreeOwnership!).MakeAttachPassive();
+            var ownership = (WindowsProcessTreeOwnership)session._processTreeOwnership!;
+            ownership.MakeAttachPassive();
+            if (!ownership.ConfirmsOutside(target))
+                throw new InvalidOperationException("The attach target is not separately owned from the debugger job.");
+            session._qualifiedPassiveAdapter = QualifiesWindowsPassiveAdapter(debuggerPath);
             session._attachProcessId = processId;
             session._attachTarget = target;
             target = null;
@@ -838,6 +842,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             throw;
         }
         finally { target?.Dispose(); }
+    }
+
+    private static bool QualifiesWindowsPassiveAdapter(string debuggerPath)
+    {
+        const string debuggerSha256 = "23FC802866A03C5AA02484937D61ECBCCF0CA731718D1840B0871F153340A823";
+        const string shimSha256 = "4B5D67E6325322E863E5EDEE33D2F94B83EF1178885824B65C57F7917D4970F3";
+        var debugger = Path.IsPathFullyQualified(debuggerPath) ? debuggerPath : DapLaunchEnvironment.FindExecutable(debuggerPath);
+        return debugger is not null && MatchesDigest(debugger, debuggerSha256) &&
+            MatchesDigest(Path.Combine(Path.GetDirectoryName(debugger)!, "dbgshim.dll"), shimSha256);
     }
 
     internal bool AttachMayHaveDispatched { get { lock (_cleanupGate) return _attachMayHaveDispatched; } }
@@ -5131,7 +5144,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _attachClosing = true;
                 if (_attachHandshake is { IsCompleted: false } || _attachDisconnect is { IsCompleted: false })
                     return Task.FromException(new InvalidOperationException("Attach protocol work is still pending; cleanup ownership must be retained."));
-                if (_attachMayHaveDispatched && !_linuxPassiveAdapterStopped && !AttachTargetExited)
+                if (_attachMayHaveDispatched && !_passiveAdapterStopped && !AttachTargetExited)
                     return Task.FromException(new InvalidOperationException("Attached target is live or its exit is unconfirmed; cleanup ownership must be retained."));
             }
             return _cleanupTask ??= CleanupAsync();
@@ -6162,6 +6175,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
         internal bool Contains(SafeProcessHandle process) =>
             !process.IsInvalid && IsProcessInJob(process, _job, out var inJob) && inJob;
+
+        internal bool ConfirmsOutside(SafeProcessHandle process) =>
+            !process.IsInvalid && IsProcessInJob(process, _job, out var inJob) && !inJob;
 
         internal uint ActiveProcessCount() => ActiveProcessCount(_job);
 

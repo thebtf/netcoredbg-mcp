@@ -1863,21 +1863,11 @@ def managed_attachment_transition(before: dict, attached: dict, after_stop: dict
     return "still-attached" if states[2] else "observed-detached"
 
 
-def require_unconfirmed_attach_stop(reply: tuple[bool, dict[str, Any]]) -> None:
-    _, body = reply
-    error = refusal_of(*reply)
-    require(state_event(body) == "unknown" and error in (
-        "CLR detach is unconfirmed; the attach owner is retained until safe cleanup.",
-        "CLR detach is unconfirmed; adapter cleanup completed without proving detach.",
-    ) and data_of(body).get("success") is not True,
-        "The native passive stop must not claim confirmed CLR detach")
-
-
-def require_linux_passive_stop(attach: dict, stopped: tuple[bool, dict]) -> None:
-    require(attach["managedTransition"] == "observed-detached", "The original Linux target did not prove CLR detach")
+def require_installed_passive_stop(attach: dict, stopped: tuple[bool, dict]) -> None:
+    require(attach["managedTransition"] == "observed-detached", "The original target did not prove CLR detach")
     require(refusal_of(*stopped) is None and data_of(stopped[1]).get("success") is True and
             state_event(stopped[1]) == state_event(attach["stateAfterStop"]) == "idle",
-            "The installed Linux peer did not publish a completed passive stop")
+            "The installed peer did not publish a completed passive stop")
     require(attach["adapterExitedBeforeTarget"] is True and not attach["remainingAttachScratch"],
             "The adapter or attach scratch survived the passive stop")
 
@@ -1962,14 +1952,12 @@ async def attach_sibling(
         result["afterPassiveStop"] = await sample_sibling(directory, 3, incarnation)
         result["managedTransition"] = managed_attachment_transition(
             result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation)
-        if inputs.platform == "linux-x64":
-            result["stateAfterStop"] = await state_body(peer)
-            result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
-            result["remainingAttachScratch"] = sorted(entry.name for entry in temporary.iterdir()
-                                                      if entry.is_dir() and entry.name not in scratch_before)
-            require_linux_passive_stop(result, stopped)
-        elif inputs.peer == "native":
-            require_unconfirmed_attach_stop(stopped)
+        result["stateAfterStop"] = await state_body(peer)
+        result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
+        result["remainingAttachScratch"] = (sorted(entry.name for entry in temporary.iterdir()
+                                                    if entry.is_dir() and entry.name not in scratch_before)
+                                            if inputs.platform == "linux-x64" else [])
+        require_installed_passive_stop(result, stopped)
     finally:
         (directory / "finish").touch()
         forced = False

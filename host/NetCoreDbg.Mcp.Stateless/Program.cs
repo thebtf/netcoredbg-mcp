@@ -2839,7 +2839,7 @@ internal static partial class Program
                         if (retiringOutput?.Buffer.Snapshot(false, null).Length > 0) idleGeneration.Observe("output");
                         idleGeneration.Observe("thread");
                         _legacyResources.Publish(idleGeneration);
-                        if (passiveSession.LinuxPassiveAdapterStopped && !smokeDrainPending)
+                        if (passiveSession.PassiveAdapterStopped && !smokeDrainPending)
                             return cleanupForce ? LegacyCleanupResult(cleanupObservations!, true) : LegacyResponse(new { success = true });
                         return cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")

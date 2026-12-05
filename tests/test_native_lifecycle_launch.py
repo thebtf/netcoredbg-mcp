@@ -127,30 +127,18 @@ def test_linux_attach_refusal_attests_the_original_fixture_and_idle_peer(tmp_pat
     assert checks == [1, 2] and calls == ["get_debug_state", "attach_debug", "get_debug_state"]
 
 
-@pytest.mark.parametrize("error", [
-    "CLR detach is unconfirmed; the attach owner is retained until safe cleanup.",
-    "CLR detach is unconfirmed; adapter cleanup completed without proving detach.",
-])
-def test_attached_stop_may_retain_an_owner_but_never_confirm_clr_detach(error):
-    result = {"error": error, "state": "unknown"}
-    observer.require_unconfirmed_attach_stop((False, result))
-    for wrong in ({"data": {"success": True}}, {"state": "idle"}, {"error": "CLR detach confirmed"}):
-        with pytest.raises(ValueError):
-            observer.require_unconfirmed_attach_stop((False, {**result, **wrong}))
-
-
 @pytest.mark.parametrize("difference", [None, "managedTransition", "stateAfterStop", "adapterExitedBeforeTarget", "remainingAttachScratch"])
-def test_installed_linux_idle_stop_is_not_a_substitute_for_detach_and_cleanup(difference):
+def test_installed_idle_stop_is_not_a_substitute_for_detach_and_cleanup(difference):
     facts = {"managedTransition": "observed-detached", "stateAfterStop": {"state": "idle"},
              "adapterExitedBeforeTarget": True, "remainingAttachScratch": []}
     stopped = (False, {"state": "idle", "data": {"success": True}})
     if difference is None:
-        observer.require_linux_passive_stop(facts, stopped)
+        observer.require_installed_passive_stop(facts, stopped)
     else:
         facts[difference] = {"managedTransition": "still-attached", "stateAfterStop": {"state": "running"},
                              "adapterExitedBeforeTarget": False, "remainingAttachScratch": ["owned"]}[difference]
         with pytest.raises(ValueError):
-            observer.require_linux_passive_stop(facts, stopped)
+            observer.require_installed_passive_stop(facts, stopped)
 
 
 def stop_frame(**fields):
