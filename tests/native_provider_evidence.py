@@ -1118,7 +1118,7 @@ def require_qualification_stages(stages, tools, profile, framework):
     require(not missing, f"missing mandatory provider stages: {sorted(missing)}")
 
 
-def replay_foreign_invokes(safety, origins, journal):
+def replay_foreign_invokes(safety, origins, journal, *, after_named_toggle=False):
     from .native_pattern_actions_consumer import FOREIGN_INVOKE_CASES, require_effect, require_scoped_invoke_refusal
     from .native_provider_reads_consumer import require_envelope
 
@@ -1164,10 +1164,18 @@ def replay_foreign_invokes(safety, origins, journal):
     first = positions[0]
     require(first > 0 and positions == list(range(first, first + len(positions))),
             "foreign receiver samples were not consecutive in their own journal")
+    request = min(result.values())
     prior = samples[first - 1]
-    previous_seq = prior["observation"].get("seq")
-    require(prior["label"] == "pattern-sample" and prior["nextRequest"] == min(result.values()) and
-            type(previous_seq) is int and history == list(range(previous_seq + 1, previous_seq + 1 + len(history))),
+    if after_named_toggle:
+        require(first >= 2 and prior["label"] == "named-toggle/restored-targets" and prior["nextRequest"] == request,
+                "foreign refusals did not follow the replayed name restoration")
+        prior = samples[first - 2]
+    expected_label = "named-toggle/restored" if after_named_toggle else "pattern-sample"
+    previous = prior["observation"]
+    previous_seq = previous.get("seq")
+    require(prior["label"] == expected_label and prior["nextRequest"] == request and
+            type(previous_seq) is int and history == list(range(previous_seq + 1, previous_seq + 1 + len(history))) and
+            previous.get("patternControls") == samples[first]["observation"]["patternControls"],
             "foreign receiver samples did not follow the bound preceding command")
     end = first + len(positions)
     outside = (mark for index, mark in enumerate(samples) if not first <= index < end)
@@ -1293,8 +1301,6 @@ def review_capture(output, source):
                                               bound, fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
                     journal = fixture_samples, bound
-                    if side == "candidate":
-                        side_result["foreignInvokes"] = replay_foreign_invokes(safety, origins, journal)
                     held_key = "candidate-safety/held-invoke"
                     if framework == "wpf" and profile == "primary" and side == "candidate":
                         require(held_key in safety, "missing held invoke safety observation")
@@ -1320,6 +1326,9 @@ def review_capture(output, source):
                         side_result["namedToggleFirst"] = replay_named_toggle_first(
                             stages[named_toggle], journal, originals, origin=origins[named_toggle], wire=wire)
                         named_replayed.add(named_toggle)
+                    if side == "candidate":
+                        side_result["foreignInvokes"] = replay_foreign_invokes(
+                            safety, origins, journal, after_named_toggle=named_toggle in named_replayed)
                     if framework == "wpf" and profile == "fallback" and (named_stage in stages or stamp.get("scope") == "qualification"):
                         require(named_stage in stages, "missing fallback named invocation")
                         side_result["fallbackIdless"] = replay_fallback_idless(

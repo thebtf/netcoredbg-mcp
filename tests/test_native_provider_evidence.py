@@ -341,7 +341,8 @@ def test_ordinary_reads_require_fresh_unchanged_receiver_around_the_requests(gap
             require_unchanged_read_receiver(*arguments)
 
 
-@pytest.mark.parametrize("gap", [None, "success", "activation", "between", "reused", "stale", "wrong-selector", "borrowed-window"])
+@pytest.mark.parametrize("gap", [None, "success", "activation", "between", "reused", "stale", "wrong-selector", "borrowed-window",
+                                  "after-named-restore", "after-changed-restore", "after-foreign-marker"])
 def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
     from .native_pattern_actions_consumer import FOREIGN_INVOKE_CASES
     from .native_provider_evidence import replay_foreign_invokes
@@ -375,11 +376,18 @@ def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
                         "patternControls": {"invokeCount": 4 + (gap == "activation" and changed or
                                                                   gap == "between" and key == "wrong-root")}}
             samples.append({"label": key + ":" + phase, "nextRequest": ident + offset, "observation": snapshot})
-    if gap is None:
-        assert replay_foreign_invokes(safety, origins, (samples, bound)) == {"foreign": 10, "wrong-root": 11}
+    after_named = gap in ("after-named-restore", "after-changed-restore", "after-foreign-marker")
+    if after_named:
+        samples[0]["label"] = "named-toggle/restored"
+        if gap == "after-changed-restore":
+            samples[0]["observation"]["patternControls"]["invokeCount"] = 3
+        samples.insert(1, {"label": "extra-marker" if gap == "after-foreign-marker" else "named-toggle/restored-targets",
+                           "nextRequest": 10, "observation": {"toggleIds": ["PatternToggle"]}})
+    if gap is None or gap == "after-named-restore":
+        assert replay_foreign_invokes(safety, origins, (samples, bound), after_named_toggle=after_named) == {"foreign": 10, "wrong-root": 11}
     else:
         with pytest.raises(ValueError):
-            replay_foreign_invokes(safety, origins, (samples, bound))
+            replay_foreign_invokes(safety, origins, (samples, bound), after_named_toggle=after_named)
 
 
 @pytest.mark.parametrize("gap", [None, "missing-effect", "missing-return", "extra-effect", "wrong-cancellation",
