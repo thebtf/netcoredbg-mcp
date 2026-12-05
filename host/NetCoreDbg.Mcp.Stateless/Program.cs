@@ -3064,7 +3064,8 @@ internal static partial class Program
                     GetStepInTargets => await GetStepInTargetsAsync(request, cancellationToken).ConfigureAwait(false),
                     AddBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: false, breakpointLines).ConfigureAwait(false),
                     RemoveBreakpoint => await UpdateBreakpointAsync(request, context.JsonRpcRequest.Id, cancellationToken, remove: true, breakpointLines).ConfigureAwait(false),
-                    ContinueExecution => await ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken, legacyStop).ConfigureAwait(false),
+                    ContinueExecution => await ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken, legacyStop,
+                        traceResumePending, traceResumeRevision).ConfigureAwait(false),
                     _ => throw new InvalidOperationException(),
                 };
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -3081,7 +3082,7 @@ internal static partial class Program
                     && result.StructuredContent is { } breakpointContent && breakpointContent.TryGetProperty("kind", out var breakpointKind)
                     && breakpointKind.GetString() is ("breakpoint_added" or "breakpoint_removed"))
                     _legacyUnconfirmedBreakpointFiles.Remove(breakpointFile!);
-                if (traceResumePending is not null)
+                if (traceResumePending is not null && ReferenceEquals(_legacyTraceResumePending, traceResumePending))
                 {
                     if (result.IsError != true && result.StructuredContent is { } resumeContent
                         && resumeContent.TryGetProperty("kind", out var resumeKind)
@@ -3401,7 +3402,8 @@ internal static partial class Program
             return await evaluation.ConfigureAwait(false);
         }
 
-        private async Task ProcessLegacyTraceAsync(long generation)
+        private async Task<(DapContinueResult? Next, bool Unknown)> ProcessLegacyTraceAsync(long generation,
+            DapExecutionStop? requestedStop = null, CancellationToken traceToken = default)
         {
             NetCoreDbgSession? session = null;
             SessionSlot? slot = null;
@@ -3412,24 +3414,24 @@ internal static partial class Program
             var revision = 0L;
             var counted = false;
             var close = false;
+            var callerClassifies = requestedStop is not null;
             try
             {
                 while (true)
                 {
                     Task? pendingResume;
-                    await _legacyGate.WaitAsync().ConfigureAwait(false);
+                    await _legacyGate.WaitAsync(traceToken).ConfigureAwait(false);
                     try
                     {
-                        pendingResume = _legacyTraceResumePending?.Task;
+                        pendingResume = callerClassifies ? null : _legacyTraceResumePending?.Task;
                         if (pendingResume is null)
                         {
                             if (_legacySessionGeneration != generation || _legacyStarting || _legacyStopping || _legacyTracepoints.Count == 0
                                 || _legacySessionId is not { } id || _legacyBreakpointObserverSession is not { } current
-                                || !_slots.TryGetValue(id, out slot) || current.CaptureStoppedContext() is not { } stopped
+                                || !_slots.TryGetValue(id, out slot) || current.CaptureLegacyTraceStop(requestedStop) is not { } stopped
                                 || stopped.State.StopReason != "breakpoint" || stopped.State.CurrentThreadId is not { } thread
-                                || _legacyTraceLastContext == stopped.Context) return;
-                            lease = slot.TryAcquire();
-                            if (lease is null) return;
+                                || _legacyTraceLastContext == stopped.Context) return default;
+                            if (!callerClassifies && (lease = slot.TryAcquire()) is null) return default;
                             session = current;
                             sessionId = id;
                             threadId = thread;
@@ -3445,23 +3447,23 @@ internal static partial class Program
                     await pendingResume.ConfigureAwait(false);
                 }
 
-                using var operation = CancellationTokenSource.CreateLinkedTokenSource(lease.AbortToken);
-                await session.WaitForExecutionSettlementAsync().WaitAsync(operation.Token).ConfigureAwait(false);
-                if (!session.IsStoppedContextCurrent(threadId, context)) return;
-                var stack = await session.GetCallStackAsync(threadId, 0, 1, true, operation.Token).ConfigureAwait(false);
+                var operation = lease?.AbortToken ?? traceToken;
+                await session.WaitForExecutionSettlementAsync().WaitAsync(operation).ConfigureAwait(false);
+                if (!session.IsStoppedContextCurrent(threadId, context)) return default;
+                var stack = await session.GetCallStackAsync(threadId, 0, 1, true, operation).ConfigureAwait(false);
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != context
                     || stack.Frames[0].Source is not { } source || stack.Frames[0].Line is < 1 or > int.MaxValue
-                    || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(source, out var file, requireExistingFile: false)) return;
+                    || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(source, out var file, requireExistingFile: false)) return default;
                 var frame = stack.Frames[0];
                 LegacyTracepoint[] points;
                 string? condition = null;
                 var observationRevision = 0L;
                 var mayContinue = true;
-                await _legacyGate.WaitAsync(operation.Token).ConfigureAwait(false);
+                await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
                 try
                 {
-                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context) || revision != _legacyTraceRevision) return;
-                    if (!IsLegacyTraceSourceConfirmed(file)) return;
+                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context) || revision != _legacyTraceRevision) return default;
+                    if (!IsLegacyTraceSourceConfirmed(file)) return default;
                     mayContinue = !_legacyTracePauseVeto;
                     points = WithLegacyBreakpointState(() =>
                     {
@@ -3469,20 +3471,20 @@ internal static partial class Program
                         return _legacyTracepoints.Where(point => LegacyTraceObservationCurrent(point) && _legacyBreakpointPathComparer.Equals(point.File, file)
                             && (point.DapLine ?? point.Line) == frame.Line).ToArray();
                     });
-                    if (points.Length == 0) return;
+                    if (points.Length == 0) return default;
                     var physicalLine = points[0].Line;
                     if (points.Any(point => point.Line != physicalLine) || !session.LegacyBreakpointEventsComplete
-                        || _legacyFunctionBreakpoints.Count != 0) return;
+                        || _legacyFunctionBreakpoints.Count != 0) return default;
                     foreach (var point in _legacyTracepoints)
                         if (_legacyBreakpointPathComparer.Equals(point.File, file)
-                            && (!LegacyTraceObservationCurrent(point) || ((point.DapLine ?? point.Line) == frame.Line && point.Line != physicalLine))) return;
+                            && (!LegacyTraceObservationCurrent(point) || ((point.DapLine ?? point.Line) == frame.Line && point.Line != physicalLine))) return default;
                     foreach (var groupPoint in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
                     {
                         var sameFile = _legacyBreakpointPathComparer.Equals(groupPoint.File, file);
                         if (!sameFile && !_legacyBreakpointPathComparer.Equals(Path.GetFileName(groupPoint.File), Path.GetFileName(file))) continue;
-                        if (!groupPoint.Verified) return;
+                        if (!groupPoint.Verified) return default;
                         if ((groupPoint.DapLine ?? groupPoint.Line) != frame.Line) continue;
-                        if (!sameFile || groupPoint.Line != physicalLine) return;
+                        if (!sameFile || groupPoint.Line != physicalLine) return default;
                         mayContinue = false;
                     }
                     foreach (var user in _legacyBreakpoints)
@@ -3490,9 +3492,9 @@ internal static partial class Program
                         var sameFile = _legacyBreakpointPathComparer.Equals(user.File, file);
                         if (!sameFile && !_legacyBreakpointPathComparer.Equals(Path.GetFileName(user.File), Path.GetFileName(file))) continue;
                         if (!_legacyBreakpointObservations.TryGetValue(user.Incarnation, out var observed) || !observed.Verified)
-                            return;
+                            return default;
                         if ((observed.DapLine ?? user.Line) != frame.Line) continue;
-                        if (!sameFile || user.Line != physicalLine) return;
+                        if (!sameFile || user.Line != physicalLine) return default;
                         if (string.IsNullOrEmpty(user.Condition) || !string.IsNullOrEmpty(user.HitCondition))
                             mayContinue = false;
                         else condition = user.Condition;
@@ -3503,10 +3505,10 @@ internal static partial class Program
 
                 if (mayContinue && condition is not null)
                 {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation);
                     timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
                     var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, condition, revision, observationRevision, timeout.Token).ConfigureAwait(false);
-                    if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return; }
+                    if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
                     mayContinue = result is { Outcome: DapEvaluateOutcome.Success, Type: "bool", Result: "false" };
                 }
 
@@ -3519,11 +3521,11 @@ internal static partial class Program
                     else
                     {
                         point.LastHit = now;
-                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation);
                         timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
                         var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, point.Expression, revision, observationRevision, timeout.Token).ConfigureAwait(false);
                         if (result is null) { mayContinue = false; break; }
-                        if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return; }
+                        if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
                         if (result.Outcome != DapEvaluateOutcome.Success) { mayContinue = false; value = "<error: evaluation failed>"; }
                         else value = result.Result ?? string.Empty;
                         if (Encoding.UTF8.GetByteCount(value) > 16 * 1024) value = "<result exceeds limit>";
@@ -3531,18 +3533,18 @@ internal static partial class Program
                     entries.Add(new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency, point.File, point.Line, point.Expression, value, threadId, point.Id));
                 }
 
-                await _legacyGate.WaitAsync(operation.Token).ConfigureAwait(false);
+                await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
                 Task<DapContinueResult>? continuation = null;
                 try
                 {
-                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context)) return;
+                    if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context)) return default;
                     if (revision != _legacyTraceRevision || _legacyTracePauseVeto) mayContinue = false;
                     if (mayContinue && _legacyBreakpointGate.Wait(0))
                     {
                         try
                         {
                             var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation.Token);
+                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation, classifyLegacyTrace: callerClassifies);
                             await admitted.Task.ConfigureAwait(false);
                         }
                         finally { _legacyBreakpointGate.Release(); }
@@ -3559,12 +3561,16 @@ internal static partial class Program
                 {
                     var result = await continuation.ConfigureAwait(false);
                     close = result.RequiresDrain;
+                    return (result, false);
                 }
+                return default;
             }
             catch (Exception exception)
             {
                 close |= session?.RequiresInspectionDrain() == true || exception is DapContinueCanceledException { RequiresDrain: true }
                     || exception is not OperationCanceledException;
+                if (callerClassifies && exception is OperationCanceledException && traceToken.IsCancellationRequested) throw;
+                return (null, close);
             }
             finally
             {
@@ -3575,7 +3581,7 @@ internal static partial class Program
                     finally { _legacyGate.Release(); }
                 }
                 lease?.Dispose();
-                if (close && slot is not null) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (!callerClassifies && close && slot is not null) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
             }
         }
 
@@ -7433,11 +7439,68 @@ internal static partial class Program
             }
         }
 
+        private async Task<long?> SettleLegacyContinueAdmissionAsync(NetCoreDbgSession session, DapContinueResult result,
+            TaskCompletionSource<bool>? pending, long pauseRevision)
+        {
+            await _legacyGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var current = ReferenceEquals(_legacyBreakpointObserverSession, session) && !_legacyStopping;
+                if (pending is not null && ReferenceEquals(_legacyTraceResumePending, pending))
+                {
+                    if (current && pauseRevision == _legacyTracePauseRevision
+                        && (result.Outcome is DapContinueOutcome.Stopped or DapContinueOutcome.Terminal
+                            || result.Outcome == DapContinueOutcome.TimedOut && result.Acknowledged))
+                        _legacyTracePauseVeto = false;
+                    _legacyTraceResumePending = null;
+                    pending.TrySetResult(true);
+                }
+                return current && _legacyTracepoints.Count != 0 ? _legacySessionGeneration : null;
+            }
+            finally { _legacyGate.Release(); }
+        }
+
+        private async Task<(DapContinueResult Outcome, bool Unknown)> FollowLegacyTraceContinuesAsync(long generation,
+            NetCoreDbgSession session, DapContinueResult result, long started, CancellationToken operationToken)
+        {
+            var remaining = TimeSpan.FromSeconds(30) - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) return (result, false);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
+            deadline.CancelAfter(remaining);
+            while (result is { Outcome: DapContinueOutcome.Stopped, Reason: "breakpoint", Stop: { } stop })
+            {
+                DapContinueResult? next;
+                bool unknown;
+                try
+                {
+                    (next, unknown) = await ProcessLegacyTraceAsync(generation, stop, deadline.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException exception) when (!operationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+                {
+                    if (session.RequiresInspectionDrain() || exception is DapContinueCanceledException { RequiresDrain: true })
+                        return (result, true);
+                    if (session.IsExecutionStopCurrent(stop)) return (result, false);
+                    return (new DapContinueResult(DapContinueOutcome.TimedOut, stop.ThreadId, Acknowledged: true), false);
+                }
+                if (unknown) return (result, true);
+                if (next is { Outcome: not DapContinueOutcome.Refused })
+                {
+                    result = next;
+                    continue;
+                }
+                if (session.IsExecutionStopCurrent(stop)) return (result, false);
+                return (DapContinueResult.Refused, false);
+            }
+            return (result, false);
+        }
+
         private async ValueTask<CallToolResult> ContinueAsync(
             CallToolRequestParams request,
             RequestId requestId,
             CancellationToken cancellationToken,
-            LegacyExecutionObservation? legacyStop = null)
+            LegacyExecutionObservation? legacyStop = null,
+            TaskCompletionSource<bool>? pendingResume = null,
+            long pauseRevision = 0)
         {
             if (!TryReadContinueArguments(request.Arguments, out var arguments))
             {
@@ -7469,8 +7532,27 @@ internal static partial class Program
                     return NotFound();
                 }
 
-                var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token).ConfigureAwait(false);
+                var started = Stopwatch.GetTimestamp();
+                var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token,
+                    classifyLegacyTrace: legacyStop is not null).ConfigureAwait(false);
                 closeAfterLease = continued.RequiresDrain;
+                if (legacyStop is not null)
+                {
+                    var generation = await SettleLegacyContinueAdmissionAsync(session, continued, pendingResume, pauseRevision).ConfigureAwait(false);
+                    if (generation is { } ownerGeneration && continued is { Reason: "breakpoint", Stop: not null })
+                    {
+                        var result = await FollowLegacyTraceContinuesAsync(ownerGeneration, session, continued, started,
+                            operation.Token).ConfigureAwait(false);
+                        if (result.Unknown)
+                        {
+                            closeAfterLease = true;
+                            operation.Token.ThrowIfCancellationRequested();
+                            return Error("dap_continue_protocol_error", "DAP_CONTINUE_PROTOCOL_ERROR");
+                        }
+                        continued = result.Outcome;
+                        closeAfterLease = continued.RequiresDrain;
+                    }
+                }
                 if (legacyStop is not null && continued.Stop is { } stopped)
                     await legacyStop.ReadAsync(session, stopped, slot.FrameSource, operation.Token, callerCancellation.Token).ConfigureAwait(false);
                 return continued.Outcome switch
@@ -7492,6 +7574,7 @@ internal static partial class Program
             }
             catch (OperationCanceledException) when (callerCancellation.IsCancellationRequested)
             {
+                closeAfterLease |= session.RequiresInspectionDrain();
                 throw;
             }
             catch (OperationCanceledException) when (lease.AbortToken.IsCancellationRequested)

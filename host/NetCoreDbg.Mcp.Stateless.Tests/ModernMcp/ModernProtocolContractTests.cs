@@ -4654,13 +4654,8 @@ public sealed class ModernProtocolContractTests
             }
             Assert.DoesNotContain(await driver.ReadNativeActionsAsync(), static action => action.Command == "continue");
             var resumed = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject { ["thread_id"] = 1 }, owner);
-            Assert.Equal("stopped", resumed["state"]?.GetValue<string>());
-            Assert.Equal("breakpoint", resumed["reason"]?.GetValue<string>());
-            while ((await driver.ReadNativeActionsAsync()).Count(static action => action.Command == "continue") < 2)
-                await Task.Delay(25, deadline.Token);
+            Assert.Equal("terminated", resumed["state"]?.GetValue<string>());
             Assert.Equal(2, (await driver.ReadNativeActionsAsync()).Count(static action => action.Command == "continue"));
-            while ((await LegacyConsoleCallAsync(driver, "get_debug_state", new JsonObject(), owner))["state"]?.GetValue<string>() != "terminated")
-                await Task.Delay(25, deadline.Token);
         }
         finally
         {
@@ -4988,6 +4983,52 @@ public sealed class ModernProtocolContractTests
             Assert.Equal(visibleLine, actual["data"]?["frames"]?[0]?["line"]?.GetValue<int>());
         }
         finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes()
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+        var owner = new JsonObject { ["muxSessionId"] = "trace-continue-cancel-owner" };
+        Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
+        {
+            ["file"] = source,
+            ["line"] = 2,
+            ["expression"] = "fixture:hold",
+        }, owner))["data"]?["id"]);
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var pending = driver.CallToolRawAsync("continue_execution", new JsonObject(), owner,
+                new RequestId("cancel-continue-at-trace"), cancellation.Token, timeout: TimeSpan.FromSeconds(12));
+            await driver.WaitForFixtureRecordAsync("evaluate-response-gated", deadline.Token);
+            Assert.False(pending.IsCompleted);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pending);
+            await driver.WaitForFixtureRecordAsync("disconnect-response", deadline.Token);
+            var actions = await driver.ReadNativeActionsAsync();
+            Assert.Single(actions, action => action.Command == "continue");
+            Assert.Single(actions, action => action.Command == "evaluate");
+        }
+        finally
+        {
+            driver.ReleaseStackTraceResponse();
+            await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
+        }
     }
 
     [Fact]
