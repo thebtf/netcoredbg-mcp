@@ -282,6 +282,9 @@ UIA_E_ELEMENTNOTAVAILABLE = -2147220991
 INVALID_SELECTION_MODE_ERROR = "FlaUI bridge error: Internal error: Unknown multi_select mode. Use 'replace' or 'add'."
 AMBIGUOUS_READ = {"automation_id": "AmbiguousReadMarker", "root_id": "AmbiguousReadScope"}
 FIRST_MATCH_NAMES = ("First scoped match", "Second scoped match")
+NAMED_TOGGLE_SELECTOR = {"name": "Pattern option", "control_type": "CheckBox"}
+SCOPED_NAMED_TOGGLE_SELECTOR = {**NAMED_TOGGLE_SELECTOR, "root_id": "PatternGroup"}
+NAMED_TOGGLE_STAGE = "tool:ui_toggle/named-first"
 EMPTY_SELECTION_ID = "PatternEmptyList"
 MISSING_SELECTION_ID = "MissingPatternList"
 PROVIDER_BOUNDARY_REQUESTS = {
@@ -421,6 +424,47 @@ async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *
         recorder.record(key, "exact request and unchanged independent boundary receiver", {"cases": facts}, calls)
     foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
     witness_log(decoy.directory, "after-provider-boundaries", foreign, next_request=wire.next_id)
+
+
+def require_named_toggle_witness(observed, bound, *, shared):
+    require_invoke_window(observed, bound)
+    require(type(observed.get("readerPid")) is int and observed["readerPid"] > 0 and observed["readerPid"] != bound["pid"] and
+            observed.get("toggleIds") == ([TOGGLE, "PatternTriState"] if shared else [TOGGLE]),
+            "independent UIA client did not establish the ordered distinct-ID Toggle receivers")
+
+
+def named_toggle_facts(reply, before, after):
+    from .native_provider_reads_consumer import require_envelope
+
+    require_envelope(reply, "running")
+    require(before["input"] == after["input"], "named Toggle emitted input")
+    require_effect(before["patternControls"], after["patternControls"], "ui_toggle")
+    return {"reply": toggle_result(reply.body, after["patternControls"]),
+            "firstChecked": after["patternControls"]["checked"],
+            "secondState": after["patternControls"]["edges"]["triState"]}
+
+
+async def observe_named_toggle_first(wire, recorder, directory, bound, decoy):
+    oracle = PatternOracle(directory, recorder.framework, edges=True)
+    oracle.sequence = read_observation(directory)["seq"]
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-named-toggle", witness[1], next_request=wire.next_id)
+    before = await oracle.snapshot(bound, wire.next_id, label="named-toggle/before", action="share-toggle-name")
+    matching = await inspect_owned_patterns(bound, proof="ToggleNames")
+    require_named_toggle_witness(matching, bound, shared=True)
+    witness_log(directory, "named-toggle/targets", matching, next_request=wire.next_id)
+    reply = await call(wire, "ui_toggle", SCOPED_NAMED_TOGGLE_SELECTOR)
+    after = await oracle.snapshot(bound, wire.next_id, label="named-toggle/after")
+    facts = named_toggle_facts(reply, before, after)
+    restored = await oracle.snapshot(bound, wire.next_id, label="named-toggle/restored", action="restore-toggle-name")
+    require(restored["input"] == after["input"] and restored["patternControls"] == after["patternControls"],
+            "restoring the automation name changed a receiver")
+    restored_names = await inspect_owned_patterns(bound, proof="ToggleNames")
+    require_named_toggle_witness(restored_names, bound, shared=False)
+    witness_log(directory, "named-toggle/restored-targets", restored_names, next_request=wire.next_id)
+    final = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-named-toggle", final, next_request=wire.next_id)
+    recorder.record(NAMED_TOGGLE_STAGE, "both candidates eligible; only the released first matching receiver toggled", facts, [reply])
 
 
 async def observe_unreadable_selector(wire, recorder, oracle, bound):
@@ -1475,7 +1519,8 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
                                        "receiverDelta": current["invokeCount"] - previous["invokeCount"]})
             previous = current
     if not selection_only and not invoke_only:
-        previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, expand_only=controls_only)
+        previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope,
+                                          expand_only=controls_only, named_toggle=assembled)
         previous = await observe_range(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, recorder.framework)
     if not invoke_only and not controls_only:
         previous = await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side,
@@ -1533,8 +1578,9 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
 
 
 
-async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, *, expand_only=False):
+async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, *, expand_only=False, named_toggle=False):
     actions = [] if expand_only else [
+        *([("ui_toggle", NAMED_TOGGLE_SELECTOR, None)] if named_toggle else []),
         (
             "ui_toggle",
             {

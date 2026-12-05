@@ -33,6 +33,7 @@ internal sealed class PatternScene
     private readonly NativeDiscoveryFixture.PatternCounters _events = new();
 
     private readonly Func<JsonObject>? _edges;
+    private readonly CheckBox? _triState;
     internal GroupBox Root { get; } = new() { Header = "Patterns" };
 
     internal PatternScene(string? oracle = null, Guid? heldInvoke = null)
@@ -95,6 +96,7 @@ internal sealed class PatternScene
         if (NativeDiscoveryFixture.PatternCounters.EdgeSceneEnabled)
         {
             var tri = new CheckBox { Content = "Three states", IsThreeState = true, IsChecked = true };
+            _triState = tri;
             AutomationProperties.SetAutomationId(tri, "PatternTriState");
             var progress = new ProgressBar { Minimum = 0, Maximum = 10, Value = 4, Height = 10 };
             AutomationProperties.SetAutomationId(progress, "PatternReadOnlyRange");
@@ -121,6 +123,13 @@ internal sealed class PatternScene
     }
 
     internal void ExpandBranch() => _branch.IsExpanded = true;
+
+    internal bool SetSharedToggleName(bool shared)
+    {
+        if (_triState is not { } tri) return false;
+        AutomationProperties.SetName(tri, shared ? AutomationProperties.GetName(_toggle) : string.Empty);
+        return true;
+    }
 
     private sealed class EmptySelectionList : ListBox
     {

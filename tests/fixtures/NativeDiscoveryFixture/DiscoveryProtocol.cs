@@ -60,6 +60,8 @@ public static class DiscoveryContract
     public const string PatternSample = "pattern-sample";
     public const string AddPatternDuplicate = "add-pattern-duplicate";
     public const string AddAmbiguousRead = "add-ambiguous-read";
+    public const string ShareToggleName = "share-toggle-name";
+    public const string RestoreToggleName = "restore-toggle-name";
     public const string ArmSelectorFault = "arm-selector-fault";
     public const string DisarmSelectorFault = "disarm-selector-fault";
     public const string ExpandDuplicateBranches = "expand-duplicate-branches";
@@ -583,6 +585,8 @@ public static class DiscoveryCommands
         DiscoveryContract.PatternSample,
         DiscoveryContract.AddPatternDuplicate,
         DiscoveryContract.AddAmbiguousRead,
+        DiscoveryContract.ShareToggleName,
+        DiscoveryContract.RestoreToggleName,
         DiscoveryContract.ArmSelectorFault,
         DiscoveryContract.DisarmSelectorFault,
         DiscoveryContract.ExpandDuplicateBranches,

@@ -36,6 +36,8 @@ def stage_for(key):
         return "duplicate-actions"
     if key == "candidate-safety/idless-invoke":
         return "named"
+    if key == "tool:ui_toggle/named-first":
+        return "named-toggle"
     if key == "tool:ui_invoke/idless-name":
         return "fallback-idless"
     if key == "candidate-safety/fallback-idless-stale":
@@ -591,6 +593,38 @@ def replay_provider_boundary_stage(rows, origins, originals, journal, side, *, w
     return result, (start, end)
 
 
+def replay_named_toggle_first(row, journal, originals, *, origin, wire):
+    from .native_pattern_actions_consumer import (SCOPED_NAMED_TOGGLE_SELECTOR, named_toggle_facts,
+                                                 require_named_toggle_witness)
+
+    pair, = row["calls"]
+    ident = pair["request"]["id"]
+    require(pair["request"]["params"] == {"name": "ui_toggle", "arguments": SCOPED_NAMED_TOGGLE_SELECTOR} and
+            origin == {"firstRequest": ident, "nextStageRequest": ident + 1, "requestIds": [ident]},
+            "named first-match Toggle did not reach its exact original bracket")
+    require_serial_provider_calls(wire, originals, [ident], "named Toggle did not occur serially")
+    samples, bound = journal
+    marks = [mark for mark in samples if mark["label"].startswith("named-toggle/")]
+    require([mark["label"] for mark in marks] == ["named-toggle/" + step for step in (
+                "before", "targets", "after", "restored", "restored-targets")] and
+            [mark["nextRequest"] for mark in marks] == [ident, ident, ident + 1, ident + 1, ident + 1],
+            "the two eligible toggles were not measured around the original request")
+    before, matches, after, restored, restored_matches = [mark["observation"] for mark in marks]
+    elsewhere = {mark["observation"].get("seq") for mark in samples if not mark["label"].startswith("named-toggle/")}
+    require(before["seq"] < after["seq"] < restored["seq"] and not elsewhere.intersection(
+                (before["seq"], after["seq"], restored["seq"])), "named Toggle reused or reordered fixture samples")
+    for sample in (before, after, restored):
+        actual = state(sample, required=("main",))
+        require(all(actual[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                "named Toggle sample changed its bound receiver")
+    require_named_toggle_witness(matches, bound, shared=True)
+    require_named_toggle_witness(restored_matches, bound, shared=False)
+    require(restored["patternControls"] == after["patternControls"], "restoring the automation name changed a receiver")
+    facts = named_toggle_facts(released_provider_call(pair), before, after)
+    require(row["facts"] == facts, "named Toggle facts differ from original receiver evidence")
+    return facts
+
+
 def replay_fallback_idless(row, journal, originals, *, origin, wire, stale=False):
     from .native_pattern_actions_consumer import FALLBACK_IDLESS_SELECTOR, fallback_idless_facts
 
@@ -712,6 +746,9 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
             group = "selection" if name == "ui_select_items" else "range"
             require(exact_json([pair["request"]["params"] for pair in row["calls"]], expected),
                     f"missing or reordered {group} edge requests, or incorrect JSON operand types")
+        if qualifying and not edge and name == "ui_toggle":
+            require(any(pair["request"]["params"] == {"name": name, "arguments": patterns.NAMED_TOGGLE_SELECTOR}
+                        for pair in row["calls"]), "no effective name-and-type Toggle without an ID or XPath")
         reconstructed = []
         for pair in row["calls"]:
             request = pair["request"]
@@ -1041,7 +1078,8 @@ def require_qualification_stages(stages, tools, profile, framework):
         required.update(("selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"))
     if framework == "wpf":
         if profile == "primary":
-            required.update(("provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection"))
+            required.update(("provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection",
+                             "tool:ui_toggle/named-first"))
         else:
             from .native_provider_reads_consumer import FALLBACK_SCOPED_TEXT_MISSES
 
@@ -1246,6 +1284,12 @@ def review_capture(output, source):
                         require(not boundary_rows, "unexpected primary WPF provider boundary witness")
                     named_stage, stale_stage = "tool:ui_invoke/idless-name", "candidate-safety/fallback-idless-stale"
                     named_replayed = set()
+                    named_toggle = "tool:ui_toggle/named-first"
+                    if named_toggle in stages:
+                        require(framework == "wpf" and profile == "primary", "wrong same-name Toggle receipt profile")
+                        side_result["namedToggleFirst"] = replay_named_toggle_first(
+                            stages[named_toggle], journal, originals, origin=origins[named_toggle], wire=wire)
+                        named_replayed.add(named_toggle)
                     if framework == "wpf" and profile == "fallback" and (named_stage in stages or stamp.get("scope") == "qualification"):
                         require(named_stage in stages, "missing fallback named invocation")
                         side_result["fallbackIdless"] = replay_fallback_idless(

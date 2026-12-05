@@ -874,6 +874,7 @@ def test_single_framework_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_pat
     ("primary", "edges/tool:ui_toggle"), ("primary", "selector-precedence/tool:ui_read_text"),
     ("primary", "selectors/tool:ui_read_text/empty-text"),
     ("primary", "provider-boundaries/first-match"), ("primary", "provider-boundaries/invalid-mode"),
+    ("primary", "tool:ui_toggle/named-first"),
     ("fallback", "selectors/tool:ui_property/present-empty-marker"),
     ("fallback", "tool:ui_read_text/missing-root"), ("fallback", "tool:ui_read_text/missing-child"),
 ])
@@ -890,7 +891,8 @@ def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_
     ]
     if profile == "primary":
         names += ["selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text",
-                  "provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection"]
+                  "provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection",
+                  "tool:ui_toggle/named-first"]
     else:
         names += ["tool:ui_read_text/missing-root", "tool:ui_read_text/missing-child"]
     if missing:
@@ -1167,6 +1169,54 @@ def test_fallback_named_replay_requires_one_owned_effect_and_no_input(stale, gap
     else:
         with pytest.raises(ValueError, match="unexpected original request or retry" if gap == "extra-retry" else None):
             replay_fallback_idless(*args, origin=origin, wire=wire, stale=stale)
+
+
+@pytest.mark.parametrize("gap", [None, "reversed", "wrong-receiver", "competitor-effect", "retry", "invalid-restoration"])
+def test_named_toggle_uses_first_distinct_id_and_preserves_competitor(gap):
+    from .native_pattern_actions_consumer import SCOPED_NAMED_TOGGLE_SELECTOR, TOGGLE
+    from .native_provider_evidence import replay_named_toggle_first
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 19}
+    bound = state(fixture, required=("main",))
+    original = {"checked": False, "checkedCount": 0, "edges": {"triState": "On", "triTransitions": 0}}
+    changed = {**original, "checked": True, "checkedCount": 1}
+    after = deepcopy(changed)
+    if gap == "competitor-effect":
+        after["edges"]["triState"] = "Indeterminate"
+        after["edges"]["triTransitions"] = 1
+    proof = {"pid": bound["pid"], "started": bound["started"], "hwnd": bound["windows"]["main"]["hwnd"], "readerPid": 99}
+    ids = [TOGGLE, "PatternTriState"]
+    if gap == "reversed":
+        ids.reverse()
+    def observe(seq, controls):
+        return {**fixture, "seq": seq, "patternControls": controls}
+    marks = [("before", 10, observe(20, original)), ("targets", 10, {**proof, "toggleIds": ids}),
+             ("after", 11, observe(21, after)), ("restored", 11, observe(22, after)),
+             ("restored-targets", 11, {**proof, "toggleIds": ids if gap == "invalid-restoration" else [TOGGLE]})]
+    samples = [{"label": "named-toggle/" + name, "nextRequest": ident, "observation": sample} for name, ident, sample in marks]
+    answer = {"toggled": True, "newState": "On", "automationId": TOGGLE, "name": "Pattern option", "controlType": "CheckBox"}
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_toggle", "arguments": SCOPED_NAMED_TOGGLE_SELECTOR}
+    pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
+        **answer, "automationId": "PatternTriState" if gap == "wrong-receiver" else TOGGLE}})
+    calls = [pair]
+    origin = {"firstRequest": 10, "nextStageRequest": 11, "requestIds": [10]}
+    if gap == "retry":
+        extra = deepcopy(pair)
+        extra["request"]["id"] = extra["response"]["id"] = 11
+        calls.append(extra)
+        origin["nextStageRequest"] = 12
+    wire = [{"direction": direction, "text": json.dumps(call[field])} for call in calls
+            for direction, field in (("sent", "request"), ("received", "response"))]
+    facts = {"reply": answer, "firstChecked": True, "secondState": "On"}
+    args = ({"calls": [pair], "facts": facts}, (samples, bound), original_tool_pairs(wire))
+    if gap is None:
+        assert replay_named_toggle_first(*args, wire=wire, origin=origin) == facts
+    else:
+        with pytest.raises(ValueError):
+            replay_named_toggle_first(*args, wire=wire, origin=origin)
 
 
 def test_unlisted_provider_request_inside_the_decoy_bracket_is_rejected():

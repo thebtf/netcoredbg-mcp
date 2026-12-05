@@ -1048,6 +1048,8 @@ async def journey(
                            check_envelope=require_envelope, assembled=assembled, reference_site_packages=reference_site_packages)
     if assembled:
         await patterns.observe_pattern_edges(wire, recorder, oracle_dir, main_state, decoy, fallback, assembled=True)
+    if assembled and framework == "wpf" and not fallback:
+        await patterns.observe_named_toggle_first(wire, recorder, oracle_dir, main_state, decoy)
     if assembled and side == "candidate":
         await patterns.observe_foreign_invoke(wire, recorder, oracle_dir, main_state, decoy)
     if assembled and side == "candidate" and framework == "winforms" and not fallback:

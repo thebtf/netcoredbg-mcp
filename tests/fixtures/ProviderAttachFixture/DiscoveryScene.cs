@@ -443,6 +443,10 @@ internal sealed class DiscoveryScene
                 readRoot.Children.Add(_ambiguousReadGroup);
                 readRoot.UpdateLayout();
                 return true;
+            case DiscoveryContract.ShareToggleName:
+            case DiscoveryContract.RestoreToggleName:
+                return _patterns?.SetSharedToggleName(command.Action == DiscoveryContract.ShareToggleName) == true
+                    || Refuse("no three-state toggle for the name witness");
             case DiscoveryContract.ArmSelectorFault:
                 if (_selectorFault is not { Armed: false }) return Refuse("no unarmed selector witness");
                 _selectorFault.Armed = true;

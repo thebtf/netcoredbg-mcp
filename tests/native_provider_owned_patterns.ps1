@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][Int64]$WindowHandle,
     [switch]$SelectorFault,
     [switch]$ReadMatches,
-    [switch]$EmptySelection
+    [switch]$EmptySelection,
+    [switch]$ToggleNames
 )
 
 $ErrorActionPreference = 'Stop'
@@ -139,6 +140,30 @@ if ($SelectorFault)
     $report['rootId'] = $roots[0].Current.AutomationId
     $report['readMatches'] = $names
     $report['windowMatches'] = $all
+} elseif ($ToggleNames)
+{
+    $element = [Windows.Automation.AutomationElement]
+    $scope = [Windows.Automation.TreeScope]::Descendants
+    $roots = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, 'PatternGroup'))
+    if ($roots.Count -ne 1 -or $roots[0].Current.ProcessId -ne $TargetPid)
+    {
+        throw 'The Toggle scope is not uniquely owned.'
+    }
+    $name = [Windows.Automation.PropertyCondition]::new($element::NameProperty, 'Pattern option')
+    $type = [Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, [Windows.Automation.ControlType]::CheckBox)
+    $report['readerPid'] = $PID
+    $report['toggleIds'] = @(
+        foreach ($toggle in $roots[0].FindAll($scope, [Windows.Automation.AndCondition]::new($name, $type)))
+        {
+            $pattern = $null
+            if ($toggle.Current.ProcessId -ne $TargetPid -or -not $toggle.Current.IsEnabled -or
+                -not $toggle.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern))
+            {
+                throw 'Name witness found a foreign, disabled, or unsupported toggle.'
+            }
+            $toggle.Current.AutomationId
+        }
+    )
 } elseif ($EmptySelection)
 {
     $property = [Windows.Automation.AutomationElement]::AutomationIdProperty
@@ -149,9 +174,9 @@ if ($SelectorFault)
         throw 'The empty selection list is not uniquely owned.'
     }
     $report['emptyList'] = [ordered]@{ id = $lists[0].Current.AutomationId; type = $lists[0].Current.ControlType.ProgrammaticName;
-                                     children = $lists[0].FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition).Count }
-}
-else
+        children = $lists[0].FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition).Count
+    }
+} else
 {
     $report['button'] = Get-NamedReceiver 'PatternInvoke' 'Pattern action' ([Windows.Automation.InvokePattern]::Pattern)
 }
