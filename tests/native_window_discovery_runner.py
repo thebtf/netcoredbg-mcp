@@ -262,7 +262,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
-                      archive_held_invoke=False):
+                      archive_held_invoke=False, reference_command=None):
+    require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
             from .native_window_fallback_consumer import fallback_journey as journey
@@ -283,7 +284,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
-        command = [host, "--project", fixture.parent]
+        command = [*(reference_command or (host,)), "--project", fixture.parent]
     holds_reply = archive_held_invoke or os.environ.get("PROVIDER_SLICE") in ("invoke-reply-loss", "invoke-cancel")
     shares = {"peer": {}, "decoy": {}}
     frames = []

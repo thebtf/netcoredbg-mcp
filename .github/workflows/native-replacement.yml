@@ -175,6 +175,7 @@ on:
             selection-removal,
             sibling-window,
             avalonia-selection,
+            avalonia-reference-empty,
             duplicate-ids,
           ]
       snapshot_case:
@@ -1371,17 +1372,21 @@ jobs:
           if (-not (Test-Path -LiteralPath $scratch -PathType Container)) {
             throw "This run's scratch is missing: $scratch"
           }
-          $bundle = Join-Path $scratch 'bundle'
-          dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$bundle" -nr:false
-          $package = Join-Path $scratch 'netcoredbg-mcp-native-windows-x64.zip'
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          [System.IO.Compression.ZipFile]::CreateFromDirectory($bundle, $package, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($package)
-          try { $entries = @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
-          foreach ($required in 'NetCoreDbg.Mcp.Stateless.exe', 'coreclr.dll', 'bridge/FlaUIBridge.exe') {
-            if ($entries -cnotcontains $required) { throw "The native package is missing $required." }
+          $wheelOnly = $env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'owned-reads' -and $env:PROVIDER_SLICE -eq 'avalonia-reference-empty'
+          if (-not $wheelOnly) {
+            $bundle = Join-Path $scratch 'bundle'
+            dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$bundle" -nr:false
+            $package = Join-Path $scratch 'netcoredbg-mcp-native-windows-x64.zip'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::CreateFromDirectory($bundle, $package, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($package)
+            try { $entries = @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
+            foreach ($required in 'NetCoreDbg.Mcp.Stateless.exe', 'coreclr.dll', 'bridge/FlaUIBridge.exe') {
+              if ($entries -cnotcontains $required) { throw "The native package is missing $required." }
+            }
+            "PARITY_PACKAGE=$package" >> $env:GITHUB_ENV
+            Write-Host "Package $package holds $($entries.Count) entries"
           }
-          "PARITY_PACKAGE=$package" >> $env:GITHUB_ENV
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -eq 'required-fields') { return }
           $download = Join-Path $scratch 'netcoredbg-win64.zip'
           Invoke-WebRequest 'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip' -OutFile $download -TimeoutSec 90
@@ -1393,7 +1398,7 @@ jobs:
           $adapter = @(Get-ChildItem -LiteralPath $stock -File -Recurse -Filter netcoredbg.exe)
           if ($adapter.Count -ne 1) { throw 'Expected exactly one stock adapter executable.' }
           "PARITY_DEBUGGER=$($adapter[0].FullName)" >> $env:GITHUB_ENV
-          Write-Host "Package $package holds $($entries.Count) entries; stock adapter is $($adapter[0].FullName)"
+          Write-Host "Stock adapter is $($adapter[0].FullName)"
 
       - name: Read the numeric identity of this running job
         shell: pwsh
@@ -1480,6 +1485,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'Window discovery requires an isolated interactive desktop.' }
           $scratch = $env:PARITY_SCRATCH
+          if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'owned-reads' -and $env:PROVIDER_SLICE -eq 'avalonia-reference-empty') {
+            dotnet publish tests/fixtures/AvaloniaSmokeApp/AvaloniaSmokeApp.csproj -c Debug -o (Join-Path $scratch 'AvaloniaSmokeApp')
+            return
+          }
           if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named')) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
@@ -1514,7 +1523,7 @@ jobs:
           }
 
       - name: Check provider action contracts without opening a window
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'wpf-assembled' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss' && inputs.provider_slice != 'invoke-cancel' && inputs.provider_slice != 'first-named' && inputs.provider_slice != 'selection-removal' && inputs.provider_slice != 'sibling-window' && inputs.provider_slice != 'avalonia-selection' && inputs.provider_slice != 'required-fields'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'wpf-assembled' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss' && inputs.provider_slice != 'invoke-cancel' && inputs.provider_slice != 'first-named' && inputs.provider_slice != 'selection-removal' && inputs.provider_slice != 'sibling-window' && inputs.provider_slice != 'avalonia-selection' && inputs.provider_slice != 'required-fields' && inputs.provider_slice != 'avalonia-reference-empty'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind|FullyQualifiedName~NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow'
@@ -1547,8 +1556,14 @@ jobs:
         if: env.PARITY_CARD == 'NCD-030' && inputs.provider_slice == 'duplicate-ids'
         run: dotnet run --project tests/fixtures/NativeDiscoveryFixture.ProtocolCheck -c Debug
 
+      - name: Observe the frozen Avalonia read timeout
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice == 'avalonia-reference-empty'
+        env:
+          PROVIDER_SLICE: avalonia-reference-empty
+        run: python -m tests.native_avalonia_reference_probe
+
       - name: Compare installed provider reads and actions on the selected owned fixtures
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'required-fields'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'required-fields' && inputs.provider_slice != 'avalonia-reference-empty'
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
         run: python -m tests.native_provider_reads_consumer
@@ -1687,7 +1702,7 @@ jobs:
           }
 
       - name: Retain the exact native ZIP used in the comparison
-        if: env.PARITY_MODE == 'qualification'
+        if: ${{ !cancelled() && env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
           name: package-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1743,7 +1758,7 @@ jobs:
           overwrite: false
 
       - name: Remove only this run's scratch
-        if: always() && ((env.PARITY_MODE != 'owned-reads' && env.PARITY_MODE != 'owned-window-states') || success())
+        if: always() && ((env.PARITY_MODE != 'owned-reads' && env.PARITY_MODE != 'owned-window-states') || success() || (env.PARITY_CARD == 'NCD-030' && inputs.provider_slice == 'avalonia-reference-empty'))
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

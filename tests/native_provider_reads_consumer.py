@@ -502,7 +502,7 @@ async def selected_xpath_reads(wire, recorder, directory, main, decoy, fallback)
     witness_log(decoy.directory, "after-selected-selectors", final, next_request=wire.next_id)
 
 
-async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False, cross_framework=False, repair_only=False, assembled=False):
+async def selector_reads(wire, recorder, directory, main, decoy, expected_text, fallback, *, selected_only=False, conflicts_only=False, cross_framework=False, repair_only=False, assembled=False, stop_after_empty=False):
     """Cover the selector options without dispatching any UI action."""
     controls = patterns.PatternOracle(directory, recorder.framework, edges=assembled)
     prefix = ("selector-precedence/" if conflicts_only else "selectors/") if assembled else ""
@@ -642,11 +642,12 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         await record(prop, {**name_read, **conflicting}, lambda a: property_miss(a, conflicting), "conflicting-name")
         await record(prop, {**read, "property": "AutomationId", **empty},
                      lambda a: check_property(a, "AutomationId", EMPTY_READ_MARKER_ID), "present-empty-marker")
-        await record("ui_read_text", empty, empty_text, "empty-text")
-        await record(prop, {**read, **marker}, lambda a: property_refusal(a, INVALID_PROPERTY_REASON), "missing-property")
-        await record(prop, name_read, lambda a: property_refusal(a, INVALID_SELECTOR_REASON), "missing-selector")
-        await record(prop, {**name_read, **missing}, lambda a: property_miss(a, missing), "missing-target")
-        await record("ui_read_text", missing, missing_text, "missing-text-target", text_miss=True)
+        if not stop_after_empty:
+            await record("ui_read_text", empty, empty_text, "empty-text")
+            await record(prop, {**read, **marker}, lambda a: property_refusal(a, INVALID_PROPERTY_REASON), "missing-property")
+            await record(prop, name_read, lambda a: property_refusal(a, INVALID_SELECTOR_REASON), "missing-selector")
+            await record(prop, {**name_read, **missing}, lambda a: property_miss(a, missing), "missing-target")
+            await record("ui_read_text", missing, missing_text, "missing-text-target", text_miss=True)
     if not (assembled or conflicts_only or repair_only or (cross_framework and fallback and recorder.framework == "avalonia")):
         for key, args in selected_xpath_cases(fallback):
             await record("ui_get_selected_item", args,
@@ -661,7 +662,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False, reference_empty_probe=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -669,6 +670,8 @@ async def journey(
     peer. The returned :class:`Recorder` carries the real :class:`Call` objects and, for
     each row, the facts derived from them.
     """
+    require(not reference_empty_probe or (assembled and fallback and framework == "avalonia" and side == "reference"),
+            "empty-read cutoff is diagnostic-only on the frozen Avalonia fallback")
     require(not invoke_reply_loss or (framework == "wpf" and side == "candidate" and not fallback),
             "held invoke requires the installed native primary WPF profile")
     paired_winforms = framework == "winforms" and patterns.stock_winforms_removal()
@@ -761,7 +764,9 @@ async def journey(
     if assembled:
         await selected_xpath_reads(wire, recorder, oracle_dir, main_state, decoy, fallback)
         await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback,
-                             cross_framework=True, assembled=True)
+                             cross_framework=True, assembled=True, stop_after_empty=reference_empty_probe)
+        if reference_empty_probe:
+            return recorder
         if not fallback:
             await selector_reads(wire, recorder, oracle_dir, main_state, decoy, expected_text, fallback,
                                  conflicts_only=True, assembled=True)

@@ -38,6 +38,30 @@ from .native_provider_reads_consumer import (
 from .native_window_discovery_consumer import Call
 
 
+def test_frozen_reference_probe_cannot_start_on_a_workstation(monkeypatch):
+    from .native_avalonia_reference_probe import main
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    with pytest.raises(ValueError, match="isolated GitHub-hosted Windows x64"):
+        main()
+
+
+@pytest.mark.parametrize("framework,side,fallback,assembled", [
+    ("avalonia", "candidate", True, True),
+    ("avalonia", "reference", False, True),
+    ("wpf", "reference", True, True),
+    ("avalonia", "reference", True, False),
+])
+def test_empty_read_diagnostic_cannot_truncate_another_journey(framework, side, fallback, assembled, tmp_path):
+    import asyncio
+
+    from .native_provider_reads_consumer import journey
+
+    with pytest.raises(ObservationError, match="diagnostic-only"):
+        asyncio.run(journey(None, tmp_path / "fixture.dll", tmp_path / "oracle", tmp_path / "decoy", framework, side, fallback=fallback,
+                            assembled=assembled, reference_empty_probe=True))
+
+
 def result(name, envelope, *, text_only=False):
     content = (
         {"content": [{"type": "text", "text": json.dumps(envelope)}]}

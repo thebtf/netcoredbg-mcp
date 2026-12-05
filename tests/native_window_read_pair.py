@@ -419,13 +419,14 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     save(output / "summary.json", {**stamp, "errors": errors, "verifiedSessionLifetimes": lifetime_results,
          "comparedCells": sorted(p.name.removesuffix("-comparison.json") for p in output.glob("*-comparison.json")),
          "comparedProfiles": [name for name, _ in profile_calls if all((name, f) in completed for f in frameworks)]})
+    if winforms10 is not None:
+        runtime10 = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime10", major=10)
+        asyncio.run(capture_winforms10((("reference", reference, reference_bridge), ("candidate", candidate, bridge)),
+                                      winforms10, adapter, runtime10, root, output / "winforms10", stamp))
     require(not errors, f"installed read discrepancies: {errors}")
     if winforms10 is not None:
         from .native_provider_qualification_matrix import assembled_report, write_evidence
 
-        runtime10 = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime10", major=10)
-        asyncio.run(capture_winforms10((("reference", reference, reference_bridge), ("candidate", candidate, bridge)),
-                                      winforms10, adapter, runtime10, root, output / "winforms10", stamp))
         write_evidence(output, stamp, assembled_report(output, stamp))
     if candidate_slice in ("named-no-id", "named-scope", "duplicate-ids"):
         require(profiles == ("primary",) and frameworks == ("wpf",) and (output / f"primary-{candidate_slice}.json").is_file(),
