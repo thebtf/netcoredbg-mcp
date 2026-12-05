@@ -15,7 +15,7 @@ ADAPTER_PROJECT = (Path(__file__).parent.parent / "host/NetCoreDbg.Mcp.Stateless
 def publish_adapter(root, inputs):
     published = root / "controlled-adapter"
     run(Path(inputs["buildSdk"]), "publish", ADAPTER_PROJECT, "-c", "Release", "-r", inputs["rid"],
-        "--self-contained", "true", "-o", published, cwd=ADAPTER_PROJECT.parent)
+        "--self-contained", "true", "--disable-build-servers", "-o", published, cwd=ADAPTER_PROJECT.parent)
     adapter = published / ("ControlledDapAdapter.exe" if inputs["rid"].startswith("win-") else "ControlledDapAdapter")
     require(adapter.is_file(), "The controlled adapter was not published")
     return adapter
@@ -100,7 +100,7 @@ class ControlledInspection:
             else:
                 self.release.unlink(missing_ok=True)
 
-    async def capture(self, wire, family, program):
+    async def start_peer(self, wire, family, program):
         started = await wire.tool("controlled-start", "start_debug", program=str(program), pre_build=False, stop_at_entry=True)
         require(started.get("data", {}).get("success") is True, "Controlled inspection did not start")
         await self.until(family, lambda rows: any(row.get("kind") == "initial-stop-gated" for row in rows))
@@ -123,6 +123,9 @@ class ControlledInspection:
         require(pid == startup.get("processId") and abs(startup["processStartTimeUtcTicks"] / 10_000_000 - 62_135_596_800 - birth) < 1,
                 "The controlled transcript did not come from the original adapter birth")
         require(not any(row.get("kind") == "descendant" for row in rows), "Expected a controlled adapter without a debuggee")
+
+    async def capture(self, wire, family, program):
+        await self.start_peer(wire, family, program)
 
         for label, name, arguments in (
             ("controlled-progress-initial", "get_progress", {}), ("controlled-threads", "get_threads", {}),
@@ -152,4 +155,5 @@ class ControlledInspection:
         self.observed["controlled-cancel-step"] = await self.held_movement(
             wire, family, "controlled-cancel-step", "step_over", 3, cancel=True, thread_id=1)
         self.observed["controlled-stale-frame"] = await wire.tool("controlled-stale-frame", "get_scopes", frame_id=frame)
-        self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")
+        async with family.monitor_shutdown():
+            self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")

@@ -2877,9 +2877,6 @@ internal static partial class Program
                         return LegacyError("Call get_call_stack for the current stopped context first.");
                     if (name is GetVariables or SetVariable)
                     {
-                        if (name == GetVariables && arguments.TryGetValue("filter", out var filter) && filter.ValueKind != JsonValueKind.Null)
-                            return LegacyError("Variable filtering is not supported.");
-                        arguments.Remove("filter");
                         if (!arguments.Remove("variables_reference", out var reference)
                             || !JsonIntegerInput.TryRead(reference, out var referenceNumber)
                             || referenceNumber is < 1 or > int.MaxValue)
@@ -3054,7 +3051,7 @@ internal static partial class Program
                     GetOutput => await GetOutputAsync(request, cancellationToken).ConfigureAwait(false),
                     GetOutputTail => await GetOutputAsync(request, cancellationToken, tail: true).ConfigureAwait(false),
                     GetScopes => await GetScopesAsync(request, cancellationToken).ConfigureAwait(false),
-                    GetVariables => await GetVariablesAsync(request, cancellationToken).ConfigureAwait(false),
+                    GetVariables => await GetVariablesAsync(request, cancellationToken, legacy: true).ConfigureAwait(false),
                     EvaluateExpression => await EvaluateExpressionAsync(request, cancellationToken).ConfigureAwait(false),
                     SetVariable => await SetVariableAsync(request, cancellationToken).ConfigureAwait(false),
                     ConfigureExceptions => await ConfigureExceptionsAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
@@ -7040,16 +7037,17 @@ internal static partial class Program
         private ValueTask<CallToolResult> GetScopesAsync(CallToolRequestParams request, CancellationToken cancellationToken) =>
             GetInspectionAsync(request, scopes: true, cancellationToken);
 
-        private ValueTask<CallToolResult> GetVariablesAsync(CallToolRequestParams request, CancellationToken cancellationToken) =>
-            GetInspectionAsync(request, scopes: false, cancellationToken);
+        private ValueTask<CallToolResult> GetVariablesAsync(CallToolRequestParams request, CancellationToken cancellationToken, bool legacy = false) =>
+            GetInspectionAsync(request, scopes: false, cancellationToken, allowFilter: legacy);
 
         private async ValueTask<CallToolResult> GetInspectionAsync(
             CallToolRequestParams request,
             bool scopes,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool allowFilter = false)
         {
             var tool = scopes ? GetScopes : GetVariables;
-            if (!TryReadInspectionArguments(request.Arguments, scopes, out var arguments))
+            if (!TryReadInspectionArguments(request.Arguments, scopes, allowFilter, out var arguments))
             {
                 return InvalidArguments(tool);
             }
@@ -7091,7 +7089,7 @@ internal static partial class Program
                 else
                 {
                     var result = await session.GetVariablesAsync(arguments.InspectionContextId, arguments.Id,
-                        arguments.Start, arguments.Count, operation.Token).ConfigureAwait(false);
+                        arguments.Start, arguments.Count, operation.Token, arguments.Filter).ConfigureAwait(false);
                     if (result.IsRefused)
                     {
                         return Error("dap_variables_refused", "DAP_VARIABLES_REFUSED");
@@ -9517,13 +9515,14 @@ internal static partial class Program
         private static bool TryReadInspectionArguments(
             IDictionary<string, JsonElement>? arguments,
             bool scopes,
+            bool allowFilter,
             out InspectionArguments result)
         {
             result = null!;
             var idName = scopes ? "frameId" : "variablesReference";
             if (arguments is null
                 || arguments.Keys.Any(name => name != "debugSessionId" && name != "inspectionContextId" && name != idName
-                    && (scopes || name is not ("start" or "count")))
+                    && (scopes || name is not ("start" or "count") && !(allowFilter && name == "filter")))
                 || !arguments.TryGetValue("debugSessionId", out var sessionIdElement)
                 || sessionIdElement.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(sessionIdElement.GetString())
@@ -9559,7 +9558,14 @@ internal static partial class Program
                 count = (int)value;
             }
 
-            result = new InspectionArguments(sessionIdElement.GetString()!, contextElement.GetString()!, id, start, count);
+            string? filter = null;
+            if (arguments.TryGetValue("filter", out var filterElement) && filterElement.ValueKind != JsonValueKind.Null)
+            {
+                if (filterElement.ValueKind != JsonValueKind.String || (filter = filterElement.GetString()) is not ("named" or "indexed"))
+                    return false;
+            }
+
+            result = new InspectionArguments(sessionIdElement.GetString()!, contextElement.GetString()!, id, start, count, filter);
             return true;
         }
 
@@ -9780,7 +9786,7 @@ internal static partial class Program
         private sealed record ThreadsSuccessContent(string kind, IReadOnlyList<DapThread> threads);
         private sealed record CompositeArguments(string SessionId, int MaxFrames, int VariableFrames, int OutputEntries, int InnerExceptions);
         private sealed record CallStackArguments(string SessionId, int? ThreadId, uint StartFrame, uint Levels, bool IncludeInspectionContext);
-        private sealed record InspectionArguments(string SessionId, string InspectionContextId, int Id, int? Start, int? Count);
+        private sealed record InspectionArguments(string SessionId, string InspectionContextId, int Id, int? Start, int? Count, string? Filter = null);
         private sealed record TargetedStepArguments(string SessionId, int? ThreadId, int? TargetId, string? InspectionContextId);
         private sealed record ScopesSuccessContent(string kind, string inspectionContextId, IReadOnlyList<DapScope> scopes);
         private sealed record VariablesSuccessContent(string kind, string inspectionContextId, IReadOnlyList<DapVariable> variables);
@@ -9906,10 +9912,10 @@ internal static partial class Program
                 Tool("clear_trace_log", "Clear retained trace entries with owner permission.", """{"type":"object","properties":{},"additionalProperties":false}"""),
                 Tool("clear_breakpoints", "Clear source breakpoints for one file, or all source and function breakpoints. Uncertain writes are not retried.", """{"type":"object","properties":{"file":{"type":["string","null"]}},"additionalProperties":false}"""),
                 Tool("debug_hygiene_preflight", "Clear scoped direct instrumentation and report remaining points; group owners are preserved and unconfirmed writes are not retried.", """{"type":"object","properties":{"file":{"type":["string","null"]},"clear_breakpoints":{"type":"boolean","default":true},"clear_trace_log":{"type":"boolean","default":true},"clear_exception_filters":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("get_scopes", "Get scopes for the current stopped stack frame, or an explicit frame ID. Select a fresh stack after execution.", """{"type":"object","properties":{"frame_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
-                Tool("get_variables", "Get variables for a reference in the current stopped context. Filtering is unsupported; paging is nonnegative.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"filter":{"type":"null"},"start":{"type":["integer","null"],"minimum":0,"maximum":2147483647},"count":{"type":["integer","null"],"minimum":0,"maximum":2147483647}},"required":["variables_reference"],"additionalProperties":false}"""),
-                Tool("evaluate_expression", "Evaluate in the current stopped context. Expressions may mutate the debuggee; mux ownership is required and uncertain writes are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
-                Tool("quick_evaluate", "Pause a running owned session, evaluate once and resume only the same observed pause stop. Uncertain actions are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
+                Tool("get_scopes", "Get scopes for the current stopped stack frame, or an explicit frame ID. Select a fresh stack after execution.", """{"type":"object","properties":{"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
+                Tool("get_variables", "Get variables for a reference in the current stopped context. The adapter can filter named or indexed children before paging.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"filter":{"default":null,"type":["string","null"],"enum":["named","indexed",null]},"start":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647},"count":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("evaluate_expression", "Evaluate in the current stopped context. Expressions may mutate the debuggee; mux ownership is required and uncertain writes are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
+                Tool("quick_evaluate", "Pause a running owned session, evaluate once and resume only the same observed pause stop. Uncertain actions are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}"""),
                 Tool("set_variable", "Set a variable in the selected stopped context; select a fresh stack afterwards. Uncertain writes must not be retried automatically.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"name":{"type":"string"},"value":{"type":"string"}},"required":["variables_reference","name","value"],"additionalProperties":false}"""),
                 Tool("configure_exceptions", "Replace exception filters with owner permission. Omitted or null filters select an empty list.", """{"type":"object","properties":{"filters":{"default":null,"type":["array","null"],"items":{"type":"string"}}},"additionalProperties":false}"""),
                 Tool("get_exception_info", "Read exception information for the observed stopped context and optional thread.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}"""),
@@ -9918,8 +9924,8 @@ internal static partial class Program
                 Tool("create_snapshot", "Capture all current-frame scope variables in a process-local snapshot; requires mux ownership. Oversized snapshots are refused.", """{"type":"object","properties":{"name":{"type":"string","maxLength":1024}},"required":["name"],"additionalProperties":false}"""),
                 Tool("list_snapshots", "List process-local snapshots in creation order.", """{"type":"object","properties":{},"additionalProperties":false}"""),
                 Tool("diff_snapshots", "Compare named process-local snapshots in sorted name order.", """{"type":"object","properties":{"name1":{"type":"string"},"name2":{"type":"string"}},"required":["name1","name2"],"additionalProperties":false}"""),
-                Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
-                Tool("summarize_object", "Summarize a bounded object graph in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"max_depth":{"type":"integer"},"max_properties":{"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"default":5,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("summarize_object", "Summarize a bounded object graph in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"max_depth":{"default":2,"type":"integer"},"max_properties":{"default":50,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
                 Tool("get_modules", "Read the bounded module event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}"""),
                 Tool("get_progress", "Read the bounded progress event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}"""),
                 Tool("get_loaded_sources", "Query and refresh loaded sources when the debugger supports it.", """{"type":"object","properties":{},"additionalProperties":false}"""),

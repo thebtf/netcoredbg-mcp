@@ -9,6 +9,10 @@ run-name: >-
       inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
       inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
@@ -28,7 +32,17 @@ on:
       card:
         description: Installed contract to exercise
         type: choice
-        options: [NCD-027, NCD-028, NCD-008, NCD-035, NCD-029, NCD-038, NCD-046]
+        options:
+          [
+            NCD-027,
+            NCD-028,
+            NCD-008,
+            NCD-035,
+            NCD-029,
+            NCD-038,
+            NCD-040,
+            NCD-046,
+          ]
         default: NCD-027
         required: true
       scope:
@@ -47,6 +61,9 @@ on:
             inspection-source,
             inspection-windows-path,
             inspection-adapter,
+            values-stock,
+            values-buffer,
+            values-controls,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -92,6 +109,105 @@ permissions:
   contents: read
 
 jobs:
+  value-preflight:
+    name: ${{ inputs.scope == 'preflight' && 'State contract preflight' || 'Value safety' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && (inputs.scope == 'preflight' || inputs.scope == 'values-controls' || inputs.scope == 'qualification')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'preflight' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Observe released value defaults and filtered paging
+        if: inputs.scope == 'preflight'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging|FullyQualifiedName~LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~VariablesPaging_|FullyQualifiedName~LegacyCompat_BreakpointsLocalsAndEvaluation_UseCurrentStoppedEpoch|FullyQualifiedName~LegacyCompat_InspectionUtilities_SnapshotDiffCollectionAndRetention'
+
+      - name: Check evaluation custody and refused artificial-buffer operations without a desktop
+        if: inputs.scope != 'preflight'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyCompat_MemoryInspection_UnsupportedCapabilitiesDoNotWrite|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~LegacyCompat_WriteMemory_UnsupportedCapabilityDoesNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_InvalidInputAndForeignOwnerDoNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_ChangedStoppedEpochIsNotReportedOrReplayed|FullyQualifiedName~LegacyCompat_InspectionUtilities_InvalidatedSnapshotIsNotStored'
+
+  value-installed:
+    name: ${{ inputs.scope == 'qualification' && 'NCD-040' || inputs.scope == 'values-buffer' && 'Installed synthetic buffer' || 'Installed stock values' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && (inputs.scope == 'qualification' || inputs.scope == 'values-stock' || inputs.scope == 'values-buffer')
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe stock values and target effects through the installed peers
+        if: inputs.scope == 'values-stock'
+        run: python -m tests.native_value_runner ${{ matrix.platform }}
+      - name: Observe guarded bytes on both installed peers using a synthetic console adapter
+        if: inputs.scope == 'values-buffer'
+        run: python -m tests.native_value_memory ${{ matrix.platform }}
+      - name: Observe stock and artificial trials from one installation per peer
+        if: inputs.scope == 'qualification'
+        run: python -m tests.native_value_runner ${{ matrix.platform }} --include-buffer
+      - name: Rebuild value acceptance from original MCP frames and fixture records
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALUE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-040 / $env:VALUE_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong value run/job identity.' }
+          "VALUE_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+          python -m tests.native_value_qualification capture $env:VALUE_PLATFORM $match[0].id
+      - name: Retain original value qualification evidence
+        id: value-archive
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-040-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Bind qualification to this exact uploaded archive
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          VALUE_PLATFORM: ${{ matrix.platform }}
+          VALUE_ARCHIVE_DIGEST: ${{ steps.value-archive.outputs.artifact-digest }}
+        run: python -m tests.native_value_qualification receipt $env:VALUE_PLATFORM $env:VALUE_JOB_ID
+      - name: Retain original value evidence without a qualification receipt
+        if: always() && (inputs.scope != 'qualification' || steps.value-archive.outcome != 'success')
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-040-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
   console-inspection:
     name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038'

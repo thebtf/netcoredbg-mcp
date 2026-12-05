@@ -6039,14 +6039,6 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("Locals", locals["name"]?.GetValue<string>());
         var reference = locals["variablesReference"]!.GetValue<int>();
         Assert.Equal(1001, reference);
-        var beforeFilter = await driver.ReadNativeActionsAsync();
-        var filtered = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
-        {
-            ["variables_reference"] = reference,
-            ["filter"] = "indexed",
-        }, owner);
-        Assert.NotNull(filtered["error"]);
-        Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(beforeFilter.Count), action => action.Command == "variables");
         var variables = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
         {
             ["variables_reference"] = JsonNode.Parse($"{reference}.0"),
@@ -6574,10 +6566,17 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public async Task LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults()
+    public Task LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "get_call_stack", "get_stop_context", "get_exception_context", "get_exception_info", "configure_exceptions",
+        "get_step_in_targets", "step_over", "step_into", "step_out", "pause_execution", "continue_execution");
+
+    [Fact]
+    public Task LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "get_scopes", "get_variables", "set_variable", "evaluate_expression", "quick_evaluate", "summarize_object",
+        "analyze_collection", "create_snapshot", "list_snapshots", "diff_snapshots", "read_memory", "write_memory", "disassemble");
+
+    private static async Task AssertLegacyCatalogDefaultsAsync(params string[] names)
     {
-        string[] names = ["get_call_stack", "get_stop_context", "get_exception_context", "get_exception_info",
-            "configure_exceptions", "get_step_in_targets", "step_over", "step_into", "step_out", "pause_execution", "continue_execution"];
         var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
         var released = Assert.IsType<JsonObject>(JsonNode.Parse(await File.ReadAllTextAsync(baseline))?["catalog"]?["tools"]);
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -6598,6 +6597,58 @@ public sealed class ModernProtocolContractTests
             }
         }
         Assert.Empty(differences);
+    }
+
+    [Fact]
+    public async Task LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", VariablesResponseMode: "paging")),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "variables-owner" };
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            _ = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
+            var scopes = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject(), owner);
+            var locals = Assert.Single(Assert.IsType<JsonArray>(scopes["data"]), item => item?["name"]?.GetValue<string>() == "Locals");
+            var reference = Assert.IsAssignableFrom<JsonValue>(locals?["variablesReference"]).GetValue<int>();
+            foreach (var (filter, expected) in new[] { ("indexed", "[1]"), ("named", "Count"), (null, "Count") })
+            {
+                var result = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
+                {
+                    ["variables_reference"] = reference,
+                    ["filter"] = filter,
+                    ["start"] = 1,
+                    ["count"] = 1,
+                }, owner);
+                Assert.Null(result["error"]);
+                Assert.Equal(expected, Assert.Single(Assert.IsType<JsonArray>(result["data"]))?["name"]?.GetValue<string>());
+            }
+            var rejected = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
+            {
+                ["variables_reference"] = reference,
+                ["filter"] = "anything-else",
+            }, owner);
+            Assert.NotNull(rejected["error"]);
+            var requests = (await driver.ReadNativeActionsAsync()).Where(action => action.Command == "variables")
+                .Select(action => JsonNode.Parse(action.Detail!)!["arguments"]!.AsObject()).ToArray();
+            Assert.Equal(new[] { "indexed", "named", null }, requests.Select(args => args["filter"]?.GetValue<string>()));
+            Assert.False(requests[2].ContainsKey("filter"));
+            Assert.All(requests, args => Assert.Equal((reference, 1, 1),
+                (args["variablesReference"]!.GetValue<int>(), args["start"]!.GetValue<int>(), args["count"]!.GetValue<int>())));
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
     [Fact]

@@ -34,7 +34,7 @@ class InspectionWire(Wire):
         self.inbox: dict[int, dict] = {}
         self.calls: dict[str, int] = {}
 
-    async def request_tool(self, label, name, **arguments):
+    async def request_tool(self, label, name, /, **arguments):
         require(label not in self.calls, f"Duplicate inspection operation: {label}")
         key = await self.begin("tools/call", {"name": name, "arguments": arguments})
         self.calls[label] = key
@@ -71,7 +71,7 @@ class InspectionWire(Wire):
         require(not result.get("isError") or "error" in body, "Tool error arrived without an explicit refusal")
         return body
 
-    async def tool(self, label, name=None, **arguments):
+    async def tool(self, label, name=None, /, **arguments):
         return await self.take(await self.request_tool(label, name or label, **arguments))
 
 
@@ -361,7 +361,8 @@ async def inspect(wire, journal, source, program, lines):
     async with asyncio.timeout(8):
         while journal.alive():
             await asyncio.sleep(.035)
-    await wire.tool("stop-owner", "stop_debug")
+    async with journal.family.monitor_shutdown():
+        await wire.tool("stop-owner", "stop_debug")
     require(not mismatches, f"Stopped coordinates or excerpts disagree with the fixture: {mismatches}")
 
 
@@ -392,21 +393,22 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
-            proc.stdin.close()
-            try:
-                async with asyncio.timeout(10):
-                    remaining = await proc.stdout.read()
-                    if remaining:
-                        (out / "stdout-after-input-eof.log").write_bytes(remaining)
-                    require(not remaining, "Unexpected stdout remained after inspection requests")
-                    await proc.wait()
-                    eof = True
-            except (TimeoutError, ValueError) as exc:
-                failure = failure or f"{type(exc).__name__}: {exc}"
-                if proc.returncode is None:
-                    forced = True
-                    proc.kill()
-                    await proc.wait()
+            async with family.monitor_shutdown():
+                proc.stdin.close()
+                try:
+                    async with asyncio.timeout(10):
+                        remaining = await proc.stdout.read()
+                        if remaining:
+                            (out / "stdout-after-input-eof.log").write_bytes(remaining)
+                        require(not remaining, "Unexpected stdout remained after inspection requests")
+                        await proc.wait()
+                        eof = True
+                except (TimeoutError, ValueError) as exc:
+                    failure = failure or f"{type(exc).__name__}: {exc}"
+                    if proc.returncode is None:
+                        forced = True
+                        proc.kill()
+                        await proc.wait()
             cleanup = await family.closed()
             save(out / "frames.json", wire.frames)
             if journal.path.is_file():
