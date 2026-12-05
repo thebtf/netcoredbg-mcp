@@ -3502,8 +3502,10 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
-    [Fact]
-    public async Task LegacyAttach_JobDrainRetryDoesNotReplayDisconnect()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyAttach_JobDrainRetryDoesNotReplayDisconnect(bool targetExitedBeforeStop)
     {
         if (!OperatingSystem.IsWindows()) return;
         var observations = new List<object>();
@@ -3525,14 +3527,18 @@ public sealed class RegistryShutdownContractTests
             var token = harness.LegacySessionId;
             var slot = harness.OwnedSlot(token);
             Assert.NotNull(slot);
-            using var observation = new CancellationTokenSource(ObservationTimeout);
+            if (targetExitedBeforeStop) await FixtureProcess.StopOwnedTargetAsync(target);
             var shutdown = harness.StopAsync(CancellationToken.None);
-            try
+            if (!targetExitedBeforeStop)
             {
-                await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
-                Assert.False(target.HasExited);
+                using var observation = new CancellationTokenSource(ObservationTimeout);
+                try
+                {
+                    await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
+                    Assert.False(target.HasExited);
+                }
+                finally { await FixtureProcess.StopOwnedTargetAsync(target); }
             }
-            finally { await FixtureProcess.StopOwnedTargetAsync(target); }
             var first = await Record.ExceptionAsync(() => shutdown.WaitAsync(ObservationTimeout));
             Assert.NotNull(first);
             harness.AcceptObservedShutdownFailure(first);
