@@ -939,6 +939,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             if (_attachTarget is null) throw new InvalidOperationException("The provisional attach owner is unavailable.");
             if (_cleanupTask is not null) throw new InvalidOperationException("The provisional attach owner is already being disposed.");
+            CloseProviderGrants();
             _attachClosing = true;
             operation = _attachDisconnect ??= DisconnectAttachCoreAsync();
         }
@@ -2393,8 +2394,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 throw NativeStartupDiagnostic.LaunchRefusal(response.StockErrorCode);
             }
-
             _startupPhase = NativeStartupDiagnostic.PhaseStarted;
+            _providerLaunchAccepted = true;
         }
         finally
         {
@@ -3566,6 +3567,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             if (failure is not null)
             {
+                CloseProviderGrants();
                 lock (_stateGate)
                 {
                     Volatile.Write(ref _readerFailure, failure);
@@ -3996,6 +3998,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         switch (eventName)
         {
             case "process":
+                if (_attachTarget is not null && TryGetInt32(body, "systemProcessId") != _attachProcessId)
+                {
+                    CloseProviderGrants();
+                    _providerAttachTargetChanged = true;
+                }
                 CaptureNativeSceneTargetIdentity(body);
                 if (_resourceEventObserver is not null)
                 {
@@ -4503,6 +4510,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 if (!_nativeSceneLaunchPending)
                 {
+                    if (_attachTarget is null) CloseProviderGrants();
                     Volatile.Write(ref _nativeSceneCaptureAuthorityInvalidated, 1);
                     return;
                 }
@@ -4619,6 +4627,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         public static bool IsExited(SafeProcessHandle process) =>
             !process.IsInvalid && !process.IsClosed && WaitForSingleObject(process, 0) == 0;
 
+        internal static bool TryReadCreationFileTime(SafeProcessHandle process, out long fileTime)
+        {
+            fileTime = 0;
+            if (!GetProcessTimes(process, out var creation, out _, out _, out _)) return false;
+            fileTime = ((long)(uint)creation.dwHighDateTime << 32) | (uint)creation.dwLowDateTime;
+            return fileTime > 0;
+        }
+
         public static bool TryReadIdentity(SafeProcessHandle process, out string executablePath, out long creationUtcTicks)
         {
             executablePath = string.Empty;
@@ -4643,13 +4659,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 var length = checked((int)characters);
                 ReadOnlySpan<char> imagePath = image.AsSpan(0, length);
                 if (image[length] != '\0' || imagePath.IndexOf('\0') >= 0 || imagePath.IsWhiteSpace()
-                    || !GetProcessTimes(process, out var creation, out _, out _, out _))
-                {
-                    return false;
-                }
-
-                var fileTime = ((long)(uint)creation.dwHighDateTime << 32) | (uint)creation.dwLowDateTime;
-                if (fileTime <= 0)
+                    || !TryReadCreationFileTime(process, out var fileTime))
                 {
                     return false;
                 }
@@ -4945,6 +4955,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         CurrentThreadId = null,
                     }
                     : _state with { Event = eventName, CurrentThreadId = null };
+                CloseProviderGrants();
                 revokeUiInvoke = Interlocked.Exchange(ref _nativeUiInvokeAuthorityInvalidated, 1) == 0;
                 ClearCallStackEligibility();
                 _inspectionContextId = null;
@@ -4970,6 +4981,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private void RequestRetirement()
     {
+        CloseProviderGrants();
         lock (_stateGate)
         {
             if (Interlocked.Exchange(ref _retirementRequested, 1) != 0)
@@ -5113,6 +5125,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private Task EnsureCleanupAsync()
     {
+        CloseProviderGrants();
         lock (_cleanupGate)
         {
             if (_cleanupTask is { IsFaulted: true } previous && previous.Exception?.InnerException is WindowsJobCleanupUnconfirmedException)
@@ -5871,10 +5884,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         internal static WindowsProcessTreeLaunch Start(string executablePath, IReadOnlyList<string> arguments, string workingDirectory) =>
             StartCore(executablePath, arguments, atomicJobAssignment: true, environment: null, workingDirectory);
 
+        internal static WindowsProcessTreeLaunch StartOwnedProviderHelper(string packagedExecutable, bool clipboard) =>
+            StartCore(packagedExecutable, [clipboard ? FlaUIBridge.Commands.OwnedClipboardWire.Mode : "--provider-text-stdio"], atomicJobAssignment: true, environment: null,
+                workingDirectory: Path.GetDirectoryName(packagedExecutable), retainAtomicFailure: true);
+
         private static WindowsProcessTreeLaunch StartCore(
             string executablePath, IReadOnlyList<string> arguments, bool atomicJobAssignment, WindowsChildEnvironmentBlock? environment, string? workingDirectory,
             Action<object>? jobObservationForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
-            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null, uint jobMemoryLimit = 0)
+            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null,
+            bool retainAtomicFailure = false, uint jobMemoryLimit = 0)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
             ArgumentNullException.ThrowIfNull(arguments);
@@ -5960,7 +5978,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 Exception? cleanupFailure = null;
                 if (processHandle != IntPtr.Zero)
                 {
-                    if (atomicJobAssignment && job is not null)
+                    if (atomicJobAssignment && !retainAtomicFailure && job is not null)
                     {
                         try
                         {
@@ -5971,12 +5989,18 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                             cleanupFailure = exception;
                         }
                     }
-                    else if (!atomicJobAssignment && job is not null)
+                    else if (job is not null)
                     {
                         var owner = new FailedLaunchOwner(new SafeProcessHandle(processHandle, ownsHandle: true), job,
-                            jobAssigned, launchTerminateForTest, launchWaitForTest);
+                            atomicJobAssignment || jobAssigned, launchTerminateForTest, launchWaitForTest);
                         processHandle = IntPtr.Zero;
                         job = null;
+                        if (retainAtomicFailure)
+                        {
+                            owner.TakeFailedHelperStreams(input, output, error, process);
+                            input = output = error = null;
+                            process = null;
+                        }
                         try { owner.Cleanup(); }
                         catch (Exception exception)
                         {
@@ -6032,6 +6056,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             private bool _cleaned;
             private NativeShimStage? _shimStage;
             private readonly object _cleanupGate = new();
+            private FailedLaunchResources? _failedStreams;
+
+            // Called only before this owner is published to recovery.
+            internal void TakeFailedHelperStreams(params IDisposable?[] resources) => _failedStreams = new(resources);
 
             internal void AttachStage(NativeShimStage stage)
             {
@@ -6046,9 +6074,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 lock (_cleanupGate)
                 {
-                    if (_cleaned) return;
-                    CleanupCore();
-                    _cleaned = true;
+                    var failures = _failedStreams?.DisposeRemaining();
+                    if (failures is null) _failedStreams = null;
+                    if (!_cleaned)
+                    {
+                        try { CleanupCore(); _cleaned = true; }
+                        catch (Exception failure) when (failures is not null) { failures.Add(failure); }
+                    }
+                    if (failures is not null) throw new AggregateException("Failed launch resources are still retained.", failures);
                 }
             }
 
