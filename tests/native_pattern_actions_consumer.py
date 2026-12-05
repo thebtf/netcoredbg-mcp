@@ -862,8 +862,9 @@ def can_invoke_released_button(report, selector):
 
 
 async def observe_action_repair(wire, recorder, directory, bound, decoy, check_envelope):
-    require(recorder.framework in ("winforms", "avalonia") and recorder.side == "candidate",
-            "only the changed native provider is admitted")
+    paired_winforms = recorder.framework == "winforms" and os.environ.get("PROVIDER_SLICE") == "selection-removal"
+    require(recorder.framework in ("winforms", "avalonia") and (recorder.side == "candidate" or paired_winforms),
+            "the reference is admitted only for the stock WinForms replacement comparison")
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
@@ -909,6 +910,9 @@ async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previ
     modern = os.environ.get("PROVIDER_SLICE") == "selection-removal"
     major = 10 if modern else 8
     require(sample.get("winFormsAssemblyMajor") == major, "fixture loaded the wrong managed list provider")
+    reference = recorder.side == "reference"
+    if reference:
+        await require_list_patterns(wire, oracle, bound, previous)
     calls, cases = [], []
     if modern:
         batches = (([0], None, [0]), ([2], "add", [0, 2]),
@@ -926,15 +930,14 @@ async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previ
             selector["mode"] = supplied_mode
         answer = await call(wire, "ui_select_items", selector)
         sample = await oracle.snapshot(bound, wire.next_id, label=f"selection-after-{len(calls)}")
-        current = require_selection_witness(sample, expected)
+        current = require_selection_witness(sample, sample["patternControls"]["selected"] if reference else expected)
         check_envelope(answer, "running")
         mode = (supplied_mode or "replace").lower()
-        require(not answer.error and answer.body == {"selected": len(indices), "selected_count": len(indices),
-                "automationId": LIST, "indices": indices, "mode": mode, "method": "SelectionItemPattern"},
-                f"list selection reported the wrong result: {answer.envelope}")
-        require_receiver(previous, current, "selected", "selectionChangedCount", expected)
+        observation = primary_selection_observation(answer, previous, current, indices, mode, recorder.side,
+                                                    legacy_winforms=reference)
         calls.append(answer)
-        cases.append({"before": previous["selected"], "after": current["selected"], "request": selector})
+        cases.append({"before": previous["selected"], "after": current["selected"], "request": selector,
+                      **({"difference": observation["difference"]} if "difference" in observation else {})})
         previous = current
     invalid = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [1, 99]})
     sample = await oracle.snapshot(bound, wire.next_id, label="selection-after-invalid")

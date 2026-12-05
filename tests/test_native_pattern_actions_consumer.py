@@ -13,6 +13,48 @@ BASE = {
 }
 
 
+@pytest.mark.asyncio
+async def test_paired_winforms_keeps_false_reference_success_distinct_from_a_real_replacement(monkeypatch):
+    from types import SimpleNamespace
+
+    from . import native_pattern_actions_consumer as patterns
+
+    monkeypatch.setenv("PROVIDER_SLICE", "selection-removal")
+    before = {**BASE, "selected": [2]}
+    samples = iter((before, {**before, "selected": [0, 2], "selectionChangedCount": 1},
+                    {**before, "selected": [0, 2], "selectionChangedCount": 1},
+                    {**before, "selected": [0, 2], "selectionChangedCount": 1},
+                    {**before, "selected": [0, 1, 2], "selectionChangedCount": 2},
+                    {**before, "selected": [0, 1, 2], "selectionChangedCount": 2}))
+    observed = []
+
+    async def snapshot(*_args, **_kwargs):
+        controls = next(samples)
+        return {"patternControls": controls, "nativeListSelection": controls["selected"], "winFormsAssemblyMajor": 10}
+
+    async def list_patterns(*_args):
+        observed.append("pattern admitted")
+
+    async def call(_wire, _tool, args):
+        indices = args["indices"]
+        if 99 in indices:
+            return SimpleNamespace(error="Index 99 out of range (0..2)")
+        body = dict(selected=len(indices), selected_count=len(indices), automationId=patterns.LIST,
+                    indices=indices, mode=args.get("mode", "replace").lower(), method="SelectionItemPattern")
+        return SimpleNamespace(error=None, body=body, envelope=body)
+
+    monkeypatch.setattr(patterns, "require_list_patterns", list_patterns)
+    monkeypatch.setattr(patterns, "call", call)
+    recorder = SimpleNamespace(side="reference", record=lambda _key, _message, facts, _calls: observed.append(facts))
+    await patterns.observe_winforms_list_replacement(SimpleNamespace(next_id=1), recorder,
+            SimpleNamespace(snapshot=snapshot), {}, before, lambda *_: None)
+    assert observed[0] == "pattern admitted"
+    assert observed[1]["cases"][0] == {"before": [2], "after": [0, 2],
+        "request": {"automation_id": patterns.LIST, "indices": [0]},
+        "difference": "released-provider-kept-old-selection"}
+    assert observed[1]["cases"][-1]["after"] == [0, 1, 2]
+
+
 def test_idless_observation_requires_explicit_empty_id_and_independent_nonphysical_receiver():
     from .native_pattern_actions_consumer import IDLESS_NAME, named_receiver
     row = dict(name=IDLESS_NAME, automationId="", supportsInvoke=True, hitTestVisible=False, focusable=False,

@@ -309,6 +309,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                                       fixture_journal=fixture_samples)
                         lifetime_frames = require_single_lifetime(originals, origins)
                         save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
+                    if stamp["journey"] == "selection-removal":
+                        row = observed.rows["tool:ui_select_items"]
+                        save(output / f"{label}-selection-removal.json", {"calls": row["raw"], "facts": row["facts"]})
                     if lifetime is not None:
                         lifetime_results[side] = verify_lifetime(lifetime.trace)
                     sides[side] = observed

@@ -32,6 +32,7 @@ window; nothing outside the owned project or window is addressed.
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -670,7 +671,9 @@ async def journey(
     """
     require(not invoke_reply_loss or (framework == "wpf" and side == "candidate" and not fallback),
             "held invoke requires the installed native primary WPF profile")
-    require(not action_repair or (side == "candidate" and not fallback), "action repair compares only the native primary")
+    paired_winforms = framework == "winforms" and os.environ.get("PROVIDER_SLICE") == "selection-removal"
+    require(not action_repair or (not fallback and (side == "candidate" or paired_winforms)),
+            "only the primary stock WinForms removal can compare both installed peers")
     terminal_hold = assembled and framework == "wpf" and side == "candidate" and not fallback
     held_invoke = uuid4().hex if invoke_reply_loss or terminal_hold else None
     oracle = Oracle(oracle_dir)
@@ -1022,8 +1025,6 @@ __all__ = [
 if __name__ == "__main__":
     from .native_window_read_pair import run
 
-    import os
-
     scope = os.environ.get("PROVIDER_SLICE", "all")
     require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "avalonia-selection", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
     action_repair = scope in ("action-repair", "selection-removal", "avalonia-selection")
@@ -1050,7 +1051,7 @@ if __name__ == "__main__":
     if action_repair:
         run("NCD-030", ("ui_select_items",), partial(journey, action_repair=True),
             profiles=("primary",), frameworks=("avalonia" if scope == "avalonia-selection" else "winforms",),
-            reference_frameworks=())
+            reference_frameworks=("winforms",) if scope == "selection-removal" else ())
         raise SystemExit(0)
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel", "first-named") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=FRAMEWORKS if scope in ("all", "pattern-edges", "edge-repair", "first-named") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),
