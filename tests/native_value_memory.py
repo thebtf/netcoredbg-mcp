@@ -31,10 +31,31 @@ def exact_effects(records):
                         (False, encoded(AFTER_FULL), encoded(AFTER_FULL)),
                         (True, encoded(AFTER_FULL), encoded(AFTER_PARTIAL))],
             "Synthetic adapter buffer changed outside the two admitted write ranges")
-    write_requests = [row["sequence"] for row in records if row.get("kind") == "request" and row.get("command") == "writeMemory"]
-    require(write_requests == [row["sequence"] for row in writes] and len(set(write_requests)) == len(writes),
+    requests = [row for row in records if row.get("kind") == "request" and row.get("command") == "writeMemory"]
+    sequences = [row["sequence"] for row in requests]
+    require(sequences == [row["sequence"] for row in writes] and len(set(sequences)) == len(writes),
             "Buffer witnesses do not match distinct original write requests in order")
+    expected = [("fixture-data-0", 0, "qrs=", False), ("fixture-readonly-0", 0, "eHk=", False),
+                ("fixture-data-0", 3, "eHk=", False), ("fixture-data-0", 3, "zN0=", True)]
+    fields = ("memoryReference", "offset", "data", "allowPartial")
+    require([tuple(json.loads(row["arguments"])[key] for key in fields) for row in requests] == expected,
+            "Artificial write request token, range, data or partial policy differs")
     return writes
+
+
+def require_current_after_step(records):
+    movement, = (r["sequence"] for r in records if r.get("kind") == "request" and r.get("command") == "next")
+    ack, = (i for i, r in enumerate(records) if r.get("kind") == "held-next-ack" and r.get("sequence") == movement)
+    step = next((i for i in range(ack + 1, len(records)) if records[i].get("kind") == "event"
+                 and records[i].get("event") == "stopped"), None)
+    require(step is not None, "Missing stop after the acknowledged synthetic step")
+    reads = [row for row in records[step + 1:] if row.get("kind") == "request" and row.get("command") == "readMemory"]
+    effects = [row for row in records[step + 1:] if row.get("kind") == "synthetic-buffer" and row.get("command") == "readMemory"]
+    require([json.loads(r["arguments"]) for r in reads] == [
+        {"memoryReference": "fixture-data-0", "offset": 0, "count": 1},
+        {"memoryReference": "fixture-data-1", "offset": -2, "count": 8},
+    ] and [(r["sequence"], r["success"]) for r in effects] == [(reads[0]["sequence"], False), (reads[1]["sequence"], True)],
+            "The retired and current replies do not match the two adapter reads after the stop")
 
 
 class ValueMemory(ControlledInspection):
@@ -43,13 +64,28 @@ class ValueMemory(ControlledInspection):
             "CONTROLLED_DAP_TRANSCRIPT": str(self.transcript),
             "CONTROLLED_DAP_NEXT_RESPONSE_RELEASE": str(self.release),
             "CONTROLLED_DAP_OPTIONS": ("--supports-configuration-done;--supports-terminate;--lifecycle-mode=all-stop;"
-                                       "--stop-reason=entry;--next-response=hold"),
+                                       "--stop-reason=entry;--next-response=hold;--variables-response=paging"),
             "CONTROLLED_DAP_OUTPUT_SCRIPT": json.dumps({"acknowledgeLaunchBeforeConfiguration": True,
                 "initialStopRelease": str(self.initial_stop_release), "syntheticValueBuffer": True}),
         }
 
     async def capture(self, wire, family, program):
         await self.start_peer(wire, family, program)
+        frames = data(await wire.tool("paging-stack", "get_call_stack", levels=1), state="stopped")["frames"]
+        scopes = data(await wire.tool("paging-scopes", "get_scopes", frame_id=frames[0]["id"]), state="stopped")
+        locals_ref, = (scope["variablesReference"] for scope in scopes if scope["name"] == "Locals")
+        for label, args, expected in (
+            ("paging-default", {}, ["Title", "Count", "[0]", "[1]", "[2]", "[3]"]),
+            ("paging-named", {"filter": "named"}, ["Title", "Count"]),
+            ("paging-indexed", {"filter": "indexed"}, ["[0]", "[1]", "[2]", "[3]"]),
+            ("paging-start", {"filter": "indexed", "start": 1}, ["[1]", "[2]", "[3]"]),
+            ("paging-count", {"filter": "indexed", "start": 1, "count": 2}, ["[1]", "[2]"]),
+            ("paging-explicit-null", {"filter": None, "start": None, "count": None}, ["Title", "Count", "[0]", "[1]", "[2]", "[3]"]),
+        ):
+            reply = await wire.tool(label, "get_variables", variables_reference=locals_ref, **args)
+            self.observed[label] = reply
+            require([row["name"] for row in data(reply, state="stopped")] == expected, f"Wrong filtered or paged subset: {label}")
+
         async def sample(label, tool, reference, **arguments):
             result = await wire.tool(label, tool, memory_reference=reference, **arguments)
             self.observed[label] = result
@@ -83,7 +119,10 @@ class ValueMemory(ControlledInspection):
         full_read = data(await sample("read-after", read, writable, offset=-2, count=8), state="stopped")
         require(full_read["data"] == encoded(AFTER_PARTIAL), "Guard bytes or written bytes were not independently observed as expected")
         default_code = data(await sample("disassemble-default", "disassemble", instructions), state="stopped")["instructions"]
-        require(len(default_code) == 64 and default_code[0]["symbol"] == "label-0", "Disassembly defaults did not expose actual symbols and rows")
+        operations = ["fixture first", "fixture second", "fixture third", "fixture fourth"]
+        require([(row["address"], row["instruction"], row["symbol"]) for row in default_code] ==
+                [(f"0x{0x1000 + i:04x}", operations[i] if i < len(operations) else "fixture remainder", f"label-{i}")
+                 for i in range(64)], "Disassembly defaults did not expose the expected symbol and row sequence")
         selection = data(await sample("disassemble-window", "disassemble", instructions, offset=2, instruction_offset=-1,
                                       instruction_count=2, resolve_symbols=False), state="stopped")["instructions"]
         require([(row["address"], row["instruction"], row.get("symbol")) for row in selection] ==
@@ -95,7 +134,9 @@ class ValueMemory(ControlledInspection):
         current = data(await sample("read-current-buffer", read, "fixture-data-1", offset=-2, count=8), state="stopped")
         require(current["data"] == encoded(AFTER_PARTIAL), "The current reference did not retain the owned buffer")
         self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")
-        self.observed["write-effect-sequences"] = [row["sequence"] for row in exact_effects(self.records())]
+        records = self.records()
+        require_current_after_step(records)
+        self.observed["write-effect-sequences"] = [row["sequence"] for row in exact_effects(records)]
 
 
 async def capture(platform):

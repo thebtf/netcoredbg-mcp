@@ -6,7 +6,7 @@ import json
 import pytest
 
 from .native_inspection_runner import InspectionWire
-from .native_value_runner import NUMBERS, fixture_rows, require_collection, require_object_depth, require_snapshot_effect
+from .native_value_runner import NUMBERS, fixture_rows, require_collection, require_object_depth, require_snapshot_effect, running_evaluation_outcome
 
 
 def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection():
@@ -51,6 +51,15 @@ def test_object_summary_cannot_report_limits_without_enforcing_them(ignored_limi
     target["properties"] = default["properties"]
     with pytest.raises(ValueError, match="Object depth or property limits"):
         require_object_depth(default, shallow, limited)
+
+
+def test_historical_timeout_cannot_count_as_native_running_evaluation_success():
+    timeout = {"error": "Program did not pause within 5 seconds", "state": "running"}
+    assert running_evaluation_outcome(timeout, "reference") == "released-pause-timeout"
+    with pytest.raises(ValueError, match="Expected a successful inspection reply"):
+        running_evaluation_outcome(timeout, "candidate")
+    with pytest.raises(ValueError, match="Expected a successful inspection reply"):
+        running_evaluation_outcome({**timeout, "state": "stopped"}, "reference")
 
 
 def test_mutated_value_cannot_retroactively_change_the_before_snapshot():

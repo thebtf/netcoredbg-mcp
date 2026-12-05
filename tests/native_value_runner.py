@@ -74,6 +74,15 @@ def require_object_depth(default, shallow, limited):
             "Object depth or property limits did not change the witnessed path")
 
 
+def running_evaluation_outcome(reply, side):
+    if (side == "reference" and reply.get("state") == "running"
+            and reply.get("error") == "Program did not pause within 5 seconds"
+            and "data" not in reply and "protocolError" not in reply):
+        return "released-pause-timeout"
+    require(data(reply, state="running")["result"] == "42", "Quick evaluation failed to resume its own pause stop")
+    return "evaluated-and-resumed"
+
+
 class ValueWitness:
     def __init__(self, path, nonce, family, program):
         self.path, self.nonce, self.family, self.program = path, nonce, family, program
@@ -202,7 +211,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             env={**environment, "NETCOREDBG_PATH": str(adapter)}, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=4 * 1024 * 1024)
         wire = InspectionWire(proc)
-        failure, eof, forced = None, False, False
+        failure, evaluation, eof, forced = None, None, False, False
         try:
             init = await wire.request("initialize", {"protocolVersion": PROTOCOL,
                 "clientInfo": {"name": "native-values", "version": "1"}, "capabilities": {}})
@@ -210,7 +219,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             await wire.send(method="notifications/initialized", params={})
             family.sample()
             family.begin()
-            await inspect_values(wire, witness, source, marker)
+            evaluation = await inspect_values(wire, witness, source, marker, side)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -236,7 +245,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
                 shutil.copyfile(witness.path, out / "fixture.jsonl")
             save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
                  "calls": wire.calls, "target": witness.target, "nonce": nonce, "eof": eof, "forced": forced,
-                 "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure})
+                 "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure, "runningEvaluation": evaluation})
     require(failure is None, f"{side} stock values: {failure}")
     require(eof and not forced and proc.returncode == 0 and cleanup["complete"] and not cleanup["remaining"]
             and witness.target is not None and family.current_adapters(str(adapter)), "Original value family did not drain")
@@ -245,6 +254,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
         require(any(row["image"] and same_file(row["image"], entry) for row in cleanup["observed"])
                 and not any(Path(row["image"] or "").name.lower().startswith(("python", "pypy")) for row in cleanup["observed"]),
                 "Native value inspection delegated outside the standalone product")
+    return evaluation
 
 
 async def capture(platform):
@@ -265,7 +275,7 @@ async def capture(platform):
     digest = sha256(stock)
     save(evidence / "identity.json", {**inputs, "stockSha256": digest, "fixtureSha256": sha256(program),
          "pdbSha256": sha256(program.with_suffix(".pdb")), "sourceSha256": sha256(source), "sourceMarker": marker})
-    failures = []
+    failures, evaluations = [], {}
     for side, entry in (("candidate", native), ("reference", wheel)):
         directory = root / side
         directory.mkdir()
@@ -274,12 +284,18 @@ async def capture(platform):
         adapter = directory / "stock" / stock.name
         require(sha256(adapter) == digest, "Stock peers use different binaries")
         try:
-            await observe(side, entry, adapter, private, directory, evidence / side, program, source, marker)
+            evaluations[side] = await observe(side, entry, adapter, private, directory, evidence / side, program, source, marker)
         except ValueError as exc:
             failures.append(str(exc))
-    save(evidence / "summary.json", {"card": "NCD-040", "diagnostic": "stock-values", "failures": failures, "receipt": None})
+    save(evidence / "summary.json", {"card": "NCD-040", "diagnostic": "stock-values", "failures": failures,
+         "runningEvaluations": evaluations, "receipt": None})
     require(not failures, "; ".join(failures))
 
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=PLATFORMS)
+    asyncio.run(capture(parser.parse_args().platform))
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
