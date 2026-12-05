@@ -802,6 +802,7 @@ def test_wpf_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_path, frameworks
     ("primary", "AC-030-2/fixture"), ("fallback", "AC-030-2/fixture"),
     ("primary", "edges/tool:ui_toggle"), ("primary", "selector-precedence/tool:ui_read_text"),
     ("primary", "selectors/tool:ui_read_text/empty-text"),
+    ("primary", "provider-boundaries/first-match"), ("primary", "provider-boundaries/invalid-mode"),
     ("fallback", "selectors/tool:ui_property/present-empty-marker"),
 ])
 def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_witness_is_omitted(profile, missing):
@@ -816,13 +817,82 @@ def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_
         "edges/tool:ui_collapse", "edges/tool:ui_toggle", "edges/tool:ui_set_value", "edges/tool:ui_select_items",
     ]
     if profile == "primary":
-        names += ["selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"]
+        names += ["selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text",
+                  "provider-boundaries/first-match", "provider-boundaries/invalid-mode"]
     if missing:
         names.remove(missing)
         with pytest.raises(ValueError, match=f"missing mandatory provider stages.*{missing}"):
-            require_qualification_stages(dict.fromkeys(names), tools, profile)
+            require_qualification_stages(dict.fromkeys(names), tools, profile, "wpf")
     else:
-        require_qualification_stages(dict.fromkeys(names), tools, profile)
+        require_qualification_stages(dict.fromkeys(names), tools, profile, "wpf")
+
+
+@pytest.mark.parametrize(("case", "gap"), [
+    ("first-match", None), ("first-match", "wrong-recipient"), ("first-match", "missing-second"),
+    ("invalid-mode", None), ("invalid-mode", "selection-changed"),
+    ("unreadable", None), ("unreadable", "property-still-readable"), ("unreadable", "other-window"),
+])
+def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evidence(case, gap):
+    from .native_pattern_actions_consumer import (AMBIGUOUS_READ, FIRST_MATCH_NAMES, INVALID_SELECTION_MODE_ERROR,
+                                                 PROVIDER_BOUNDARY_REQUESTS, UNREADABLE_SELECTOR_ERROR)
+    from .native_provider_evidence import replay_provider_boundary
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 10}
+    bound = state(fixture, required=("main",))
+    identity = {"pid": bound["pid"], "started": bound["started"], "hwnd": bound["windows"]["main"]["hwnd"]}
+    label = "provider-boundaries/" + case
+    def mark(suffix, ident, witness):
+        return {"label": label + suffix, "nextRequest": ident, "observation": witness}
+    def snapshot(seq):
+        selection = [0] if gap == "selection-changed" and seq > 10 else [2]
+        return {**fixture, "seq": seq, "patternControls": {"selected": selection, "checked": False},
+                "selectorFaultArmed": case == "unreadable" and seq < 12,
+                "ambiguousRead": {"rootId": AMBIGUOUS_READ["root_id"], "markers": [
+                    {"automationId": AMBIGUOUS_READ["automation_id"], "name": text, "text": text}
+                    for text in FIRST_MATCH_NAMES]}}
+
+    args = PROVIDER_BOUNDARY_REQUESTS[case]
+    calls, facts = [], []
+    sample = [mark("", 10, snapshot(10))]
+    if case == "first-match":
+        sample.append(mark("/uia", 10, {**identity, "rootId": AMBIGUOUS_READ["root_id"],
+                                      "readMatches": list(FIRST_MATCH_NAMES[:1] if gap == "missing-second" else FIRST_MATCH_NAMES)}))
+    if case == "unreadable":
+        readable = {**identity, "property": "ArmableSelectorWitness", "unaffectedId": "PatternToggle"}
+        broken = {**identity, "propertyError": {"type": "System.Windows.Automation.ElementNotAvailableException", "hresult": -2147220991},
+                  "unaffectedId": "PatternToggle"}
+        sample.insert(0, mark("/before", 10, readable))
+        sample.append(mark("/armed", 10, readable if gap == "property-still-readable" else
+                           {**broken, "hwnd": "600"} if gap == "other-window" else broken))
+    for ident, (tool, arguments) in enumerate(args, 10):
+        pair = exchange(ident)
+        pair["request"]["params"] = {"name": tool, "arguments": arguments}
+        payload = released_envelope("running")
+        if case == "first-match":
+            first = FIRST_MATCH_NAMES[0]
+            if tool == "ui_property":
+                result = {"status": "PASS", "property": "Name", "value": first, "selector": AMBIGUOUS_READ}
+                facts.append(result)
+            else:
+                result = {"text": FIRST_MATCH_NAMES[1] if gap == "wrong-recipient" else first, "source": "Name"}
+                facts.append({"refused": False, "text": first, "source": "Name"})
+            payload["data"] = result
+        else:
+            error = INVALID_SELECTION_MODE_ERROR if case == "invalid-mode" else UNREADABLE_SELECTOR_ERROR
+            payload = released_envelope("running", error=error)
+            facts.append({"error": error, **({"selected": [2]} if case == "invalid-mode" else {"checked": False})})
+        pair["response"]["result"] = released_tool_result(payload)
+        calls.append(pair)
+        sample.append(mark("", ident + 1, snapshot(ident + 1)))
+    if case == "unreadable":
+        sample += [mark("/disarmed", 11, snapshot(12)), mark("/restored", 11, readable)]
+    if gap:
+        with pytest.raises(ValueError):
+            replay_provider_boundary(case, {"calls": calls, "facts": {"cases": facts}}, (sample, bound))
+    else:
+        assert replay_provider_boundary(case, {"calls": calls, "facts": {"cases": facts}}, (sample, bound)) == list(range(10, 10 + len(args)))
 
 
 @pytest.mark.parametrize("gap", ["wpf-only", "no-fallback", "no-winforms10", "diagnostic"])

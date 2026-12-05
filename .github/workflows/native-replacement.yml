@@ -12,6 +12,7 @@ run-name: >-
       inputs.card == 'NCD-030' && inputs.provider_slice == 'action-repair' && 'Installed WinForms list write guard / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'first-named' && 'Installed first-action named provider / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'wpf-assembled' && 'Installed paired WPF provider lifecycle / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'provider-boundaries' && 'Installed WPF provider boundaries / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.scope == 'owned-reads' && (inputs.provider_slice || 'all') == 'all' && 'Assembled provider matrix / NCD-030' ||
       inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
       inputs.card == 'NCD-033' && inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
@@ -163,6 +164,7 @@ on:
             wpf-assembled,
             provider-read-gaps,
             provider-read-repair,
+            provider-boundaries,
             named-no-id,
             named-scope,
             first-named,

@@ -128,6 +128,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
     reference_frameworks = candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks)
     provider_scope = env.get("PROVIDER_SLICE", "all")
+    boundary_diagnostic = card == "NCD-030" and provider_scope == "provider-boundaries"
+    require(not boundary_diagnostic or (not provider_idle and profiles == ("primary",) and frameworks == reference_frameworks == ("wpf",)),
+            "focused provider boundaries require both primary WPF peers")
     assembled_fixtures = {"all": ("wpf", "winforms", "avalonia"), "wpf-assembled": ("wpf",)}
     require(not provider_idle or (card == "NCD-030" and profiles == ("primary", "fallback")
             and frameworks == reference_frameworks == assembled_fixtures.get(provider_scope) and not candidate_slice),
@@ -155,7 +158,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
-                        and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window")
+                        and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
     if previous_bridge is not None:
@@ -330,7 +333,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                     keys.append("hidden-root")
                             elif profile == "primary":
                                 keys.extend(("idless-invoke", "held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
-                                             "tool:ui_set_value", "tool:ui_select_items"))
+                                             "tool:ui_set_value", "tool:ui_select_items", "unreadable-selector"))
                             for case in keys:
                                 key = "candidate-safety/" + case
                                 require(key in observed.rows, f"{label}: missing provider safety case {case}")
@@ -346,6 +349,26 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                                       fixture_journal=fixture_samples)
                         lifetime_frames = require_single_lifetime(originals, origins)
                         save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
+                    if boundary_diagnostic:
+                        from .native_provider_evidence import bind_stage_rows, original_tool_pairs, replay_provider_boundary, require_single_lifetime
+                        from .native_window_discovery_consumer import state
+
+                        rows = {key: {"facts": row["facts"], "calls": row["raw"]} for key, row in observed.rows.items()}
+                        expected = {"provider-boundaries/first-match": "first-match", "provider-boundaries/invalid-mode": "invalid-mode"}
+                        if side == "candidate":
+                            expected["candidate-safety/unreadable-selector"] = "unreadable"
+                        require(rows.keys() == expected.keys(), "incomplete boundary diagnostic cases")
+                        with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as handle:
+                            samples = [json.loads(line) for line in handle]
+                        first = next(mark["observation"] for mark in samples if mark["label"] == "provider-boundaries/invalid-mode")
+                        bound = state(first, required=("main",))
+                        originals = original_tool_pairs(load(output / f"{label}-wire.json"))
+                        with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as handle:
+                            origins = bind_stage_rows(rows, originals, map(json.loads, handle), bound)
+                        lifetime = require_single_lifetime(originals, origins)
+                        for key, case in expected.items():
+                            replay_provider_boundary(case, rows[key], (samples, bound))
+                        save(output / f"{label}-provider-boundaries.json", {"cases": rows, "origins": origins, "lifetime": lifetime})
                     if stamp["journey"] == "selection-removal":
                         row = observed.rows["tool:ui_select_items"]
                         save(output / f"{label}-selection-removal.json", {"calls": row["raw"], "facts": row["facts"]})
@@ -384,6 +407,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         from .native_foreground_consumer import compare_foreground
 
                         comparison = compare_foreground(sides["reference"], sides["candidate"])
+                    elif boundary_diagnostic:
+                        left, right = sides["reference"], sides["candidate"]
+                        comparison = left.merge(right, ["provider-boundaries/first-match", "provider-boundaries/invalid-mode"])
                     else:
                         comparison = compare_pair(sides["reference"], sides["candidate"], tools)
                     save(output / f"{cell}-comparison.json", comparison)

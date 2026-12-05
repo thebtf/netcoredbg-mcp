@@ -43,7 +43,8 @@ NO_XPATH = (
 
 class PatternOracle(Oracle):
     commands = ("pattern-sample", "replace-pattern-button", "hide-pattern-root",
-                "add-pattern-duplicate", "expand-duplicate-branches", "show-pattern-sibling")
+                "add-pattern-duplicate", "expand-duplicate-branches", "show-pattern-sibling", "add-ambiguous-read",
+                "arm-selector-fault", "disarm-selector-fault")
 
     def __init__(self, directory, framework, *, edges=False):
         super().__init__(directory)
@@ -264,6 +265,113 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
     for tool, calls in rows.items():
         key = ("edges/" if assembled else "") + "tool:" + tool
         recorder.record(key, "provider edge states checked against independent counters", {"cases": facts[tool]}, calls)
+
+
+UNREADABLE_SELECTOR_ERROR = "The complete bounded selector or element identity could not be read."
+INVALID_SELECTION_MODE_ERROR = "FlaUI bridge error: Internal error: Unknown multi_select mode. Use 'replace' or 'add'."
+AMBIGUOUS_READ = {"automation_id": "AmbiguousReadMarker", "root_id": "ScopedRoot"}
+FIRST_MATCH_NAMES = ("First scoped match", "Second scoped match")
+PROVIDER_BOUNDARY_REQUESTS = {
+    "invalid-mode": (("ui_select_items", {"automation_id": LIST, "indices": [0], "mode": "not-a-mode"}),),
+    "first-match": (("ui_property", {"action": "read", "property": "Name", **AMBIGUOUS_READ}),
+                    ("ui_read_text", AMBIGUOUS_READ)),
+    "unreadable": (("ui_toggle", {"automation_id": TOGGLE}),),
+}
+
+
+def provider_boundary_observation(case, reply, before, after):
+    from .native_provider_reads_consumer import property_facts, require_envelope, text_facts
+
+    require(before["patternControls"] == after["patternControls"] and before["input"] == after["input"],
+            "provider boundary call changed the owned controls or input")
+    if case == "invalid-mode":
+        require(before["patternControls"]["selected"] == [2], "invalid mode did not start on the preset row")
+        require_envelope(reply, "running", error=INVALID_SELECTION_MODE_ERROR)
+        require("data" not in reply.envelope, "invalid selection mode returned data")
+        return {"error": reply.error, "selected": after["patternControls"]["selected"]}
+
+    if case == "unreadable":
+        require(before.get("selectorFaultArmed") is True and after.get("selectorFaultArmed") is True,
+                "unreadable selector call was not bracketed by the armed provider")
+        require_envelope(reply, "running", error=UNREADABLE_SELECTOR_ERROR)
+        require("data" not in reply.envelope, "unreadable selector returned action data")
+        return {"error": reply.error, "checked": after["patternControls"]["checked"]}
+
+    ordered = [{"automationId": AMBIGUOUS_READ["automation_id"], "name": value, "text": value}
+               for value in FIRST_MATCH_NAMES]
+    expected = {"rootId": AMBIGUOUS_READ["root_id"], "markers": ordered}
+    require(before.get("ambiguousRead") == after.get("ambiguousRead") == expected,
+            "first-match read lacks two distinct eligible children in one owned root")
+    require_envelope(reply, "running")
+    if reply.name == "ui_property":
+        actual = property_facts(reply)
+        require(actual["status"] == "PASS" and actual["property"] == "Name" and
+                actual["selector"] == AMBIGUOUS_READ and actual["value"] == ordered[0]["name"],
+                "property read did not return the first scoped match")
+        return actual
+    actual = text_facts(reply)
+    require(actual["text"] == ordered[0]["text"], "text read did not return the first scoped match")
+    return actual
+
+
+def require_first_match_witness(observed, bound):
+    require_invoke_window(observed, bound)
+    require(observed.get("rootId") == AMBIGUOUS_READ["root_id"] and observed.get("readMatches") == list(FIRST_MATCH_NAMES),
+            "independent UIA client did not observe both matching children in the owned root")
+
+
+def require_selector_fault_witness(observed, bound, *, armed):
+    require_invoke_window(observed, bound)
+    require(observed.get("unaffectedId") == TOGGLE, "the unaffected control is not readable on the same window")
+    if armed:
+        error = observed.get("propertyError")
+        require("property" not in observed and isinstance(error, dict) and isinstance(error.get("type"), str) and
+                type(error.get("hresult")) is int and error["hresult"] < 0,
+                "independent UIA client did not observe the armed property read fail")
+    else:
+        require("propertyError" not in observed and observed.get("property") == "ArmableSelectorWitness",
+                "independent UIA client did not resolve the original readable property")
+
+
+async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *, edges):
+    require(recorder.framework == "wpf" and recorder.cell == "primary", "primary WPF boundary fixture required")
+    oracle = PatternOracle(directory, recorder.framework, edges=edges)
+    oracle.sequence = read_observation(directory)["seq"]
+    witness = await decoy.bracket()
+    witness_log(decoy.directory, "before-provider-boundaries", witness[1], next_request=wire.next_id)
+    async def fault_witness(phase, armed):
+        observed = await inspect_owned_patterns(bound, proof="SelectorFault")
+        require_selector_fault_witness(observed, bound, armed=armed)
+        witness_log(directory, "provider-boundaries/unreadable/" + phase, observed, next_request=wire.next_id)
+
+    for name, requests in PROVIDER_BOUNDARY_REQUESTS.items():
+        key = "provider-boundaries/" + name
+        if name == "unreadable":
+            if recorder.side == "reference":
+                continue
+            await fault_witness("before", False)
+        action = {"first-match": "add-ambiguous-read", "unreadable": "arm-selector-fault"}.get(name, "pattern-sample")
+        before = await oracle.snapshot(bound, wire.next_id, label=key, action=action)
+        if name == "unreadable":
+            await fault_witness("armed", True)
+        if name == "first-match":
+            matches = await inspect_owned_patterns(bound, proof="ReadMatches")
+            require_first_match_witness(matches, bound)
+            witness_log(directory, key + "/uia", matches, next_request=wire.next_id)
+        calls, facts = [], []
+        for tool, args in requests:
+            reply = await call(wire, tool, args)
+            after = await oracle.snapshot(bound, wire.next_id, label=key)
+            facts.append(provider_boundary_observation(name, reply, before, after))
+            calls.append(reply)
+            before = after
+        if name == "unreadable":
+            await oracle.snapshot(bound, wire.next_id, label=key + "/disarmed", action="disarm-selector-fault")
+            await fault_witness("restored", False)
+        record_key = "candidate-safety/unreadable-selector" if name == "unreadable" else key
+        recorder.record(record_key, "exact request and unchanged independent boundary receiver", {"cases": facts}, calls)
+    foreign = require_fresh_pair(witness, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-provider-boundaries", foreign, next_request=wire.next_id)
 
 
 AMBIGUOUS = "More than one element matches the requested selector in the bound window."
@@ -1058,7 +1166,7 @@ async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previ
                      "cases": cases, "invalidError": invalid.error}, [*calls, invalid])
 
 
-async def inspect_owned_patterns(bound):
+async def inspect_owned_patterns(bound, *, proof=None):
     from .native_target_binding_consumer import require_runner
 
     require_runner(os.environ["GITHUB_SHA"])
@@ -1067,7 +1175,8 @@ async def inspect_owned_patterns(bound):
     result = await asyncio.to_thread(
         subprocess.run,
         [str(shell), "-NonInteractive", "-NoProfile", "-File", str(inspect), "-TargetPid", str(bound["pid"]),
-         "-ExpectedStartTicks", bound["started"], "-WindowHandle", bound["windows"]["main"]["hwnd"]],
+         "-ExpectedStartTicks", bound["started"], "-WindowHandle", bound["windows"]["main"]["hwnd"],
+         *(["-" + proof] if proof else [])],
         capture_output=True, timeout=12, encoding="ascii", errors="replace",
     )
     require(result.returncode == 0, f"owned pattern inspection failed: {result.stderr[:512]}")

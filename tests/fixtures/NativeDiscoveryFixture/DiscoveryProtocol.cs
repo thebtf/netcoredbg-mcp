@@ -59,6 +59,9 @@ public static class DiscoveryContract
     public const string CloseChild = "close-child";
     public const string PatternSample = "pattern-sample";
     public const string AddPatternDuplicate = "add-pattern-duplicate";
+    public const string AddAmbiguousRead = "add-ambiguous-read";
+    public const string ArmSelectorFault = "arm-selector-fault";
+    public const string DisarmSelectorFault = "disarm-selector-fault";
     public const string ExpandDuplicateBranches = "expand-duplicate-branches";
     public const string ReplacePatternButton = "replace-pattern-button";
     public const string OpenPatternDropdown = "open-pattern-dropdown";
@@ -579,6 +582,9 @@ public static class DiscoveryCommands
         DiscoveryContract.CloseChild,
         DiscoveryContract.PatternSample,
         DiscoveryContract.AddPatternDuplicate,
+        DiscoveryContract.AddAmbiguousRead,
+        DiscoveryContract.ArmSelectorFault,
+        DiscoveryContract.DisarmSelectorFault,
         DiscoveryContract.ExpandDuplicateBranches,
         DiscoveryContract.ReplacePatternButton,
         DiscoveryContract.OpenPatternDropdown,

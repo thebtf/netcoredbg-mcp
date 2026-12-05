@@ -693,7 +693,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False, reference_empty_probe=False
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False, reference_empty_probe=False, boundaries_only=False
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -708,6 +708,8 @@ async def journey(
     paired_winforms = framework == "winforms" and patterns.stock_winforms_removal()
     require(not action_repair or (not fallback and (side == "candidate" or paired_winforms)),
             "only the primary stock WinForms removal can compare both installed peers")
+    boundary_cases = framework == "wpf" and not fallback and (assembled or boundaries_only)
+    require(not boundaries_only or boundary_cases, "boundary diagnostic requires the primary WPF fixture")
     terminal_hold = assembled and framework == "wpf" and side == "candidate" and not fallback
     held_invoke = uuid4().hex if invoke_reply_loss or terminal_hold else None
     oracle = Oracle(oracle_dir)
@@ -723,7 +725,8 @@ async def journey(
             "program": str(fixture_dll),
             "cwd": str(fixture_dll.parent),
             "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1",
-                    "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only or pattern_edges or assembled or action_repair else "0",
+                    "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only or pattern_edges or assembled or action_repair or boundaries_only else "0",
+                    **({"NATIVE_DISCOVERY_SELECTOR_FAULT": "1"} if boundary_cases and side == "candidate" else {}),
                     "NATIVE_DISCOVERY_PATTERN_DUPLICATES": "1" if duplicate_ids else "0",
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke or assembled or action_repair else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
@@ -759,6 +762,9 @@ async def journey(
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
+    if boundaries_only:
+        await patterns.observe_provider_boundaries(wire, recorder, oracle_dir, main_state, decoy, edges=False)
+        return recorder
     if sibling_window:
         await patterns.observe_selected_sibling(wire, recorder, oracle_dir, main_state, decoy)
         return recorder
@@ -1009,6 +1015,8 @@ async def journey(
         {"windows": sorted(after["windows"]), "input": after["input"]},
         [by_name, text],
     )
+    if boundary_cases:
+        await patterns.observe_provider_boundaries(wire, recorder, oracle_dir, main_state, decoy, edges=True)
     owned_patterns = await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
                                             check_envelope=require_envelope, assembled=assembled)
     if assembled:
@@ -1055,6 +1063,10 @@ if __name__ == "__main__":
     from .native_window_read_pair import run
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
+    if scope == "provider-boundaries":
+        run("NCD-030", ("ui_property", "ui_read_text", "ui_select_items", "ui_toggle"),
+            partial(journey, boundaries_only=True), profiles=("primary",), frameworks=("wpf",))
+        raise SystemExit(0)
     require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "avalonia-selection", "sibling-window", "wpf-pattern-gaps", "wpf-assembled", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
     action_repair = scope in ("action-repair", "selection-removal", "avalonia-selection")
     selection_only = scope in ("selection", "selection-fallback")

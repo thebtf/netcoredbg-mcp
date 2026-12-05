@@ -30,6 +30,8 @@ def stage_for(key):
         return "selector-precedence/before-selector-reads", "selector-precedence/after-selector-reads"
     if key.startswith("edges/tool:"):
         return "pattern-edges"
+    if key.startswith("provider-boundaries/") or key == "candidate-safety/unreadable-selector":
+        return "provider-boundaries"
     if key.startswith("candidate-safety/tool:"):
         return "duplicate-actions"
     if key == "candidate-safety/idless-invoke":
@@ -472,6 +474,56 @@ def released_provider_call(pair):
     return Call(name, args, request, response)
 
 
+def replay_provider_boundary(case, row, journal):
+    from .native_pattern_actions_consumer import (PROVIDER_BOUNDARY_REQUESTS, provider_boundary_observation,
+                                                 require_first_match_witness, require_selector_fault_witness)
+
+    samples, bound = journal
+    label = "provider-boundaries/" + case
+    plan = PROVIDER_BOUNDARY_REQUESTS[case]
+    calls = row["calls"]
+    require(exact_json([pair["request"]["params"] for pair in calls],
+                       [{"name": tool, "arguments": args} for tool, args in plan]), "wrong provider boundary requests")
+    ids = [pair["request"]["id"] for pair in calls]
+    require(ids == list(range(ids[0], ids[0] + len(plan))), "provider boundary calls were not consecutive")
+    marks = [mark for mark in samples if mark["label"] == label]
+    require([mark["nextRequest"] for mark in marks] == [*ids, ids[-1] + 1],
+            "provider boundary samples did not bracket their original requests")
+    observations = [mark["observation"] for mark in marks]
+    for observed in observations:
+        receiver = state(observed, required=("main",))
+        require(all(receiver[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                "provider boundary sample changed its receiver or lifetime")
+    require(all(a["seq"] < b["seq"] for a, b in zip(observations, observations[1:])),
+            "provider boundary samples did not advance")
+    if case == "first-match":
+        order = [mark for mark in samples if mark["label"] in (label, label + "/uia")]
+        require([mark["label"] for mark in order] == [label, label + "/uia", label, label] and
+                order[1]["nextRequest"] == ids[0], "UIA matching order was not observed before the first read")
+        require_first_match_witness(order[1]["observation"], bound)
+    if case == "unreadable":
+        reading = [(idx, mark) for idx, mark in enumerate(samples) if mark["label"].startswith(label + "/")]
+        phases = ("before", "armed", "disarmed", "restored")
+        require([mark["label"] for _, mark in reading] == [label + "/" + phase for phase in phases] and
+                [mark["nextRequest"] for _, mark in reading] == [ids[0], ids[0], ids[0] + 1, ids[0] + 1],
+                "provider property failure was not observed on the exact action boundary")
+        pre, armed, disarmed, restored = (index for index, _ in reading)
+        first = next(index for index, mark in enumerate(samples) if mark is marks[0])
+        last = next(index for index, mark in enumerate(samples) if mark is marks[-1])
+        released = reading[2][1]["observation"]
+        released_state = state(released, required=("main",))
+        require(pre < first < armed < last < disarmed < restored and
+                released.get("selectorFaultArmed") is False and released["seq"] > observations[-1]["seq"] and
+                all(released_state[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                "provider selector fault was not armed and then restored on the same receiver")
+        for index, armed_read in ((0, False), (1, True), (3, False)):
+            require_selector_fault_witness(reading[index][1]["observation"], bound, armed=armed_read)
+    facts = [provider_boundary_observation(case, released_provider_call(pair), observations[index], observations[index + 1])
+             for index, pair in enumerate(calls)]
+    require(row["facts"] == {"cases": facts}, "saved provider boundary facts differ from raw evidence")
+    return ids
+
+
 def require_read_only_range_probe(wire, originals, origin, journal):
     from .native_pattern_actions_consumer import READ_ONLY_RANGE_SELECTOR, has_read_only_range
     from .native_provider_reads_consumer import require_envelope
@@ -821,7 +873,7 @@ def collect_profile_locators(destination, tools, key, reference, candidate, *, b
                 destination.setdefault(anchor + "/" + field, location)
 
 
-def require_qualification_stages(stages, tools, profile):
+def require_qualification_stages(stages, tools, profile, framework):
     required = {f"tool:{name}" for name in tools} | {
         "AC-030-1", "AC-030-2", "AC-030-2/fixture",
         "selected-selectors/xpath", "selectors/tool:ui_property/present-empty-marker", "selectors/tool:ui_read_text/empty-text",
@@ -830,6 +882,8 @@ def require_qualification_stages(stages, tools, profile):
     required.update(f"edges/tool:{name}" for name in ("ui_expand", "ui_collapse", "ui_toggle", "ui_set_value", "ui_select_items"))
     if profile == "primary":
         required.update(("selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"))
+    if framework == "wpf" and profile == "primary":
+        required.update(("provider-boundaries/first-match", "provider-boundaries/invalid-mode"))
     missing = required - stages.keys()
     require(not missing, f"missing mandatory provider stages: {sorted(missing)}")
 
@@ -993,7 +1047,7 @@ def review_capture(output, source):
                                if sample["label"] == "selected-selectors/xpath:before")
                 try:
                     if stamp.get("scope") == "qualification":
-                        require_qualification_stages(stages, tools, profile)
+                        require_qualification_stages(stages, tools, profile, framework)
                     selected = replay_selected_xpath(wire, fixture_samples, framework, side, profile)
                     for key, row in selected.items():
                         released_provider_call(row["calls"][0])
@@ -1015,7 +1069,19 @@ def review_capture(output, source):
                         require(held_key in safety, "missing held invoke safety observation")
                         side_result["heldInvoke"] = replay_held_invoke(output, label, safety[held_key], origins[held_key],
                                                                       wire, originals, lifetime, journal)
-                    replayed = (selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
+                    boundary_rows = {key for key in stages if key.startswith("provider-boundaries/")}
+                    if framework == "wpf" and profile == "primary":
+                        boundaries = {key: replay_provider_boundary(key.split("/", 1)[1], stages[key], journal)
+                                      for key in sorted(boundary_rows)}
+                        unreadable = "candidate-safety/unreadable-selector"
+                        if side == "candidate" and (unreadable in safety or stamp.get("scope") == "qualification"):
+                            require(unreadable in safety, "missing original unreadable selector observation")
+                            boundaries[unreadable] = replay_provider_boundary("unreadable", safety[unreadable], journal)
+                        if boundaries:
+                            side_result["providerBoundaries"] = boundaries
+                    else:
+                        require(not boundary_rows, "unexpected primary WPF provider boundary witness")
+                    replayed = (boundary_rows | selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
                                                                        qualifying=stamp.get("scope") == "qualification") |
                                 replay_read_rows(stages, journal, fixture, framework, profile, side,
                                                  qualifying=stamp.get("scope") == "qualification"))

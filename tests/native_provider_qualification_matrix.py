@@ -58,7 +58,7 @@ def assembled_report(output, stamp):
             require(entry["sides"]["candidate"].get("heldInvoke", {}).get("activations") == 1,
                     "missing independently replayed held invoke effect")
             keys.update("candidate-safety/" + case for case in ("idless-invoke", "held-invoke", "tool:ui_toggle",
-                       "tool:ui_expand", "tool:ui_collapse", "tool:ui_set_value", "tool:ui_select_items"))
+                       "tool:ui_expand", "tool:ui_collapse", "tool:ui_set_value", "tool:ui_select_items", "unreadable-selector"))
         require(set(load(output / f"{label(cell, 'candidate')}-provider-safety.json")) == keys,
                 f"{cell}: incomplete provider safety observations")
     return report
@@ -124,11 +124,13 @@ def write_evidence(output, stamp, report, *, store=True):
     cases_observed = []
     for number, observed, request, reference, actual in (
         (1, "Six installed provider cells reached the owned receivers; WinForms ten replaced existing rows",
-         {"cells": list(cells), "replacement": [call["request"] for call in winforms10["candidate"]["calls"]]},
+         {"cells": list(cells), "replacement": [call["request"] for call in winforms10["candidate"]["calls"]],
+          "firstMatchRequestIds": cells["wpf/primary"]["sides"]["candidate"]["providerBoundaries"]["provider-boundaries/first-match"]},
          {"replacement": winforms10["reference"], "cells": {cell: row["sides"]["reference"] for cell, row in cells.items()}},
          {"replacement": winforms10["candidate"], "cells": {cell: row["sides"]["candidate"] for cell, row in cells.items()}}),
         (2, "Owned boundary, held reply and retired-target checks reached the receivers without a retry or foreign effect",
-         {"cells": list(cells), "safetyCases": {cell: sorted(rows) for cell, rows in safety.items()}},
+         {"cells": list(cells), "safetyCases": {cell: sorted(rows) for cell, rows in safety.items()},
+          "invalidModeRequestIds": cells["wpf/primary"]["sides"]["candidate"]["providerBoundaries"]["provider-boundaries/invalid-mode"]},
          {"retired": retired["reference"], "boundedDifferences": {cell: row["verifiedBoundaries"] for cell, row in cells.items()}},
          {"retired": retired["candidate"], "safety": safety,
           "winforms8Disposition": "Explicit refusal only when the stock .NET 8 ListBox must remove a previous row",
