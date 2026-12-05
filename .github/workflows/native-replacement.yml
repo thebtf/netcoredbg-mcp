@@ -10,6 +10,7 @@ run-name: >-
       inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
       inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
       inputs.card == 'NCD-041' && inputs.scope == 'preflight' && 'Installed source roots without a target / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-live-edit' && 'Installed live edit / NCD-041' ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -63,6 +64,7 @@ on:
             inspection-source,
             inspection-windows-path,
             inspection-adapter,
+            source-live-edit,
             values-stock,
             values-buffer,
             values-controls,
@@ -142,6 +144,40 @@ jobs:
         if: always()
         with:
           name: diagnostic-NCD-041-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  source-live-edit:
+    name: Installed live edit / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-041' && inputs.scope == 'source-live-edit'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe same-birth live edit recovery or the declared platform refusal
+        run: python -m tests.native_live_edit_runner ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-NCD-041-enc-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
