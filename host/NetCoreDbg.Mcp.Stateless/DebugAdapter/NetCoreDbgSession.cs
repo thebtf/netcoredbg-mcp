@@ -683,7 +683,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         CancellationToken cancellationToken, Action<string>? resourceEventObserver = null, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
         Action<object>? jobObservationForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
         Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null,
-        NativeShimStage? shimStage = null)
+        NativeShimStage? shimStage = null, Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(debuggerPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(programPath);
@@ -735,7 +735,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 ? debuggerPath : DapLaunchEnvironment.FindExecutable(debuggerPath);
             session._encHookPresent = OperatingSystem.IsWindows() && resolvedDebugger is not null
                 && File.Exists(Path.Combine(Path.GetDirectoryName(resolvedDebugger)!, "ncdbhook.dll"));
-            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken, functionBreakpoints).ConfigureAwait(false);
+            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken, functionBreakpoints, progressObserver).ConfigureAwait(false);
             return session;
         }
         catch (Exception startupFailure)
@@ -2308,8 +2308,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         IReadOnlyDictionary<string, string>? launchEnvironment,
         IReadOnlyList<DapSourceBreakpoint> breakpoints,
         DapLaunchOptions? launchOptions,
-        CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null)
+        CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
+        Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null)
     {
+        if (progressObserver is not null)
+            await progressObserver(LegacyLaunchStage.AdapterInitializing, cancellationToken).ConfigureAwait(false);
         await InitializeProtocolAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
         if (_encHookPresent)
         {
@@ -2317,6 +2320,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             _ = await SendRequestAsync("setHotReload", new { enable = true }, _requestTimeout, cancellationToken).ConfigureAwait(false);
             _encEnabled = true;
         }
+        if (progressObserver is not null)
+            await progressObserver(LegacyLaunchStage.BreakpointsSetting, cancellationToken).ConfigureAwait(false);
         _startupPhase = NativeStartupDiagnostic.PhaseSetBreakpoints;
         await ConfigureBreakpointsAsync(breakpoints, cancellationToken).ConfigureAwait(false);
         if (functionBreakpoints is not null)
@@ -2352,6 +2357,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             lock (_nativeSceneTargetIdentityGate)
                 _nativeSceneLaunchPending = _nativeSceneCaptureAuthorityInvalidated == 0 && HasNativeLaunchHistory();
         }
+        if (progressObserver is not null)
+            await progressObserver(LegacyLaunchStage.ProgramLaunching, cancellationToken).ConfigureAwait(false);
         _startupPhase = NativeStartupDiagnostic.PhaseLaunchRequest;
         var launch = await BeginRequestAsync(
             "launch",
@@ -3752,7 +3759,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
             catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException or JsonException or ArgumentException)
             {
-                lock (_stateGate) _legacyThreads = null;
+                // The released server leaves the retained list alone when a threads read fails, and the
+                // host retires an unreadable reply instead of reporting a known-empty set.
             }
         }
         if (_resourceEventObserver is not null && success.ValueKind == JsonValueKind.True && request.InitialBreakpoints is { } initial)
@@ -4247,7 +4255,21 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
                 }
             }
-            if (eventName == "thread") { lock (_stateGate) _legacyThreads = null; }
+            if (eventName == "thread")
+            {
+                // The released server drops only the thread that reported "exited"; a "started"
+                // event is picked up lazily by the next threads read, so the retained list stays.
+                var exited = string.Equals(TryGetString(body, "reason"), "exited", StringComparison.Ordinal)
+                    ? TryGetInt32(body, "threadId") : null;
+                if (exited is { } id)
+                {
+                    lock (_stateGate)
+                    {
+                        if (_legacyThreads is { } retained && Array.Exists(retained, thread => thread.Id == id))
+                            _legacyThreads = Array.FindAll(retained, thread => thread.Id != id);
+                    }
+                }
+            }
             try { _resourceEventObserver?.Invoke("state"); } catch (Exception) { }
         }
     }

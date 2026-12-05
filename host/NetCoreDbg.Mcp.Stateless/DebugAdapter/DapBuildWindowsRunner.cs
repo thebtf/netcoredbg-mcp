@@ -13,7 +13,7 @@ internal static class DapBuildWindowsRunner
 
     internal static async Task<DapBuildCommandResult> RunAsync(
         string executable, IReadOnlyList<string> arguments, string workingDirectory,
-        TimeSpan timeout, CancellationToken cancellationToken)
+        TimeSpan timeout, CancellationToken cancellationToken, Func<string, bool, Task>? lineObserver = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
         cancellationToken.ThrowIfCancellationRequested();
@@ -27,8 +27,8 @@ internal static class DapBuildWindowsRunner
         try
         {
             launch.Input.Dispose();
-            stdout = DapBuildOutput.ReadAsync(launch.Output);
-            stderr = DapBuildOutput.ReadAsync(launch.Error);
+            stdout = DapBuildOutput.ReadAsync(launch.Output, lineObserver);
+            stderr = DapBuildOutput.ReadAsync(launch.Error, lineObserver, standardError: true);
             await launch.Process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
 
             if (!await WaitForEmptyAsync(launch.Ownership, NaturalExitGrace, deadline.Token).ConfigureAwait(false))

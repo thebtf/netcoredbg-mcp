@@ -1,7 +1,14 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
+  ${{ inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-admission' && 'Windows mux namespace inspection / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'encoding' && 'MCP encoding without a target / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'breakpoints' && 'MCP live breakpoint resource / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging' && 'MCP build logging without a target / NCD-043' ||
+      inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
+      inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
       inputs.card == 'NCD-033' && inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
       inputs.card == 'NCD-033' && inputs.scope == 'provider-fields' && 'Installed provider fields / NCD-033' ||
       inputs.card == 'NCD-038' && inputs.scope == 'inspection-cancellation' && 'Native inspection controlled cancellation / NCD-038' ||
@@ -55,14 +62,15 @@ on:
             NCD-027,
             NCD-028,
             NCD-008,
-            NCD-035,
             NCD-029,
+            NCD-035,
             NCD-033,
             NCD-038,
             NCD-039,
             NCD-040,
             NCD-041,
             NCD-042,
+            NCD-043,
             NCD-046,
           ]
         default: NCD-027
@@ -104,6 +112,25 @@ on:
           ]
         default: qualification
         required: true
+      mcp_journey:
+        description: Combined, isolated mux, headless encoding, roots or build logging, or live breakpoint resource
+        type: choice
+        options:
+          [
+            full,
+            mux,
+            encoding,
+            breakpoints,
+            roots-fallback,
+            mux-admission,
+            build-logging,
+          ]
+        default: full
+      mcp_platform:
+        description: Run both systems or only the affected MCP consumer
+        type: choice
+        options: [all, windows-x64, linux-x64]
+        default: all
       install_platform:
         description: One install platform for diagnosis, or all five for acceptance
         type: choice
@@ -1579,3 +1606,211 @@ jobs:
           }
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
+
+  mux-admission:
+    name: NCD-043 / Windows namespace inspection
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-admission'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: thebtf/mcp-mux
+          ref: 094bc5655fcffb2a2558651824da2ac58fe12927
+          path: .work/mux-release-source
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.25.x
+          cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Allocate the ordinary private namespace and read its original maintenance authority
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install psutil==7.2.2 pywin32==311
+          $out = Join-Path $env:RUNNER_TEMP "mux-admission-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $env:NCD043_OBSERVATION = Join-Path $out 'namespace.json'
+          $layout = @'
+          import json, os
+          from pathlib import Path
+          from tests.native_protocol_mux import ambient_temp, layout, private_namespace
+          from tests.native_protocol_content_runner import allocate_mux_root
+          root = allocate_mux_root("windows-x64", os.environ)
+          where = layout(root, "reference")
+          for name in ("private", "temp", "home", "evidence"):
+              where[name].mkdir(parents=True)
+          space = private_namespace("windows-x64", where["temp"], root, Path(ambient_temp("windows-x64")))
+          print(json.dumps({"root": str(root), "control": space["control"]}))
+          '@ | python - | ConvertFrom-Json
+          $env:NCD043_NAMESPACE_ROOT = $layout.root
+          $env:NCD043_CONTROL = $layout.control
+          $mux = Join-Path $env:GITHUB_WORKSPACE '.work/mux-release-source'
+          if ((git -C $mux rev-parse HEAD) -ne '094bc5655fcffb2a2558651824da2ac58fe12927') { throw 'Wrong mux source.' }
+          $probe = Join-Path $mux 'muxcore/daemon/ncd043_admission_windows_test.go'
+          if (Test-Path -LiteralPath $probe) { throw 'Existing probe would be overwritten.' }
+          Copy-Item tests/fixtures/MuxMaintenanceAdmission/maintenance_admission_windows_test.go -Destination $probe
+          Push-Location (Join-Path $mux 'muxcore')
+          try { go test -count=1 -run '^TestNCD043AllocatedNamespaceAdmission$' -v ./daemon } finally { Pop-Location }
+          if (!(Test-Path -LiteralPath $env:NCD043_OBSERVATION -PathType Leaf)) { throw 'No namespace observations.' }
+          $result = Get-Content -LiteralPath $env:NCD043_OBSERVATION -Raw | ConvertFrom-Json
+          if ($result.firstRejected -eq 'owned-root') {
+            # Inspect only the directory created by this fixture. Do not serialize account IDs, names, or an ACL dump.
+            $item = Get-Item -LiteralPath $env:NCD043_NAMESPACE_ROOT -Force
+            $acl = Get-Acl -LiteralPath $item.FullName
+            $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try { $user = $identity.User.Value } finally { $identity.Dispose() }
+            function Trustee($sid) {
+              switch ($sid) {
+                $user { return 'current-user' }
+                'S-1-5-18' { return 'system' }
+                'S-1-5-32-544' { return 'administrators' }
+                'S-1-3-0' { return 'creator-owner' }
+                'S-1-3-4' { return 'owner-rights' }
+                default { return 'other' }
+              }
+            }
+            $rows = @(foreach ($ace in $raw.DiscretionaryAcl) {
+              $ordinary = $ace -is [Security.AccessControl.KnownAce]
+              $trustee = if ($ordinary) { Trustee $ace.SecurityIdentifier.Value } else { 'unknown-type' }
+              [ordered]@{ type=[string]$ace.AceType; inheritOnly=(($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0);
+                inherited=$ace.IsInherited; trustee=$trustee; sameAsOwner=($ordinary -and $ace.SecurityIdentifier.Value -eq $raw.Owner.Value);
+                grantsWriteOrControl=($ordinary -and ($ace.AccessMask -band 0x500D0152) -ne 0) }
+            })
+            $facts = [ordered]@{ sourceSha=$env:GITHUB_SHA; component='owned-root'; reparse=[bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint);
+              owner=(Trustee $raw.Owner.Value); daclPresent=($null -ne $raw.DiscretionaryAcl); accessEntries=$rows }
+            $facts | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'owned-root-facts.json')
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mux-admission-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/namespace.json
+            ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/owned-root-facts.json
+          if-no-files-found: error
+
+  build-logging:
+    name: NCD-043 build logging / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Check pre-build notification delivery without launching an application
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyBuildLogRelayTests'
+
+  content:
+    name: NCD-043 / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON((!inputs.mcp_platform || inputs.mcp_platform == 'all') && '["windows-x64","linux-x64"]' || format('[{0}]', toJSON(inputs.mcp_platform))) }}
+    steps:
+      - name: Check out the exact run source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up the .NET SDKs
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Set up Python for the external proof driver
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the repository Python runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install uv==0.13.5 psutil==7.2.2
+
+      - name: Install the pinned Windows private-directory API for mux
+        if: runner.os == 'Windows' && (inputs.mcp_journey == 'full' || inputs.mcp_journey == 'mux')
+        run: python -m pip install pywin32==311
+
+      - name: Verify the affected resource consumers on isolated Windows
+        if: runner.os == 'Windows' && inputs.mcp_journey == 'full'
+        shell: pwsh
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_BreakpointInspection_IdleListClearAndSubscription|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList|FullyQualifiedName~LegacyCompat_StateResource_ExitedThreadEventPrunesRetainedList|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchProgressTests|FullyQualifiedName~LegacyBuildLogRelayTests|FullyQualifiedName~NetCoreDbgSessionTests.BuildRunner_'
+
+      - name: Check released completion accounting without opening a target
+        if: runner.os == 'Windows' && inputs.mcp_journey == 'encoding'
+        shell: pwsh
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~LegacyResultEncodingTests'
+
+      - name: Verify breakpoint observation and adjacent resource behavior
+        if: runner.os == 'Windows' && inputs.mcp_journey == 'breakpoints'
+        shell: pwsh
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_BreakpointInspection|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList'
+
+      - name: Run the installed content diagnostic
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m tests.native_protocol_content_runner --journey ${{ inputs.mcp_journey }} --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+
+      - name: Read the archive this run wrote
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $owned = Join-Path $env:RUNNER_TEMP "ncd-043-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (-not (Test-Path -LiteralPath $owned -PathType Container)) {
+            throw "This run wrote no archive: $owned"
+          }
+          Write-Host "Archive for this run is $owned"
+
+      - name: Retain the diagnostic archive
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: false
+
+      - name: Read back the archived summary
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $owned = Join-Path $env:RUNNER_TEMP "ncd-043-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          Get-ChildItem -LiteralPath $owned -File | Select-Object -ExpandProperty Name
+          Get-Content -LiteralPath (Join-Path $owned 'summary.json') -Raw
+
+      - name: Retain the partial archive of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          overwrite: false

@@ -213,8 +213,8 @@ internal static partial class NativePrompts
     private static McpProtocolException MissingRequiredArgumentError(string name) =>
         new($"Missing required arguments: {{'{name}'}}", (McpErrorCode)0);
 
-    private static McpProtocolException InvalidRequestParametersError() =>
-        new("Invalid request parameters", McpErrorCode.InvalidParams);
+    internal sealed class InvalidPromptArgumentsException()
+        : McpProtocolException("Invalid request parameters", McpErrorCode.InvalidParams);
 
     // ── Message builders for the six argument-less prompts ──────────────
 
@@ -280,5 +280,5 @@ internal static partial class NativePrompts
     private static string StringArgument(JsonElement element) =>
         element.ValueKind == JsonValueKind.String
             ? element.GetString()!
-            : throw InvalidRequestParametersError();
+            : throw new InvalidPromptArgumentsException();
 }
