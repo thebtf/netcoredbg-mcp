@@ -21,6 +21,8 @@ PROMPT = {"name": "debug-exception"}
 TITLE = "## Exception Investigation Protocol"
 EPISODE = "caught-1"
 THROW = f"throw-{EPISODE}"
+VARIABLE_CALL = "get_variables(variables_reference=...)"
+RELEASED_VARIABLE_CALL = "get_variables(ref=...)"
 SECTIONS = (
     ("### Quick Path: One Call (preferred)", (("context", r"get_exception_context\(\)"),)),
     ("### Step 1: Get Exception Details", (("info", r"get_exception_info\(\)"),)),
@@ -117,18 +119,21 @@ def console_examples(exchange, params, header, sections):
                 "promptRequestId": request["id"], "messageIndex": 0, "heading": heading,
                 "line": index + 1, "column": 1, "renderedLine": lines[index], "literal": literal,
             }
+            if literal == RELEASED_VARIABLE_CALL:
+                found["get_variables"]["argumentCorrection"] = {"released": "ref", "issued": "variables_reference"}
     return found
 
 
-async def render_console_plans(call, source):
+async def render_console_plans(call, source, *, released):
     symptom = "InvalidOperationException"
+    variable_call = RELEASED_VARIABLE_CALL if released else VARIABLE_CALL
     investigate = {"name": "investigate", "arguments": {"symptom": symptom, "app_type": "console"}}
     scenario = {"name": "debug-scenario", "arguments": {"problem": symptom, "app_type": "console", "file_hint": source}}
     return {
         "investigate": console_examples(await call("prompts/get", investigate), investigate,
             f"# Investigation Plan: {symptom}\n\nApp type: console\n\n## {symptom} Investigation", (
                 ("### Step 1: Quick context (one call)", ("get_exception_context()",)),
-                ("### Step 2: Deeper investigation (if needed)", ("get_variables(variables_reference=...)",)),
+                ("### Step 2: Deeper investigation (if needed)", (variable_call,)),
             )),
         "debug-scenario": console_examples(await call("prompts/get", scenario), scenario,
             f"# Debug Plan: {symptom}\n\n**App type: Console** — breakpoints before or after launch.", (
@@ -137,8 +142,7 @@ async def render_console_plans(call, source):
                 )),
                 ("## Step 2: Set breakpoints", (f'add_breakpoint(file="{source}", line=<suspected_line>)',)),
                 ("## Step 3: Run to breakpoint", ("continue_execution()",)),
-                ("## Step 4: Inspect state", ("get_call_stack()", "get_scopes(frame_id=...)",
-                                             "get_variables(variables_reference=...)")),
+                ("## Step 4: Inspect state", ("get_call_stack()", "get_scopes(frame_id=...)", variable_call)),
                 ("## Step 6: Clean up", ("stop_debug()",)),
             )),
     }
@@ -160,10 +164,10 @@ def journal_rows(text, nonce, identity):
     return read_journal(text.encode("utf-8"), nonce=nonce, target=(identity["pid"], identity["createTime"]), closed=True)
 
 
-async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False):
+async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False, released=False):
     source = Path(prepared["source"])
     rendered = examples(await call("prompts/get", PROMPT))
-    plans = await render_console_plans(call, str(source))
+    plans = await render_console_plans(call, str(source), released=released)
 
     async def tool(name, arguments, **extra):
         params = {"name": name, "arguments": arguments, **extra}
@@ -269,7 +273,7 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
             "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE}
 
 
-async def observe(wire, prepared, peer, sample_children, workspace):
+async def observe(wire, prepared, peer, sample_children, workspace, *, released):
     nonce = uuid4().hex
     journal = Path(workspace) / f"{nonce}.jsonl"
     gate = Path(workspace) / f"{nonce}.b-begin.release"
@@ -308,7 +312,7 @@ async def observe(wire, prepared, peer, sample_children, workspace):
         return text
 
     try:
-        record["observed"] = await exercise(call, bind, witness, prepared, str(workspace), nonce, live=True)
+        record["observed"] = await exercise(call, bind, witness, prepared, str(workspace), nonce, live=True, released=released)
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
         if needs_stop:
@@ -323,7 +327,7 @@ async def observe(wire, prepared, peer, sample_children, workspace):
     return record
 
 
-async def verify(side, prepared, workspace):
+async def verify(side, prepared, workspace, *, released=False):
     record = side["promptException"]
     require(record["error"] is None, f"exception prompt stopped: {record['error']}")
     require(record["prepared"] == prepared and record["workspace"] == str(workspace)
@@ -357,7 +361,7 @@ async def verify(side, prepared, workspace):
     async def witness(phase):
         return record["journal"][phase]
 
-    observed = await exercise(call, bind, witness, prepared, str(workspace), record["nonce"])
+    observed = await exercise(call, bind, witness, prepared, str(workspace), record["nonce"], released=released)
     require(next(exchanges, None) is None, "extra request in the exception prompt wire")
     require(encoded(observed) == encoded(record["observed"]), "stored exception prompt evidence does not match the raw wire")
     cleanup, digest = record["cleanup"], record.get("builtProgramSha256")

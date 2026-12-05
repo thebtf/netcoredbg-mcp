@@ -104,6 +104,7 @@ async def capture(
     breakpoints_only: bool = False,
     prompt_examples_only: bool = False,
     prompt_exception_only: bool = False,
+    released_prompt: bool = False,
 ) -> dict:
     """Record a whole content capture from one installed peer over its own frames.
 
@@ -197,7 +198,8 @@ async def capture(
                     require(not any(name.startswith("netcoredbg") for name in idle_children),
                             "the installed peer started a debugger before the prompt console journey")
                     if prompt_exception_only:
-                        prompt_record = await prompt_exception.observe(wire, active, owner, sample_children, workspace)
+                        prompt_record = await prompt_exception.observe(wire, active, owner, sample_children, workspace,
+                                                                       released=released_prompt)
                     else:
                         prompt_record = await prompt_examples.observe(wire, active, owner, sample_children)
                     pair.save(evidence.with_name(evidence.name.replace("-failure", "-observed")), prompt_record)
@@ -839,7 +841,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
                 peer, arguments, project_root, workspace, env, stderr,
                 output / "raw" / f"{label}-failure.json", prepared,
                 breakpoints_only=breakpoints_only, prompt_examples_only=prompt_examples_only,
-                prompt_exception_only=prompt_exception_only,
+                prompt_exception_only=prompt_exception_only, released_prompt=label == "reference",
             ))
         except Exception as error:
             if not prompt_only:
@@ -867,7 +869,8 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
                 for name, digest in prepared["sources"].items():
                     require(active_stage.sha256(Path(prepared["source"]).with_name(name)) == digest,
                             f"the {label} console fixture changed: {name}")
-                verified = (prompt_exception.verify(recorded[label], prepared, workspace) if prompt_exception_only
+                verified = (prompt_exception.verify(recorded[label], prepared, workspace, released=label == "reference")
+                            if prompt_exception_only
                             else prompt_examples.verify(recorded[label], prepared))
                 frames[label] = {**asyncio.run(verified), "rawFrameBinding": binding}
             except Exception as error:

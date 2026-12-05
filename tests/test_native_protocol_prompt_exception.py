@@ -197,9 +197,9 @@ def evidence(tmp_path):
                     "stdout_residue": ""}}
 
 
-def verify(evidence):
+def verify(evidence, *, released=False):
     record = evidence["promptException"]
-    return asyncio.run(probe.verify(evidence, record["prepared"], Path(record["workspace"])))
+    return asyncio.run(probe.verify(evidence, record["prepared"], Path(record["workspace"]), released=released))
 
 
 def test_replay_binds_rendered_examples_and_observed_references(evidence):
@@ -239,6 +239,22 @@ def test_console_plans_reuse_the_observed_fixture_calls(evidence):
     assert scenario["get_scopes"]["params"]["arguments"] == {"frame_id": 171}
     assert investigate["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
     assert scenario["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
+
+
+def test_released_ref_is_retained_but_the_issued_operand_is_canonical(evidence):
+    old, corrected = "get_variables(ref=...)", "get_variables(variables_reference=...)"
+    for name in ("investigate", "debug-scenario"):
+        replace_frame(evidence, "received", evidence["ids"][name], lambda row:
+            row["result"]["messages"][0]["content"].update(text=row["result"]["messages"][0]["content"]["text"].replace(corrected, old)))
+        original = evidence["promptException"]["observed"]["consolePlans"][name]["get_variables"]
+        original.update(literal=old, renderedLine=original["renderedLine"].replace(corrected, old),
+                        argumentCorrection={"released": "ref", "issued": "variables_reference"})
+    with pytest.raises(ValueError, match="missing, altered or repeated investigate example"):
+        verify(evidence)
+    result = verify(evidence, released=True)
+    for plan in result["consolePlans"].values():
+        assert plan["get_variables"]["literal"] == old
+        assert plan["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
 
 
 @pytest.mark.parametrize("prompt, original, altered", [
