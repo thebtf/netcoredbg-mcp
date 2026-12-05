@@ -542,9 +542,26 @@ def replay_provider_boundary(case, row, journal):
 def require_serial_provider_calls(wire, originals, ids, reason):
     expected = [(direction, originals[ident][key]) for ident in ids
                 for direction, key in (("sent", "request"), ("received", "response"))]
-    watched = set(ids)
-    frames = ((row["direction"], json.loads(row["text"])) for row in wire)
-    require([entry for entry in frames if entry[1].get("id") in watched] == expected, reason)
+    pending = set()
+    actual = []
+    active = False
+    for frame in wire:
+        direction, message = frame["direction"], json.loads(frame["text"])
+        ident = message.get("id")
+        if type(ident) is not int or ident not in originals:
+            continue
+        if direction == "sent":
+            if ident == ids[0]:
+                require(not pending, reason)
+                active = True
+            pending.add(ident)
+        elif direction == "received":
+            pending.discard(ident)
+        if active:
+            actual.append((direction, message))
+            if direction == "received" and ident == ids[-1]:
+                break
+    require(actual == expected, reason)
 
 
 def replay_provider_boundary_stage(rows, origins, originals, journal, side, *, wire):
@@ -574,7 +591,7 @@ def replay_provider_boundary_stage(rows, origins, originals, journal, side, *, w
     return result, (start, end)
 
 
-def replay_fallback_idless(row, journal, originals, *, wire, stale=False):
+def replay_fallback_idless(row, journal, originals, *, origin, wire, stale=False):
     from .native_pattern_actions_consumer import FALLBACK_IDLESS_SELECTOR, fallback_idless_facts
 
     args = FALLBACK_IDLESS_SELECTOR
@@ -582,9 +599,11 @@ def replay_fallback_idless(row, journal, originals, *, wire, stale=False):
     expected_tools = ("ui_find_element", "ui_invoke") if stale else ("ui_invoke",)
     require([pair["request"]["params"] for pair in calls] == [{"name": tool, "arguments": args} for tool in expected_tools],
             "fallback named requests were not the exact selector")
-    first = calls[0]["request"]["id"]
-    require_serial_provider_calls(wire, originals, [pair["request"]["id"] for pair in calls],
-                                  "fallback named requests and replies did not occur serially")
+    ids = [pair["request"]["id"] for pair in calls]
+    first, end = ids[0], ids[-1] + 1
+    require((origin["firstRequest"], origin["nextStageRequest"], origin["requestIds"]) == (first, end, ids) and
+            [ident for ident in originals if first <= ident < end] == ids, "unexpected original request or retry in fallback named stage")
+    require_serial_provider_calls(wire, originals, ids, "fallback named requests and replies did not occur serially")
     if not stale:
         require(not any(pair["request"]["params"]["name"] == "ui_find_element" and ident < first
                         for ident, pair in originals.items()), "fallback direct name action used an earlier find")
@@ -624,6 +643,18 @@ def preceding_provider_find(wire, originals, action, journal, selector, label):
     before, after = selection_controls(journal, probe)
     require(before == after, f"{label} changed its bound receiver")
     return answer
+
+
+def require_provider_cycle_order(wire, originals, row, origin, journal, *, avalonia_primary=False):
+    from .native_pattern_actions_consumer import TRI_STATE_SELECTOR, has_tri_state_pattern
+
+    if row["facts"]["cases"][0].get("cycleObserved") is False:
+        return
+    ids = origin["requestIds"]
+    require_serial_provider_calls(wire, originals, ids, "three-state cycle requests and replies did not occur serially")
+    if avalonia_primary:
+        answer = preceding_provider_find(wire, originals, ids[0], journal, TRI_STATE_SELECTOR, "three-state capability probe")
+        require(has_tri_state_pattern(answer), "three-state capability probe did not confirm the exact CheckBox and Toggle")
 
 
 def require_read_only_range_probe(wire, originals, origin, journal):
@@ -863,6 +894,9 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
                        for alias in reads.FALLBACK_PROPERTY_MISS_ALIASES}
     if profile == "fallback" and (qualifying or fallback_misses.keys() & rows.keys()):
         ordinary_reads.update(fallback_misses)
+    scoped_misses = reads.FALLBACK_SCOPED_TEXT_MISSES if framework == "wpf" and profile == "fallback" else {}
+    if qualifying or scoped_misses.keys() & rows.keys():
+        ordinary_reads.update({stage: arguments for stage, (arguments, _) in scoped_misses.items()})
     empty_selector = {"automation_id": reads.EMPTY_READ_MARKER_ID, "root_id": reads.ROOT_ID}
     empty_reads = {
         "selectors/tool:ui_read_text/empty-text": empty_selector,
@@ -927,7 +961,10 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
             actual = {"error": answer.error}
         elif name == "ui_read_text":
             actual = reads.text_facts(answer)
-            if arguments.get("automation_id") == reads.ABSENT_AUTOMATION_ID:
+            if stage in scoped_misses:
+                require(actual == {"refused": True, "reason": scoped_misses[stage][1]} and "data" not in answer.envelope,
+                        "scoped text lookup reported the wrong failing step")
+            elif arguments.get("automation_id") == reads.ABSENT_AUTOMATION_ID:
                 require(actual["refused"] and bool(actual["reason"].strip()), "missing text target reported data")
             else:
                 text = ("" if arguments.get("automation_id") == reads.EMPTY_READ_MARKER_ID else
@@ -969,8 +1006,7 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
             require(actual["status"] == "PASS" and actual["selector"] == {"automation_id": reads.TEXT_AUTOMATION_ID, "root_id": reads.ROOT_ID},
                     "scoped read did not reach its requested receiver")
         if stage == "AC-030-2":
-            require(actual["status"] in ("BLOCKED", "PASS") and actual.get("value") is None and actual.get("found") is not True,
-                    "missing selector did not return a bounded miss")
+            reads.require_missing_property(actual, {"automation_id": reads.ABSENT_AUTOMATION_ID})
         if stage in fallback_misses:
             require(profile == "fallback" and actual["status"] == "BLOCKED" and actual == rows["AC-030-2"]["facts"],
                     "fallback text-family property miss did not preserve blocked data")
@@ -1003,8 +1039,13 @@ def require_qualification_stages(stages, tools, profile, framework):
     required.update(f"edges/tool:{name}" for name in ("ui_expand", "ui_collapse", "ui_toggle", "ui_set_value", "ui_select_items"))
     if profile == "primary":
         required.update(("selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"))
-    if framework == "wpf" and profile == "primary":
-        required.update(("provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection"))
+    if framework == "wpf":
+        if profile == "primary":
+            required.update(("provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection"))
+        else:
+            from .native_provider_reads_consumer import FALLBACK_SCOPED_TEXT_MISSES
+
+            required.update(FALLBACK_SCOPED_TEXT_MISSES)
     missing = required - stages.keys()
     require(not missing, f"missing mandatory provider stages: {sorted(missing)}")
 
@@ -1096,12 +1137,12 @@ def replay_held_invoke(output, label, saved, origin, wire, originals, lifetime, 
     require(before == unchanged == rebound and
             before["buttonPointerCount"] == before["edges"]["pointerDown"] == before["edges"]["keyDown"] == 0,
             "receiver changed during held invoke rebind or recorded input")
-    effects = sorted(output.glob(f"{label}-invoke-effect-*.json"))
-    returns = sorted(output.glob(f"{label}-invoke-return-*.json"))
-    require([path.name for path in effects] == [f"{label}-invoke-effect-1.json"] and
-            [path.name for path in returns] == [f"{label}-invoke-return-1.json"],
-            "held invoke requires exactly one original fixture effect and return")
-    effect, returned = load(effects[0]), load(returns[0])
+    event_names = [f"{label}-invoke-effect-1.json", f"{label}-invoke-return-1.json"]
+    events = sorted(path.name for path in output.iterdir() if path.name.startswith((f"{label}-invoke-effect-", f"{label}-invoke-return-"))
+                    and path.name.endswith(".json"))
+    require(events == event_names, "held invoke requires exactly one original fixture effect and return")
+    effect = load(output / f"{label}-invoke-effect-1.json")
+    returned = load(output / f"{label}-invoke-return-1.json")
     launch = originals[lifetime["start_debug"]]["request"]["params"]["arguments"]
     token = launch.get("env", {}).get("NATIVE_DISCOVERY_HELD_INVOKE")
     require(isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token), "held fixture token is absent")
@@ -1207,11 +1248,13 @@ def review_capture(output, source):
                     named_replayed = set()
                     if framework == "wpf" and profile == "fallback" and (named_stage in stages or stamp.get("scope") == "qualification"):
                         require(named_stage in stages, "missing fallback named invocation")
-                        side_result["fallbackIdless"] = replay_fallback_idless(stages[named_stage], journal, originals, wire=wire)
+                        side_result["fallbackIdless"] = replay_fallback_idless(
+                            stages[named_stage], journal, originals, origin=origins[named_stage], wire=wire)
                         named_replayed.add(named_stage)
                         if side == "candidate":
                             require(stale_stage in safety, "missing fallback stale named refusal")
-                            side_result["fallbackIdlessStale"] = replay_fallback_idless(safety[stale_stage], journal, originals, wire=wire, stale=True)
+                            side_result["fallbackIdlessStale"] = replay_fallback_idless(
+                                safety[stale_stage], journal, originals, origin=origins[stale_stage], wire=wire, stale=True)
                     replayed = (boundary_rows | named_replayed | selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
                                                                        qualifying=stamp.get("scope") == "qualification") |
                                 replay_read_rows(stages, journal, fixture, framework, profile, side,
@@ -1219,16 +1262,14 @@ def review_capture(output, source):
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     if stamp.get("scope") == "qualification" and profile == "primary":
                         require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal)
-                    if framework == "avalonia" and (stamp.get("scope") == "qualification" or journey == "assembled-avalonia-diagnostic"):
-                        if profile == "primary":
-                            from .native_pattern_actions_consumer import TRI_STATE_SELECTOR, has_tri_state_pattern
-
-                            first = origins["edges/tool:ui_toggle"]["requestIds"][0]
-                            answer = preceding_provider_find(wire, originals, first, journal, TRI_STATE_SELECTOR,
-                                                             "three-state capability probe")
-                            require(has_tri_state_pattern(answer), "three-state capability probe did not confirm the exact CheckBox and Toggle")
-                        elif side == "reference":
-                            replay_pinned_fallback_invokes(stages["tool:ui_invoke"], journal)
+                    inspect_avalonia = framework == "avalonia" and (stamp.get("scope") == "qualification" or
+                                                                            journey == "assembled-avalonia-diagnostic")
+                    cycle = "edges/tool:ui_toggle"
+                    if cycle in stages:
+                        require_provider_cycle_order(wire, originals, stages[cycle], origins[cycle], journal,
+                                                     avalonia_primary=inspect_avalonia and profile == "primary")
+                    if inspect_avalonia and profile == "fallback" and side == "reference":
+                        replay_pinned_fallback_invokes(stages["tool:ui_invoke"], journal)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")

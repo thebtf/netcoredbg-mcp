@@ -88,13 +88,17 @@ internal static partial class NativeUiFallbackReader
         if (!string.IsNullOrEmpty(request.XPath))
             return NativeUiFallbackDiscovery.Respond(window, null, TextXPathUnavailableReason);
 
-        var criteria = NativeUiFallbackDiscovery.CriteriaText(request.AutomationId, request.Name, null);
         var resolved = Resolve(automation, top, launch, envelope, window, request.RootId, request.AutomationId,
             request.Name, null);
         if (resolved.Response is { } refusal)
             return refusal;
         if (resolved.Outcome != SearchOutcome.Unique)
         {
+            if (resolved.Outcome == SearchOutcome.Missing && !resolved.RootMissing && !string.IsNullOrEmpty(request.RootId))
+                return NativeUiFallbackDiscovery.Respond(window, null, "timed out");
+            var criteria = resolved.RootMissing
+                ? NativeUiFallbackDiscovery.CriteriaText(request.RootId, null, null)
+                : NativeUiFallbackDiscovery.CriteriaText(request.AutomationId, request.Name, null);
             return NativeUiFallbackDiscovery.Respond(window, null, resolved.Outcome == SearchOutcome.Ambiguous
                 ? NativeUiFallbackDiscovery.AmbiguousReason(criteria, resolved.Matches)
                 : NativeUiFallbackDiscovery.NotFoundReason(criteria));

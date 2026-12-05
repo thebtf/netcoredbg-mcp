@@ -398,6 +398,15 @@ def require_property_refusal(facts, reason, *, action=None):
     return facts
 
 
+def require_missing_property(facts, selector):
+    require(facts["status"] in ("BLOCKED", "PASS") and facts.get("value") is None and facts.get("found") is not True,
+            "missing selector did not return a bounded miss")
+    if facts["status"] == "BLOCKED":
+        require(facts.get("reason") == SELECTOR_MISS_REASON and facts.get("requested") == selector and
+                facts.get("next_step") == SELECTOR_NEXT_STEP, "blocked property miss lost the released recovery fields")
+    return facts
+
+
 def text_facts(call_: Call) -> dict:
     """Project one ``ui_read_text`` answer: the released text and its source."""
     if call_.error is not None:
@@ -693,6 +702,12 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
 
 
 FALLBACK_PROPERTY_MISS_ALIASES = ("Text", "Value", "ValueText")
+ABSENT_TEXT_ROOT_ID = "AbsentProviderReadRoot"
+FALLBACK_SCOPED_TEXT_MISSES = {
+    "tool:ui_read_text/missing-root": ({"automation_id": ABSENT_AUTOMATION_ID, "root_id": ABSENT_TEXT_ROOT_ID},
+                                       f"Element not found with criteria {{'auto_id': '{ABSENT_TEXT_ROOT_ID}'}}: timed out"),
+    "tool:ui_read_text/missing-child": ({"automation_id": ABSENT_AUTOMATION_ID, "root_id": ROOT_ID}, "timed out"),
+}
 
 
 async def journey(
@@ -957,22 +972,7 @@ async def journey(
         {"action": "read", "property": "Name", "automation_id": ABSENT_AUTOMATION_ID},
     )
     require_envelope(absent, "running")
-    absent_facts = property_facts(absent)
-    require(
-        absent_facts["status"] in ("BLOCKED", "PASS"),
-        f"{side} answered a missing element with {absent_facts}",
-    )
-    if absent_facts["status"] == "BLOCKED":
-        require(
-            absent_facts["reason"] == SELECTOR_MISS_REASON
-            and absent_facts["requested"] == {"automation_id": ABSENT_AUTOMATION_ID}
-            and absent_facts["next_step"] == SELECTOR_NEXT_STEP,
-            f"{side} answered a miss with {absent_facts}",
-        )
-    require(
-        absent_facts.get("value") is None,
-        f"{side} invented {absent_facts.get('value')!r} for a missing element",
-    )
+    absent_facts = require_missing_property(property_facts(absent), {"automation_id": ABSENT_AUTOMATION_ID})
     recorder.record(
         "AC-030-2",
         f"a selector that names nothing answered {absent_facts['status']} with no value",
@@ -1007,6 +1007,13 @@ async def journey(
         absent_text_facts,
         [absent_text],
     )
+
+    if fallback_idless:
+        for key, (args, error) in FALLBACK_SCOPED_TEXT_MISSES.items():
+            scoped_miss = await call(wire, "ui_read_text", args)
+            require_envelope(scoped_miss, "running", error=error)
+            require("data" not in scoped_miss.envelope, "scoped text miss returned data")
+            recorder.record(key, "the released scoped text lookup identifies its failing step", text_facts(scoped_miss), [scoped_miss])
 
     # ── the owned window is untouched and still the one we bound ────────────────
     if read_oracle is not None:
