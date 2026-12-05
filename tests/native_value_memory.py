@@ -48,7 +48,8 @@ def require_current_after_step(records):
     ack, = (i for i, r in enumerate(records) if r.get("kind") == "held-next-ack" and r.get("sequence") == movement)
     step = next((i for i in range(ack + 1, len(records)) if records[i].get("kind") == "event"
                  and records[i].get("event") == "stopped"), None)
-    require(step is not None, "Missing stop after the acknowledged synthetic step")
+    if step is None:
+        raise ValueError("Missing stop after the acknowledged synthetic step")
     reads = [row for row in records[step + 1:] if row.get("kind") == "request" and row.get("command") == "readMemory"]
     effects = [row for row in records[step + 1:] if row.get("kind") == "synthetic-buffer" and row.get("command") == "readMemory"]
     require([json.loads(r["arguments"]) for r in reads] == [

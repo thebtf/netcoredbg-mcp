@@ -122,7 +122,7 @@ class ValueWitness:
             raise TimeoutError(diagnostic) from exc
 
 
-async def inspect_values(wire, witness, source, marker):
+async def inspect_values(wire, witness, source, marker, *, side):
     point = data(await wire.tool("set-inspection-breakpoint", "add_breakpoint", file=str(source), line=marker))
     require(point["line"] == marker, "Fixture breakpoint was registered on a different line")
     launch = asyncio.create_task(wire.tool("launch", "start_debug", program=str(witness.program), cwd=str(source.parent), pre_build=False,
@@ -144,6 +144,8 @@ async def inspect_values(wire, witness, source, marker):
                 break
             require(state["state"] == "running", "Target exited before observing the requested stop")
             await asyncio.sleep(.075)
+        else:
+            raise ValueError("The original fixture did not report a stopped state")
     require(state["state"] == "stopped" and state["stopReason"] == "breakpoint" and state["debuggeePid"] == witness.target[0]
             and [(r["phase"], r["value"]) for r in witness.rows()] == [("entry", 909), ("before", 41)],
             "The stop was not the original selected value frame")
@@ -185,18 +187,24 @@ async def inspect_values(wire, witness, source, marker):
     require_snapshot_effect(diff, listing)
 
     pending = await wire.request_tool("continue-to-running", "continue_execution")
-    running = await witness.until(lambda rows: sum(row["phase"] == "running" for row in rows) >= 3, "Changed target made no progress")
-    require(only(running, "phase", "after")["value"] == 73, "Original target did not independently print the changed value")
-    observed = await wire.tool("running-evaluation", "quick_evaluate", expression="6 * 7")
-    require(data(observed, state="running")["result"] == "42", "Quick evaluation failed to resume its own pause stop")
-    after_evaluation = len(witness.rows())
-    await witness.until(lambda rows: witness.live() and len(rows) >= after_evaluation + 3, "Target did not resume after evaluation")
-    witness.path.with_suffix(".finish").touch(exist_ok=False)
+    try:
+        running = await witness.until(lambda rows: sum(row["phase"] == "running" for row in rows) >= 3, "Changed target made no progress")
+        require(only(running, "phase", "after")["value"] == 73, "Original target did not record the changed value")
+        output = data(await wire.tool("changed-output", "get_output_tail", lines=10, category="stdout"), state="running")
+        require("NCD040_VALUE=73" in output["output"].splitlines(), "Captured stdout omitted the changed value")
+        observed = await wire.tool("running-evaluation", "quick_evaluate", expression="6 * 7")
+        evaluation = running_evaluation_outcome(observed, side)
+        after_evaluation = len(witness.rows())
+        await witness.until(lambda rows: witness.live() and len(rows) >= after_evaluation + 3, "Target made no progress after evaluation")
+    finally:
+        witness.path.with_suffix(".finish").touch(exist_ok=False)
     await wire.take(pending)
     final = await witness.until(lambda rows: not witness.live() and any(r["phase"] == "caller-after" for r in rows), "Original value target did not exit naturally")
     require(only(final, "phase", "final")["value"] == 86 and only(final, "phase", "caller-after")["value"] == 909,
             "Fixture observed an unrelated write or lost its nested values")
-    await wire.tool("close-session", "stop_debug")
+    closed = await wire.tool("close-session", "stop_debug")
+    require(data(closed, state="idle")["success"] is True, "Session was not retired after target exit")
+    return evaluation
 
 
 async def observe(side, entry, adapter, environment, cwd, out, program, source, marker):
@@ -219,7 +227,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             await wire.send(method="notifications/initialized", params={})
             family.sample()
             family.begin()
-            evaluation = await inspect_values(wire, witness, source, marker, side)
+            evaluation = await inspect_values(wire, witness, source, marker, side=side)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -291,11 +299,6 @@ async def capture(platform):
          "runningEvaluations": evaluations, "receipt": None})
     require(not failures, "; ".join(failures))
 
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("platform", choices=PLATFORMS)
-    asyncio.run(capture(parser.parse_args().platform))
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
