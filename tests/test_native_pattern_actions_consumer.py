@@ -318,6 +318,43 @@ def test_scoped_reference_invoke_reobserves_only_the_missing_owned_root(initial_
     assert len(refreshes) == reads
 
 
+@pytest.mark.parametrize(("change", "fresh", "max_reads", "error"), [
+    ({}, {}, 1, None),
+    ({"ids": 2}, {}, 0, "unconfirmed"),
+    ({"scoped": 0}, {}, 0, "unconfirmed"),
+    ({"names": 2}, {}, 0, "unconfirmed"),
+    ({}, {"hwnd": "another window"}, 1, "owned window"),
+    ({}, {"button": {"ids": 0, "receiver": None}}, 1, "unconfirmed"),
+])
+def test_exact_reference_invoke_reobserves_the_inconsistent_owned_id(change, fresh, max_reads, error):
+    import asyncio
+
+    from .native_pattern_actions_consumer import require_released_invoke
+
+    bound = {"pid": 47, "started": "1200", "windows": {"main": {"hwnd": "6500"}}}
+    target = {"automationId": "PatternInvoke", "name": "Pattern action", "type": "ControlType.Button",
+              "enabled": True, "hasPattern": True}
+    button = {"roots": 1, "ids": 1, "names": 1, "scoped": 1, "receiver": target}
+    stable = {"pid": 47, "started": "1200", "hwnd": "6500", "button": button}
+    first = {**stable, "button": {**button, "ids": 0, "receiver": None, **change}}
+    response = {**stable, **fresh, "button": {**button, **fresh.get("button", {})}}
+    refreshes = []
+
+    async def refresh():
+        refreshes.append(True)
+        return response
+
+    selector = {"automation_id": "PatternInvoke"}
+    if error is None:
+        actual = asyncio.run(require_released_invoke(first, selector, bound, refresh))
+        assert actual == response
+        assert asyncio.run(require_released_invoke(actual, selector, bound, None)) == response
+    else:
+        with pytest.raises(ObservationError, match=error):
+            asyncio.run(require_released_invoke(first, selector, bound, refresh))
+    assert len(refreshes) == max_reads
+
+
 def test_scope_refusal_must_identify_the_missing_target_not_an_unavailable_helper():
     from types import SimpleNamespace
 

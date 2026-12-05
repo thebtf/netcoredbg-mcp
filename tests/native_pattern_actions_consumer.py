@@ -947,16 +947,20 @@ def can_invoke_released_button(report, selector):
 
 async def require_released_invoke(report, selector, bound, refresh):
     require_invoke_window(report, bound)
-    if "root_id" in selector and not can_invoke_released_button(report, selector):
+    if refresh is not None and not can_invoke_released_button(report, selector):
         button = report.get("button", {})
         unscoped = {key: value for key, value in selector.items() if key != "root_id"}
-        roots, scoped = button.get("roots"), button.get("scoped")
-        if (type(roots) is int and roots in (0, 1) and type(scoped) is int and scoped == 0
-                and can_invoke_released_button(report, unscoped)):
-            report = await refresh()
-            require_invoke_window(report, bound)
+        ids, names, roots, scoped = (button.get(key) for key in ("ids", "names", "roots", "scoped"))
+        if all(type(count) is int for count in (ids, names, roots, scoped)):
+            incomplete_global = (ids, names, roots, scoped) == (0, 1, 1, 1) and button.get("receiver") is None
+            incomplete_scope = ("root_id" in selector and roots in (0, 1) and scoped == 0 and
+                                can_invoke_released_button(report, unscoped))
+            if incomplete_global or incomplete_scope:
+                report = await refresh()
+                require_invoke_window(report, bound)
     require(can_invoke_released_button(report, selector),
             f"reference InvokePattern target unconfirmed for {selector!r}; no request sent")
+    return report
 
 
 def stock_winforms_removal():
@@ -1094,14 +1098,20 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
             cases += [{"name": "Pattern action"},
                       {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
                       {"xpath": "//*[@AutomationId='PatternInvoke']"}]
-        async def refresh_scoped_witness():
+        invoke_witness = owned_patterns
+        can_refresh = True
+
+        async def refresh_invoke_witness():
+            nonlocal can_refresh
+            can_refresh = False
             observed = await inspect_owned_patterns(bound)
-            witness_log(directory, "owned-provider-patterns/scoped-refresh", observed, next_request=wire.next_id)
+            witness_log(directory, "owned-provider-patterns/invoke-refresh", observed, next_request=wire.next_id)
             return observed
 
         for args in cases:
             if assembled and recorder.side == "reference" and not (fallback and "xpath" in args):
-                await require_released_invoke(owned_patterns, args, bound, refresh_scoped_witness)
+                invoke_witness = await require_released_invoke(
+                    invoke_witness, args, bound, refresh_invoke_witness if can_refresh else None)
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
             xpath_refusal = fallback and "xpath" in args
