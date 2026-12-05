@@ -1396,7 +1396,7 @@ jobs:
             if ($Maintained) { uv build --wheel --directory $ref --out-dir $wheels }
             else {
               New-Item -ItemType Directory -Path $wheels | Out-Null
-              python -m pip download --no-deps --only-binary=:all: netcoredbg-mcp==0.23.17 -d $wheels
+              python -c 'import sys; from pathlib import Path; from tests.installed_python_reference import fetch_wheel; fetch_wheel(Path(sys.argv[1]))' $wheels
             }
             $wheel = @(Get-ChildItem -LiteralPath $wheels -Filter '*.whl' -File)
             if ($wheel.Count -ne 1) { throw 'Expected a single provider reference wheel.' }

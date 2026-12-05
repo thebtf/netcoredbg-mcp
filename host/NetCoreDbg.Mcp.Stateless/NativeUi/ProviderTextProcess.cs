@@ -53,19 +53,19 @@ internal static class ProviderTextProcess
             if (launch is not null)
             {
                 var settled = Task.WhenAll(exchange, stderr);
-                async Task DrainAsync()
+                var resources = new FailedLaunchResources([launch.Input, launch.Output, launch.Error, launch.Process, launch.Ownership]);
+                var drain = resources.AfterDrain(async () =>
                 {
                     launch.Ownership.Terminate();
                     await launch.Process.WaitForExitAsync().WaitAsync(DrainTimeout).ConfigureAwait(false);
                     await launch.Ownership.WaitForDrainAsync(DrainTimeout).ConfigureAwait(false);
                     try { await settled.WaitAsync(DrainTimeout).ConfigureAwait(false); }
                     catch when (settled.IsCompleted) { /* I/O failure is not an unclosed process or pipe. */ }
-                    launch.Dispose();
-                }
-                try { await DrainAsync().ConfigureAwait(false); }
+                });
+                try { await drain().ConfigureAwait(false); }
                 catch (Exception error) when (error is Win32Exception or IOException or TimeoutException or InvalidOperationException)
                 {
-                    retainCleanup(DrainAsync);
+                    retainCleanup(drain);
                 }
             }
         }

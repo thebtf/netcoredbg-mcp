@@ -71,6 +71,27 @@ class ProviderTransitionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_observation("selector", error, before, {**after, "target": "changed"}, True, published=True)
 
+    def test_explicit_error_cannot_pass_with_otherwise_valid_read_data(self):
+        from .native_provider_reads import read_observation
+
+        before = {**self.before, "selectionStart": 1, "selectionLength": 4, "selectedText": "rigi"}
+        after = {**before, "sequence": 9}
+        valid = {"text": before["target"], "source": "ValuePattern", "status": "PASS"}
+        self.assertEqual(read_observation("read", {"data": valid}, before, after, True, published=True), valid)
+        with self.assertRaisesRegex(ValueError, "explicit provider error"):
+            read_observation("selector", {"data": valid, "error": "timed out"}, before, after, True, published=True)
+
+    def test_read_parity_keeps_truncation_visible_but_normalizes_local_focus(self):
+        from .native_provider_reads import compare_cell
+
+        good = {"text": "original", "source": "ValuePattern", "status": "PASS"}
+        published = {"read": good, "state": {"focus_within": False}}
+        native = {"read": good, "state": {"focus_within": True}}
+        compare_cell("primary-launch", {"published": published, "native": native})
+        native["read"] = {**good, "truncated": True}
+        with self.assertRaisesRegex(ValueError, "primary-launch/read responses differ"):
+            compare_cell("primary-launch", {"published": published, "native": native})
+
     def test_clipboard_rejects_stale_or_unbound_hosted_admission(self):
         from .native_provider_clipboard import require_host_admission
 

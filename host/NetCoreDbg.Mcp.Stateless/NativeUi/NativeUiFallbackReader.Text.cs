@@ -25,7 +25,7 @@ internal static partial class NativeUiFallbackReader
                 ["reason"] = NativeUiFallbackDiscovery.QueryUnavailableReason
             }, null);
         if (xpath is not null) return Error("fallback_xpath");
-        var context = new ReadContext(automation, envelope.ProcessId, hwnd, strictWindow: true);
+        var context = new ReadContext(automation, envelope.ProcessId, hwnd);
         var field = top;
         var root = top;
         JsonObject? Resolve(string? id, string? name, string? type, bool scopeRoot = false)
@@ -65,23 +65,37 @@ internal static partial class NativeUiFallbackReader
             try { return NativeTextObservation.Complete(source()); }
             catch (COMException) { return null; }
         }
+        var incompleteRange = false;
         string? WindowText()
         {
             if (field.GetCurrentPattern(UIA_PatternIds.UIA_TextPatternId) is not IUIAutomationTextPattern textPattern) return null;
             var range = textPattern.DocumentRange;
             var value = NativeTextObservation.Complete(range.GetText(DiscoveryResponseJson.MaximumObservationFrameBytes + 1));
-            if (string.IsNullOrEmpty(value)) return value;
-            var found = range.FindText(value, 0, 0);
-            return found is not null && found.Compare(range) != 0 ? value : null;
+            incompleteRange = true;
+            if (value is null) return null;
+            if (value.Length == 0)
+                incompleteRange = range.CompareEndpoints(TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                    range, TextPatternRangeEndpoint.TextPatternRangeEndpoint_End) != 0;
+            else
+                incompleteRange = range.FindText(value, 0, 0) is not { } found || found.Compare(range) == 0;
+            return incompleteRange ? null : value;
         }
         string? Descendants()
         {
-            var queue = new Queue<IUIAutomationElement>();
-            context.EnqueueChildren(field, queue);
+            var parents = new Stack<(IUIAutomationElementArray Array, int Index)>();
+            var children = context.Children(field);
+            var index = 0;
             var text = new StringBuilder();
-            while (queue.TryDequeue(out var child))
+            while (true)
             {
+                if (index >= children.Length)
+                {
+                    if (!parents.TryPop(out var parent)) break;
+                    (children, index) = parent;
+                    continue;
+                }
                 if (!context.Budget.TryTake()) throw new NativeTextLimitException();
+                var child = context.ElementAt(children, index++);
                 if (context.Classify(child) != ElementScope.Content) continue;
                 if (!Within(child, field) || !TryReadInt(child, UIA_PropertyIds.UIA_IsPasswordPropertyId, out var password)) throw new InvalidOperationException();
                 if (password != 0) continue;
@@ -95,7 +109,11 @@ internal static partial class NativeUiFallbackReader
                     if (name.Length != 0 && text.Length != 0) text.Append(' ');
                     text.Append(name);
                 }
-                context.EnqueueChildren(child, queue);
+                var nested = context.Children(child);
+                if (nested.Length == 0) continue;
+                parents.Push((children, index));
+                children = nested;
+                index = 0;
             }
             return text.ToString();
         }
@@ -108,7 +126,12 @@ internal static partial class NativeUiFallbackReader
             if (string.IsNullOrEmpty(value)) { source = "LegacyIAccessible.Name"; value = Read(() => field.GetCurrentPropertyValue(UIA_PropertyIds.UIA_LegacyIAccessibleNamePropertyId) as string); }
             if (string.IsNullOrEmpty(value)) { source = "LegacyIAccessible.Value"; value = Read(() => field.GetCurrentPropertyValue(UIA_PropertyIds.UIA_LegacyIAccessibleValuePropertyId) as string); }
             if (string.IsNullOrEmpty(value)) { source = "TextDescendants"; value = Descendants(); }
-            if (string.IsNullOrEmpty(value)) { source = "None"; value = string.Empty; }
+            if (string.IsNullOrEmpty(value))
+            {
+                if (incompleteRange) return Refuse();
+                source = "None";
+                value = string.Empty;
+            }
             return Current() && TryReadInt(field, UIA_PropertyIds.UIA_IsPasswordPropertyId, out var nowProtected) && nowProtected == 0 ? NativeUiFallbackDiscovery.Respond(window, new JsonObject { ["text"] = value, ["source"] = source }, null) : Refuse();
         }
         catch (NativeTextLimitException) { return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedLimitExceeded); }

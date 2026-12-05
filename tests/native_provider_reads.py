@@ -47,11 +47,27 @@ def check_read(label, data, before, after, fallback, *, published=False):
 
 
 def read_observation(label, body, before, after, fallback, *, published):
-    historical_timeout = published and "data" not in body and body.get("error") == "timed out"
+    historical_timeout = (published and fallback and label == "selector"
+                          and "data" not in body and body.get("error") == "timed out")
+    require(historical_timeout or "error" not in body, f"{label}: explicit provider error")
     data = HISTORICAL_SCOPED_READ_TIMEOUT if historical_timeout else body.get("data")
     require(isinstance(data, dict), f"{label}: {body}")
     check_read(label, data, before, after, fallback, published=historical_timeout)
     return data
+
+
+def compare_cell(key, pair):
+    require(pair["published"].keys() == pair["native"].keys(), f"{key}: read cases differ")
+    for case in pair["native"]:
+        left, right = (dict(pair[side][case]) for side in ("published", "native"))
+        if key.startswith("fallback-") and case == "selector" and left == HISTORICAL_SCOPED_READ_TIMEOUT:
+            require("error" not in right, f"{key}: native scoped read did not succeed")
+            continue
+        # Focus is verified against the receiver in each process, not across sessions.
+        if case in ("state", "alias"):
+            left.pop("focus_within", None)
+            right.pop("focus_within", None)
+        require(left == right, f"{key}/{case} responses differ: {left!r} vs {right!r}")
 
 
 def observation(fallback, *, published):
@@ -166,15 +182,7 @@ def main(*, clipboard=False):
     if close_only:
         return  # No field calls were made; no second field-parity receipt.
     for key, pair in pairs.items():
-        # Focus can legitimately differ between separate desktop sessions; it was checked against each field above.
-        for case in pair["native"]:
-            left, right = (dict(pair[side][case]) for side in ("published", "native"))
-            if key.startswith("fallback-") and case == "selector" and left == HISTORICAL_SCOPED_READ_TIMEOUT:
-                continue
-            if case in ("state", "alias"):
-                left.pop("focus_within", None)
-                right.pop("focus_within", None)
-            require(left == right, f"{key}/{case} responses differ: {left!r} vs {right!r}")
+        compare_cell(key, pair)
     save(output / "compared.json", pairs)
 
 

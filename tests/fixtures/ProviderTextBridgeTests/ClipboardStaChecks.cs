@@ -23,5 +23,21 @@ internal static class ClipboardStaChecks
         var ok = retry(() => ++calls < 3 ? throw new COMException("synthetic busy", unchecked((int)0x800401D0)) : new JsonObject { ["sta"] = Thread.CurrentThread.GetApartmentState() == ApartmentState.STA });
         if (calls != 3 || (bool?)ok["sta"] != true) throw new InvalidOperationException("final STA attempt not delivered");
         Console.WriteLine("PASS clipboard STA retries only a busy clipboard and keeps the third attempt");
+        var write = type.GetMethod("PublishOwnedText", BindingFlags.NonPublic | BindingFlags.Static)!
+            .CreateDelegate<Func<int, Action, Action, JsonObject>>();
+        var retries = 0;
+        var publications = 0;
+        var flushes = 0;
+        var locked = new COMException("synthetic clipboard busy", unchecked((int)0x800401D0));
+        try
+        {
+            write(5, () => { if (++retries == 1) throw locked; ++publications; }, () => { ++flushes; throw locked; });
+            throw new InvalidOperationException("unknown flush acknowledged a definitive effect");
+        }
+        catch (COMException error) when (ReferenceEquals(error, locked) && retries == 2 && publications == 1 && flushes == 1) { }
+        var stillBusy = write(5, () => throw locked, () => throw new InvalidOperationException("unpublished text flushed"));
+        if ((bool?)stillBusy["written"] != false || (string?)stillBusy["reason"] != "clipboard busy")
+            throw new InvalidOperationException("pre-publication refusal was lost");
+        Console.WriteLine("PASS clipboard publication is never retried after a flush failure");
     }
 }

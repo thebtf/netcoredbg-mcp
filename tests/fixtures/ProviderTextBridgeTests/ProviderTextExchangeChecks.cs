@@ -119,6 +119,18 @@ internal static class ProviderTextExchangeChecks
             require(resources.DisposeRemaining() is [IOException] && first.Attempts == 1 && sibling.Attempts == 1);
             require(resources.DisposeRemaining() is null && first.Attempts == 2 && sibling.Attempts == 1);
         });
+        check("drained helper retries only the failed pipe disposal", () =>
+        {
+            var pipe = new CloseProbe(true);
+            var process = new CloseProbe(false);
+            var resources = new NetCoreDbg.Mcp.Stateless.DebugAdapter.FailedLaunchResources([pipe, process]);
+            var waits = 0;
+            var cleanup = resources.AfterDrain(() => { if (process.Attempts != 0) throw new InvalidOperationException(); ++waits; return Task.CompletedTask; });
+            try { cleanup().GetAwaiter().GetResult(); throw new InvalidOperationException("lost pipe disposal failure"); }
+            catch (IOException) { }
+            cleanup().GetAwaiter().GetResult();
+            require(waits == 1 && pipe.Attempts == 2 && process.Attempts == 1);
+        });
         check("late cancelled receiver cannot release a newer writer", () =>
         {
             using var table = new ProviderTextReservations();

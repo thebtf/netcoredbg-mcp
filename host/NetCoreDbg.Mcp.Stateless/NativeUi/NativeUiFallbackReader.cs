@@ -824,7 +824,7 @@ internal static partial class NativeUiFallbackReader
         Foreign,
     }
 
-    private sealed class ReadContext(CUIAutomation8Class automation, int processId, IntPtr rootHwnd, bool strictWindow = false)
+    private sealed class ReadContext(CUIAutomation8Class automation, int processId, IntPtr rootHwnd)
     {
         private IUIAutomationCondition? _true;
 
@@ -855,7 +855,6 @@ internal static partial class NativeUiFallbackReader
 
             var native = new IntPtr(handle);
             var top = GetAncestor(native, GetAncestorRoot);
-            if (strictWindow) return native == rootHwnd || top == rootHwnd ? ElementScope.Content : ElementScope.Foreign;
             var chain = OwnerChain(top == IntPtr.Zero ? native : top);
             return NativeUiFallbackContainment.IsContent(handle, top.ToInt64(), rootHwnd.ToInt64(), chain)
                 ? ElementScope.Content

@@ -705,8 +705,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     {
         if (selector["controlType"] is not JsonValue value || !value.TryGetValue<string>(out var text))
             return null;
-        if (!Enum.TryParse<ControlType>(text, true, out var controlType) ||
-            !Enum.IsDefined(typeof(ControlType), controlType))
+        if (!TryControlType(text, out var controlType))
             throw new ArgumentException($"Unknown controlType: {text}");
         return controlType;
     }

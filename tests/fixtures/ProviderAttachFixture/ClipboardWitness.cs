@@ -60,6 +60,7 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
             if (!_owned)
             {
                 if (!EmptyFormats()) throw new InvalidOperationException("Existing clipboard not owned by fixture.");
+                if (Wants("clipboard.cleanup")) { _cleared = true; return "cleared"; }
                 if (!Wants("clipboard.seed")) return "initial-empty";
                 Seed();
                 _owned = true;

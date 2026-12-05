@@ -68,17 +68,48 @@ public static class ClipboardCommands
     {
         return RunSta(() =>
         {
-            for (var attempt = 1; ; ++attempt)
-            {
-                try { return action(); }
-                catch (COMException error) when (error.HResult == ClipboardOpenError)
-                {
-                    if (attempt == ClipboardRetryCount) return new JsonObject { ["success"] = false, ["reason"] = "clipboard busy" };
-                    Thread.Sleep(ClipboardRetryDelayMs);
-                }
-            }
+            JsonObject? result = null;
+            return TryClipboardOpen(() => result = action()) ? result! :
+                new JsonObject { ["success"] = false, ["reason"] = "clipboard busy" };
         });
     }
+
+    private static bool TryClipboardOpen(Action action)
+    {
+        for (var attempt = 1; ; ++attempt)
+        {
+            try { action(); return true; }
+            catch (COMException error) when (error.HResult == ClipboardOpenError)
+            {
+                if (attempt == ClipboardRetryCount) return false;
+                Thread.Sleep(ClipboardRetryDelayMs);
+            }
+        }
+    }
+
+    private static JsonObject PublishOwnedText(int length, Action publish, Action flush)
+    {
+        if (!TryClipboardOpen(publish)) return new JsonObject { ["written"] = false, ["reason"] = "clipboard busy" };
+        // A flush can fail after the clipboard changed. Let the owned wire report an unknown outcome.
+        flush();
+        return new JsonObject { ["written"] = true, ["length"] = length };
+    }
+
+    private static JsonObject WriteOwnedText(string text, Action checkTarget) => RunSta(() =>
+    {
+        var data = new System.Windows.DataObject();
+        data.SetData(System.Windows.DataFormats.UnicodeText, text, autoConvert: false);
+        return PublishOwnedText(text.Length, () =>
+        {
+            checkTarget();
+            System.Windows.Clipboard.SetDataObject(data, copy: false);
+        }, () =>
+        {
+            if (!System.Windows.Clipboard.IsCurrent(data))
+                throw new InvalidOperationException("The published clipboard object is no longer current.");
+            System.Windows.Clipboard.Flush();
+        });
+    });
 
     internal static JsonObject OnOwnedTarget(int pid, long birth, string? value)
     {
@@ -92,7 +123,7 @@ public static class ClipboardCommands
                 if (!NativeProviderTextSession.IsProcessCurrent(process, pid, checked((ulong)birth)))
                     throw new OwnedClipboardTargetLostException();
             }
-            return value is null ? ReadText(CheckTarget) : WriteText(value, CheckTarget);
+            return value is null ? ReadText(CheckTarget) : WriteOwnedText(value, CheckTarget);
         }
     }
 
@@ -126,14 +157,13 @@ public static class ClipboardCommands
     {
         var text = @params?["text"]?.GetValue<string>()
             ?? throw new ArgumentException("Missing required parameter: text");
-        return WriteText(text, null);
+        return WriteText(text);
     }
 
-    private static JsonObject WriteText(string text, Action? checkTarget)
+    private static JsonObject WriteText(string text)
     {
         var writeResult = RunStaWithRetry(() =>
         {
-            checkTarget?.Invoke();
             System.Windows.Clipboard.SetText(text);
             return new JsonObject { ["ok"] = true };
         });

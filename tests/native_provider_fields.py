@@ -135,6 +135,8 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
     else:
         started = await call("attach_debug", {"process_id": attached.pid})
     require(started.get("data", {}).get("success") is True, f"could not start: {started}")
+    if clipboard:
+        record({"name": "start_debug" if launched else "attach_debug", "lifecycleReply": "started"})
     if attached:
         # Stock netcoredbg may stop on attach. Only resume this known, externally owned fixture.
         watermark = read_app_report(oracle)["sequence"]
@@ -172,6 +174,8 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
         last = await read_fields(call, sample, oracle, target.pid, first, record, facts)
     stopped = await call("stop_debug", {})
     check_stop(stopped, launched=launched, published=published)
+    if clipboard:
+        record({"name": "stop_debug", "lifecycleReply": "stopped" if launched or published else "detach-unconfirmed"})
     if read_fields is None:
         inactive = await call("ui_text", {**FIELD, **MODE, "text": "after stop"})
         require(inactive.get("data") == {"status": "BLOCKED", "effect_state": "not_started", "verified": False, "reason": "no_active_session"}, f"retired target accepted: {inactive}")
@@ -200,6 +204,30 @@ def process_session(process):
             return None
         raise ctypes.WinError(ctypes.get_last_error())
     return session.value if process.is_running() else None
+
+
+async def finish_cell(watcher, driver, existing, inventory, facts, output, label):
+    observer_error = None
+    if watcher is not None:
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            observer_error = error
+    try:
+        _, pending = await asyncio.to_thread(psutil.wait_procs, list(inventory), timeout=5)
+        remaining, waits = _confirm_windows_wait(pending, inventory)
+        unknown = [p.pid for p in driver.children() if p not in existing and p.is_running()]
+        save(output / f"{label}-processes.json", {"observed": list(inventory.values()), "waits": waits, "newDirectChildren": unknown})
+        save(output / f"{label}-fields.json", facts)
+    except Exception as error:
+        raise UnsafeToContinue(f"{label} cleanup could not be checked") from error
+    if remaining or unknown:
+        raise UnsafeToContinue(f"{label} cleanup unconfirmed: {remaining}, {unknown}") from observer_error
+    if observer_error is not None:
+        raise UnsafeToContinue(f"{label} process observation failed; inventory may be incomplete") from observer_error
 
 
 async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True, clipboard=False):
@@ -280,19 +308,7 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                 record({"failure": repr(error)})
                 raise
             finally:
-                if watcher is not None:
-                    watcher.cancel()
-                    try:
-                        await watcher
-                    except asyncio.CancelledError:
-                        pass
-                _, pending = await asyncio.to_thread(psutil.wait_procs, list(inventory), timeout=5)
-                remaining, waits = _confirm_windows_wait(pending, inventory)
-                unknown = [p.pid for p in driver.children() if p not in existing and p.is_running()]
-                save(output / f"{label}-processes.json", {"observed": list(inventory.values()), "waits": waits, "newDirectChildren": unknown})
-                save(output / f"{label}-fields.json", facts)
-                if remaining or unknown:
-                    raise UnsafeToContinue(f"{label} cleanup unconfirmed: {remaining}, {unknown}")
+                await finish_cell(watcher, driver, existing, inventory, facts, output, label)
     images = {Path(p["image"]) for p in inventory.values()}
     require(debugger in images, f"missing stock adapter in {label}")
     if bridge is None:

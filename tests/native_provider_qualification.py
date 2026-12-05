@@ -19,7 +19,7 @@ from .native_provider_fields import (
     check_stop,
     field_result,
 )
-from .native_provider_reads import read_observation
+from .native_provider_reads import compare_cell, read_observation
 from .native_replacement_verify import require, save, sha256
 from .native_target_binding_consumer import require_runner
 from .provider_attach_consumer import provider_transition
@@ -58,7 +58,7 @@ def calls(rows, tool):
             yield index, row
 
 
-def cleanup(group, key, facts, last, rows):
+def cleanup(group, key, facts, last, rows, *, clipboard_session=None):
     processes = load(group / f"{key}-processes.json")
     require(
         processes["newDirectChildren"] == []
@@ -75,11 +75,27 @@ def cleanup(group, key, facts, last, rows):
             "native peer invoked Python",
         )
     launched = key.endswith("-launch")
-    require(
-        len(list(calls(rows, "start_debug" if launched else "attach_debug"))) == 1
-        and len(list(calls(rows, "stop_debug"))) == 1,
-        f"missing lifecycle for {key}",
-    )
+    start_name = "start_debug" if launched else "attach_debug"
+    start, stop = list(calls(rows, start_name)), list(calls(rows, "stop_debug"))
+    require(len(start) == len(stop) == 1, f"missing lifecycle for {key}")
+    if clipboard_session is not None:
+        require(type(clipboard_session) is int and clipboard_session > 0, "wrong clipboard session identity")
+        peer = "netcoredbg.mcp.stateless.exe" if key.startswith("native-") else "netcoredbg-mcp.exe"
+        observed = processes["observed"]
+        peers = [row for row, name in zip(observed, images) if name == peer]
+        bridges = [row for row, name in zip(observed, images) if name == "flauibridge.exe"]
+        require(len(peers) == 1 and (bool(bridges) == ("-primary-" in key))
+                and all(type(row.get("session")) is int and row["session"] == clipboard_session
+                        and type(row.get("pid")) is int and row["pid"] > 0
+                        and type(row.get("birth")) in (int, float) and row["birth"] > 0
+                        for row in peers + bridges), f"clipboard process session differs from admission: {key}")
+        indices = [i for i, row in enumerate(rows) if "clipboard_witness" in row]
+        status = "stopped" if launched or key.startswith("published-") else "detach-unconfirmed"
+        begin, end = start[0][0], stop[0][0]
+        require(bool(indices) and begin + 1 < indices[0] <= indices[-1] < end < len(rows) - 1
+                and rows[begin + 1] == {"name": start_name, "lifecycleReply": "started"}
+                and rows[end + 1] == {"name": "stop_debug", "lifecycleReply": status},
+                f"clipboard observations outside the acknowledged lifecycle: {key}")
     lifetime = {"processes": processes}
     if not launched:
         retired, closed = facts["retired"]["after"], facts["postClose"]["after"]
@@ -92,9 +108,8 @@ def cleanup(group, key, facts, last, rows):
         lifetime["retired"] = provider_transition(last, retired, last["target"])
         lifetime["closed"] = provider_transition(retired, closed, retired["target"])
     if group.name != "clipboard":
-        (stop,) = calls(rows, "stop_debug")
         check_stop(
-            result_body(rows[stop[0] + 1]),
+            result_body(rows[stop[0][0] + 1]),
             launched=launched,
             published=key.startswith("published-"),
         )
@@ -194,6 +209,8 @@ def text(group, key, rows, facts):
                 reason = next(reason for case, _, reason in CASES if case == label)
                 field_result(data, a, b, expected["text"], reason)
         cases[label] = {"request": request, "response": reply, "before": before, "after": after}
+        if not writes:
+            cases[label]["data"] = data
         last = b
     if writes:
         index, request = observed[-1]
@@ -207,7 +224,7 @@ def text(group, key, rows, facts):
     return cases, cleanup(group, key, facts, last, rows)
 
 
-def clipboard(group, key, rows, facts, run, attempt):
+def clipboard(group, key, rows, facts, run, attempt, clipboard_session):
     marker = f"{run}-{attempt}"
     seed, literal = f"provider-seed-{marker}", f"測試 😀 e\u0301 {marker}"
     fallback = "-fallback-" in key
@@ -317,11 +334,11 @@ def clipboard(group, key, rows, facts, run, attempt):
             and last["clipboard"] == witnesses[-1]["clipboard_witness"],
             "attach witness is unrelated to clipboard",
         )
-    lifetime.update(cleanup(group, key, facts, last, rows))
+    lifetime.update(cleanup(group, key, facts, last, rows, clipboard_session=clipboard_session))
     return cases, lifetime
 
 
-def assemble(output, header, run, attempt, job, *, store):
+def assemble(output, header, run, attempt, job, *, store, clipboard_session):
     groups = {}
     for kind, reference in (
         ("writes", "maintained"),
@@ -347,11 +364,14 @@ def assemble(output, header, run, attempt, job, *, store):
                     )
                     facts = load(group / f"{key}-fields.json")
                     results[side] = (
-                        clipboard(group, key, rows, facts, run, attempt)
+                        clipboard(group, key, rows, facts, run, attempt, clipboard_session)
                         if kind == "clipboard"
                         else text(group, key, rows, facts)
                     )
                 groups[kind][f"{route.lstrip('-') or 'primary'}-{lifetime}"] = results
+    for label, sides in groups["reads"].items():
+        compare_cell(label, {side: {case: row["data"] for case, row in records.items()}
+                             for side, (records, _) in sides.items()})
     wire = (output / "provider-wire.txt").read_text(encoding="utf-8-sig").splitlines()
     passes = [line[5:] for line in wire if line.startswith("PASS ")]
     require(
@@ -528,7 +548,8 @@ def main():
         "packageSha256": package_hash,
         "hostSha256": writes["hostSha256"],
     }
-    receipt = assemble(output, header, run, attempt, job, store=mode == "capture")
+    receipt = assemble(output, header, run, attempt, job, store=mode == "capture",
+                       clipboard_session=admission["sessionId"])
     if mode == "receipt":
         digest = env["PARITY_ARCHIVE_DIGEST"].removeprefix("sha256:")
         require(bool(re.fullmatch(r"[a-f0-9]{64}", digest)), "missing uploaded archive digest")

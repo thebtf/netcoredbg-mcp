@@ -20,7 +20,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var walk = DiscoveryWalk.For(windows.Count);
         AutomationElement? field;
         try { field = selector.Count == 0 && xpath is null && tool == NativeTextObservation.State ? root : CascadeMatch(root, selector, xpath, pid, boundary, walk); }
-        catch (ArgumentException) when (selector.ContainsKey("controlType") && !Enum.TryParse<ControlType>((string?)selector["controlType"], true, out _)) { return Error("primary_invalid_type"); }
+        catch (ArgumentException) when (selector.ContainsKey("controlType") && !TryControlType((string?)selector["controlType"], out _)) { return Error("primary_invalid_type"); }
         if (field is null) return Error("primary_missing");
         var runtime = NativeUiInvokeCommand.ReadRuntimeId(field);
         bool Current() => ScopedDiscoveryXPath.WithinRoot(root, scope.Root, pid, n => !boundary.IsContentOfRoot(n)) &&
@@ -38,6 +38,9 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
         catch (NativeTextLimitException) { return ToolOutcome.Refused("UI_DISCOVERY_LIMIT_EXCEEDED"); }
     }
+
+    private static bool TryControlType(string? text, out ControlType value) =>
+        Enum.TryParse(text, ignoreCase: true, out value) && Enum.IsDefined(value);
 
     private static string DescendantText(AutomationElement field, int pid, NativeRootBoundary boundary, DiscoveryWalk budget)
     {
