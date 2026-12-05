@@ -47,7 +47,8 @@ def require_progress(raw: str, nonce: str, target: tuple[int, float], expected: 
 
 async def exercise(wire, family, source, program, cwd, side):
     ids = count(1)
-    lines = source.read_text(encoding="utf-8-sig").splitlines()
+    initial_source = source.read_bytes()
+    lines = initial_source.decode("utf-8-sig").splitlines()
     (breakpoint,) = [i for i, line in enumerate(lines, 1) if line.endswith("// NCD041_CALL_SITE")]
     (edit_line,) = [i for i, line in enumerate(lines, 1) if line.endswith("// NCD041_EDIT_SITE")]
     nonce = uuid4().hex
@@ -122,23 +123,38 @@ async def exercise(wire, family, source, program, cwd, side):
         return before
 
     original_text = lines[edit_line - 1]
-    before = None
     if side == "reference":
-        # The frozen wheel refuses subsequent attempts for the module before compilation.
-        before = await require_compile_refusal(original_text, (17,))
-    first_text = original_text.replace("return 17;", "return 31;")
-    require(
-        data(await edit(first_text)).get("success") is True, "The first live delta was not applied"
-    )
-    require(
-        source.read_text(encoding="utf-8-sig").splitlines()[edit_line - 1] == first_text,
-        "Applied first delta did not retain the intended source edit",
-    )
-    await call("continue_execution", "execute-first-edit")
-    require(await stop_here() == original_target, "First edit changed fixture birth")
-    require_progress(journal.read_text(encoding="utf-8"), nonce, original_target, (17, 31))
-    second_text = first_text.replace("return 31;", "return 47;")
-    if side == "candidate":
+        refusal = await edit(original_text.replace("return 17;", "return 31;"))
+        require(
+            refusal.get("state") == "stopped"
+            and str(refusal.get("error", "")).startswith("EnC compiler returned invalid JSON:")
+            and source.read_bytes() == initial_source
+            and await stop_here() == original_target,
+            "The released wheel did not preserve its observed compiler failure before mutation",
+        )
+        raw = journal.read_text(encoding="utf-8")
+        require_progress(raw, nonce, original_target, (17,))
+        await call("continue_execution", "execute-unchanged-after-legacy-failure")
+        require(
+            await stop_here() == original_target,
+            "Legacy compiler failure retired the original fixture",
+        )
+        require_progress(journal.read_text(encoding="utf-8"), nonce, original_target, (17, 17))
+        before = None
+    else:
+        first_text = original_text.replace("return 17;", "return 31;")
+        require(
+            data(await edit(first_text)).get("success") is True,
+            "The first live delta was not applied",
+        )
+        require(
+            source.read_text(encoding="utf-8-sig").splitlines()[edit_line - 1] == first_text,
+            "Applied first delta did not retain the intended source edit",
+        )
+        await call("continue_execution", "execute-first-edit")
+        require(await stop_here() == original_target, "First edit changed fixture birth")
+        require_progress(journal.read_text(encoding="utf-8"), nonce, original_target, (17, 31))
+        second_text = first_text.replace("return 31;", "return 47;")
         before = await require_compile_refusal(first_text, (17, 31))
         require(
             data(await edit(second_text)).get("success") is True,
@@ -147,15 +163,6 @@ async def exercise(wire, family, source, program, cwd, side):
         require(
             source.read_text(encoding="utf-8-sig").splitlines()[edit_line - 1] == second_text,
             "Applied second delta did not retain the intended source edit",
-        )
-    else:
-        applied = sha256(source)
-        second_reply = await edit(second_text)
-        require(
-            "delta was already attempted for this module" in str(second_reply.get("error"))
-            and sha256(source) == applied
-            and await stop_here() == original_target,
-            f"The wheel did not preserve its first delta on second-attempt refusal: {second_reply}",
         )
     (cwd / f"{nonce}.exit").touch(exist_ok=False)
     async with family.monitor_shutdown():
@@ -187,7 +194,9 @@ async def exercise(wire, family, source, program, cwd, side):
                     break
                 await asyncio.sleep(0.035)
     raw = journal.read_text(encoding="utf-8")
-    require_progress(raw, nonce, original_target, (17, 31, 47 if side == "candidate" else 31))
+    require_progress(
+        raw, nonce, original_target, (17, 31, 47) if side == "candidate" else (17, 17, 17)
+    )
     return {
         "pid": original_target[0],
         "birth": original_target[1],
@@ -307,21 +316,14 @@ async def installed_reference_compiler(wheel, source_archive, sdk, environment, 
         timeout=300,
     )
     save(evidence / "wheel-compiler-build.json", built)
-    compiler = output / "enc_compiler.dll"
+    save(evidence / "wheel-compiler.json", {"sourceFiles": sorted(members), "project": str(source)})
     require(
-        built["code"] == 0 and compiler.is_file(),
-        "The published wheel compiler could not build in isolation",
+        member_root + "BaselineArtifacts.cs" not in members
+        and built["code"] != 0
+        and "CS0246" in built["stdout"]
+        and "BaselineArtifacts" in built["stdout"],
+        "Could not independently attribute the frozen wheel failure to its missing compiler source",
     )
-    save(
-        evidence / "wheel-compiler.json",
-        {
-            "sourceFiles": sorted(members),
-            "sha256": sha256(compiler),
-            "path": str(compiler),
-            "configuration": "NETCOREDBG_MCP_ENC_COMPILER",
-        },
-    )
-    return compiler
 
 
 async def capture(platform, *, prepared=None, reference_only=False):
@@ -408,10 +410,8 @@ async def capture(platform, *, prepared=None, reference_only=False):
         try:
             require(built["code"] == 0, "Live-edit fixture compilation failed before any debugging")
             if side == "reference":
-                env["NETCOREDBG_MCP_ENC_COMPILER"] = str(
-                    await installed_reference_compiler(
-                        entry, Path(inputs["wheel"]), sdk, env, cwd, evidence
-                    )
+                await installed_reference_compiler(
+                    entry, Path(inputs["wheel"]), sdk, env, cwd, evidence
                 )
             program = project / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
             await observe(side, entry, adapter, env, cwd, evidence / side, source, program)

@@ -359,6 +359,8 @@ async def observe(side, entry, env, directory, output, fixtures, *, profile):
                     await exercise_boundary(wire, fixtures)
                 else:
                     await exercise(wire, fixtures)
+                    if profile == "qualification":
+                        await exercise_boundary(wire, fixtures)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
