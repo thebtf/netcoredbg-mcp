@@ -387,6 +387,17 @@ def property_facts(call_: Call) -> dict:
     return facts
 
 
+def require_property_refusal(facts, reason, *, action=None):
+    require(facts["status"] == "FAIL" and facts["reason"] == reason, "wrong invalid property refusal")
+    if reason == UNKNOWN_ACTION_REASON:
+        require(facts["action"] == action and facts["accepted_actions"] == ACCEPTED_ACTIONS and
+                facts["next_step"] == UNKNOWN_ACTION_NEXT_STEP, "unknown action lost the released recovery fields")
+    elif reason == INVALID_PROPERTY_REASON:
+        require(facts["accepted_properties"] == ACCEPTED_PROPERTIES and facts["next_step"] == INVALID_PROPERTY_NEXT_STEP,
+                "missing property lost the released recovery fields")
+    return facts
+
+
 def text_facts(call_: Call) -> dict:
     """Project one ``ui_read_text`` answer: the released text and its source."""
     if call_.error is not None:
@@ -612,9 +623,7 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
         await record("ui_read_text", {"xpath": marker_xpath, "root_id": ROOT_ID}, check_text, "xpath", text_error if fallback else None)
     if cross_framework and not repair_only:
         def property_refusal(answer, reason):
-            data = property_facts(answer)
-            require(data["status"] == "FAIL" and data["reason"] == reason, f"unexpected property refusal: {data}")
-            return data
+            return require_property_refusal(property_facts(answer), reason)
 
         def property_miss(answer, selector):
             data = property_facts(answer)
@@ -873,15 +882,7 @@ async def journey(
         {"action": "write", "property": "Name", "automation_id": TEXT_AUTOMATION_ID},
     )
     require_envelope(unknown, "running")
-    unknown_facts = property_facts(unknown)
-    require(
-        unknown_facts["status"] == "FAIL"
-        and unknown_facts["reason"] == UNKNOWN_ACTION_REASON
-        and unknown_facts["action"] == "write"
-        and unknown_facts["accepted_actions"] == ACCEPTED_ACTIONS
-        and unknown_facts["next_step"] == UNKNOWN_ACTION_NEXT_STEP,
-        f"{side} answered an unknown action with {unknown_facts}",
-    )
+    unknown_facts = require_property_refusal(property_facts(unknown), UNKNOWN_ACTION_REASON, action="write")
     recorder.record(
         "tool:ui_property/action",
         "an unknown action is the released FAIL payload and reads nothing",
@@ -893,14 +894,7 @@ async def journey(
         wire, "ui_property", {"action": "read", "automation_id": TEXT_AUTOMATION_ID}
     )
     require_envelope(unnamed, "running")
-    unnamed_facts = property_facts(unnamed)
-    require(
-        unnamed_facts["status"] == "FAIL"
-        and unnamed_facts["reason"] == INVALID_PROPERTY_REASON
-        and unnamed_facts["accepted_properties"] == ACCEPTED_PROPERTIES
-        and unnamed_facts["next_step"] == INVALID_PROPERTY_NEXT_STEP,
-        f"{side} answered a missing property with {unnamed_facts}",
-    )
+    unnamed_facts = require_property_refusal(property_facts(unnamed), INVALID_PROPERTY_REASON)
     recorder.record(
         "tool:ui_property/property",
         "a missing property name is the released FAIL payload with the accepted names",
@@ -910,12 +904,7 @@ async def journey(
 
     selectorless = await call(wire, "ui_property", {"action": "read", "property": "Name"})
     require_envelope(selectorless, "running")
-    selectorless_facts = property_facts(selectorless)
-    require(
-        selectorless_facts["status"] == "FAIL"
-        and selectorless_facts["reason"] == INVALID_SELECTOR_REASON,
-        f"{side} answered an empty selector with {selectorless_facts}",
-    )
+    selectorless_facts = require_property_refusal(property_facts(selectorless), INVALID_SELECTOR_REASON)
     recorder.record(
         "tool:ui_property/selector",
         "an empty selector is the released FAIL payload",

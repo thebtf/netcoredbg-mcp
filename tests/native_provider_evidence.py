@@ -462,7 +462,7 @@ def released_provider_call(pair):
     return Call(name, args, request, response)
 
 
-def replay_pattern_rows(rows, journal, framework, profile, side):
+def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=False):
     from . import native_pattern_actions_consumer as patterns
     from .native_provider_reads_consumer import require_envelope
 
@@ -475,6 +475,10 @@ def replay_pattern_rows(rows, journal, framework, profile, side):
         if not (edge or stage.startswith("tool:")) or name not in patterns.TOOLS:
             continue
         key = "cases" if edge else "observations"
+        if qualifying and edge and name == "ui_select_items":
+            expected = [{"name": name, "arguments": args} for args in patterns.edge_selection_requests(fallback)]
+            require([pair["request"]["params"] for pair in row["calls"]] == expected,
+                    "missing or reordered selection edge requests")
         reconstructed = []
         for pair in row["calls"]:
             request = pair["request"]
@@ -485,6 +489,7 @@ def replay_pattern_rows(rows, journal, framework, profile, side):
             answer = released_provider_call(pair)
             if tool == "ui_find_element" and edge:
                 # The Avalonia capability probe can suppress an unsafe action; it is not an action anchor.
+                require(not qualifying, "a capability miss cannot qualify a required provider edge")
                 require(framework == "avalonia" and not fallback and before == after, "wrong edge capability probe")
                 if name == "ui_toggle" and args == {"automation_id": "PatternTriState"}:
                     samples, bound = journal
@@ -601,6 +606,7 @@ def replay_pattern_rows(rows, journal, framework, profile, side):
                 require(transitions == reconstructed and [item["transitions"] for item in transitions] == [1, 2, 3],
                         "incomplete or reordered three-state receiver history")
             else:
+                require(not qualifying, "qualification requires three real receiver transitions")
                 require(len(reconstructed) == 1 and reconstructed[0].get("cycleObserved") is False,
                         "the unavailable three-state action lacks its exact observation")
         require(row["facts"] == {key: reconstructed}, f"{stage}: saved action facts differ from raw replies and receiver changes")
@@ -651,6 +657,11 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
         "tool:ui_read_text/miss": {"automation_id": reads.ABSENT_AUTOMATION_ID},
         "tool:ui_read_text/root_id": {"automation_id": reads.TEXT_AUTOMATION_ID, "name": marker["name"], "root_id": reads.ROOT_ID},
     }
+    empty_selector = {"automation_id": reads.EMPTY_READ_MARKER_ID, "root_id": reads.ROOT_ID}
+    empty_reads = {
+        "selectors/tool:ui_read_text/empty-text": empty_selector,
+        "selectors/tool:ui_property/present-empty-marker": {"action": "read", "property": "AutomationId", **empty_selector},
+    }
     scene = {mark["label"]: mark["observation"] for mark in samples
              if mark["label"].startswith(("selectors/", "selector-precedence/"))}
     for stage, row in rows.items():
@@ -688,6 +699,9 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
         require(name == expected and name in ("ui_property", "ui_read_text"), "wrong property/text request")
         if stage in ordinary_reads:
             require(arguments == ordinary_reads[stage], f"{stage}: not the expected ordinary read request")
+        if stage in empty_reads:
+            require(arguments == empty_reads[stage] and fixture.get("emptyReadMarker") == {
+                    "automationId": reads.EMPTY_READ_MARKER_ID, "text": ""}, f"{stage}: no exact present empty receiver")
         answer = released_provider_call(pair)
         reads.require_envelope(answer, "running", error=answer.error)
         variant = stage.rsplit("/", 1)[-1]
@@ -715,7 +729,7 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
                               reads.INVALID_PROPERTY_REASON if prop is None else
                               reads.INVALID_SELECTOR_REASON if not any(arguments.get(key) for key in reads.SELECTOR_KEYS) else None)
             if invalid_reason:
-                require(actual["status"] == "FAIL" and actual["reason"] == invalid_reason, "wrong invalid property refusal")
+                reads.require_property_refusal(actual, invalid_reason, action=arguments.get("action"))
             else:
                 require(actual["status"] == "PASS" or (miss and actual["status"] == "BLOCKED"),
                         f"{stage}: property read did not reach its expected outcome")
@@ -768,13 +782,55 @@ def collect_profile_locators(destination, tools, key, reference, candidate, *, b
 def require_qualification_stages(stages, tools, profile):
     required = {f"tool:{name}" for name in tools} | {
         "AC-030-1", "AC-030-2", "AC-030-2/fixture",
-        "selected-selectors/xpath", "selectors/tool:ui_property", "selectors/tool:ui_read_text",
+        "selected-selectors/xpath", "selectors/tool:ui_property/present-empty-marker", "selectors/tool:ui_read_text/empty-text",
+        "selectors/tool:ui_property", "selectors/tool:ui_read_text",
     }
     required.update(f"edges/tool:{name}" for name in ("ui_expand", "ui_collapse", "ui_toggle", "ui_set_value", "ui_select_items"))
     if profile == "primary":
         required.update(("selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"))
     missing = required - stages.keys()
     require(not missing, f"missing mandatory provider stages: {sorted(missing)}")
+
+
+def replay_foreign_invokes(safety, origins, journal):
+    from .native_pattern_actions_consumer import FOREIGN_INVOKE_CASES, require_effect, require_scoped_invoke_refusal
+    from .native_provider_reads_consumer import require_envelope
+
+    samples, bound = journal
+    history, result = [], {}
+    for key, args in FOREIGN_INVOKE_CASES:
+        stage = f"candidate-safety/{key}-invoke"
+        require(stage in safety and stage in origins, f"missing original {key} refusal")
+        row = safety[stage]
+        require(len(row["calls"]) == 1, f"{key} must reach exactly one request")
+        origin = origins[stage]
+        start, end = origin["firstRequest"], origin["nextStageRequest"]
+        request = start + len(history) // 2
+        require(end == start + len(FOREIGN_INVOKE_CASES) and origin["requestIds"] == [request],
+                "foreign receiver controls did not occupy the complete admitted interval")
+        pair, = row["calls"]
+        require(pair["request"]["id"] == request and pair["request"]["params"] == {"name": "ui_invoke", "arguments": args},
+                f"wrong {key} invocation request")
+        reply = released_provider_call(pair)
+        require_envelope(reply, "running", error=reply.error)
+        require((reply.error is not None and "data" not in reply.envelope) or reply.body.get("status") == "BLOCKED",
+                f"{key} invocation was not refused")
+        reason = require_scoped_invoke_refusal(reply, args.get("root_id"))
+        effects = []
+        for phase, next_id in (("before", request), ("after", request + 1)):
+            marks = [mark for mark in samples if mark["label"] == key + ":" + phase]
+            require(len(marks) == 1 and marks[0]["nextRequest"] == next_id, "missing original foreign receiver bracket")
+            sample = marks[0]["observation"]
+            observed = state(sample, required=("main",))
+            require(all(observed[field] == bound[field] for field in ("pid", "started", "windows", "input")),
+                    "foreign receiver sample belongs to another window or lifetime")
+            history.append(observed["seq"])
+            effects.append(sample["patternControls"])
+        require_effect(*effects, "ui_invoke", refused=True)
+        require(row["facts"] == {"refusal": reason}, "saved foreign invocation refusal differs from original reply")
+        result[key] = request
+    require(all(first < later for first, later in zip(history, history[1:])), "foreign receiver samples were reordered")
+    return result
 
 
 def replay_held_invoke(output, label, saved, origin, wire, originals, lifetime, journal):
@@ -893,12 +949,15 @@ def review_capture(output, source):
                                               bound, fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
                     journal = fixture_samples, bound
+                    if side == "candidate":
+                        side_result["foreignInvokes"] = replay_foreign_invokes(safety, origins, journal)
                     held_key = "candidate-safety/held-invoke"
                     if framework == "wpf" and profile == "primary" and side == "candidate":
                         require(held_key in safety, "missing held invoke safety observation")
                         side_result["heldInvoke"] = replay_held_invoke(output, label, safety[held_key], origins[held_key],
                                                                       wire, originals, lifetime, journal)
-                    replayed = (selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side) |
+                    replayed = (selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
+                                                                       qualifying=stamp.get("scope") == "qualification") |
                                 replay_read_rows(stages, journal, fixture, framework, profile, side))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     retired = output / f"{label}-retired-reads.json"

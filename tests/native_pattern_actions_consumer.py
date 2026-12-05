@@ -109,6 +109,16 @@ def require_tri_cycle(states):
             "provider did not complete a three-state cycle")
 
 
+PRIMARY_SELECTION_EDGES = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD"), ([0, 99], None))
+FALLBACK_SELECTION_MODES = ("ADD", "RePlAcE", "")
+
+
+def edge_selection_requests(fallback):
+    batches = (([], mode) for mode in FALLBACK_SELECTION_MODES) if fallback else PRIMARY_SELECTION_EDGES
+    return [{"automation_id": LIST, "indices": indices, **({"mode": mode} if mode is not None else {})}
+            for indices, mode in batches]
+
+
 async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback, *, repair=False, owned_patterns=None):
     assembled = owned_patterns is not None
     oracle = PatternOracle(directory, recorder.framework, edges=True)
@@ -166,8 +176,9 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         require_tri_cycle(states)
 
     if fallback:
-        for mode in ("ADD", "RePlAcE", ""):
-            reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": [], "mode": mode})
+        for args in edge_selection_requests(True):
+            mode = args["mode"]
+            reply, after = await checked("ui_select_items", args)
             require(not reply.error and reply.body == {"selected": 0, "indices": [], "mode": mode, "method": "pattern"} and
                     after == before, "optional empty list lost its supplied mode or changed an existing selection")
             note("ui_select_items", reply, {"reply": reply.body, "selected": after["selected"]})
@@ -177,9 +188,10 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         check_batch = not repair or recorder.framework == "avalonia"
         if check_batch:
             await require_list_patterns(wire, oracle, bound, before)
-        batches = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD")) if check_batch else ()
-        for indices, spelling in batches:
-            reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": indices, "mode": spelling})
+        *valid, invalid = edge_selection_requests(False)
+        for args in valid if check_batch else ():
+            indices, spelling = args["indices"], args["mode"]
+            reply, after = await checked("ui_select_items", args)
             facts_row = primary_selection_observation(
                 reply, before, after, indices, spelling.lower(), recorder.side,
                 legacy_winforms=legacy_winforms,
@@ -188,7 +200,7 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
             before = after
         # The release validates indices one at a time. Retain a partial release write as a delta,
         # never reproduce it in the native client or call it equivalent to zero changes.
-        reply, after = await checked("ui_select_items", {"automation_id": LIST, "indices": [0, 99]})
+        reply, after = await checked("ui_select_items", invalid)
         require(bool(reply.error), "out-of-range mixed batch claimed success")
         if repair:
             require(reply.error == "FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. (Parameter 'Index 99 out of range (0..2)')",
@@ -503,13 +515,16 @@ def require_scoped_invoke_refusal(answer, root_id):
     return reason
 
 
+FOREIGN_INVOKE_CASES = (("foreign", {"automation_id": "DecoyAction"}),
+                        ("wrong-root", {"automation_id": "PatternInvoke", "root_id": "NoSuchOwnedRoot"}))
+
+
 async def observe_foreign_invoke(wire, recorder, directory, bound, decoy):
     controls = PatternOracle(directory, recorder.framework, edges=True)
     controls.sequence = read_observation(directory)["seq"]
     witness = await decoy.bracket()
     witness_log(decoy.directory, "before-foreign-invoke", witness[1], next_request=wire.next_id)
-    for key, args in (("foreign", {"automation_id": "DecoyAction"}),
-                      ("wrong-root", {"automation_id": "PatternInvoke", "root_id": "NoSuchOwnedRoot"})):
+    for key, args in FOREIGN_INVOKE_CASES:
         previous = await controls.snapshot(bound, wire.next_id, label=key + ":before")
         answer = await call(wire, "ui_invoke", args)
         last = await controls.snapshot(bound, wire.next_id, label=key + ":after")

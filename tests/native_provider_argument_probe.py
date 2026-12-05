@@ -93,7 +93,7 @@ def replay_idle_contract(frames, tools, side):
         key = message.get("id")
         if type(key) is int:
             table = sent if direction == "sent" else received
-            require(key not in table, "duplicate idle MCP frame")
+            require(key not in table and (direction == "sent" or key in sent), "duplicate or unsolicited idle MCP frame")
             table[key] = message
     else:
         raise ValueError("the initial idle requests were not followed by the owned launch")

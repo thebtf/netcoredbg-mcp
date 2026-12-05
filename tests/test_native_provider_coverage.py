@@ -135,7 +135,7 @@ def test_omissions_bind_to_the_recent_requests_on_an_existing_wire(gap):
         assert row["id"] == 16 and row["namedField"] and row["channel"] == "tool-error"
 
 
-@pytest.mark.parametrize("gap", [None, "success", "ambiguous-catalog", "after-launch"])
+@pytest.mark.parametrize("gap", [None, "success", "ambiguous-catalog", "after-launch", "reply-first"])
 def test_idle_replay_requires_original_refusals_before_owned_launch(gap):
     from .native_provider_argument_probe import cases, replay_idle_contract
     from .native_replacement_verify import frozen
@@ -150,6 +150,8 @@ def test_idle_replay_requires_original_refusals_before_owned_launch(gap):
         entries.append(entries[0])
     frames = [frame("sent", id=2, method="tools/list", params={}),
               frame("received", id=2, result={"tools": entries})]
+    if gap == "reply-first":
+        frames.reverse()
     for ident, (label, (field, params)) in enumerate(cases().items(), 3):
         success = gap == "success" and label == "ui_select_items.indices"
         frames.extend((frame("sent", id=ident, method="tools/call", params=params),

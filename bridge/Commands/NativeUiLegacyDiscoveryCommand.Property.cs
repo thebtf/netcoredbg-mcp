@@ -169,17 +169,29 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
         var scanned = new List<AutomationElement>();
         var containerId = NativeUiInvokeCommand.ReadRuntimeId(container);
+        var incomplete = false;
         foreach (var row in targets)
         {
-            if (!row.Patterns.SelectionItem.TryGetPattern(out var pattern) || !pattern.IsSelected.Value) continue;
-            if (containerId.Length == 0) throw new InvalidOperationException("The selection container identity is unreadable.");
-            switch (NativeUiActionCommand.RowOwnerRefusal(automation, pid, containerId, row, pattern, boundary, enumerated: true))
+            try
             {
-                case null: scanned.Add(row); break;
-                case "provider-other-element" or "ancestor-nested-selection": break;
-                default: throw new InvalidOperationException("The selected row's provider owner is unreadable.");
+                if (!row.Patterns.SelectionItem.TryGetPattern(out var pattern)) continue;
+                if (!pattern.IsSelected.TryGetValue(out var selected)) { incomplete = true; continue; }
+                if (!selected) continue;
+                if (containerId.Length == 0) { incomplete = true; break; }
+                switch (NativeUiActionCommand.RowOwnerRefusal(automation, pid, containerId, row, pattern, boundary, enumerated: true))
+                {
+                    case null: scanned.Add(row); break;
+                    case "provider-other-element" or "ancestor-nested-selection": break;
+                    default: incomplete = true; break;
+                }
+            }
+            catch (Exception)
+            {
+                incomplete = true;
             }
         }
+        if (incomplete && scanned.Count == 0)
+            throw new InvalidOperationException("The selection could not be determined from the owned rows.");
         return (scanned, NativeUiSelectionContract.MethodSelectionItemScan);
     }
 

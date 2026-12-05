@@ -235,6 +235,38 @@ def test_scoped_read_criterion_cannot_borrow_a_missing_marker_read(gap):
             replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate")
 
 
+@pytest.mark.parametrize(("variant", "gap"), [(variant, gap) for variant in ("action", "property")
+                                                 for gap in (None, "accepted", "next-step")] + [("action", "wrong-action")])
+def test_replayed_invalid_input_keeps_released_recovery_fields(variant, gap):
+    from . import native_provider_reads_consumer as reads
+    from .native_provider_evidence import replay_read_rows
+    from .native_window_discovery_consumer import Call, state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"selected": [2]}}
+    args = {"action": "write" if variant == "action" else "read", "automation_id": reads.TEXT_AUTOMATION_ID}
+    if variant == "action":
+        args["property"] = "Name"
+        body = {"status": "FAIL", "reason": reads.UNKNOWN_ACTION_REASON, "action": "write",
+                "accepted_actions": reads.ACCEPTED_ACTIONS, "next_step": reads.UNKNOWN_ACTION_NEXT_STEP}
+    else:
+        body = {"status": "FAIL", "reason": reads.INVALID_PROPERTY_REASON,
+                "accepted_properties": reads.ACCEPTED_PROPERTIES, "next_step": reads.INVALID_PROPERTY_NEXT_STEP}
+    if gap == "next-step": body.pop("next_step")
+    if gap == "accepted": body.pop("accepted_actions" if variant == "action" else "accepted_properties")
+    if gap == "wrong-action" and variant == "action": body["action"] = "read"
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_property", "arguments": args}
+    pair["response"]["result"] = released_tool_result({**reads.released_envelope("running"), "data": body})
+    facts = reads.property_facts(Call("ui_property", args, pair["request"], pair["response"]))
+    rows = {"tool:ui_property/" + variant: {"facts": facts, "calls": [pair]}}
+    replay_args = (rows, ([], state(fixture, required=("main",))), fixture, "wpf", "primary", "candidate")
+    if gap is None:
+        assert replay_read_rows(*replay_args) == rows.keys()
+    else:
+        with pytest.raises(ValueError, match="recovery fields"):
+            replay_read_rows(*replay_args)
+
+
 @pytest.mark.parametrize("gap", [None, "stale", "later-effect", "wrong-request", "missing-before"])
 def test_ordinary_reads_require_fresh_unchanged_receiver_around_the_requests(gap):
     from .native_provider_evidence import require_unchanged_read_receiver
@@ -255,6 +287,41 @@ def test_ordinary_reads_require_fresh_unchanged_receiver_around_the_requests(gap
     else:
         with pytest.raises(ValueError):
             require_unchanged_read_receiver(*arguments)
+
+
+@pytest.mark.parametrize("gap", [None, "success", "activation", "stale", "wrong-selector", "borrowed-window"])
+def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
+    from .native_pattern_actions_consumer import FOREIGN_INVOKE_CASES
+    from .native_provider_evidence import replay_foreign_invokes
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 1}
+    bound = state(fixture, required=("main",))
+    reason = "No element matches the requested selector in the bound window."
+    safety, origins, samples = {}, {}, []
+    for ident, (key, args) in enumerate(FOREIGN_INVOKE_CASES, 10):
+        stage = f"candidate-safety/{key}-invoke"
+        pair = exchange(ident)
+        arguments = {"automation_id": "PatternInvoke"} if gap == "wrong-selector" and key == "foreign" else args
+        pair["request"]["params"] = {"name": "ui_invoke", "arguments": arguments}
+        payload = released_envelope("running", error=reason)
+        if gap == "success" and key == "foreign":
+            payload = {**released_envelope("running"), "data": {"invoked": True}}
+        pair["response"]["result"] = released_tool_result(payload)
+        safety[stage] = {"calls": [pair], "facts": {"refusal": reason}}
+        origins[stage] = {"requestIds": [ident], "firstRequest": 10, "nextStageRequest": 12}
+        for offset, phase in enumerate(("before", "after")):
+            changed = key == "foreign" and phase == "after"
+            snapshot = {**fixture, "seq": ident * 2 + (0 if gap == "stale" and changed else offset),
+                        "pid": 49 if gap == "borrowed-window" and changed else 47,
+                        "patternControls": {"invokeCount": 4 + (gap == "activation" and changed)}}
+            samples.append({"label": key + ":" + phase, "nextRequest": ident + offset, "observation": snapshot})
+    if gap is None:
+        assert replay_foreign_invokes(safety, origins, (samples, bound)) == {"foreign": 10, "wrong-root": 11}
+    else:
+        with pytest.raises(ValueError):
+            replay_foreign_invokes(safety, origins, (samples, bound))
 
 
 @pytest.mark.parametrize("gap", [None, "missing-effect", "missing-return", "extra-effect", "wrong-cancellation",
@@ -323,6 +390,42 @@ def test_held_invoke_requires_the_effect_and_entire_mcp_interval(tmp_path, gap):
     else:
         with pytest.raises(ValueError):
             replay_held_invoke(*args)
+
+
+def test_a_valid_diagnostic_refusal_does_not_qualify_the_three_state_cycle():
+    from .native_provider_evidence import replay_pattern_rows
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"edges": {"triState": "On"}}}
+    bound = state(fixture, required=("main",))
+    samples = [{"label": "pattern-sample", "nextRequest": 10 + i, "observation": {**fixture, "seq": 3 + i}}
+               for i in (0, 1)]
+    body = {"status": "BLOCKED", "reason": "selector result did not match exact automation_id",
+            "requested": {"automationId": "PatternTriState"}}
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_toggle", "arguments": {"automation_id": "PatternTriState"}}
+    pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": body})
+    rows = {"edges/tool:ui_toggle": {"calls": [pair], "facts": {"cases": [
+        {"blocked": body, "state": "On", "cycleObserved": False}]}}}
+    args = (rows, (samples, bound), "wpf", "primary", "candidate")
+    assert replay_pattern_rows(*args) == rows.keys()
+    with pytest.raises(ValueError, match="three real receiver transitions"):
+        replay_pattern_rows(*args, qualifying=True)
+
+
+@pytest.mark.parametrize("profile", ["primary", "fallback"])
+def test_qualification_rejects_an_edge_selection_without_its_final_case(profile):
+    from .native_provider_evidence import replay_pattern_rows
+
+    batches = (([], "ADD"), ([], "RePlAcE")) if profile == "fallback" else (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD"))
+    calls = [exchange(ident) for ident in (10, 11)]
+    for pair, (indices, mode) in zip(calls, batches, strict=True):
+        pair["request"]["params"] = {"name": "ui_select_items", "arguments": {
+            "automation_id": "PatternList", "indices": indices, "mode": mode}}
+    rows = {"edges/tool:ui_select_items": {"calls": calls, "facts": {}}}
+    with pytest.raises(ValueError, match="missing or reordered selection edge requests"):
+        replay_pattern_rows(rows, ([], {}), "wpf", profile, "candidate", qualifying=True)
 
 
 @pytest.mark.parametrize("length", [1, 3])
@@ -583,6 +686,8 @@ def test_wpf_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_path, frameworks
     ("primary", None), ("fallback", None),
     ("primary", "AC-030-2/fixture"), ("fallback", "AC-030-2/fixture"),
     ("primary", "edges/tool:ui_toggle"), ("primary", "selector-precedence/tool:ui_read_text"),
+    ("primary", "selectors/tool:ui_read_text/empty-text"),
+    ("fallback", "selectors/tool:ui_property/present-empty-marker"),
 ])
 def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_witness_is_omitted(profile, missing):
     from .native_provider_coverage import definitions
@@ -592,6 +697,7 @@ def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_
     names = [f"tool:{name}" for name in tools] + [
         "AC-030-1", "AC-030-2", "AC-030-2/fixture", "selected-selectors/xpath",
         "selectors/tool:ui_property", "selectors/tool:ui_read_text", "edges/tool:ui_expand",
+        "selectors/tool:ui_property/present-empty-marker", "selectors/tool:ui_read_text/empty-text",
         "edges/tool:ui_collapse", "edges/tool:ui_toggle", "edges/tool:ui_set_value", "edges/tool:ui_select_items",
     ]
     if profile == "primary":

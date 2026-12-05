@@ -84,22 +84,27 @@ internal sealed class DiscoveryScene
         AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
         AutomationProperties.SetName(marker, DiscoveryContract.MarkerName(role));
 
-        Control content = marker;
+        Control content;
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             _patterns = new PatternScene();
-            var panel = new StackPanel();
-            panel.Children.Add(marker);
+            var markers = new StackPanel();
+            markers.Children.Add(marker);
             if (Environment.GetEnvironmentVariable(DiscoveryContract.EmptyReadMarkerVariable) == "1")
             {
                 _emptyReadMarker = new TextBlock { Text = "", MinWidth = 120, MinHeight = 18 };
                 AutomationProperties.SetAutomationId(_emptyReadMarker, DiscoveryContract.EmptyReadMarkerAutomationId);
                 AutomationProperties.SetName(_emptyReadMarker, "");
-                panel.Children.Add(_emptyReadMarker);
+                markers.Children.Add(_emptyReadMarker);
             }
-            panel.Children.Add(_patterns.Root);
-            content = panel;
+            // The released bridge-less reader resolves this subtree again for individual properties.
+            // Its scoped marker reads must not re-enumerate unrelated pattern controls.
+            content = new StackPanel { Children = { new DiscoveryRoot(role, markers), _patterns.Root } };
             height = 420;
+        }
+        else
+        {
+            content = new DiscoveryRoot(role, marker);
         }
         var window = new Window
         {
@@ -107,7 +112,7 @@ internal sealed class DiscoveryScene
             Width = width,
             Height = height,
             WindowStartupLocation = WindowStartupLocation.Manual,
-            Content = new DiscoveryRoot(role, content),
+            Content = content,
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
         window.Opened += (_, _) =>

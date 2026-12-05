@@ -47,6 +47,8 @@ def assembled_report(output, stamp):
                     f"{cell}/{side}: {problem}")
             if cell.startswith("wpf/"):
                 require(facts.get("retiredReads") == RETIRED, f"{cell}/{side}: missing retired target observation")
+        require(set(entry["sides"]["candidate"].get("foreignInvokes", {})) == {"foreign", "wrong-root"},
+                f"{cell}: missing independently replayed owned-scope refusals")
         keys = {"candidate-safety/foreign-invoke", "candidate-safety/wrong-root-invoke"}
         if not cell.startswith("wpf/"):
             keys.add("candidate-safety/stale-pin")
