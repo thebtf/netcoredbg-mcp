@@ -371,6 +371,27 @@ def test_wpf_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_path, frameworks
     assert all(not cell["matchedLocators"] for cell in report["cells"].values())
 
 
+@pytest.mark.parametrize("gap", ["wpf-only", "no-fallback", "no-winforms10", "diagnostic"])
+def test_partial_provider_scope_cannot_produce_an_official_receipt(tmp_path, gap):
+    from .native_provider_qualification_matrix import assembled_report
+
+    fixtures = {"wpf": "a" * 64, "winforms": "b" * 64, "avalonia": "c" * 64}
+    stamp = {"card": "NCD-030", "platform": "windows-x64", "scope": "qualification",
+             "journey": "assembled-provider-matrix", "requestedReferenceFrameworks": list(fixtures),
+             "requestedProfiles": ["primary", "fallback"], "fixtureDigests": fixtures,
+             "winforms10FixtureSha256": "d" * 64, "sourceSha": "e" * 40}
+    if gap == "wpf-only":
+        stamp["requestedReferenceFrameworks"] = ["wpf"]
+    elif gap == "no-fallback":
+        stamp["requestedProfiles"] = ["primary"]
+    elif gap == "no-winforms10":
+        del stamp["winforms10FixtureSha256"]
+    else:
+        stamp["scope"] = "owned-reads"
+    with pytest.raises(ValueError, match="not a complete provider qualification capture"):
+        assembled_report(tmp_path, stamp)
+
+
 def test_review_checks_the_published_archive_digest_before_grading(tmp_path, monkeypatch, capsys):
     import hashlib
     import sys

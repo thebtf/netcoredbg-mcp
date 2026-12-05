@@ -60,6 +60,22 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     return reference_frameworks
 
 
+async def capture_winforms10(peers, fixture, adapter, runtime, root, output):
+    from functools import partial
+
+    from .native_provider_reads_consumer import journey
+
+    output.mkdir()
+    for side, entry, helper in peers:
+        paths = (fixture, entry, helper, adapter, runtime)
+        observed = await capture_side(side, "winforms", paths, root / ("winforms10-" + side), output, {},
+                                      journey=partial(journey, action_repair=True), tools=("ui_select_items",))
+        label = "winforms-" + side
+        require(drained(load(output / f"{label}-processes.json")), f"{label}: WinForms ten cleanup unconfirmed")
+        row = observed.rows["tool:ui_select_items"]
+        save(output / f"{label}-selection-removal.json", {"calls": row["raw"], "facts": row["facts"]})
+
+
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
         reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None,
         after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False):
@@ -68,11 +84,12 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     env = os.environ
     mode = env["PARITY_MODE"]
     qualifying = card == "NCD-035" and mode == "qualification"
+    provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
     allowed_stages = {"reads": "owned-reads", "controls": "owned-window-states",
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
-               if qualification_stage is not None else mode == scope or qualifying or lifetime_only)
+               if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
     require(env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
@@ -106,11 +123,14 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require(not provider_idle or (card == "NCD-030" and profiles == ("primary", "fallback")
             and frameworks == reference_frameworks == assembled_fixtures.get(provider_scope) and not candidate_slice),
             "assembled provider run requires both peers and backends on every selected framework")
+    require(not provider_qualification or (provider_idle and provider_scope == "all"),
+            "provider qualification requires the assembled six-cell capture")
+    winforms10 = inside(scratch / "WinFormsSelectionTen/SmokeTestApp.dll") if provider_qualification else None
     reference_bridge = None if not reference_frameworks else inside(scratch / "reference-bridge/FlaUIBridge.exe")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=bool(reference_frameworks))
     stamp.update(
         card=card,
-        scope=mode if card == "NCD-035" else scope,
+        scope=mode if card == "NCD-035" or provider_qualification else scope,
         requestedProfiles=[name for name, _ in profile_calls],
         requestedReferenceFrameworks=list(reference_frameworks),
         productStatus="NOT_QUALIFIED",
@@ -118,6 +138,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         referenceBridgeSha256=sha256(reference_bridge) if reference_bridge is not None else None,
         stockDebuggerSha256=sha256(adapter),
     )
+    if winforms10 is not None:
+        stamp["winforms10FixtureSha256"] = sha256(winforms10)
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
     stamp["journey"] = (("assembled-wpf-diagnostic" if provider_scope == "wpf-assembled" else "assembled-provider-matrix")
@@ -132,7 +154,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     if primary_only:
         stamp["diagnostic"] = "late-snapshot-selection" if prior_bridge else "large-snapshot-acquisition"
     root = scratch / ("installed-foreground" if maintained_foreground else "installed-read")
-    output = scratch / ("evidence" if qualifying else "read-diagnostic")
+    output = scratch / ("evidence" if qualifying or provider_qualification else "read-diagnostic")
     if maintained_foreground:
         output /= "foreground"
     cached = scratch / "installed-read"
@@ -347,7 +369,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 suffix = "pins" if candidate_slice == "invoke-pins" else candidate_slice
                 save(output / f"{cell}-{suffix}.json", {"framework": framework, "profile": profile,
                                                        "calls": row["raw"], "facts": row["facts"]})
-            if set(sides) == {"reference", "candidate"}:
+            if not provider_qualification and set(sides) == {"reference", "candidate"}:
                 try:
                     if maintained_foreground:
                         from .native_foreground_consumer import compare_foreground
@@ -374,6 +396,14 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
          "comparedCells": sorted(p.name.removesuffix("-comparison.json") for p in output.glob("*-comparison.json")),
          "comparedProfiles": [name for name, _ in profile_calls if all((name, f) in completed for f in frameworks)]})
     require(not errors, f"installed read discrepancies: {errors}")
+    if winforms10 is not None:
+        from .native_provider_qualification_matrix import assembled_report, write_evidence
+
+        report = assembled_report(output, stamp)
+        runtime10 = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime10", major=10)
+        asyncio.run(capture_winforms10((("reference", reference, reference_bridge), ("candidate", candidate, bridge)),
+                                      winforms10, adapter, runtime10, root, output / "winforms10"))
+        write_evidence(output, stamp, report)
     if candidate_slice in ("named-no-id", "named-scope", "duplicate-ids"):
         require(profiles == ("primary",) and frameworks == ("wpf",) and (output / f"primary-{candidate_slice}.json").is_file(),
                 "missing primary WPF named receiver observation")

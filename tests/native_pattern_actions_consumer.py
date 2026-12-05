@@ -905,7 +905,8 @@ def can_invoke_released_button(report, selector):
 
 
 async def observe_action_repair(wire, recorder, directory, bound, decoy, check_envelope):
-    paired_winforms = recorder.framework == "winforms" and os.environ.get("PROVIDER_SLICE") == "selection-removal"
+    paired_winforms = recorder.framework == "winforms" and (os.environ.get("PROVIDER_SLICE") == "selection-removal"
+                                                           or os.environ.get("PARITY_MODE") == "qualification")
     require(recorder.framework in ("winforms", "avalonia") and (recorder.side == "candidate" or paired_winforms),
             "the reference is admitted only for the stock WinForms replacement comparison")
     oracle = PatternOracle(directory, recorder.framework, edges=True)
@@ -950,7 +951,7 @@ def require_selection_witness(sample, expected):
 async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope):
     sample = await oracle.snapshot(bound, wire.next_id, label="selection-before-first")
     require(require_selection_witness(sample, [2]) == previous, "preselection or sibling state changed")
-    modern = os.environ.get("PROVIDER_SLICE") == "selection-removal"
+    modern = os.environ.get("PROVIDER_SLICE") == "selection-removal" or os.environ.get("PARITY_MODE") == "qualification"
     major = 10 if modern else 8
     require(sample.get("winFormsAssemblyMajor") == major, "fixture loaded the wrong managed list provider")
     reference = recorder.side == "reference"
