@@ -3,6 +3,23 @@ import json
 import pytest
 
 from .native_instrumentation_oracle import check_entries, trace_values, witness
+from .native_instrumentation_runner import require_programmable_capabilities
+
+
+@pytest.mark.parametrize(
+    ("field", "contradiction"),
+    [
+        ("supportsFunctionBreakpoints", False),
+        ("supportsConditionalBreakpoints", False),
+        ("supportsHitConditionalBreakpoints", True),
+    ],
+)
+def test_programmable_profile_rejects_misreported_adapter_support(field, contradiction):
+    capabilities = {"supportsFunctionBreakpoints": True, "supportsConditionalBreakpoints": True}
+    require_programmable_capabilities(capabilities)
+    with pytest.raises(ValueError, match="actual stock capability profile"):
+        require_programmable_capabilities({**capabilities, field: contradiction})
+
 
 PID = 827
 TICKS = 17_592_780_000_000_000

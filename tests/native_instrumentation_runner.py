@@ -126,7 +126,7 @@ class Journey:
                             await self.wire.tool(
                                 f"{next(self.ordinal)}:{site}-stack", "get_call_stack", levels=1
                             ),
-                            lambda n: n == line,
+                            lambda n: n == line if isinstance(line, int) else n in line,
                             file,
                             lambda name: method in name,
                         )
@@ -172,6 +172,64 @@ class Journey:
         )
         return rows
 
+    async def start(self):
+        self.family.begin()
+        launch = await self.call(
+            "start_debug",
+            program=str(self.program),
+            cwd=str(self.source.parent),
+            stop_at_entry=False,
+            pre_build=False,
+            build_project=str(self.source.with_name(f"{FIXTURE}.csproj")),
+            env={"NCD039_ORACLE_DIR": str(self.directory), "NCD039_ORACLE_NONCE": self.nonce},
+        )
+        require(launch.get("success") is True, "Stock adapter did not start the owned fixture")
+        await self.generation()
+
+    async def exercise_programmable(self):
+        src = self.source
+        function_line, conditional_line = marker(src, "FUNCTION"), marker(src, "CHECKPOINT")
+        function = "NativeInstrumentApp.Program.FunctionSite"
+        condition = 'phase == "second"'
+        require(
+            (await self.call("add_function_breakpoint", function_name=function))["function"]
+            == function,
+            "Could not set the fixture function breakpoint",
+        )
+        conditional = await self.call(
+            "add_breakpoint", file=str(src), line=conditional_line, condition=condition
+        )
+        require(
+            conditional.get("condition") == condition, "Could not admit the fixture line condition"
+        )
+        await self.start()
+        self.release("first")
+        await self.stop_at(
+            "first", "before-function", src, (function_line - 1, function_line), "FunctionSite"
+        )
+        require(
+            (await self.call("remove_function_breakpoint", function_name=function))["removed"]
+            is True,
+            "The actual function breakpoint was not removed",
+        )
+        self.release("second")
+        reached = await self.continue_to(
+            "second", "before-checkpoint", src, conditional_line, "RunPass"
+        )
+        require(
+            any(row["phase"] == "first" and row["site"] == "completed" for row in reached)
+            and any(
+                row["phase"] == "second" and row["site"] == "after-function" for row in reached
+            ),
+            "The false condition or retired function breakpoint prevented fixture execution",
+        )
+        require(
+            (await self.call("remove_breakpoint", file=str(src), line=conditional_line))["removed"]
+            is True,
+            "Could not remove the condition after observing its true case",
+        )
+        await self.finish()
+
     async def exercise(self):
         src = self.source
         other = src.with_name("ControlSites.cs")
@@ -188,18 +246,7 @@ class Journey:
                 point["line"] == line and Path(point["file"]).resolve() == file.resolve(),
                 "Breakpoint intent changed",
             )
-        self.family.begin()
-        launch = await self.call(
-            "start_debug",
-            program=str(self.program),
-            cwd=str(src.parent),
-            stop_at_entry=False,
-            pre_build=False,
-            build_project=str(src.with_name(f"{FIXTURE}.csproj")),
-            env={"NCD039_ORACLE_DIR": str(self.directory), "NCD039_ORACLE_NONCE": self.nonce},
-        )
-        require(launch.get("success") is True, "Stock adapter did not start the owned fixture")
-        await self.generation()
+        await self.start()
         active = await self.call(
             "add_tracepoint", file=str(src), line=trace_line, expression="counter"
         )
@@ -274,6 +321,9 @@ class Journey:
             "Global clear did not select the remaining point",
         )
         self.release("second")
+        await self.finish()
+
+    async def finish(self):
         self.release("exit")
         async with self.family.monitor_shutdown():
             reply = await self.wire.tool(
@@ -291,7 +341,7 @@ class Journey:
                 and "error" not in reply
                 and "protocolError" not in reply
                 and not reply.get("timed_out"),
-                f"The globally cleared fixture did not run through to its terminal event: {reply}",
+                f"The fixture did not run through to its terminal event: {reply}",
             )
             identity, path = self.generations[-1]
             async with asyncio.timeout(8):
@@ -303,7 +353,7 @@ class Journey:
         )
 
 
-async def observe(side, entry, adapter, environment, directory, output, program, source):
+async def observe(side, entry, adapter, environment, directory, output, program, source, profile):
     output.mkdir()
     family = Family()
     arguments = (["--legacy-compat"] if side == "candidate" else []) + [
@@ -336,7 +386,10 @@ async def observe(side, entry, adapter, environment, directory, output, program,
             require(init.get("protocolVersion") == PROTOCOL, "Wrong installed MCP dialect")
             await wire.send(method="notifications/initialized", params={})
             family.sample()
-            await journey.exercise()
+            if profile == "programmable":
+                await journey.exercise_programmable()
+            else:
+                await journey.exercise()
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -405,7 +458,90 @@ async def observe(side, entry, adapter, environment, directory, output, program,
         )
 
 
-async def capture(platform):
+def require_programmable_capabilities(capabilities):
+    require(
+        capabilities.get("supportsFunctionBreakpoints") is True
+        and capabilities.get("supportsConditionalBreakpoints") is True
+        and capabilities.get("supportsHitConditionalBreakpoints") is not True,
+        "The actual stock capability profile differs from this journey",
+    )
+
+
+async def stock_capabilities(adapter, environment, cwd, evidence):
+    start = {
+        "seq": 1,
+        "type": "request",
+        "command": "initialize",
+        "arguments": {
+            "adapterID": "coreclr",
+            "linesStartAt1": True,
+            "columnsStartAt1": True,
+            "pathFormat": "path",
+        },
+    }
+    text = json.dumps(start).encode("utf-8")
+    frames = []
+    with (evidence / "stock-initialize.stderr").open("xb") as stderr:
+        peer = await asyncio.create_subprocess_exec(
+            str(adapter),
+            "--interpreter=vscode",
+            env=environment,
+            cwd=cwd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr,
+        )
+        sink = cast(asyncio.StreamWriter, peer.stdin)
+        wire = cast(asyncio.StreamReader, peer.stdout)
+        try:
+            sink.write(f"Content-Length: {len(text)}\r\n\r\n".encode("ascii") + text)
+            await sink.drain()
+            async with asyncio.timeout(8):
+                for _ in range(8):
+                    header = await wire.readuntil(b"\r\n\r\n")
+                    lengths = [
+                        line.partition(b":")[2].strip()
+                        for line in header.splitlines()
+                        if line.lower().startswith(b"content-length:")
+                    ]
+                    require(
+                        len(lengths) == 1 and 0 < int(lengths[0]) <= 64 * 1024,
+                        "Invalid bounded DAP initialize reply",
+                    )
+                    frame = json.loads(await wire.readexactly(int(lengths[0])))
+                    frames.append(frame)
+                    if frame.get("type") == "response":
+                        break
+                else:
+                    raise ValueError("Missing stock DAP initialize reply")
+            require(
+                frame.get("request_seq") == 1
+                and frame.get("command") == "initialize"
+                and frame.get("success") is True,
+                "The pinned stock adapter refused initialize",
+            )
+            require_programmable_capabilities(frame["body"])
+        finally:
+            sink.close()
+            try:
+                await asyncio.wait_for(peer.wait(), 8)
+            except TimeoutError:
+                peer.kill()
+                await peer.wait()
+                raise
+            save(
+                evidence / "stock-initialize.json",
+                {
+                    "request": start,
+                    "responses": frames,
+                    "adapter": str(adapter),
+                    "exit": peer.returncode,
+                },
+            )
+    require(peer.returncode == 0, "The stock capability-only probe did not close normally")
+
+
+async def capture(platform, *, profile):
     root, inputs = prepare(platform, FIXTURE)
     evidence = root / "evidence"
     native, wheel, project, sdk = (
@@ -437,6 +573,8 @@ async def capture(platform):
             "sources": {file.name: sha256(file) for file in sources},
         },
     )
+    if profile == "programmable":
+        await stock_capabilities(stock, env, setup_dir, evidence)
     failures = []
     for side, entry in (("candidate", native), ("reference", wheel)):
         directory = root / side
@@ -447,13 +585,21 @@ async def capture(platform):
         require(sha256(adapter) == digest, "Installed peer would use a different debugger")
         try:
             await observe(
-                side, entry, adapter, environment, directory, evidence / side, program, source
+                side,
+                entry,
+                adapter,
+                environment,
+                directory,
+                evidence / side,
+                program,
+                source,
+                profile,
             )
         except (ValueError, OSError) as exc:
             failures.append(str(exc))
     save(
         evidence / "summary.json",
-        {"card": "NCD-039", "diagnostic": "stock-line-group-trace-restart", "failures": failures},
+        {"card": "NCD-039", "diagnostic": profile, "failures": failures},
     )
     require(not failures, "; ".join(failures))
 
@@ -461,4 +607,6 @@ async def capture(platform):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    asyncio.run(capture(parser.parse_args().platform))
+    parser.add_argument("--profile", choices=("stock", "programmable"), default="stock")
+    args = parser.parse_args()
+    asyncio.run(capture(args.platform, profile=args.profile))

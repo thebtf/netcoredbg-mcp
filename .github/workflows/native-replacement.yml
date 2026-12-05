@@ -12,6 +12,7 @@ run-name: >-
       inputs.card == 'NCD-039' && inputs.scope == 'preflight' && 'Instrumentation contracts without a desktop / NCD-039' ||
       inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stock' && 'Installed stock instrumentation / NCD-039' ||
       inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-ownership' && 'Controlled instrumentation ownership / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-programmable' && 'Installed function and conditional breakpoints / NCD-039' ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -67,6 +68,7 @@ on:
             inspection-adapter,
             instrumentation-stock,
             instrumentation-ownership,
+            instrumentation-programmable,
             values-stock,
             values-buffer,
             values-controls,
@@ -149,8 +151,8 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearQuarantinesDirectSourceMutations|FullyQualifiedName~LegacyCompat_InstrumentationGroups_IncompatibleOwnerAdmissionPreservesFirst|FullyQualifiedName~LegacyCompat_InstrumentationGroups_SharedConditionalBreakpointIsPreservedOrRefused|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_CancelledStartupRemainsCancelled'
 
   instrumentation-stock:
-    name: Installed stock instrumentation / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stock'
+    name: ${{ inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 18
     strategy:
@@ -173,8 +175,8 @@ jobs:
           python-version: "3.12"
       - name: Install external observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2
-      - name: Observe stock line, group and trace effects across owned restart
-        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }}
+      - name: Observe only the selected real stock instrumentation profile
+        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
