@@ -165,7 +165,8 @@ def selection_controls(journal, request_id, *, winforms_major=None):
     controls, sequences = [], []
     for next_id in (request_id, request_id + 1):
         matched = [sample["observation"] for sample in samples
-                   if sample["label"] == "pattern-sample" and sample["nextRequest"] == next_id]
+                   if sample["nextRequest"] == next_id and (sample["label"] == "pattern-sample"
+                       or (winforms_major == 10 and sample["label"].startswith("selection-")))]
         require(matched, "missing selection receiver sample")
         control = matched[0]["patternControls"]
         seqs = []
@@ -335,6 +336,56 @@ def winforms8_selection_boundary(key, reference, candidate, journals):
     return {"kind": "winforms8-selection-limited-to-provider-effects", "requestIds": locators}
 
 
+def replay_winforms10_replacement(output):
+    from .native_pattern_actions_consumer import LIST, primary_selection_observation
+    from .native_provider_reads_consumer import require_envelope
+    from .native_window_read_pair import drained
+
+    batches = (([0], None), ([2], "add"), ([2, 0, 2], "RePlAcE"), ([1], "replace"), ([1, 99], None))
+    paths = {"reference": [[2], [0, 2], [0, 2], [0, 2], [0, 1, 2], [0, 1, 2]],
+             "candidate": [[2], [0], [0, 2], [0, 2], [1], [1]]}
+    error = ("FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. "
+             "(Parameter 'Index 99 out of range (0..2)')")
+    result = {}
+    for side, path in paths.items():
+        label = "winforms-" + side
+        require(drained(load(output / f"{label}-processes.json")), "WinForms ten teardown not proven")
+        row = load(output / f"{label}-selection-removal.json")
+        originals = original_tool_pairs(load(output / f"{label}-wire.json"))
+        with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as raw:
+            samples = [json.loads(line) for line in raw]
+        initial = next((sample["observation"] for sample in samples if sample["label"] == "main"), None)
+        bound = state(initial, required=("main",))
+        with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as raw:
+            origins = bind_stage_rows({"tool:ui_select_items": row}, originals, map(json.loads, raw), bound)
+        lifetime = require_single_lifetime(originals, origins)
+        require(len(row["calls"]) == len(batches), "wrong WinForms ten selection request count")
+        cases = []
+        for i, ((indices, mode), pair) in enumerate(zip(batches, row["calls"], strict=True)):
+            args = {"automation_id": LIST, "indices": indices, **({"mode": mode} if mode else {})}
+            params = {"name": "ui_select_items", "arguments": args}
+            require(pair["request"]["params"] == params, "wrong WinForms ten selection request")
+            answer = Call(params["name"], args, pair["request"], pair["response"])
+            before, after = selection_controls((samples, bound), pair["request"]["id"], winforms_major=10)
+            require(before["selected"] == path[i] and after["selected"] == path[i+1],
+                    "WinForms ten selector did not produce its actual expected row transition")
+            if i == len(batches) - 1:
+                require_envelope(answer, "running", error=error)
+                require("data" not in answer.envelope and before == after, "WinForms ten mixed invalid batch changed a control")
+                continue
+            require_envelope(answer, "running")
+            effect = primary_selection_observation(answer, before, after, indices, (mode or "replace").lower(), side,
+                                                   legacy_winforms=side == "reference")
+            facts = {"before": before["selected"], "after": after["selected"], "request": args}
+            if "difference" in effect:
+                facts["difference"] = effect["difference"]
+            cases.append(facts)
+        require(row["facts"] == {"winFormsAssemblyMajor": 10, "unsupportedReplace": None,
+                                 "cases": cases, "invalidError": error}, "WinForms ten report differs from its raw trace")
+        result[side] = {"calls": row["calls"], "facts": row["facts"], "lifetime": lifetime}
+    return result
+
+
 def fallback_conflict_boundary(reference, candidate):
     from .native_provider_reads_consumer import ROOT_ID, SELECTOR_MISS_REASON, SELECTOR_NEXT_STEP, TEXT_AUTOMATION_ID
     from .native_provider_reads_consumer import property_facts, require_envelope
@@ -382,7 +433,13 @@ def review_capture(output, source):
     stamp = load(output / "identity.json")
     journey = stamp.get("journey")
     require(re.fullmatch(r"[0-9a-f]{40}", source) and stamp.get("sourceSha") == source
-            and journey in ("assembled-provider-matrix", "assembled-wpf-diagnostic"), "not the requested assembled source")
+            and journey in ("assembled-provider-matrix", "assembled-wpf-diagnostic", "selection-removal"),
+            "not the requested assembled source")
+    if journey == "selection-removal":
+        require(stamp.get("card") == "NCD-030" and stamp.get("platform") == "windows-x64"
+                and stamp.get("requestedProfiles") == ["primary"] and stamp.get("requestedReferenceFrameworks") == ["winforms"],
+                "wrong paired WinForms ten scope")
+        return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "winforms10": replay_winforms10_replacement(output)}
     if journey == "assembled-wpf-diagnostic":
         require(stamp.get("requestedReferenceFrameworks") == ["wpf"]
                 and stamp.get("requestedProfiles") == ["primary", "fallback"], "wrong paired WPF scope")
