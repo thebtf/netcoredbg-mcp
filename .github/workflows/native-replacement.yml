@@ -15,6 +15,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'restart' && 'Installed owned restart / NCD-037' ||
       inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
@@ -108,7 +109,8 @@ on:
       lifecycle_journey:
         description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
-        options: [full, observations, attach, owner-tools, stop-overlap]
+        options:
+          [full, observations, restart, attach, owner-tools, stop-overlap]
         default: full
       lifecycle_platform:
         description: Limit a lifecycle diagnostic to the affected system
@@ -1196,6 +1198,12 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CancelledBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry'
+
+      - name: Check merged restart, timeout and stopped-location contracts without a desktop
+        if: inputs.lifecycle_journey == 'restart'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --disable-build-servers -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyCompat_Restart|FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyPublicProjectionTests|FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging'
 
       - name: Run the two-sided lifecycle diagnostic
         env:

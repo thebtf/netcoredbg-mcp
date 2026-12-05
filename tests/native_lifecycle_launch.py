@@ -101,7 +101,7 @@ SECRET_VALUES = (PROFILE_VALUE_A, PROFILE_VALUE_C, TOOL_VALUE_B, TOOL_VALUE_C, C
 ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
-JOURNEYS = ("full", "observations", "attach", "owner-tools", "stop-overlap")
+JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "stop-overlap")
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
 # States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
@@ -2176,6 +2176,25 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
             exited, "Terminate must report a terminal state and prove exit of the exact owned target before peer EOF")
 
 
+async def observe_restarts(peer: Peer, owned: Owned, program: Path, cwd: Path, nonce: str, stages: dict[str, Any]) -> None:
+    # Save the staged build project without rebuilding the initially launched console.
+    initial = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g2", project=cwd)
+    if stages["launches"]:
+        previous = stages["launches"][-1]
+        require((initial["pid"], initial["birth"]) != (previous["pid"], previous["birth"]),
+                "The restartable launch reused an earlier process identity")
+    stages["launches"].append(initial)
+    require(same_path(initial["program"], build_output(cwd)), "The restartable launch did not use the staged build output")
+    project_file = cwd / PROJECT_FILE
+    kept = await restart_and_observe(peer, owned, initial, project_file, rebuild=False, label=f"{nonce}-g2-kept", stages=stages)
+    stages["restarts"].append(kept)
+    # Rebuilding unchanged bytes cannot prove that the saved project was rebuilt.
+    mark_project_revision(cwd, PROJECT_VERSION)
+    rebuilt = await restart_and_observe(peer, owned, kept, project_file, rebuild=True, label=f"{nonce}-g2-built", stages=stages)
+    stages["restarts"].append(rebuilt)
+    stages["stops"].append(await stop_and_confirm(peer, owned, rebuilt["label"]))
+
+
 async def journey(
     inputs: Inputs,
     peer: Peer,
@@ -2204,8 +2223,12 @@ async def journey(
                 "protocol": initialized.get("protocolVersion"), "attach": stages["attach"], "stops": [],
                 "provenance": {"entrySha256": sha256(inputs.entry), "programSha256": sha256(program),
                                "debuggerSha256": sha256(inputs.debugger), "peerPid": owned.anchor[0], "sha": inputs.sha}}
-    required = (name for name in REQUIRED_TOOLS if inputs.journey == "full"
-                or name not in ("restart_debug", "get_build_diagnostics"))
+    if inputs.journey == "restart":
+        required = ("start_debug", "restart_debug", "get_build_diagnostics", "get_debug_state", "get_output_tail", "stop_debug")
+    elif inputs.journey == "full":
+        required = REQUIRED_TOOLS
+    else:
+        required = tuple(name for name in REQUIRED_TOOLS if name not in ("restart_debug", "get_build_diagnostics"))
     missing = [name for name in required if name not in tools]
     require(not missing, f"The installed peer does not advertise {missing}")
     owned.sample()
@@ -2216,11 +2239,36 @@ async def journey(
         )
         stages["refusals"].append(await corrupt_profile_case(peer, owned, profile, program, cwd))
 
-    # Read before this side starts anything: the verdict is about the assembly the launch
-    # will run, taken from an idle session, and it may not report a mutation.
-    stages["inspection"] = await inspect_before_start(peer, program, inputs)
-
     nonce = secrets.token_hex(6)
+    if inputs.journey != "restart":
+        await observe_launch_boundary(inputs, peer, owned, program, cwd, nonce, stages)
+    if inputs.journey in ("full", "restart"):
+        await observe_restarts(peer, owned, program, cwd, nonce, stages)
+
+    return {
+        "peer": inputs.peer,
+        "platform": inputs.platform,
+        "protocol": initialized.get("protocolVersion"),
+        "server": initialized.get("serverInfo"),
+        "tools": tools,
+        **stages,
+        "journey": inputs.journey,
+        "provenance": {
+            "entry": str(inputs.entry),
+            "entrySha256": sha256(inputs.entry),
+            "program": str(program),
+            "programSha256": sha256(program),
+            "debugger": str(inputs.debugger),
+            "debuggerSha256": sha256(inputs.debugger),
+            "peerPid": owned.anchor[0],
+            "sha": inputs.sha,
+        },
+    }
+
+
+async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, nonce: str, stages: dict[str, Any]) -> None:
+    # The idle verdict describes the assembly the launch will run without mutating it.
+    stages["inspection"] = await inspect_before_start(peer, program, inputs)
     if inputs.journey == "observations":
         # One launch, stopped at entry and resumed: the entry stop is the first real public
         # stop this fixture can produce, and every later read addresses the same lifetime.
@@ -2247,76 +2295,6 @@ async def journey(
     stages["stops"].append(stopped)
     # The same two tools against the idle session that stop already produced.
     stages["stopped"] = await observe_stopped(peer)
-    if inputs.journey == "full":
-        # The second launch is also the restartable one: it saves the staged build project
-        # without building it, so the two restarts below reuse this exact console.
-        second = await launch_and_observe(
-            peer, owned, program, cwd, f"{nonce}-g2", project=cwd
-        )
-        require(
-            (second["pid"], second["birth"]) != (first["pid"], first["birth"]),
-            "The second generation reused the first process identity",
-        )
-        stages["launches"].append(second)
-
-        project_file = cwd / PROJECT_FILE
-        require(
-            same_path(second["program"], build_output(cwd)),
-            f"The restartable launch did not start the staged build output {build_output(cwd)}",
-        )
-        kept = await restart_and_observe(
-            peer,
-            owned,
-            second,
-            project_file,
-            rebuild=False,
-            label=f"{nonce}-g2-kept",
-            stages=stages,
-        )
-        stages["restarts"].append(kept)
-        # A rebuild that reproduced identical bytes would prove nothing, so the staged project
-        # carries a new assembly version before the rebuilding restart.
-        mark_project_revision(cwd, PROJECT_VERSION)
-        rebuilt = await restart_and_observe(
-            peer,
-            owned,
-            kept,
-            project_file,
-            rebuild=True,
-            label=f"{nonce}-g2-built",
-            stages=stages,
-        )
-        stages["restarts"].append(rebuilt)
-        stopped_again = await stop_and_confirm(peer, owned, rebuilt["label"])
-        stages["stops"].append(stopped_again)
-
-    return {
-        "peer": inputs.peer,
-        "platform": inputs.platform,
-        "protocol": initialized.get("protocolVersion"),
-        "server": initialized.get("serverInfo"),
-        "tools": tools,
-        "refusals": stages["refusals"],
-        "inspection": stages["inspection"],
-        "entry": stages["entry"],
-        "resume": stages["resume"],
-        "observations": stages["observations"],
-        "stopped": stages["stopped"],
-        "launches": stages["launches"],
-        "restarts": stages["restarts"],
-        "stops": stages["stops"],
-        "journey": inputs.journey,
-        "provenance": {
-            "entry": str(inputs.entry),
-            "entrySha256": sha256(inputs.entry),
-            "program": str(program),
-            "programSha256": sha256(program),
-            "debugger": str(inputs.debugger),
-            "debuggerSha256": sha256(inputs.debugger),
-            "peerPid": owned.anchor[0],
-            "sha": inputs.sha,
-        },
-    }
 
 
 async def observe(inputs: Inputs) -> dict[str, Any]:

@@ -586,6 +586,8 @@ def slice_description(hashes: dict) -> str:
         return "separately owned running console, public attach and passive stop"
     if hashes.get("journey") == "observations":
         return "one owned lifetime: compatibility, freshness, activity and stop"
+    if hashes.get("journey") == "restart":
+        return "one owned launch, two saved-project restart modes, and final stop"
     return SLICE
 
 
@@ -681,7 +683,9 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
                    ["Only scoped idle hygiene, read-only process status and termination of one owned console; no product receipt."]
                    if hashes.get("journey") == "owner-tools" else
                    ["Uses the controlled adapter and its real descendant, not Samsung. Stop reply and observed custody are graded separately. No product receipt."]
-                   if hashes.get("journey") == "stop-overlap" else list(LIMITS)),
+                   if hashes.get("journey") == "stop-overlap" else
+                   ["Only the saved owned console session is started, restarted without and with rebuilding, and stopped. No attach, broader launch, or product receipt."]
+                   if hashes.get("journey") == "restart" else list(LIMITS)),
     }
 
 
