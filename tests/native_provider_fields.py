@@ -25,6 +25,8 @@ MAINTAINED = "67d1a515a6c2cee5b89f1798de95542d86b7558c"
 FIELD = {"action": "set_text", "automation_id": "providerAttachTarget"}
 MODE = {"replacement_mode": "provider_value"}
 LITERAL = "測試 Ж😀 e\u0301 {ENTER} ^+%"
+RESTART_REFUSAL = {"status": "BLOCKED", "effect_state": "not_started", "verified": False,
+                   "reason": "process_identity_unavailable"}
 CASES = (
     ("missing-mode", {**FIELD, "text": "not written"}, "replacement_mode_required"),
     ("unicode", {**FIELD, **MODE, "text": LITERAL}, "verified"),
@@ -45,11 +47,11 @@ def field_result(data, before, after, text, reason):
     return provider_transition(before, after, text if written else before["target"])
 
 
-async def sample(root, pid=None, after=0):
+async def sample(root, pid=None, after=0, *, replacing=None):
     async with asyncio.timeout(20):
         while True:
             row = read_app_report(root)
-            if row and row["sequence"] > after:
+            if row and row["sequence"] > after and (row["pid"], row["processStartTicks"]) != replacing:
                 require(pid is None or row["pid"] == pid, "receiver process changed")
                 require(not row["exiting"], "receiver is exiting")
                 return row
@@ -86,6 +88,27 @@ def check_stop(stopped, *, launched, published):
     else:
         reason = stopped.get("error", "").lower()
         require("detach" in reason and "unconfirmed" in reason, f"unknown attach stop: {stopped}")
+
+
+async def restart_field(call, oracle, peer, target, old, record, facts):
+    (oracle / "helper.request").touch(exist_ok=False)
+    response = await call("restart_debug", {"rebuild": False})
+    require(response.get("data", {}).get("success") is True, f"restart did not complete: {response}")
+    await asyncio.to_thread(target.wait, 10)
+    before = await sample(oracle, replacing=(old["pid"], old["processStartTicks"]))
+    require(before["processStartTicks"] != old["processStartTicks"] and
+            (before["target"], before["sibling"]) == ("initial target", "initial sibling") and
+            type(before.get("exitedHelperPid")) is int and before["exitedHelperPid"] > 0,
+            "expected a fresh, ambiguous fixture generation")
+    replacement = psutil.Process(before["pid"])
+    require(replacement in peer.children(recursive=True), "replacement is not an owned fixture")
+    record({"case": "restart", "before": before, "retired": old})
+    refused = await call("ui_text", {**FIELD, **MODE, "text": "ambiguous replacement must remain unchanged"})
+    after = await sample(oracle, replacement.pid, (await sample(oracle, replacement.pid))["sequence"])
+    record({"case": "restart", "after": after})
+    require(refused.get("data") == RESTART_REFUSAL, f"ambiguous generation did not refuse: {refused}")
+    facts["restart"] = {"data": refused["data"], "retired": old, **provider_transition(before, after, "initial target")}
+    return replacement, after
 
 
 async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published, clipboard):
@@ -143,6 +166,8 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
             facts[label] = {"data": body.get("data"), **field_result(body.get("data"), before, after, arguments["text"], expected)}
             previous = after
         last = previous
+        if launched and os.environ["PARITY_MODE"] == "qualification":
+            target, last = await restart_field(call, oracle, peer, target, last, record, facts)
     else:
         last = await read_fields(call, sample, oracle, target.pid, first, record, facts)
     stopped = await call("stop_debug", {})
@@ -279,31 +304,41 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
     return {name: row["data"] for name, row in facts.items() if isinstance(row, dict) and "data" in row}
 
 
-def main():
-    sha = os.environ["GITHUB_SHA"]
-    require_runner(sha)
+def provider_locations(name):
+    require_runner(os.environ["GITHUB_SHA"])
     scratch = Path(os.environ["PARITY_SCRATCH"]).resolve(strict=True)
     require(scratch == Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / f"native-replacement-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}", "wrong run scratch")
-    output = scratch / "provider-fields"
+    if os.environ["PARITY_MODE"] != "qualification":
+        return scratch, scratch, scratch / "provider-fields", scratch
+    require(os.environ["PARITY_CARD"] == "NCD-033" and os.environ["GITHUB_JOB"] == "parity", "wrong qualification owner")
+    group = scratch / "provider-qualification"
+    work = group / name
+    work.mkdir()
+    return scratch, work, scratch / "evidence" / name, group / ("maintained" if name == "writes" else "published")
+
+
+def main():
+    sha = os.environ["GITHUB_SHA"]
+    scratch, work, output, ref = provider_locations("writes")
     output.mkdir()
     package = Path(os.environ["PARITY_PACKAGE"]).resolve(strict=True)
     debugger = Path(os.environ["PARITY_DEBUGGER"]).resolve(strict=True)
     wheel = Path(os.environ["PROVIDER_REFERENCE_WHEEL"]).resolve(strict=True)
     fixture = scratch / "ProviderAttachFixture" / "ProviderAttachFixture.dll"
-    reference_bridge = scratch / "maintained-bridge" / "FlaUIBridge.exe"
+    reference_bridge = ref / "maintained-bridge" / "FlaUIBridge.exe"
     for item in (wheel, package, debugger, fixture, reference_bridge):
         require(item.resolve(strict=True).is_relative_to(scratch), "input outside run scratch")
     require(os.environ["PROVIDER_REFERENCE_SHA"] == MAINTAINED, "wrong maintained provider revision")
-    native = unpack(package, scratch / "installed-native")
+    native = unpack(package, work / "installed-native")
     native_bridge = native.parent / "bridge" / "FlaUIBridge.exe"
-    runtime = fixture_runtime(Path(shutil.which("dotnet")).resolve(strict=True), scratch / "fixture-runtime")
+    runtime = fixture_runtime(Path(shutil.which("dotnet")).resolve(strict=True), work / "fixture-runtime")
     save(output / "identity.json", {"sha": sha, "referenceSource": MAINTAINED, "reference": provenance(wheel),
         "packageSha256": sha256(package), "hostSha256": sha256(native), "bridgeSha256": sha256(native_bridge),
         "referenceBridgeSha256": sha256(reference_bridge), "adapterSha256": sha256(debugger), "fixtureSha256": sha256(fixture)})
     reference = Path(sys.prefix) / "Scripts" / "netcoredbg-mcp.exe"
     pairs, failures = {}, {}
     for side, executable, bridge in (("native", native, native_bridge), ("maintained", reference, reference_bridge)):
-        workspace = scratch / f"{side}-home"
+        workspace = work / f"{side}-home"
         workspace.mkdir()
         env = private_environment(workspace, executable, debugger, bridge if side == "maintained" else None, runtime)
         if side == "native":

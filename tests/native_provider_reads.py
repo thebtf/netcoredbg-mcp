@@ -11,10 +11,9 @@ from pathlib import Path
 
 from .installed_python_reference import DIGEST, RELEASE
 from .installed_reference_consumer import provenance
-from .native_provider_fields import UnsafeToContinue, run_cell
+from .native_provider_fields import UnsafeToContinue, provider_locations, run_cell
 from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import require, save, sha256
-from .native_target_binding_consumer import require_runner
 from .native_window_discovery_runner import fixture_runtime, installed_entry, private_environment
 from .provider_attach_consumer import provider_transition
 
@@ -22,7 +21,7 @@ from .provider_attach_consumer import provider_transition
 def check_read(label, data, before, after, fallback):
     provider_transition(before, after, before["target"])
     require(all(before[k] == after[k] for k in ("selectionStart", "selectionLength", "selectedText")), "a read changed selection")
-    if label == "read":
+    if label in ("read", "selector", "xpath"):
         require(data.get("text") == after["target"] and data.get("source") == "ValuePattern" and data.get("status") == "PASS", f"wrong text/source: {data}")
     elif label == "absent":
         require(data.get("status") == "BLOCKED" and data.get("reason") == "selector not found", f"absence was not reported: {data}")
@@ -45,10 +44,19 @@ def check_read(label, data, before, after, fallback):
 def observation(fallback):
     async def read_fields(call, sample, oracle, pid, first, record, facts):
         previous = first
-        for label, action in (("read", "read"), ("state", "get_state"), ("alias", "state"), ("exact", "assert_selection"), ("different", "assert_selection"), ("absent", "read")):
-            args: dict[str, str | int] = {"action": action, "automation_id": "providerAbsentTarget" if label == "absent" else "providerAttachTarget"}
-            if action == "assert_selection":
-                args.update(selection_start=1, selection_end=5 if label == "exact" else 6)
+        cases = {
+            "read": {"action": "read", "automation_id": "providerAttachTarget"},
+            "state": {"action": "get_state", "automation_id": "providerAttachTarget"},
+            "alias": {"action": "state", "automation_id": "providerAttachTarget"},
+            "exact": {"action": "assert_selection", "automation_id": "providerAttachTarget", "selection_start": 1, "selection_end": 5},
+            "different": {"action": "assert_selection", "automation_id": "providerAttachTarget", "selection_start": 1, "selection_end": 6},
+            "absent": {"action": "read", "automation_id": "providerAbsentTarget"},
+        }
+        if os.environ["PARITY_MODE"] == "qualification":
+            cases["selector"] = {"action": "read", "name": "Provider proof target", "control_type": "Edit", "root_id": "providerTextRoot"}
+            if not fallback:
+                cases["xpath"] = {"action": "read", "xpath": "//*[@AutomationId='providerAttachTarget']"}
+        for label, args in cases.items():
             before = await sample(oracle, pid, previous["sequence"])
             record({"case": label, "before": before})
             body = await call("ui_text", args)
@@ -66,10 +74,7 @@ def observation(fallback):
 
 def main(*, clipboard=False):
     sha = os.environ["GITHUB_SHA"]
-    require_runner(sha)
-    scratch = Path(os.environ["PARITY_SCRATCH"]).resolve(strict=True)
-    require(scratch == Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / f"native-replacement-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}", "unexpected scratch")
-    output = scratch / "provider-fields"
+    scratch, work_root, output, ref = provider_locations("clipboard" if clipboard else "reads")
     if clipboard:
         admission = json.loads((output / "host-admission.json").read_text(encoding="utf-8-sig"))
         from .native_provider_clipboard import require_host_admission
@@ -79,15 +84,15 @@ def main(*, clipboard=False):
         output.mkdir()
     package, debugger, wheel = (Path(os.environ[key]).resolve(strict=True) for key in ("PARITY_PACKAGE", "PARITY_DEBUGGER", "PROVIDER_REFERENCE_WHEEL"))
     fixture = scratch / "ProviderAttachFixture" / "ProviderAttachFixture.dll"
-    reference_bridge = scratch / "maintained-bridge" / "FlaUIBridge.exe"
+    reference_bridge = ref / "maintained-bridge" / "FlaUIBridge.exe"
     require(all(p.resolve(strict=True).is_relative_to(scratch) for p in (fixture, reference_bridge, debugger, package, wheel)), "inputs outside scratch")
     require(os.environ["PROVIDER_REFERENCE_SHA"] == RELEASE and sha256(wheel) == DIGEST, "reads must use the published wheel")
-    native = unpack(package, scratch / "native")
+    native = unpack(package, work_root / "native")
     native_bridge = native.parent / "bridge" / "FlaUIBridge.exe"
     cli = shutil.which("dotnet")
     if cli is None:
         raise ValueError("fixture runtime missing")
-    runtime = fixture_runtime(Path(cli).resolve(strict=True), scratch / "runtime")
+    runtime = fixture_runtime(Path(cli).resolve(strict=True), work_root / "runtime")
     save(output / "identity.json", {"sha": sha, "referenceSource": RELEASE, "reference": provenance(wheel), "hostSha256": sha256(native),
          "packageSha256": sha256(package), "fixtureSha256": sha256(fixture), "adapterSha256": sha256(debugger),
          "referenceBridgeSha256": sha256(reference_bridge), "bridgeSha256": sha256(native_bridge)})
@@ -96,7 +101,7 @@ def main(*, clipboard=False):
     close_only = os.environ["PARITY_MODE"] == "provider-read-close"
     for profile in ("primary", "fallback"):
         fallback = profile == "fallback"
-        parked = scratch / "parked-bridge.exe"
+        parked = work_root / "parked-bridge.exe"
         if fallback:
             native_bridge.rename(parked)
         try:
@@ -104,7 +109,7 @@ def main(*, clipboard=False):
                 if close_only and side != "published":
                     continue
                 bridge = None if fallback else supplied
-                work = scratch / f"{side}-{profile}"
+                work = work_root / f"{side}-{profile}"
                 work.mkdir()
                 env = private_environment(work, exe, debugger, bridge if side == "published" else None, runtime)
                 if side == "native":
@@ -138,6 +143,8 @@ def main(*, clipboard=False):
                         print(f"PROVIDER_REFERENCE_CLOSE {label}: target observed alive after stop and SDK close", flush=True)
                         continue
                     count = (4 if fallback else 8) if clipboard else 6
+                    if not clipboard and os.environ["PARITY_MODE"] == "qualification":
+                        count += 1 if fallback else 2
                     require(len(answer) == count, f"missing installed cases in {label}")
                     pairs.setdefault(f"{profile}-{lifecycle}", {})[side] = answer
                     print(f"{'PROVIDER_CLIPBOARD' if clipboard else 'PROVIDER_READ'} {label}: {count} cases with independent observations", flush=True)

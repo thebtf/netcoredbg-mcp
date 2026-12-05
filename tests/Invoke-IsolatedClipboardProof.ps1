@@ -1,10 +1,11 @@
 param([switch]$HostedAdmission)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+$qualification = !$HostedAdmission -and $env:PARITY_CARD -ceq 'NCD-033' -and $env:PARITY_MODE -ceq 'qualification'
 
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64' -or
-    $env:GITHUB_REPOSITORY -cne 'thebtf/netcoredbg-mcp' -or $env:PARITY_MODE -cne 'provider-clipboard' -or
+    $env:GITHUB_REPOSITORY -cne 'thebtf/netcoredbg-mcp' -or (!$qualification -and $env:PARITY_MODE -cne 'provider-clipboard') -or
     $env:GITHUB_JOB -cne $(if ($HostedAdmission) { 'clipboard-preflight' } else { 'parity' }) -or
     $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
     $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$' -or !$env:ImageVersion -or !$env:RUNNER_TEMP)
@@ -15,7 +16,7 @@ if ($source -cne $env:GITHUB_SHA) { throw 'The checked-out source does not match
 $scratch = Join-Path $env:RUNNER_TEMP "native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
 if ([IO.Path]::GetFullPath($env:PARITY_SCRATCH) -ine [IO.Path]::GetFullPath($scratch))
 { throw 'Unexpected runner scratch.' }
-$out = Join-Path $scratch 'provider-fields'
+$out = Join-Path $scratch $(if ($qualification) { 'evidence/clipboard' } else { 'provider-fields' })
 New-Item -ItemType Directory -Path $out | Out-Null
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -95,4 +96,5 @@ if ($HostedAdmission)
 
 $env:PROVIDER_CLIPBOARD_SESSION = [string]$session
 $env:PROVIDER_CLIPBOARD_STATION = $station
-& (Join-Path $scratch 'proof-driver/Scripts/python.exe') -m tests.native_provider_clipboard
+$driver = if ($qualification) { 'provider-qualification/published/proof-driver/Scripts/python.exe' } else { 'proof-driver/Scripts/python.exe' }
+& (Join-Path $scratch $driver) -m tests.native_provider_clipboard
