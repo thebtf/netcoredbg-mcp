@@ -14,14 +14,15 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 [Trait("Coverage", "Exclude")]
 public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
 {
+    private static readonly Assembly Host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+        Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+    private static readonly Type Gate = Host.GetType("NetCoreDbg.Mcp.Stateless.OutboundMcpFrameGate", throwOnError: true)!;
+    private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
+
     [Fact]
     public async Task CancelledCallerCannotLeaveAnIncompleteFrameOrSendWhileQueued()
     {
-        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
-            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
-        var gate = host.GetType("NetCoreDbg.Mcp.Stateless.OutboundMcpFrameGate", throwOnError: true)!;
-        var instance = Activator.CreateInstance(gate, nonPublic: true)!;
-        var wrap = gate.GetMethod("Wrap", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var gate = Activator.CreateInstance(Gate, nonPublic: true)!;
         var wire = new DuplexChannel();
         await using var stdout = new HeldFirstWrite();
         var sender = new StreamServerTransport(wire.ServerInputStream, stdout);
@@ -29,8 +30,12 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var caller = new CancellationTokenSource();
         using var queued = new CancellationTokenSource();
-        var send = (McpMessageHandler)wrap.Invoke(instance,
-            [(McpMessageHandler)((context, ct) => sender.SendMessageAsync(context.JsonRpcMessage, ct))])!;
+        var replyEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var send = WrapSend(gate, (context, ct) =>
+        {
+            if (context.JsonRpcMessage is JsonRpcResponse) replyEntered.TrySetResult();
+            return sender.SendMessageAsync(context.JsonRpcMessage, ct);
+        });
         var notification = new MessageContext(server, new JsonRpcNotification { Method = NotificationMethods.ProgressNotification });
         var abandoned = new MessageContext(server, new JsonRpcNotification { Method = "abandoned" });
         var reply = new MessageContext(server, new JsonRpcResponse { Id = new RequestId("operation"), Result = new JsonObject() });
@@ -45,15 +50,153 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked.WaitAsync(deadline.Token));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(deadline.Token));
             second = send(reply, deadline.Token);
-            Assert.False(second.IsCompleted, "The admitted frame still owns stdout after its progress caller stops waiting.");
+            Assert.False(replyEntered.Task.IsCompleted, "The reply must not reach the wrapped send while the progress frame owns stdout.");
         }
         finally { stdout.Release.TrySetResult(); }
         await second.WaitAsync(deadline.Token);
-        var frames = Encoding.UTF8.GetString(stdout.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.True(replyEntered.Task.IsCompletedSuccessfully);
+        var frames = ReadFrames(stdout);
         Assert.Equal(2, frames.Length);
-        Assert.Equal(NotificationMethods.ProgressNotification, JsonNode.Parse(frames[0])?["method"]?.GetValue<string>());
-        Assert.Equal("operation", JsonNode.Parse(frames[1])?["id"]?.GetValue<string>());
+        Assert.Equal(NotificationMethods.ProgressNotification, frames[0]["method"]?.GetValue<string>());
+        Assert.Equal("operation", frames[1]["id"]?.GetValue<string>());
     }
+
+    [Theory]
+    [InlineData("before-sdk")]
+    [InlineData("queued")]
+    [InlineData("admitted")]
+    [InlineData("tool-error")]
+    public async Task ReleasedWire_TerminalProgressRequiresAnAdmittedSuccessfulReply(string scenario)
+    {
+        var gate = Activator.CreateInstance(Gate, nonPublic: true)!;
+        var progressType = Host.GetType("NetCoreDbg.Mcp.Stateless.LegacyExecutionProgress", throwOnError: true)!;
+        var operationId = new RequestId("operation");
+        var cancelProcessed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var initSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var responseOffered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replySent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var wire = new DuplexChannel();
+        await using var stdout = new HeldFirstWrite(scenario == "queued" ? "test/blocker" : "\"progress\":100");
+        await using var stdin = new StreamWriter(wire.ClientWriteStream, new UTF8Encoding(false)) { AutoFlush = true };
+        var options = new McpServerOptions
+        {
+            Handlers = new McpServerHandlers
+            {
+                CallToolHandler = async (context, _) =>
+                {
+                    using var progress = (IDisposable)Activator.CreateInstance(progressType, Instance | BindingFlags.Public,
+                        binder: null, args: [context.Server, context.Params.ProgressToken!.Value], culture: null)!;
+                    progressType.GetMethod("Acknowledge", Instance)!.Invoke(progress, null);
+                    Assert.Equal("2025-11-25", context.Server.NegotiatedProtocolVersion);
+                    progressType.GetMethod("StageResult", Instance)!.Invoke(progress, [context, "stopped", "step", false, null, true]);
+                    staged.TrySetResult();
+                    if (scenario == "before-sdk") await cancelProcessed.Task.WaitAsync(deadline.Token);
+                    return new CallToolResult
+                    {
+                        IsError = scenario == "tool-error",
+                        Content = [new TextContentBlock { Text = "stopped" }],
+                    };
+                },
+            },
+        };
+        options.Filters.Message.IncomingFilters.Add(next =>
+        {
+            var receive = (McpMessageHandler)Gate.GetMethod("WrapRequest", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, [next, deadline.Token])!;
+            return async (context, ct) =>
+            {
+                await receive(context, ct);
+                if (context.JsonRpcMessage is JsonRpcNotification { Method: NotificationMethods.CancelledNotification })
+                    cancelProcessed.TrySetResult();
+            };
+        });
+        options.Filters.Message.OutgoingFilters.Add(next =>
+        {
+            var send = WrapSend(gate, next);
+            return async (context, ct) =>
+            {
+                var write = send(context, ct);
+                if (context.JsonRpcMessage is JsonRpcResponse response && response.Id == operationId)
+                    responseOffered.TrySetResult();
+                await write;
+                if (context.JsonRpcMessage is JsonRpcMessageWithId message)
+                {
+                    if (message.Id == new RequestId("init")) initSent.TrySetResult();
+                    if (message.Id == operationId) replySent.TrySetResult();
+                }
+            };
+        });
+        await using var server = McpServer.Create(new StreamServerTransport(wire.ServerInputStream, stdout), options);
+        _ = server.RunAsync(deadline.Token);
+        Task? otherSend = null;
+        try
+        {
+            await WriteAsync("""{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"terminal-pair","version":"1"},"capabilities":{}}}""");
+            await initSent.Task.WaitAsync(deadline.Token);
+            await WriteAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+            if (scenario == "queued")
+            {
+                otherSend = server.SendMessageAsync(new JsonRpcNotification { Method = "test/blocker" }, deadline.Token);
+                await stdout.PayloadWritten.Task.WaitAsync(deadline.Token);
+            }
+
+            await WriteAsync("""{"jsonrpc":"2.0","id":"operation","method":"tools/call","params":{"name":"step_over","_meta":{"progressToken":"motion"}}}""");
+            await staged.Task.WaitAsync(deadline.Token);
+            if (scenario == "queued") await responseOffered.Task.WaitAsync(deadline.Token);
+            if (scenario == "admitted")
+            {
+                await stdout.PayloadWritten.Task.WaitAsync(deadline.Token);
+                await responseOffered.Task.WaitAsync(deadline.Token);
+                otherSend = server.SendMessageAsync(new JsonRpcNotification { Method = "test/after" }, deadline.Token);
+            }
+            if (scenario != "tool-error")
+            {
+                await WriteAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"operation"}}""");
+                await cancelProcessed.Task.WaitAsync(deadline.Token);
+            }
+        }
+        finally { stdout.Release.TrySetResult(); }
+        await replySent.Task.WaitAsync(deadline.Token);
+        if (otherSend is not null) await otherSend.WaitAsync(deadline.Token);
+
+        var frames = ReadFrames(stdout).Skip(1).ToArray();
+        var reply = Assert.Single(frames, frame => frame["id"]?.GetValue<string>() == "operation");
+        if (scenario == "admitted")
+        {
+            Assert.Equal(3, frames.Length);
+            Assert.Equal(NotificationMethods.ProgressNotification, frames[0]["method"]?.GetValue<string>());
+            Assert.Equal("motion", frames[0]["params"]?["progressToken"]?.GetValue<string>());
+            Assert.Equal(100, frames[0]["params"]?["progress"]?.GetValue<int>());
+            Assert.Same(reply, frames[1]);
+            Assert.Equal("stopped", reply["result"]?["content"]?[0]?["text"]?.GetValue<string>());
+            Assert.Equal("test/after", frames[2]["method"]?.GetValue<string>());
+        }
+        else
+        {
+            Assert.Equal(scenario == "queued" ? 2 : 1, frames.Length);
+            if (scenario == "queued") Assert.Equal("test/blocker", frames[0]["method"]?.GetValue<string>());
+            Assert.Same(reply, frames[^1]);
+            if (scenario == "tool-error")
+            {
+                Assert.True(reply["result"]?["isError"]?.GetValue<bool>());
+            }
+            else
+            {
+                Assert.Equal(0, reply["error"]?["code"]?.GetValue<int>());
+                Assert.Equal("Request cancelled", reply["error"]?["message"]?.GetValue<string>());
+            }
+        }
+
+        Task WriteAsync(string message) => stdin.WriteLineAsync(message.AsMemory(), deadline.Token);
+    }
+
+    private static McpMessageHandler WrapSend(object gate, McpMessageHandler next) =>
+        (McpMessageHandler)Gate.GetMethod("Wrap", Instance)!.Invoke(gate, [next])!;
+
+    private static JsonNode[] ReadFrames(MemoryStream stdout) => Encoding.UTF8.GetString(stdout.ToArray())
+        .Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(frame => JsonNode.Parse(frame)!).ToArray();
 
     [Fact]
     public void LinuxBirthUsesKernelStartTimeEvenWhenTheNameContainsClosingParentheses()
@@ -63,7 +206,7 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
         Assert.Throws<InvalidDataException>(() => ControlledLinuxBirth.Parse(prefix + " -1 7351 12"));
     }
 
-    private sealed class HeldFirstWrite : MemoryStream
+    private sealed class HeldFirstWrite(string? holdMarker = null) : MemoryStream
     {
         private bool _held;
         internal TaskCompletionSource PayloadWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -72,7 +215,7 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
             await base.WriteAsync(buffer, cancellationToken);
-            if (_held) return;
+            if (_held || (holdMarker is not null && !Encoding.UTF8.GetString(buffer.Span).Contains(holdMarker, StringComparison.Ordinal))) return;
             _held = true;
             PayloadWritten.TrySetResult();
             await Release.Task;

@@ -168,7 +168,11 @@ internal static partial class Program
             .WithMessageFilters(filters =>
             {
                 if (sessions.LegacyCompat)
-                    filters.AddOutgoingFilter(new OutboundMcpFrameGate().Wrap);
+                {
+                    var outbound = new OutboundMcpFrameGate();
+                    filters.AddIncomingFilter(next => OutboundMcpFrameGate.WrapRequest(next, sessions.ShutdownToken));
+                    filters.AddOutgoingFilter(outbound.Wrap);
+                }
                 filters.AddIncomingFilter(next => async (context, cancellationToken) =>
                 {
                     if (context.JsonRpcMessage is JsonRpcNotification
@@ -3395,14 +3399,10 @@ internal static partial class Program
                 };
                 if (motion is not null)
                 {
-                    if (executionProgress is not null)
-                    {
-                        _legacyGate.Release();
-                        gateHeld = false;
-                        await executionProgress.ReportResultAsync(motion.state, motion.reason, motion.timed_out, motion.exit_code,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                    return Result(motion, false);
+                    var terminalResult = Result(motion, false);
+                    executionProgress?.StageResult(context, motion.state, motion.reason, motion.timed_out, motion.exit_code,
+                        ToolCatalog.IsReleasedEncoding(context.JsonRpcRequest.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion));
+                    return terminalResult;
                 }
                 return LegacyError($"Native operation outcome: {kind ?? "unknown"}.", observedState);
             }

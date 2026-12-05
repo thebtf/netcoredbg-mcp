@@ -44,13 +44,18 @@ internal sealed class LegacyExecutionProgress(McpServer server, ProgressToken to
         return await completion.ConfigureAwait(false);
     }
 
-    internal Task ReportResultAsync(string state, string? reason, bool timedOut, int? exitCode, CancellationToken cancellationToken)
+    internal void StageResult(MessageContext request, string state, string? reason, bool timedOut, int? exitCode,
+        bool releasedProtocol)
     {
-        if (!_acknowledged.Task.IsCompletedSuccessfully) return Task.CompletedTask;
+        if (!_acknowledged.Task.IsCompletedSuccessfully) return;
         var message = timedOut ? "Timed out waiting (30s) — program still running"
             : state == "terminated" ? $"Program terminated (exit code: {exitCode?.ToString() ?? "None"})"
             : "Program stopped: " + (reason ?? "unknown");
-        return ReportAsync(100, message, cancellationToken);
+        OutboundMcpFrameGate.StageTerminalProgress(request, new ProgressNotificationParams
+        {
+            ProgressToken = token,
+            Progress = new ProgressNotificationValue { Progress = 100, Total = 100, Message = message },
+        }, releasedProtocol);
     }
 
     private async Task ReportAsync(float progress, string message, CancellationToken cancellationToken)
