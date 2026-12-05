@@ -833,7 +833,7 @@ def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_
     ("invalid-mode", None), ("invalid-mode", "selection-changed"),
     ("unreadable", None), ("unreadable", "property-still-readable"), ("unreadable", "other-window"),
     ("unreadable", "changed-runtime-id"), ("unreadable", "armed-getter-did-not-run"),
-    ("unreadable", "different-observer"), ("unreadable", "observer-did-not-drain"),
+    ("unreadable", "different-observer"), ("unreadable", "fixture-is-observer"), ("unreadable", "observer-did-not-drain"),
 ])
 def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evidence(case, gap):
     from .native_pattern_actions_consumer import (AMBIGUOUS_READ, FIRST_MATCH_NAMES, INVALID_SELECTION_MODE_ERROR,
@@ -866,8 +866,9 @@ def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evide
                                       "windowMatches": list(FIRST_MATCH_NAMES) if gap == "root-does-not-change-the-first-match"
                                       else ["Outside requested scope", *FIRST_MATCH_NAMES]}))
     if case == "unreadable":
-        readable = {**identity, "readerPid": 123, "runtimeId": [42, 9], "property": "ArmableSelectorWitness", "unaffectedId": "PatternToggle"}
-        broken = {**identity, "readerPid": 124 if gap == "different-observer" else 123,
+        reader_pid = bound["pid"] if gap == "fixture-is-observer" else 123
+        readable = {**identity, "readerPid": reader_pid, "runtimeId": [42, 9], "property": "ArmableSelectorWitness", "unaffectedId": "PatternToggle"}
+        broken = {**identity, "readerPid": 124 if gap == "different-observer" else reader_pid,
                   "runtimeId": [42, 8 if gap == "changed-runtime-id" else 9],
                   "propertyError": {"type": "System.Windows.Automation.ElementNotAvailableException", "hresult": -2147220991},
                   "unaffectedId": "PatternToggle"}
@@ -897,7 +898,7 @@ def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evide
         sample.append(mark("", ident + 1, snapshot(ident + (2 if case == "unreadable" else 1))))
     if case == "unreadable":
         sample += [mark("/disarmed", 11, snapshot(13)), mark("/restored", 11, readable),
-                   mark("/observer-exit", 11, {"readerPid": 123, "exitCode": 0,
+                   mark("/observer-exit", 11, {"readerPid": reader_pid, "exitCode": 0,
                                                 "stdoutEof": gap != "observer-did-not-drain"})]
     if gap:
         with pytest.raises(ValueError):

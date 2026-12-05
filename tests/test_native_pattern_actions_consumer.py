@@ -14,6 +14,68 @@ BASE = {
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_retained_observer_owns_replies_and_does_not_outlive_the_journey(monkeypatch, cancel):
+    import asyncio
+    import sys
+
+    from . import native_pattern_actions_consumer as patterns
+
+    child_code = """
+import json, os, sys, time
+for i, command in enumerate(sys.stdin, 1):
+    assert command.strip() == 'read'
+    print(json.dumps({'readerPid': os.getpid(), 'sequence': i}), flush=True)
+if sys.argv[1] == 'True':
+    time.sleep(60)
+"""
+    # Launch the real interpreter directly, not the Windows venv redirector.
+    command = [sys._base_executable, "-I", "-c", child_code, str(cancel)]
+    monkeypatch.setattr(patterns, "owned_pattern_command", lambda *_: command)
+    spawn = asyncio.create_subprocess_exec
+    draining = asyncio.Event()
+    child = None
+
+    async def track(*args, **kwargs):
+        nonlocal child
+        child = await spawn(*args, **kwargs)
+        communicate = child.communicate
+
+        async def mark_drain():
+            draining.set()
+            return await communicate()
+
+        child.communicate = mark_drain
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", track)
+
+    async def journey():
+        async with patterns.retained_selector_observer({}) as read:
+            replies = [await read() for _ in range(3)]
+            assert replies == [{"readerPid": child.pid, "sequence": seq} for seq in range(1, 4)]
+
+    task = asyncio.create_task(journey())
+    try:
+        await asyncio.wait_for(draining.wait(), 5)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert child.returncode is not None, "the cancelled journey leaked its observer"
+        else:
+            await task
+            assert child.returncode == 0
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if child is not None and child.returncode is None:
+            child.kill()
+            await child.communicate()
+
+
+@pytest.mark.asyncio
 async def test_paired_winforms_keeps_false_reference_success_distinct_from_a_real_replacement(monkeypatch):
     from types import SimpleNamespace
 

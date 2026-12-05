@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from .native_window_discovery_consumer import (
@@ -338,7 +338,8 @@ def require_selector_fault_witness(observed, bound, *, armed):
         require("propertyError" not in observed and observed.get("property") == "ArmableSelectorWitness",
                 "independent UIA client did not resolve the original readable property")
     reader_pid = observed.get("readerPid")
-    require(type(reader_pid) is int and reader_pid > 0, "independent selector observer has no process identity")
+    require(type(reader_pid) is int and reader_pid > 0 and reader_pid != bound["pid"],
+            "selector observation must come from a process distinct from the fixture")
     return reader_pid, runtime_id
 
 
@@ -1233,10 +1234,11 @@ async def retained_selector_observer(bound):
         process.stdin.close()
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), 12)
-        except TimeoutError:
+        except (TimeoutError, asyncio.CancelledError):
             if process.returncode is None:
-                process.kill()
-            await process.wait()
+                with suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
             raise
     require(process.returncode == 0 and not stdout, f"owned selector observer did not close naturally: {stderr[:512]!r}")
 
