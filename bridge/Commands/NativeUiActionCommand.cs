@@ -347,38 +347,59 @@ internal sealed class NativeUiActionCommand : IDisposable
 
         if (requested.Length != 0)
         {
+            var boundary = new NativeRootBoundary(windows, main);
             var failure = mode == NativeUiActionContract.ReplaceMode
-                ? ReplaceSelection(container, windows, main, targets, requested)
-                : AddSelection(targets, requested);
+                ? ReplaceSelection(container, windows, main, boundary, targets, requested)
+                : AddSelection(container, windows, main, boundary, targets, requested);
             if (failure is not null) return failure;
         }
         return Succeeded(NativeUiActionContract.SelectItemsPayload(automationId, requested, mode, NativeUiActionContract.SelectionMethod));
     }
 
-    private static JsonObject? AddSelection(List<AutomationElement> targets, int[] requested)
+    private JsonObject? AddSelection(AutomationElement container, List<AutomationElement> windows,
+        AutomationElement main, NativeRootBoundary boundary, List<AutomationElement> targets, int[] requested)
     {
-        var patterns = new ISelectionItemPattern[requested.Length];
-        for (int i = 0; i < requested.Length; ++i)
-        {
-            if (!targets[requested[i]].Patterns.SelectionItem.TryGetPattern(out var pattern))
-                return Refused(NativeUiActionContract.RefusedPatternUnsupported);
-            patterns[i] = pattern;
-        }
+        if (!NativeSelectionTargets.TryPrepareAdditions<SelectionAddition, JsonObject>(requested, PrepareRow,
+            out var rows, out var refusal)) return refusal;
+
+        var attempted = false;
         try
         {
-            foreach (var pattern in patterns) pattern.AddToSelection();
-            foreach (var index in requested)
-                if (!targets[index].Patterns.SelectionItem.TryGetPattern(out var pattern) ||
-                    !pattern.IsSelected.Value) return Unknown();
+            foreach (var row in rows)
+            {
+                if (!OwnsAddition(row))
+                    return attempted ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
+                attempted = true;
+                row.Pattern.AddToSelection();
+            }
+            foreach (var row in rows)
+                if (!OwnsAddition(row) || !row.Pattern.IsSelected.TryGetValue(out var selected) || !selected)
+                    return Unknown();
             return null;
         }
-        catch (Exception) { return Unknown(); }
+        catch (Exception) when (attempted) { return Unknown(); }
+
+        (SelectionAddition, JsonObject?) PrepareRow(int index)
+        {
+            var row = targets[index];
+            if (!row.Patterns.SelectionItem.TryGetPattern(out var pattern))
+                return (default, Refused(NativeUiActionContract.RefusedPatternUnsupported));
+            if (RowOwnerRefusal(row, pattern, boundary, enumerated: true) is { } ownerRefusal)
+                return (default, SelectionRefusal("row-container-" + ownerRefusal));
+            return (new(row, NativeUiInvokeCommand.ReadRuntimeId(row), pattern), null);
+        }
+
+        bool OwnsAddition(SelectionAddition row) => SelectionContainerCurrent(container, windows, main) &&
+            NativeUiInvokeCommand.ReadRuntimeId(row.Element).AsSpan().SequenceEqual(row.RuntimeId) &&
+            RowOwnerRefusal(row.Element, row.Pattern, boundary, enumerated: true) is null;
     }
+
+    private readonly record struct SelectionAddition(AutomationElement Element, int[] RuntimeId, ISelectionItemPattern Pattern);
 
     private readonly record struct SelectionRow(string RuntimeKey, ISelectionItemPattern Pattern, bool WasSelected);
 
     private JsonObject? ReplaceSelection(AutomationElement container, List<AutomationElement> windows,
-        AutomationElement main, List<AutomationElement> targets, int[] requested)
+        AutomationElement main, NativeRootBoundary boundary, List<AutomationElement> targets, int[] requested)
     {
         var before = new SelectionRow[targets.Count];
         var hasSelectionToClear = false;
@@ -393,7 +414,7 @@ internal sealed class NativeUiActionCommand : IDisposable
             var key = SelectionRuntimeKey(targets[i]);
             if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out var selected))
                 return SelectionRefusal("row-read");
-            if (expected[i] && RowOwnerRefusal(targets[i], pattern, enumerated: true) is { } ownerRefusal)
+            if (expected[i] && RowOwnerRefusal(targets[i], pattern, boundary, enumerated: true) is { } ownerRefusal)
                 return SelectionRefusal("row-container-" + ownerRefusal);
             hasSelectionToClear |= selected && !expected[i];
             before[i] = new(key, pattern, selected);
@@ -417,11 +438,11 @@ internal sealed class NativeUiActionCommand : IDisposable
             {
                 if (hasUnlistedSelection) return Failed(NativeUiActionContract.StockListReplacementUnsupported);
                 for (int i = 0; i < before.Length; ++i)
-                    if (before[i].WasSelected && !expected[i] && RowOwnerRefusal(targets[i], before[i].Pattern, enumerated: true) is not null)
+                    if (before[i].WasSelected && !expected[i] && RowOwnerRefusal(targets[i], before[i].Pattern, boundary, enumerated: true) is not null)
                         return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
             }
         }
-        if (!ContainerCurrent()) return Refused(NativeUiActionContract.RefusedTargetChanged);
+        if (!SelectionContainerCurrent(container, windows, main)) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
         try
         {
@@ -432,7 +453,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                 {
                     var row = before[i];
                     if (!row.WasSelected || expected[i]) continue;
-                    if (!ContainerCurrent()) return removedAny ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
+                    if (!SelectionContainerCurrent(container, windows, main)) return removedAny ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
                     row.Pattern.RemoveFromSelection();
                     if (!row.Pattern.IsSelected.TryGetValue(out var stillSelected)) return Unknown();
                     if (stillSelected)
@@ -444,7 +465,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                     }
                     removedAny = true;
                 }
-                if (!ContainerCurrent()) return Unknown();
+                if (!SelectionContainerCurrent(container, windows, main)) return Unknown();
             }
 
             before[requested[0]].Pattern.Select();
@@ -455,7 +476,7 @@ internal sealed class NativeUiActionCommand : IDisposable
 
         bool SelectionMatches(bool original)
         {
-            if (!ContainerCurrent()) return false;
+            if (!SelectionContainerCurrent(container, windows, main)) return false;
             var current = NativeUiLegacyDiscoveryCommand.ActionSelectionTargets(container, _process.Id, windows, main);
             if (current.Count != before.Length) return false;
             for (int i = 0; i < current.Count; ++i)
@@ -464,56 +485,9 @@ internal sealed class NativeUiActionCommand : IDisposable
                     !current[i].Patterns.SelectionItem.TryGetPattern(out var pattern) ||
                     !pattern.IsSelected.TryGetValue(out var selected) ||
                     selected != (original ? before[i].WasSelected : expected[i]) ||
-                    (selected && RowOwnerRefusal(current[i], pattern, enumerated: true) is not null)) return false;
+                    (selected && RowOwnerRefusal(current[i], pattern, boundary, enumerated: true) is not null)) return false;
             }
-            return CheckAggregate(beforeDispatch: false, original: original) && ContainerCurrent();
-        }
-
-        bool ContainerCurrent() => ElementHolds(main, container, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId, windows) &&
-            NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd);
-
-        string? RowOwnerRefusal(AutomationElement row, ISelectionItemPattern pattern, bool enumerated)
-        {
-            if (pattern is not FlaUI.UIA3.Patterns.SelectionItemPattern current) return "pattern";
-            if (_automation.WrapNativeElement(current.NativePattern.CurrentSelectionContainer) is { } owner)
-            {
-                if (!owner.Properties.ProcessId.TryGetValue(out var pid)) return "provider-pid-unreadable";
-                if (pid != _process.Id) return "provider-other-process";
-                return NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId) ? null : "provider-other-element";
-            }
-            if (!enumerated) return "provider-absent";
-
-            // A missing owner is only resolvable for an enumerated row under the nearest
-            // selection-capable ancestor. An explicit different owner is never overridden.
-            var boundary = new NativeRootBoundary(windows, main);
-            var refusal = "ancestor-unresolved";
-            var belongs = NativeSelectionTargets.HasNearestOwner(row, static element => element.Parent, parent =>
-            {
-                if (!parent.Properties.ProcessId.TryGetValue(out var parentPid) || parentPid != _process.Id ||
-                    !boundary.IsContentOfRoot(parent))
-                {
-                    refusal = "ancestor-outside-root";
-                    return NativeSelectionTargets.Ancestor.Refused;
-                }
-                var selection = parent.Patterns.Selection.TryGetPattern(out _);
-                if (NativeUiInvokeCommand.ReadRuntimeId(parent).AsSpan().SequenceEqual(_elementRuntimeId))
-                {
-                    if (selection) return NativeSelectionTargets.Ancestor.RequestedContainer;
-                    // Stock Avalonia ListBox exposes SelectionItem on its rows but no Selection on the list.
-                    var stockAvaloniaList = parent.ControlType == ControlType.List && row.ControlType == ControlType.ListItem &&
-                        parent.Properties.FrameworkId.ValueOrDefault == "Avalonia" && row.Properties.FrameworkId.ValueOrDefault == "Avalonia" &&
-                        parent.Properties.ClassName.ValueOrDefault == "ListBox" && row.Properties.ClassName.ValueOrDefault == "ListBoxItem";
-                    refusal = "ancestor-missing-selection";
-                    return stockAvaloniaList ? NativeSelectionTargets.Ancestor.RequestedContainer : NativeSelectionTargets.Ancestor.Refused;
-                }
-                if (selection || parent.ControlType is ControlType.List or ControlType.DataGrid or ControlType.Tree or ControlType.ComboBox or ControlType.Tab)
-                {
-                    refusal = "ancestor-nested-selection";
-                    return NativeSelectionTargets.Ancestor.Refused;
-                }
-                return NativeSelectionTargets.Ancestor.Intermediate;
-            });
-            return belongs ? null : refusal;
+            return CheckAggregate(beforeDispatch: false, original: original) && SelectionContainerCurrent(container, windows, main);
         }
 
         bool CheckAggregate(bool beforeDispatch, bool original = false)
@@ -533,13 +507,59 @@ internal sealed class NativeUiActionCommand : IDisposable
                 else
                 {
                     if (!beforeDispatch || !row.Patterns.SelectionItem.TryGetPattern(out var pattern) ||
-                        RowOwnerRefusal(row, pattern, enumerated: false) is not null) return false;
+                        RowOwnerRefusal(row, pattern, boundary, enumerated: false) is not null) return false;
                     hasUnlistedSelection = true;
                 }
                 hasSelectionToClear = true;
             }
             return true;
         }
+    }
+
+    private bool SelectionContainerCurrent(AutomationElement container, List<AutomationElement> windows, AutomationElement main) => ElementHolds(main, container, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId, windows) &&
+        NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd);
+
+    private string? RowOwnerRefusal(AutomationElement row, ISelectionItemPattern pattern, NativeRootBoundary boundary, bool enumerated)
+    {
+        if (pattern is not FlaUI.UIA3.Patterns.SelectionItemPattern current) return "pattern";
+        if (_automation.WrapNativeElement(current.NativePattern.CurrentSelectionContainer) is { } owner)
+        {
+            if (!owner.Properties.ProcessId.TryGetValue(out var pid)) return "provider-pid-unreadable";
+            if (pid != _process.Id) return "provider-other-process";
+            return NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId) ? null : "provider-other-element";
+        }
+        if (!enumerated) return "provider-absent";
+
+        // A missing owner is only resolvable for an enumerated row under the nearest
+        // selection-capable ancestor. An explicit different owner is never overridden.
+        var refusal = "ancestor-unresolved";
+        var belongs = NativeSelectionTargets.HasNearestOwner(row, static element => element.Parent, parent =>
+        {
+            if (!parent.Properties.ProcessId.TryGetValue(out var parentPid) || parentPid != _process.Id ||
+                !boundary.IsContentOfRoot(parent))
+            {
+                refusal = "ancestor-outside-root";
+                return NativeSelectionTargets.Ancestor.Refused;
+            }
+            var selection = parent.Patterns.Selection.TryGetPattern(out _);
+            if (NativeUiInvokeCommand.ReadRuntimeId(parent).AsSpan().SequenceEqual(_elementRuntimeId))
+            {
+                if (selection) return NativeSelectionTargets.Ancestor.RequestedContainer;
+                // Stock Avalonia ListBox exposes SelectionItem on its rows but no Selection on the list.
+                var stockAvaloniaList = parent.ControlType == ControlType.List && row.ControlType == ControlType.ListItem &&
+                    parent.Properties.FrameworkId.ValueOrDefault == "Avalonia" && row.Properties.FrameworkId.ValueOrDefault == "Avalonia" &&
+                    parent.Properties.ClassName.ValueOrDefault == "ListBox" && row.Properties.ClassName.ValueOrDefault == "ListBoxItem";
+                refusal = "ancestor-missing-selection";
+                return stockAvaloniaList ? NativeSelectionTargets.Ancestor.RequestedContainer : NativeSelectionTargets.Ancestor.Refused;
+            }
+            if (selection || parent.ControlType is ControlType.List or ControlType.DataGrid or ControlType.Tree or ControlType.ComboBox or ControlType.Tab)
+            {
+                refusal = "ancestor-nested-selection";
+                return NativeSelectionTargets.Ancestor.Refused;
+            }
+            return NativeSelectionTargets.Ancestor.Intermediate;
+        });
+        return belongs ? null : refusal;
     }
 
     private const int GwlStyle = -16;

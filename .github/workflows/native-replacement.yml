@@ -1534,7 +1534,7 @@ jobs:
         run: python -m tests.native_provider_argument_probe
 
       - name: Verify bounded selection ownership without starting a desktop
-        if: env.PARITY_CARD == 'NCD-030' && inputs.provider_slice == 'avalonia-selection'
+        if: env.PARITY_CARD == 'NCD-030' && (env.PARITY_MODE == 'qualification' || inputs.provider_slice == 'avalonia-selection')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_'

@@ -19,6 +19,29 @@ public sealed class NativeSelectionTargetsTests
     }
 
     [Fact]
+    public void RefusingANestedRowDoesNotYieldAnAdditiveBatchWithItsValidPrefix()
+    {
+        var container = new Element(NativeSelectionTargets.Ancestor.RequestedContainer);
+        var nested = new Element(NativeSelectionTargets.Ancestor.Refused, container);
+        Element[] targets = [new(NativeSelectionTargets.Ancestor.Intermediate, container),
+            new(NativeSelectionTargets.Ancestor.Intermediate, nested)];
+        const string refused = "not owned by the selected list";
+
+        (Element Row, string? Refusal) Prepare(int index)
+        {
+            var row = targets[index];
+            return (row, NativeSelectionTargets.HasNearestOwner(row, item => item.Parent, item => item.Kind)
+                ? null : refused);
+        }
+
+        Assert.False(NativeSelectionTargets.TryPrepareAdditions<Element, string>([0, 1], Prepare, out var admitted, out var reason));
+        Assert.Equal(refused, reason);
+        Assert.Null(admitted);
+        Assert.True(NativeSelectionTargets.TryPrepareAdditions<Element, string>([0, 0], Prepare, out var owned, out _));
+        Assert.Equal(new[] { targets[0], targets[0] }, owned);
+    }
+
+    [Fact]
     public void DirectRowsWinWithoutReadingDescendantsOrSelectionPatterns()
     {
         List<int> children = [1, 2, 3];

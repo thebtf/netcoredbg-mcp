@@ -19,6 +19,28 @@ internal static class NativeSelectionTargets
         return false;
     }
 
+    internal static bool TryPrepareAdditions<TRow, TRefusal>(int[] indices,
+        Func<int, (TRow Row, TRefusal? Refusal)> prepare,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out TRow[]? rows,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(false)] out TRefusal? refusal) where TRefusal : class
+    {
+        rows = null;
+        var admitted = new TRow[indices.Length];
+        for (var position = 0; position < indices.Length; ++position)
+        {
+            var result = prepare(indices[position]);
+            if (result.Refusal is not null)
+            {
+                refusal = result.Refusal;
+                return false;
+            }
+            admitted[position] = result.Row;
+        }
+        refusal = null;
+        rows = admitted;
+        return true;
+    }
+
     // SelectionCommands.SelectionTargets in the release resolves the first nonempty group.
     internal static List<T> Choose<T>(List<T> children, Predicate<T> row, Predicate<T> selectable,
         Func<List<T>> descendantRows)
