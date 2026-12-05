@@ -341,7 +341,7 @@ def test_preexisting_run_paths_are_never_claimed_or_removed(tmp_path, monkeypatc
     from argparse import Namespace
 
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
-    args = Namespace(platform="linux-x64", run_id=21, attempt=1)
+    args = Namespace(platform="linux-x64", run_id=21, attempt=1, journey="full")
     root = (runner.scratch_root if occupied == "scratch" else runner.evidence_root)(args.platform, 21, 1)
     root.mkdir()
     (root / "keep").write_bytes(b"prior run")

@@ -8,6 +8,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging' && 'MCP build logging without a target / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress' && 'MCP request-scoped execution progress / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-examples-console' && 'MCP rendered Debug prompt on an owned console / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
       inputs.card == 'NCD-033' && inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
@@ -114,7 +115,7 @@ on:
         default: qualification
         required: true
       mcp_journey:
-        description: Combined, isolated mux, encoding, roots, build logging, execution progress, or live breakpoint resource
+        description: Combined or isolated NCD-043 MCP diagnostic
         type: choice
         options:
           [
@@ -126,6 +127,7 @@ on:
             mux-admission,
             build-logging,
             execution-progress,
+            prompt-examples-console,
           ]
         default: full
       mcp_platform:
@@ -1742,6 +1744,8 @@ jobs:
 
   content:
     name: NCD-043 / ${{ matrix.platform }}
+    env:
+      NCD_043_ARCHIVE_LABEL: ${{ inputs.mcp_journey == 'prompt-examples-console' && '043-prompt-examples-console' || '043' }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
@@ -1795,6 +1799,15 @@ jobs:
         shell: pwsh
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_BreakpointInspection|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList'
 
+      - name: Verify rendered prompt evidence reconstruction
+        if: inputs.mcp_journey == 'prompt-examples-console'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install pytest==9.0.2
+          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_examples.py
+
       - name: Run the installed content diagnostic
         shell: pwsh
         run: |
@@ -1806,7 +1819,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $owned = Join-Path $env:RUNNER_TEMP "ncd-043-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $owned = Join-Path $env:RUNNER_TEMP "ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           if (-not (Test-Path -LiteralPath $owned -PathType Container)) {
             throw "This run wrote no archive: $owned"
           }
@@ -1816,8 +1829,8 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-043-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-${{ env.NCD_043_ARCHIVE_LABEL }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           overwrite: false
 
@@ -1827,7 +1840,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $owned = Join-Path $env:RUNNER_TEMP "ncd-043-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $owned = Join-Path $env:RUNNER_TEMP "ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           Get-ChildItem -LiteralPath $owned -File | Select-Object -ExpandProperty Name
           Get-Content -LiteralPath (Join-Path $owned 'summary.json') -Raw
 
@@ -1835,7 +1848,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: incomplete-NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-043-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: incomplete-NCD-${{ env.NCD_043_ARCHIVE_LABEL }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore
           overwrite: false
