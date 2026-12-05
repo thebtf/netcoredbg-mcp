@@ -7,6 +7,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'breakpoints' && 'MCP live breakpoint resource / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging' && 'MCP build logging without a target / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress' && 'MCP request-scoped execution progress / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
       inputs.card == 'NCD-033' && inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
@@ -113,7 +114,7 @@ on:
         default: qualification
         required: true
       mcp_journey:
-        description: Combined, isolated mux, headless encoding, roots or build logging, or live breakpoint resource
+        description: Combined, isolated mux, encoding, roots, build logging, execution progress, or live breakpoint resource
         type: choice
         options:
           [
@@ -124,6 +125,7 @@ on:
             roots-fallback,
             mux-admission,
             build-logging,
+            execution-progress,
           ]
         default: full
       mcp_platform:
@@ -1715,9 +1717,29 @@ jobs:
       - name: Check pre-build notification delivery without launching an application
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyBuildLogRelayTests'
 
+  execution-progress:
+    name: NCD-043 execution progress / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON((!inputs.mcp_platform || inputs.mcp_platform == 'all') && '["windows-x64","linux-x64"]' || format('[{0}]', toJSON(inputs.mcp_platform))) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Check execution progress on the controlled DAP transport
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyExecutionProgressTests'
+
   content:
     name: NCD-043 / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
