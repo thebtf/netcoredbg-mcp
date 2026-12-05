@@ -123,7 +123,10 @@ internal static class NativeSceneEvidenceCommands
     private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation)
     {
         var target = ReadBoundTarget(request, boundProcessId);
-        if (request.Count != 6 || !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
+        var rejectProbablyBlack = request.TryGetPropertyValue("rejectProbablyBlack", out var quality);
+        if (request.Count != (rejectProbablyBlack ? 7 : 6) ||
+            rejectProbablyBlack && (quality is not JsonValue flag || !flag.TryGetValue<bool>(out var reject) || !reject) ||
+            !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
             request["maxWidth"] is not JsonValue limit || !limit.TryGetValue<int>(out var maxWidth) ||
             maxWidth is < 1 or > MaximumObservedWindowWidth)
             throw new InvalidDataException("Invalid observed window or capture width.");
@@ -144,7 +147,7 @@ internal static class NativeSceneEvidenceCommands
         var height = geometry.WindowBottom - geometry.WindowTop;
         if (width <= 0 || width > maxWidth || height is < 1 or > MaximumObservedWindowWidth)
             throw new InvalidOperationException("Observed window exceeds capture bounds.");
-        var capture = ScreenshotCommands.CaptureLosslessPng(target.Hwnd);
+        var capture = ScreenshotCommands.CaptureLosslessPng(target.Hwnd, rejectProbablyBlack);
         if (capture.Hwnd != target.Hwnd.ToInt64() || capture.Width != width || capture.Height != height ||
             capture.Bytes.Length > MaximumObservedWindowPngBytes)
             throw new InvalidOperationException("Observed raster changed or exceeds capture bounds.");

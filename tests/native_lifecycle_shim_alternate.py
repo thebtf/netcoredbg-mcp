@@ -60,7 +60,7 @@ def _windows() -> None:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, _req, _fp, _code, _msg, _headers, _newurl):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
@@ -388,6 +388,15 @@ def _unchanged(fixture: Fixture) -> dict:
     }
 
 
+def require_original_peer_only(
+    original: list[dict], remaining: list[dict], anchor: tuple[int, float],
+) -> None:
+    ids = {(row["pid"], row["birth"]) for row in original}
+    retained = {(row["pid"], row["birth"]) for row in remaining}
+    require(anchor in retained and retained <= ids,
+            f"A process outside the original peer tree remains after stop_debug: {remaining}")
+
+
 async def observe(fixture: Fixture, peer: Peer, owned: Owned, program: Path, cwd: Path, nonce: str,
                   stages: dict, *, runtime_modules: Callable[[int], list[Path]]) -> dict:
     """Run one public launch/stop; record the selection before stopping that lifetime."""
@@ -400,6 +409,7 @@ async def observe(fixture: Fixture, peer: Peer, owned: Owned, program: Path, cwd
     cold_processes = any(row["role"] in ("adapter", "fixture") for row in owned.known.values())
     require(not _stages(fixture) and not cold_processes,
             "The alternate scope requires a cold peer and no existing stage")
+    original = owned.remaining()
     generation = f"{nonce}-alternate"
     start_id = peer.next_id
     reply = await witness.start_session(peer, program, cwd, generation, stop_at_entry=True)
@@ -425,7 +435,7 @@ async def observe(fixture: Fixture, peer: Peer, owned: Owned, program: Path, cwd
     stop_id = peer.next_id
     stop = await witness.stop_and_confirm(peer, owned, generation)
     stages["stops"].append(stop)
-    stages["stopped"] = witness.observations.require_not_live(stop["idleState"])
+    witness.observations.require_not_live(stop["idleState"])
     adapter = selection["adapter"]
     deadline = time.monotonic() + witness.EXIT_TIMEOUT
     while witness.live(adapter["pid"], adapter["birth"]) is not None or _stages(fixture):
@@ -434,10 +444,10 @@ async def observe(fixture: Fixture, peer: Peer, owned: Owned, program: Path, cwd
         await asyncio.sleep(0.1)
     owned.sample()
     remaining = owned.remaining()
-    require(all((row["pid"], row["birth"]) == owned.anchor for row in remaining),
-            f"Owned processes remain after stop_debug: {remaining}")
+    require_original_peer_only(original, remaining, owned.anchor)
     selection["stop"] = {"requestId": stop_id, "generation": generation,
-                         "remainingOwned": remaining, "retainedStagePaths": _stages(fixture)}
+                         "originalPeerTree": original, "remainingOwned": remaining,
+                         "retainedStagePaths": _stages(fixture)}
     selection["stockAfterStop"] = _unchanged(fixture)
     return selection
 

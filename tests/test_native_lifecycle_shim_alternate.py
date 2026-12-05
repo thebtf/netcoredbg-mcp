@@ -13,6 +13,15 @@ from . import native_lifecycle_launch as witness
 from . import native_lifecycle_shim_alternate as alternate
 
 
+def test_stop_may_keep_only_cold_peer_incarnations():
+    peer = {"pid": 1480, "birth": 1000.1, "role": "peer"}
+    host = {"pid": 2132, "birth": 1000.2, "role": "descendant"}
+    alternate.require_original_peer_only([peer, host], [peer, host], (1480, 1000.1))
+    for extra in ({**host, "birth": 1000.3}, {**host, "pid": 4356, "role": "adapter"}):
+        with pytest.raises(ValueError, match="outside the original peer tree"):
+            alternate.require_original_peer_only([peer, host], [peer, extra], (1480, 1000.1))
+
+
 def archive_bytes(entries):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:

@@ -146,7 +146,7 @@ public static class ScreenshotCommands
         }
     }
 
-    internal static LosslessPngCapture CaptureLosslessPng(IntPtr hwnd)
+    internal static LosslessPngCapture CaptureLosslessPng(IntPtr hwnd, bool rejectProbablyBlack = false)
     {
         if (hwnd == IntPtr.Zero)
             throw new ArgumentException("Target HWND must be non-zero.", nameof(hwnd));
@@ -158,6 +158,8 @@ public static class ScreenshotCommands
         {
             var after = ReadCaptureSnapshot(hwnd);
             EnsureStableCaptureSnapshot(before, after);
+            if (rejectProbablyBlack && IsProbablyBlackFrame(bitmap))
+                throw new InvalidOperationException("The observed PrintWindow raster is probably black.");
             return new LosslessPngCapture(
                 EncodePng(bitmap),
                 bitmap.Width,

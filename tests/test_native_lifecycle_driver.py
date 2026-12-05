@@ -926,6 +926,27 @@ def test_compound_requires_every_scope_on_the_same_install(gap):
     assert summary["productStatus"] == "NOT_QUALIFIED" and summary["receipt"] is None
 
 
+def test_windows_compound_cannot_omit_alternate_shim_scope():
+    identity, scopes = compound_records()
+    identity["platform"] = "windows-x64"
+    for records in scopes.values():
+        for record in records.values():
+            record["identity"]["platform"] = "windows-x64"
+    summary = driver.summarize_compound(identity, scopes)
+    assert summary["complete"] is False
+    assert summary["scopes"]["shim-alternate"] == {"adapter": "stock", "sides": {}}
+    assert all(side["passed"] for scope, row in summary["scopes"].items()
+               if scope != "shim-alternate" for side in row["sides"].values())
+
+
+def test_shim_observer_gets_both_archives_before_peer_options(tmp_path):
+    entries = {name: tmp_path / name for name in ("candidate", "reference")}
+    shim = (tmp_path / "stock.zip", tmp_path / "alternate.nupkg")
+    plan = driver.plans(entries, tmp_path, "shim-alternate", shim_inputs=shim)["candidate"]
+    command = driver.observer_command(plan, "windows-x64", tmp_path / "adapter", tmp_path / "fixture", SHA)
+    assert command[-5:] == ["--shim-inputs", *map(str, shim), "--", "--legacy-compat"]
+
+
 def test_compound_retains_failed_attach_witness_and_its_own_eof(tmp_path):
     identity, scopes = compound_records()
     record = scopes["attach"]["candidate"]

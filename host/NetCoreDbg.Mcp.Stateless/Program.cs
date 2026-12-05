@@ -1078,6 +1078,8 @@ internal static partial class Program
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
                     {
+                        if (_legacySessionId is { } expiredId && _slots.TryGetValue(expiredId, out var expiredSlot))
+                            _ = expiredSlot.RevokeStealthRestore();
                         RetireLegacyWpfScope();
                         _legacyHasOwner = false;
                         _legacyOwner = null;
@@ -1105,6 +1107,11 @@ internal static partial class Program
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
+                    if (name == "ui_hover")
+                        return _legacySessionId is { } hoverId && _slots.TryGetValue(hoverId, out var hoverSlot) &&
+                            !hoverSlot.IsClosing && hoverSlot.LegacyStealthEffective
+                            ? LegacyError("ui_hover is unavailable in stealth mode because it moves the real pointer; call ui_bring_to_front to exit stealth mode first", state)
+                            : LegacyError("Physical hover is not supported by the native host.", state);
                     if (name == "ui_text" && InvalidTextRead(arguments, state) is { } invalidText) return invalidText;
                     if (name == "ui_text" && _legacySessionId is null) return LegacyError("No debug session is active. Start debugging first.", state);
                     if (name == "ui_diff")
@@ -1121,7 +1128,8 @@ internal static partial class Program
                     if ((IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front") && state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                         return WindowStateReply(state, null, "No debug session is active. Start debugging first.");
                     if ((_legacyAttachSession is not null && name != "ui_text") || _legacySessionId is not { } id ||
-                        !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
+                        !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug) ||
+                        !_slots.TryGetValue(id, out var wpfSlot))
                     {
                         // A bad field list or an existing name is answered from data alone; only a
                         // real capture needs a current owned target.
@@ -1141,13 +1149,15 @@ internal static partial class Program
                             Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Retire();
                     }
                     var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+                    if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
                     if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
+                    if (name == "ui_bring_to_front") _ = wpfSlot.RevokeStealthRestore();
                     _legacyGate.Release();
                     gateHeld = false;
                     try
                     {
-                        return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug,
+                        return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug, wpfSlot,
                             context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
                     }
                     finally { if (!monitorRead) scope.Exit(); }
@@ -1157,6 +1167,8 @@ internal static partial class Program
                 if (name == StopDebug)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (_legacySessionId is { } stoppingId && _slots.TryGetValue(stoppingId, out var stoppingSlot))
+                        _ = stoppingSlot.RevokeStealthRestore();
                     JsonObject? smokeStop = null;
                     _legacyStopping = true;
                     _legacyGate.Release();
@@ -1765,6 +1777,8 @@ internal static partial class Program
                         || project.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(project.GetString())))
                         return LegacyError("Cannot rebuild on restart: no build_project in saved configuration");
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (_legacySessionId is { } restartingId && _slots.TryGetValue(restartingId, out var restartingSlot))
+                        _ = restartingSlot.RevokeStealthRestore();
                     JsonObject? smokeStop = null;
                     _legacyStopping = true;
                     _legacyGate.Release();
@@ -2002,11 +2016,9 @@ internal static partial class Program
                 {
                     if (!arguments.TryGetValue("program", out var program) || program.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(program.GetString()))
                         return LegacyError("A program is required.");
-                    if (arguments.TryGetValue("stealth_mode", out var stealth))
-                    {
-                        if (stealth.ValueKind != JsonValueKind.False) return LegacyError("stealth_mode is not supported.");
-                        arguments.Remove("stealth_mode");
-                    }
+                    if (arguments.TryGetValue("stealth_mode", out var stealth) && stealth.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        return LegacyError("Invalid stealth_mode.");
+                    var requestedStealth = stealth.ValueKind == JsonValueKind.True;
                     if (arguments.TryGetValue("pre_build", out var preBuild) && preBuild.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                         return LegacyError("Invalid pre_build.");
                     if (arguments.TryGetValue("stop_at_entry", out var stopAtEntry) && stopAtEntry.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -2022,6 +2034,8 @@ internal static partial class Program
                         }
                     }
                     var launchConfig = new Dictionary<string, JsonElement>(arguments, StringComparer.Ordinal);
+                    arguments.Remove("stealth_mode");
+                    using var foreground = requestedStealth && OperatingSystem.IsWindows() ? new NativeForeground.LaunchSnapshot() : null;
                     arguments["justMyCode"] = JsonSerializer.SerializeToElement(false);
                     var startupFiles = _legacyBreakpoints.Select(static point => point.File).Concat(_legacyGroups.Values.SelectMany(static group => group.Breakpoints.Select(static point => point.File))).Concat(_legacyTracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
                     var startupBreakpoints = startupFiles.SelectMany(file => SnapshotLegacyBreakpointLines(file).Select(line => (File: file, Line: line))).ToArray();
@@ -2056,7 +2070,8 @@ internal static partial class Program
                             generation.Observe(eventName);
                             if (eventName == "stopped") ScheduleLegacyTrace(traceGeneration);
                         }, breakpointOptions, _legacyFunctionBreakpoints.ToArray(), restarting ? _legacyResolvedLaunch : null, value => resolvedLaunch = value,
-                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId)).ConfigureAwait(false);
+                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), requestedStealth,
+                            foreground is null ? null : foreground.Capture).ConfigureAwait(false);
                         startCompleted = true;
                     }
                     finally
@@ -2085,7 +2100,50 @@ internal static partial class Program
                     lock (_lifetimeGate)
                         if (_outputs.TryGetValue(token, out var legacyOutput)) _legacyBreakpointObserverSession = legacyOutput.LegacySession;
                     ReconcileLegacyFunctionBreakpoints();
-                    if (cancellationToken.IsCancellationRequested)
+                    var published = false;
+                    var launchRequestId = context.JsonRpcRequest.Id.ToString();
+                    lock (_lifetimeGate)
+                    {
+                        if (!_shutdownRequested && !cancellationToken.IsCancellationRequested &&
+                            _slots.TryGetValue(token, out var publishedSlot) && _sessions.TryGetValue(token, out var publishedSession))
+                        {
+                            bool WhileCurrent(Func<bool> action)
+                            {
+                                lock (_lifetimeGate)
+                                {
+                                    return !_shutdownRequested && !cancellationToken.IsCancellationRequested &&
+                                        Volatile.Read(ref _legacyHasOwner) && Volatile.Read(ref _legacyOwner) == muxId &&
+                                        Volatile.Read(ref _legacySessionId) == token && Interlocked.Read(ref _legacySessionGeneration) == traceGeneration &&
+                                        _slots.TryGetValue(token, out var liveSlot) && ReferenceEquals(liveSlot, publishedSlot) &&
+                                        _sessions.TryGetValue(token, out var liveSession) && ReferenceEquals(liveSession, publishedSession) &&
+                                        publishedSlot.TryRestoreStealthForeground(action);
+                                }
+                            }
+                            published = publishedSlot.TryPublishLegacyLaunch(() =>
+                            {
+                                _legacyBreakpointObservationsIncomplete = false;
+                                _legacyUnconfirmedBreakpointFiles.Clear();
+                                _legacyUnconfirmedBreakpointOverflow = false;
+                                _legacyResources.Publish(generation!, token);
+                                _legacyLaunchConfig = launchConfig;
+                                _legacyResolvedLaunch = resolvedLaunch;
+                            }, foreground is null ? null : CreateRestore);
+
+                            Func<CancellationToken, Task>? CreateRestore()
+                            {
+                                if (foreground?.Take() is not { } pin) return null;
+                                var publishedAt = Stopwatch.GetTimestamp();
+                                return async stop =>
+                                {
+                                    void Terminal(NetCoreDbgSession _) => publishedSlot.RevokeStealthRestore();
+                                    publishedSession.NativeUiInvokeAuthorityRevoked += Terminal;
+                                    try { await pin.RestoreAsync(publishedSession, WhileCurrent, launchRequestId, token, publishedAt, stop).ConfigureAwait(false); }
+                                    finally { publishedSession.NativeUiInvokeAuthorityRevoked -= Terminal; }
+                                };
+                            }
+                        }
+                    }
+                    if (!published)
                     {
                         _legacyOutputEvidence.InvalidateForUnpublishedStart();
                         _legacyResources.Discard(generation!);
@@ -2108,13 +2166,8 @@ internal static partial class Program
                             _legacyOwner = null;
                         }
                         cancellationToken.ThrowIfCancellationRequested();
+                        return LegacyError("The debug session closed before launch was published.");
                     }
-                    _legacyBreakpointObservationsIncomplete = false;
-                    _legacyUnconfirmedBreakpointFiles.Clear();
-                    _legacyUnconfirmedBreakpointOverflow = false;
-                    _legacyResources.Publish(generation!, token);
-                    _legacyLaunchConfig = launchConfig;
-                    _legacyResolvedLaunch = resolvedLaunch;
                     ScheduleLegacyTrace(traceGeneration);
                     var appType = LegacyLaunchSummary.DetectAppType(resolvedLaunch!.Program);
                     var launchState = LegacySnapshot().State;
@@ -2754,6 +2807,8 @@ internal static partial class Program
                     if (terminatingSlot.IsAttached) return LegacyError("Cannot terminate an externally owned process. Use stop_debug for passive detach.");
                     using var lease = terminatingSlot.TryAcquire();
                     if (lease is null) return LegacyError("No active debug session.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var restore = terminatingSlot.RevokeStealthRestore();
                     _legacyStopping = true;
                     _legacyGate.Release();
                     gateHeld = false;
@@ -2761,6 +2816,7 @@ internal static partial class Program
                     try
                     {
                         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
+                        await restore.ConfigureAwait(false);
                         outcome = await terminatingSession.TerminateLegacyAsync(linked.Token).ConfigureAwait(false);
                     }
                     finally
@@ -5732,7 +5788,8 @@ internal static partial class Program
             RequestContext<CallToolRequestParams> context,
             CancellationToken cancellationToken, IDictionary<string, JsonElement>? argumentsOverride = null, Action<string>? resourceObserver = null, LegacyRequestedLine[]? breakpointOptions = null,
             LegacyFunctionBreakpoint[]? functionBreakpoints = null, LegacyResolvedLaunch? resolvedLaunch = null, Action<LegacyResolvedLaunch>? captureResolvedLaunch = null,
-            Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default)
+            Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default,
+            bool requestedStealth = false, Action? captureForeground = null)
         {
             var arguments = argumentsOverride ?? context.Params.Arguments;
             if (!TryReadProgram(arguments, out var program, out var hasProgram)
@@ -5894,6 +5951,8 @@ internal static partial class Program
                     }
                 }
 
+                startupCancellation.Token.ThrowIfCancellationRequested();
+                captureForeground?.Invoke();
                 if (preBuild.Enabled)
                 {
                     if (!DapBuildCoordinator.TryCreatePlan(projectRoot, preBuild.Project, preBuild.Configuration, out var plan))
@@ -6059,7 +6118,7 @@ internal static partial class Program
                     session.StopForOwnerAsync,
                     () => DisposeSlotResourcesAsync(session, binding, ownedFrameSource),
                     () => RemoveSlot(token, session, binding, slot!, output))
-                { FrameSource = ownedFrameSource };
+                { FrameSource = ownedFrameSource, RequestedStealth = requestedStealth };
                 lock (_lifetimeGate)
                 {
                     if (_shutdownRequested)
@@ -8830,6 +8889,11 @@ internal static partial class Program
             private int _leases;
             private bool _closed;
             private bool _abortDisposed;
+            private bool _legacyLaunchPublished;
+            private bool _legacyStealthEffective;
+            private CancellationTokenSource? _stealthRestoreStop;
+            private Task? _stealthRestoreCancellation;
+            private Task? _stealthRestore;
 
             internal SessionSlot(
                 TimeSpan drainTimeout,
@@ -8848,6 +8912,53 @@ internal static partial class Program
             internal bool IsClosing { get { lock (_gate) return _closed; } }
             internal bool IsAttached => _attachDrain is not null;
             internal PinnedFrameSourceRoot? FrameSource { get; init; }
+            internal bool RequestedStealth { get; init; }
+            internal bool LegacyStealthEffective => Volatile.Read(ref _legacyStealthEffective);
+            internal Task StealthRestoreCompletion { get { lock (_gate) return _stealthRestore ?? Task.CompletedTask; } }
+
+            internal bool TryPublishLegacyLaunch(Action publish, Func<Func<CancellationToken, Task>?>? createRestore)
+            {
+                lock (_gate)
+                {
+                    if (_closed || IsAttached || _legacyLaunchPublished) return false;
+                    _legacyLaunchPublished = true;
+                    var effective = RequestedStealth && OperatingSystem.IsWindows();
+                    Volatile.Write(ref _legacyStealthEffective, effective);
+                    publish();
+                    if (effective && createRestore?.Invoke() is { } restore)
+                    {
+                        var stop = new CancellationTokenSource();
+                        _stealthRestoreStop = stop;
+                        _stealthRestore = Task.Run(() => restore(stop.Token));
+                    }
+                    return true;
+                }
+            }
+
+            internal bool TryRestoreStealthForeground(Func<bool> restore)
+            {
+                lock (_gate) return !_closed && _legacyStealthEffective && _stealthRestoreStop is { IsCancellationRequested: false } && restore();
+            }
+
+            internal Task RevokeStealthRestore()
+            {
+                lock (_gate)
+                {
+                    if (_stealthRestoreStop is { IsCancellationRequested: false } stop)
+                        _stealthRestoreCancellation = stop.CancelAsync();
+                    return _stealthRestore ?? Task.CompletedTask;
+                }
+            }
+
+            internal bool TryEndLegacyStealth(Func<bool> current)
+            {
+                lock (_gate)
+                {
+                    if (_closed || _stealthRestore is { IsCompletedSuccessfully: false } || !current()) return false;
+                    Volatile.Write(ref _legacyStealthEffective, false);
+                    return true;
+                }
+            }
 
             internal bool TryGrantProviderWrite(Func<bool> grant)
             {
@@ -8885,6 +8996,7 @@ internal static partial class Program
 
                     _closeAttachAdmission?.Invoke();
                     _closed = true;
+                    RevokeStealthRestore();
                     drained = _leases == 0
                         ? Task.CompletedTask
                         : (_drained ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
@@ -8986,12 +9098,30 @@ internal static partial class Program
 
             private async Task StopLaunchedOnceAsync(Task drained)
             {
-                _remove();
-                var drainExpired = await Task.WhenAny(drained, Task.Delay(_drainTimeout)).ConfigureAwait(false) != drained;
-                if (drainExpired) _abort.Cancel();
-                await drained.ConfigureAwait(false);
-                await _stop(_abort.IsCancellationRequested ? _abort.Token : CancellationToken.None).ConfigureAwait(false);
-                lock (_gate) _externalCloseCancellation.ThrowIfCancellationRequested();
+                try
+                {
+                    if (_stealthRestore is { } restore)
+                    {
+                        try { await Task.WhenAll(restore, _stealthRestoreCancellation!).ConfigureAwait(false); }
+                        finally
+                        {
+                            lock (_gate)
+                            {
+                                _stealthRestoreStop!.Dispose();
+                                _stealthRestoreStop = null;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    _remove();
+                    var drainExpired = await Task.WhenAny(drained, Task.Delay(_drainTimeout)).ConfigureAwait(false) != drained;
+                    if (drainExpired) _abort.Cancel();
+                    await drained.ConfigureAwait(false);
+                    await _stop(_abort.IsCancellationRequested ? _abort.Token : CancellationToken.None).ConfigureAwait(false);
+                    lock (_gate) _externalCloseCancellation.ThrowIfCancellationRequested();
+                }
             }
 
             private async Task DisposeForCloseAsync()
@@ -10097,13 +10227,14 @@ internal static partial class Program
                 Tool("ui_resize_window", "Resize a window to the given dimensions via TransformPattern.\n\n        Returns {resized: false, reason: \"...\"} if the window cannot be resized\n        (CanResize = false). Does NOT raise an exception in that case.\n\n        Args:\n            width: Target window width in pixels.\n            height: Target window height in pixels.\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"height":{"title":"Height","type":"integer"},"width":{"title":"Width","type":"integer"},"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"required":["width","height"],"title":"ui_resize_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_close_window", "Close a top-level window via WindowPattern.\n\n        Closing the selected window invalidates operations on it.\n\n        Args:\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_close_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_restore_window", "Restore a minimized or maximized window to normal state via WindowPattern.\n\n        Args:\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_restore_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_hover", "Report why physical hover is unavailable. In stealth mode, use ui_bring_to_front first.", """{"type":"object","properties":{"automation_id":{"type":["string","null"],"default":null},"name":{"type":["string","null"],"default":null},"control_type":{"type":["string","null"],"default":null},"root_id":{"type":["string","null"],"default":null},"xpath":{"type":["string","null"],"default":null},"timeout_ms":{"type":"integer","default":5000}},"additionalProperties":false}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_bring_to_front", "Request foreground once and report the final point-in-time evidence.", """{"properties":{},"title":"ui_bring_to_frontArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_set_focus", "Set keyboard focus on the verified control in the owned window. XPath can confirm an exact attribute alongside an ordinary selector; it cannot select a control by itself.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_set_focusArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
                 Tool("ui_focus", "Read bounded focus evidence for a selector without moving focus.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action"],"title":"ui_focusArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_get_focused_element", "Get information about the currently focused UI element.\n\n        Returns the focused element's automationId, name, controlType, and value.\n        Useful for verifying focus state after ui_set_focus or tab navigation.\n\n        Note: Returns focus within the app window, not always OS-level dialogs.\n        ", """{"properties":{},"title":"ui_get_focused_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_invoke", "Invoke the last matching observed element via InvokePattern. Never sends physical input.", ExactUiId, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode true is unsupported.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"const":false}},"required":["program"],"additionalProperties":false}"""),
+                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("run_runtime_smoke", "Run an admitted native file.json or output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),

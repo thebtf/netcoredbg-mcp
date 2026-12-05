@@ -581,6 +581,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal event Action<NetCoreDbgSession>? ReaderFailed;
     internal event Action<NetCoreDbgSession>? NativeUiInvokeAuthorityRevoked;
+    internal bool NativeUiInvokeAuthorityLost => Volatile.Read(ref _nativeUiInvokeAuthorityInvalidated) != 0 || !IsUsable;
+
     internal bool TryGetNativeSceneTargetIdentity(out NativeSceneTargetIdentity targetIdentity)
     {
         targetIdentity = Volatile.Read(ref _nativeSceneTargetIdentity)!;
@@ -4624,7 +4626,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         finally { windowsProcess?.Dispose(); }
     }
 
-    private static class WindowsNativeSceneProcess
+    internal static class WindowsNativeSceneProcess
     {
         private const uint ProcessQueryLimitedInformation = 0x1000;
         private const uint Synchronize = 0x00100000;

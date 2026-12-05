@@ -104,6 +104,48 @@ public sealed class LegacyWindowStateContractTests
         Assert.False((bool)verify.Invoke(null, [req, result])!);
     }
 
+    [Theory]
+    [InlineData("restored", "restored", 1)]
+    [InlineData("destination_changed", "destination_changed", 0)]
+    [InlineData("foreign_foreground", "foreign_foreground", 0)]
+    [InlineData("source_changed", "source_changed", 0)]
+    [InlineData("foreign_preempted", "source_changed", 0)]
+    [InlineData("revoked", "revoked", 0)]
+    [InlineData("not_yet_admitted", null, 0)]
+    [InlineData("already_original", null, 0)]
+    [InlineData("unchanged_after_dispatch", null, 1)]
+    public void StealthRestore_RequiresOriginalDestinationAndExactLiveLaunchSource(string scenario, string? reason, int expectedDispatches)
+    {
+        (long, int, uint, long) original = (41, 9, 23, 600);
+        (long, int, uint, long) debuggee = (42, 10, 24, 601);
+        (long, int, uint, long) foreign = (43, 11, 25, 602);
+        var samples = 0;
+        var currentChecks = 0;
+        var destinationChecks = 0;
+        var dispatches = 0;
+        Func<bool> isCurrent = () => ++currentChecks == 1 || scenario != "revoked";
+        Func<bool> originalCurrent = () => ++destinationChecks == 1 || scenario != "destination_changed";
+        Func<(long, int, uint, long)> foreground = () => ++samples switch
+        {
+            1 when scenario == "foreign_foreground" => foreign,
+            1 when scenario == "already_original" => original,
+            2 when scenario == "source_changed" => (42, 10, 24, 999),
+            2 when scenario == "foreign_preempted" => foreign,
+            3 when scenario == "restored" => original,
+            _ => debuggee,
+        };
+        Action restore = () => dispatches++;
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!
+            .GetMethod("RestoreStep", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var admitted = scenario != "not_yet_admitted";
+        var actual = ((string? Reason, bool Dispatched, (long, int, uint, long) Foreground))method.Invoke(null,
+            [original, admitted ? 10 : 0, admitted ? 601L : 0L, isCurrent, originalCurrent, foreground, restore])!;
+
+        Assert.Equal(reason, actual.Reason);
+        Assert.Equal(expectedDispatches, dispatches);
+        Assert.Equal(expectedDispatches != 0, actual.Dispatched);
+    }
+
     private sealed class WindowsPipeTheoryAttribute : TheoryAttribute
     {
         public WindowsPipeTheoryAttribute() { if (!OperatingSystem.IsWindows()) Skip = "Requires Windows named-pipe peer identity."; }

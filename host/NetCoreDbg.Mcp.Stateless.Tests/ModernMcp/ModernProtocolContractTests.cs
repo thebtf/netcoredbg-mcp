@@ -6879,6 +6879,19 @@ public sealed class ModernProtocolContractTests
     public Task LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
         "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
 
+    [Fact]
+    public async Task LegacyCompat_StartDebugCatalog_AcceptsABooleanWithFalseDefault()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("stealth-catalog")));
+        var launch = Assert.Single(Assert.IsType<JsonArray>(catalog["tools"]), tool => (string?)tool?["name"] == "start_debug");
+        var stealth = Assert.IsType<JsonObject>(launch!["inputSchema"]?["properties"]?["stealth_mode"]);
+        Assert.Equal("boolean", (string?)stealth["type"]);
+        Assert.False((bool?)stealth["default"]);
+        Assert.False(stealth.ContainsKey("const"));
+    }
+
     private static async Task AssertLegacyCatalogDefaultsAsync(params string[] names)
     {
         var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");

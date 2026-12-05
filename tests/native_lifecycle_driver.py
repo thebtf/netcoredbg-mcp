@@ -25,12 +25,14 @@ observer per scope and peer, with the controlled stdin EOF scope last.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +70,8 @@ SLICE = (
 )
 OBSERVER = "tests.native_lifecycle_launch"
 COMPOUND = "compound"
+STEALTH = "stealth"
+WPF_FIXTURE = "tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj"
 COMPOUND_SCOPES = (
     ("full", "stock"),
     ("attach", "stock"),
@@ -737,13 +741,16 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
             record["outcome"].update(passed=False, error=f"incomplete {scope} capture: {error}")
 
 
-def summarize_compound(identity: dict, scopes: dict[str, dict[str, dict]]) -> dict:
+def summarize_compound(identity: dict, scopes: dict[str, dict[str, dict]],
+                       stealth: dict | None = None) -> dict:
     labels = {label for label, _, _ in SIDES}
     expected = dict(compound_scopes(identity["platform"]))
     entries = {"candidate": identity["hostSha256"], "reference": identity["referenceEntrySha256"]}
     seen_peers = set()
     result = {}
     complete = identity["journey"] == COMPOUND and set(scopes) == set(expected)
+    if identity["platform"] == "windows-x64":
+        complete = complete and stealth is not None and stealth["complete"] is True
     for scope, role in expected.items():
         records = scopes.get(scope, {})
         complete = complete and set(records) == labels
@@ -775,6 +782,7 @@ def summarize_compound(identity: dict, scopes: dict[str, dict[str, dict]]) -> di
         "scopeOrder": list(expected),
         "identity": identity,
         "scopes": result,
+        **({"stealth": stealth} if stealth is not None else {}),
     }
 
 
@@ -1006,6 +1014,45 @@ def alternate_inputs(work: Path, hashes: dict) -> tuple[Path, Path]:
     return stock, package
 
 
+def run_stealth(entries: dict[str, Path], debugger: Path, checkout: Path, work: Path,
+                archive: Path, stamp: dict) -> dict:
+    from .native_stealth_launch_runner import capture_pair, hosted_scratch
+    from .native_window_discovery_runner import fixture_runtime
+
+    raw = work.parent / "stealth-evidence"
+    fixture = work / "wpf"
+    released = work / "reference-bridge"
+    released_source = work / "reference-bridge-source.zip"
+    try:
+        scratch = hosted_scratch(stamp["sourceSha"], work.parent)
+        dotnet = shutil.which("dotnet")
+        require(dotnet is not None, "The hosted witness requires the .NET 8 desktop runtime")
+        pair.command(["git", "archive", "--format=zip", f"--output={released_source}", RELEASE, "bridge"],
+                     checkout, BUILD_TIMEOUT)
+        source = work / "reference-bridge-source"
+        with zipfile.ZipFile(released_source) as export:
+            export.extractall(source)
+        for project, target, config in (
+            (checkout / WPF_FIXTURE, fixture, "Debug"),
+            (source / "bridge/FlaUIBridge.csproj", released, "Release"),
+        ):
+            pair.command([dotnet, "publish", str(project), "-c", config, "-o", str(target),
+                          "--disable-build-servers", "-nologo"], checkout, BUILD_TIMEOUT)
+        runtime = fixture_runtime(Path(dotnet).resolve(strict=True), work / "stealth-runtime")
+        captures = asyncio.run(capture_pair(
+            sha=stamp["sourceSha"], job_id=stamp["jobId"], scratch=scratch, output=raw,
+            candidate=entries["candidate"], reference=entries["reference"],
+            fixture=fixture / "ProviderAttachFixture.dll", debugger=debugger,
+            reference_bridge=released / "FlaUIBridge.exe", runtime=runtime,
+        ))
+        return {"complete": True, "cases": list(captures), "source": "stealth"}
+    except (OSError, ValueError, RuntimeError) as error:
+        return {"complete": False, "error": f"{type(error).__name__}: {error}", "source": "stealth"}
+    finally:
+        if raw.is_dir():
+            raw.rename(archive / "stealth")
+
+
 def run_compound(
     entries: dict[str, Path], program: Path, checkout: Path, work: Path, archive: Path,
     stamp: dict, hashes: dict,
@@ -1027,7 +1074,12 @@ def run_compound(
     identity = {**stamp, **hashes}
     pair.save(archive / "identity.json", identity)
     scopes = {}
+    stealth = None
     for index, (scope, role) in enumerate(enabled):
+        # Desktop cells use the already installed entries, before the final controlled EOF scope.
+        if scope == "stop-overlap" and stamp["platform"] == "windows-x64":
+            stealth = (run_stealth(entries, adapters["stock"], checkout, work, archive, stamp)
+                       if "stock" in adapters else {"complete": False, "error": str(setup_errors["stock"])})
         scope_archive = archive / "scopes" / scope
         logs = scope_archive / "logs"
         logs.mkdir(parents=True)
@@ -1053,7 +1105,7 @@ def run_compound(
                 if record["outcome"]["passed"]:
                     record["outcome"].update(passed=False, error=f"could not archive {scope}/{label}: {error}")
         scopes[scope] = records
-    return summarize_compound(identity, scopes)
+    return summarize_compound(identity, scopes, stealth)
 
 
 def run(args: argparse.Namespace, checkout: Path) -> dict:
@@ -1066,12 +1118,14 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
         attempt=args.attempt,
         owned_children=len(SIDES),
     )
-    if args.journey == SHIM_ALTERNATE:
-        require(args.platform == alternate_shim.PLATFORM, "Alternate DbgShim is Windows x64 only")
-    if args.journey == COMPOUND:
+    if args.journey in (SHIM_ALTERNATE, STEALTH):
+        require(args.platform == "windows-x64", f"{args.journey} is Windows x64 only")
+    if args.journey in (COMPOUND, STEALTH):
         require(os.environ.get("GITHUB_JOB") == "lifecycle" and os.environ.get("GITHUB_SHA") == args.source_sha,
-                "the compound capture must run in the exact hosted lifecycle job")
-        stamp.update(jobId=args.job_id, ownedChildren=len(compound_scopes(args.platform)) * len(SIDES))
+                "the capture must run in the exact hosted lifecycle job")
+        stamp["jobId"] = args.job_id
+    if args.journey == COMPOUND:
+        stamp["ownedChildren"] = len(compound_scopes(args.platform)) * len(SIDES)
     scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
@@ -1127,6 +1181,17 @@ def run_owned(
             ).strip(),
         )
         require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
+        entries = {"candidate": executable, "reference": reference}
+        if args.journey in (COMPOUND, SHIM_ALTERNATE, STEALTH):
+            hashes["referenceEntrySha256"] = pair.sha256(reference)
+        if args.journey == STEALTH:
+            adapter = load_adapter("stock", checkout, work, args.platform, hashes)
+            identity = {**stamp, **hashes}
+            pair.save(archive / "identity.json", identity)
+            summary = {**identity, **run_stealth(entries, adapter, checkout, work, archive, stamp),
+                       "diagnostic": True, "productStatus": "NOT_QUALIFIED", "receipt": None}
+            pair.save(archive / "summary.json", summary)
+            return summary
         program, sources = build_fixture(checkout, work / "fixture")
         hashes.update(
             fixtureSources=sources,
@@ -1134,9 +1199,6 @@ def run_owned(
             fixtureAssemblySha256=pair.sha256(program),
             fixtureTarget=DOTNET_TARGET,
         )
-        entries = {"candidate": executable, "reference": reference}
-        if args.journey in (COMPOUND, SHIM_ALTERNATE):
-            hashes["referenceEntrySha256"] = pair.sha256(reference)
         if args.journey == COMPOUND:
             summary = run_compound(entries, program, checkout, work, archive, stamp, hashes)
             pair.save(archive / "summary.json", summary)
@@ -1175,24 +1237,31 @@ def run_owned(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--journey", choices=(*JOURNEYS, COMPOUND), default="full")
+    parser.add_argument("--journey", choices=(*JOURNEYS, COMPOUND, STEALTH), default="full")
     parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--job-id", type=int, help="numeric hosted lifecycle job ID (compound only)")
+    parser.add_argument("--job-id", type=int, help="numeric hosted lifecycle job ID")
     args = parser.parse_args()
-    if args.journey == COMPOUND and (args.job_id is None or args.job_id <= 0):
-        parser.error("compound requires a positive --job-id")
-    if args.journey != COMPOUND and args.job_id is not None:
-        parser.error("--job-id applies only to compound")
+    with_job = args.journey in (COMPOUND, STEALTH)
+    if with_job and (args.job_id is None or args.job_id <= 0):
+        parser.error(f"{args.journey} requires a positive --job-id")
+    if not with_job and args.job_id is not None:
+        parser.error("--job-id applies only to compound and stealth")
     checkout = Path(__file__).resolve().parent.parent
     summary = run(args, checkout)
+    if args.journey == STEALTH:
+        require(summary["complete"], summary.get("error", "incomplete WPF stealth evidence"))
+        print("NCD-037 hosted stealth observation complete; NOT_QUALIFIED")
+        return 0
     if args.journey == COMPOUND:
         archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
         print(f"Archive: {archive}")
         missing = [f"{scope}/{label}" for scope, row in summary["scopes"].items()
                    for label, _, _ in SIDES if not row["sides"].get(label, {}).get("passed")]
+        if args.platform == "windows-x64" and not summary["stealth"]["complete"]:
+            missing.append("stealth")
         require(summary["complete"], f"incomplete compound lifecycle captures: {', '.join(missing)}")
         print("NCD-037 compound collection complete; NOT_QUALIFIED")
         return 0

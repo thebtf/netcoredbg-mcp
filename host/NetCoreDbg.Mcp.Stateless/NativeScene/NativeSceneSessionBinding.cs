@@ -151,7 +151,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             session.TryGetNativeUiInvokeTargetIdentity(out var still) && still.Equals(target) ? new(target, window, packaged) : null;
     }
 
-    internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, CancellationToken token)
+    internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, Func<Func<bool>, bool> confirmActivation, CancellationToken token)
     {
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
             !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
@@ -164,7 +164,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
         {
             var last = NativeForeground.Observe(hwnd, target.ProcessId, (bool)result["activation_attempted"]!, (bool?)result["activation_api_result"], Current());
-            last["activated"] = (bool)result["activated"]! && (bool)last["activated"]! && Current();
+            last["activated"] = (bool)result["activated"]! && (bool)last["activated"]! &&
+                confirmActivation(() => Current() && NativeForeground.IsInForeground(hwnd, target.ProcessId));
             reply["data"] = last;
         }
         return reply;
@@ -258,6 +259,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     internal async Task<JsonObject?> CaptureObservedWindowPngAsync(
         JsonObject expectation,
         int maxWidth,
+        bool rejectProbablyBlack,
         Func<bool> isSessionCurrent,
         CancellationToken cancellationToken)
     {
@@ -296,19 +298,17 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             try
             {
                 StartBridge(target.ProcessId);
-                bridgeResult = await _bridgeClient.SendAsync(
-                    AuthorizationNonce,
-                    new JsonObject
-                    {
-                        ["operation"] = "capture_observed_window_png",
-                        ["processId"] = target.ProcessId,
-                        ["processIdentity"] = target.ProcessIdentity,
-                        ["hwnd"] = hwnd,
-                        ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
-
-                        ["maxWidth"] = maxWidth,
-                    },
-                    cancellationToken).ConfigureAwait(false);
+                var request = new JsonObject
+                {
+                    ["operation"] = "capture_observed_window_png",
+                    ["processId"] = target.ProcessId,
+                    ["processIdentity"] = target.ProcessIdentity,
+                    ["hwnd"] = hwnd,
+                    ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
+                    ["maxWidth"] = maxWidth,
+                };
+                if (rejectProbablyBlack) request["rejectProbablyBlack"] = true;
+                bridgeResult = await _bridgeClient.SendAsync(AuthorizationNonce, request, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

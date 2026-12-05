@@ -436,7 +436,7 @@ def launch_request(
     cwd: Path,
     generation: str,
     project: Path | None = None,
-    stop_at_entry: bool = False,
+    stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
 ) -> dict[str, Any]:
     """The snake_case launch both released peers accept on the implicit route.
 
@@ -460,6 +460,8 @@ def launch_request(
         "pre_build": False,
         "stop_at_entry": stop_at_entry,
     }
+    if stealth_mode is not None:
+        request["stealth_mode"] = stealth_mode
     if project is not None:
         request["build_project"] = str(project / PROJECT_FILE)
         request["build_configuration"] = BUILD_CONFIGURATION
@@ -1167,11 +1169,11 @@ async def await_running(peer: Peer, generation: str, timeout: float = STATE_TIME
 
 async def start_session(
     peer: Peer, program: Path, cwd: Path, generation: str, project: Path | None = None,
-    stop_at_entry: bool = False,
+    stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
 ) -> dict[str, Any]:
     """Issue one launch and admit the processes it creates while they are alive."""
     is_error, body = await peer.call(
-        "start_debug", launch_request(program, cwd, generation, project, stop_at_entry)
+        "start_debug", launch_request(program, cwd, generation, project, stop_at_entry, stealth_mode=stealth_mode)
     )
     refusal = refusal_of(is_error, body)
     require(refusal is None, f"Launch {generation} was refused: {refusal}")
@@ -2777,7 +2779,10 @@ async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, prog
     stages["artifactBeforeLaunch"] = artifact(program)
     generation = f"{nonce}-g1"
     start_id = peer.next_id
-    body = await start_session(peer, program, cwd, generation, project=project, stop_at_entry=True)
+    # A console launch exercises `true` without opening an extra GUI or starting another peer.
+    stealth_mode = True if inputs.journey == "full" and inputs.platform == "linux-x64" else None
+    body = await start_session(peer, program, cwd, generation, project=project, stop_at_entry=True,
+                               stealth_mode=stealth_mode)
     at_entry = stages["entry"] = await entry_stop(peer, owned, program)
     stages["resume"] = await resume_to_running(peer, program, at_entry)
     collected = await collect_lifetime(peer, owned, program, generation, at_entry)

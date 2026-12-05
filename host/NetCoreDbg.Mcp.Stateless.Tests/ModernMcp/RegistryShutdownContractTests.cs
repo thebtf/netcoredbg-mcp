@@ -364,6 +364,144 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("false")]
+    [InlineData("true")]
+    public async Task LegacyStartDebug_StealthModeStaysInLegacyProfileAcrossRestart(string? option)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var start = new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false };
+        if (option is not null) start["stealth_mode"] = JsonNode.Parse(option);
+
+        const string owner = "stealth-owner";
+        var launched = Content(await harness.CallLegacyWithMetaAsync("start_debug", start, "stealth-start", owner).WaitAsync(ObservationTimeout));
+        Assert.True(launched["data"]?["success"]?.GetValue<bool>());
+        var overlap = Content(await harness.CallLegacyWithMetaAsync("start_debug", start, "stealth-overlap", owner));
+        Assert.Contains("already active", (string?)overlap["error"]);
+        var foreignHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject(), "foreign-hover", "different-owner"));
+        Assert.Contains("owned by another agent", (string?)foreignHover["error"]);
+        var front = Content(await harness.CallLegacyWithMetaAsync("ui_bring_to_front", new JsonObject(), "stealth-front-unobserved", owner));
+        Assert.NotEqual(true, (bool?)front["data"]?["activated"]);
+        var hover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject { ["automation_id"] = "NeverLookup" }, "stealth-hover", owner));
+        var expectedHoverError = OperatingSystem.IsWindows() && option == "true" ? "call ui_bring_to_front" : "not supported";
+        Assert.Contains(expectedHoverError, hover["error"]?.GetValue<string>());
+        var restarted = Content(await harness.CallLegacyWithMetaAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "stealth-restart", owner).WaitAsync(ObservationTimeout));
+        Assert.Null(restarted["error"]);
+        var restartHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject { ["automation_id"] = "NeverLookup" }, "stealth-restart-hover", owner));
+        Assert.Contains(expectedHoverError, restartHover["error"]?.GetValue<string>());
+        var stopped = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "stealth-stop", owner).WaitAsync(ObservationTimeout));
+        Assert.Null(stopped["error"]);
+        var stoppedHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject(), "after-stealth-stop", owner));
+        Assert.Contains("not supported", (string?)stoppedHover["error"]);
+        var launches = (await harness.Fixture.ReadTranscriptAsync()).Where(entry => entry.Command == "launch").ToArray();
+        Assert.Equal(2, launches.Length);
+        Assert.All(launches, launch =>
+        {
+            using var payload = JsonDocument.Parse(Assert.IsType<string>(launch.RawPayload));
+            Assert.False(payload.RootElement.GetProperty("arguments").TryGetProperty("stealth_mode", out _));
+        });
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("1")]
+    [InlineData("\"true\"")]
+    public async Task LegacyStartDebug_NonBooleanStealthModeDoesNoAdapterWork(string option)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var response = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath,
+            ["pre_build"] = false,
+            ["stealth_mode"] = JsonNode.Parse(option),
+        }, "malformed-stealth"));
+        Assert.Contains("Invalid stealth_mode", response["error"]?.GetValue<string>());
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task LegacyStartDebug_CancelledAfterAdapterStartup_LeavesNoEffectiveStealthSession()
+    {
+        using var caller = new CancellationTokenSource();
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), beforePublishForTest: _ => caller.Cancel());
+        harness.EnableLegacyCompat();
+        var args = new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stealth_mode"] = true };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => harness.CallLegacyAsync("start_debug", args, "cancel-stealth-publication", caller.Token).WaitAsync(ObservationTimeout));
+        harness.AssertNoPublishedSessions();
+        var hover = Content(await harness.CallLegacyAsync("ui_hover", new JsonObject(), "after-cancelled-stealth"));
+        Assert.Contains("not supported", (string?)hover["error"]);
+        var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "after-cancelled-restart"));
+        Assert.Contains("No previous launch configuration", (string?)restart["error"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyStealth_RevocationJoinsWithoutLateDispatch(bool closing)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var registry = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
+        var slotType = registry.GetNestedType("SessionSlot", BindingFlags.NonPublic)!;
+        const BindingFlags methods = BindingFlags.Instance | BindingFlags.NonPublic;
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revoked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stop = (CancellationToken _) => { stopped.TrySetResult(true); return Task.CompletedTask; };
+        var slot = Assert.Single(slotType.GetConstructors(methods)).Invoke([ObservationTimeout, stop, (Func<ValueTask>)(() => ValueTask.CompletedTask), (Action)(() => { }), null, null]);
+        slotType.GetProperty("RequestedStealth", methods)!.SetValue(slot, true);
+        var publish = slotType.GetMethod("TryPublishLegacyLaunch", methods)!;
+        var end = slotType.GetMethod("TryEndLegacyStealth", methods)!;
+        var grant = slotType.GetMethod("TryRestoreStealthForeground", methods)!;
+        var closeMethod = slotType.GetMethod("CloseAndDrainAsync", methods)!;
+        var isEffective = slotType.GetProperty("LegacyStealthEffective", methods)!;
+        Func<bool> current = () => true;
+        var dispatches = 0;
+        Func<bool> dispatch = () => { dispatches++; return true; };
+        Func<Func<CancellationToken, Task>?> factory = () => async token =>
+        {
+            using var registration = token.Register(() => revoked.TrySetResult(true));
+            entered.TrySetResult(true);
+            await release.Task;
+            grant.Invoke(slot, [dispatch]);
+        };
+        var publications = 0;
+        Action publishLaunch = () => publications++;
+        Task Close() => Assert.IsAssignableFrom<Task>(closeMethod.Invoke(slot, [CancellationToken.None]));
+        try
+        {
+            Assert.True((bool?)publish.Invoke(slot, [publishLaunch, factory]));
+            await entered.Task.WaitAsync(ObservationTimeout);
+            var join = closing ? Close() : Assert.IsAssignableFrom<Task>(slotType.GetMethod("RevokeStealthRestore", methods)!.Invoke(slot, null));
+            await revoked.Task.WaitAsync(ObservationTimeout);
+            Assert.False(join.IsCompleted);
+            Assert.False(stopped.Task.IsCompleted);
+            Assert.False((bool?)end.Invoke(slot, [current]));
+
+            release.TrySetResult(true);
+            await join.WaitAsync(ObservationTimeout);
+            Assert.Equal(0, dispatches);
+            Assert.True((bool?)isEffective.GetValue(slot));
+            Assert.False((bool?)end.Invoke(slot, [(Func<bool>)(() => false)]));
+            Assert.True((bool?)isEffective.GetValue(slot));
+            Assert.Equal(!closing, (bool)end.Invoke(slot, [current])!);
+            Assert.Equal(closing, (bool)isEffective.GetValue(slot)!);
+            Assert.False((bool?)publish.Invoke(slot, [publishLaunch, factory]));
+            Assert.Equal(1, publications);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+            await Close().WaitAsync(ObservationTimeout);
+        }
+    }
+
     [Fact]
     public async Task LegacyStartDebug_ResolvesRelativeExecutableToManagedAssembly()
     {
@@ -3221,6 +3359,10 @@ public sealed class RegistryShutdownContractTests
         {
             var attached = Content(await harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-shared-start"));
             Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            var hover = Content(await harness.CallLegacyAsync("ui_hover", new JsonObject(), "attach-has-no-stealth"));
+            Assert.Contains("not supported", (string?)hover["error"]);
+            var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "attach-cannot-restart"));
+            Assert.Contains("An attached session cannot be restarted", (string?)restart["error"]);
             using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));
             var startup = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "startup");
             Assert.Equal(startup.ProcessStartTimeUtcTicks, adapter.StartTime.ToUniversalTime().Ticks);

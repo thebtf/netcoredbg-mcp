@@ -12,6 +12,14 @@ public partial class App : Application
             Environment.Exit(0);
         }
 
+        if (Environment.GetEnvironmentVariable("NATIVE_STEALTH_FIXTURE_ROLE") is not null)
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            base.OnStartup(e);
+            HostedStealthScene.StartIfHosted();
+            return;
+        }
+
         if (DiscoveryContract.TryGetDirectory() is { } discoveryDirectory)
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

@@ -86,7 +86,7 @@ internal static partial class Program
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
-                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front";
+                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
@@ -94,6 +94,12 @@ internal static partial class Program
             if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
             if (name == "ui_text") return args.ContainsKey("action") && ValidTextArguments(args);
             if (name == "ui_bring_to_front") return args.Count == 0;
+            if (name == "ui_hover") return args.All(pair => pair.Key switch
+            {
+                "automation_id" or "name" or "control_type" or "root_id" or "xpath" => pair.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
+                "timeout_ms" => JsonIntegerInput.TryRead(pair.Value, out _),
+                _ => false,
+            });
             if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
                 p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
             if (IsWindowStateTool(name))
@@ -657,7 +663,7 @@ internal static partial class Program
         }
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, RequestId requestId, CancellationToken cancellationToken)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken)
         {
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
             using var cancellation = monitorRead
@@ -670,7 +676,8 @@ internal static partial class Program
             bool Current() => ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope) &&
                 _sessions.TryGetValue(scope.SessionId, out var current) && ReferenceEquals(current, session) &&
                 _nativeSceneBindings.TryGetValue(scope.SessionId, out var active) && ReferenceEquals(active, binding) &&
-                _slots.ContainsKey(scope.SessionId) && !cancellation.IsCancellationRequested;
+                _slots.TryGetValue(scope.SessionId, out var currentSlot) && ReferenceEquals(currentSlot, slot) &&
+                !slot.IsClosing && !cancellation.IsCancellationRequested;
             var ownsWindowSample = false;
             try
             {
@@ -683,7 +690,13 @@ internal static partial class Program
                 if (name == "ui_text") return await ReadTextAsync(args, state, scope, binding, session, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_bring_to_front")
                 {
-                    var reply = await binding.RequestForegroundAsync(Current, cancellation.Token).ConfigureAwait(false);
+                    await slot.StealthRestoreCompletion.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                    bool Commit(Func<bool> sameTarget)
+                    {
+                        lock (_lifetimeGate)
+                            return !_shutdownRequested && slot.TryEndLegacyStealth(sameTarget);
+                    }
+                    var reply = await binding.RequestForegroundAsync(Current, Commit, cancellation.Token).ConfigureAwait(false);
                     if ((string?)reply["status"] != "complete" || reply["data"] is not JsonObject data)
                         return WindowStateReply(state, null, (string?)reply["message"] ?? "Foreground activation could not be confirmed; do not automatically retry.");
                     if (reply["foregroundExecution"] is JsonObject trace)
@@ -692,6 +705,7 @@ internal static partial class Program
                         Console.Error.WriteLine("NATIVE_FOREGROUND " + trace.ToJsonString());
                     }
                     if (!Current()) data["activated"] = false;
+                    data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
                 if (name == "ui_set_focus")
@@ -750,8 +764,12 @@ internal static partial class Program
                     return LegacyResponse(data, state);
                 }
                 if (!TryReadLegacyWpfWidth(args, out var maxWidth)) return LegacyError("Invalid screenshot width.", state);
-                var image = await binding.CaptureObservedWindowPngAsync(selected.Target, maxWidth, Current, cancellation.Token).ConfigureAwait(false);
-                if (image is null || !Current()) return LegacyError("No PNG is available for the originally observed window.", state);
+                await slot.StealthRestoreCompletion.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                var image = await binding.CaptureObservedWindowPngAsync(selected.Target, maxWidth, slot.LegacyStealthEffective, Current, cancellation.Token).ConfigureAwait(false);
+                if (!Current()) return LegacyError("Window authority changed before image delivery.", state);
+                if (image is null) return LegacyError(slot.LegacyStealthEffective
+                    ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."
+                    : "No PNG is available for the originally observed window.", state);
                 var source = image["provenance"]!;
                 var metadata = JsonSerializer.Serialize(new
                 {
