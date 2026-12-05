@@ -14,7 +14,7 @@ from .installed_reference_consumer import PROTOCOL, require
 from .native_inspection_oracle import (PHASES, frame_coordinates, marker_lines, matches_execution_location,
                                        read_journal, require_exception_info, require_exception_profile)
 from .native_inspection_runner import FIXTURE, data, top_fixture_frame
-from .native_protocol_content import encoded
+from .native_protocol_content import NOTICE, encoded
 
 JOURNEY = "prompt-exception-console"
 PROMPT = {"name": "debug-exception"}
@@ -84,6 +84,66 @@ def examples(exchange):
     return found
 
 
+def console_examples(exchange, params, header, sections):
+    request, response = exchange["request"], exchange["response"]
+    name = params["name"]
+    require(request.get("method") == "prompts/get" and request.get("params") == params
+            and type(request.get("id")) is int and type(response.get("id")) is int and response["id"] == request["id"],
+            f"wire does not contain the expected {name} prompt exchange")
+    messages = prompt_examples.result(exchange).get("messages")
+    if not isinstance(messages, list) or len(messages) != 1 or not isinstance(messages[0], dict):
+        raise ValueError(f"{name} must render one user message")
+    content = messages[0].get("content")
+    require(messages[0].get("role") == "user" and isinstance(content, dict) and content.get("type") == "text"
+            and isinstance(content.get("text"), str), f"invalid rendered {name} conversation")
+    text = content["text"]
+    lines = text.splitlines()
+    start = NOTICE.count("\n") if text.startswith(NOTICE) else 0
+    require("\n".join(lines[start:]).startswith(header + "\n"), f"not the expected console plan for {name}")
+    found = {}
+    for heading, literals in sections:
+        require(lines.count(heading) == 1 and lines.index(heading) >= start,
+                f"missing, repeated or moved {name} section: {heading}")
+        start = lines.index(heading) + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith(("## ", "### "))), len(lines))
+        fences = [i for i in range(start, end) if lines[i] == "```"]
+        require(len(fences) == 2, f"missing or altered {name} example block: {heading}")
+        for literal in literals:
+            pattern = re.escape(literal) + r"(?: +#.*)?"
+            positions = [i for i in range(fences[0] + 1, fences[1]) if re.fullmatch(pattern, lines[i])]
+            require(len(positions) == 1, f"missing, altered or repeated {name} example: {literal}")
+            index = positions[0]
+            found[literal.partition("(")[0]] = {
+                "promptRequestId": request["id"], "messageIndex": 0, "heading": heading,
+                "line": index + 1, "column": 1, "renderedLine": lines[index], "literal": literal,
+            }
+    return found
+
+
+async def render_console_plans(call, source):
+    symptom = "InvalidOperationException"
+    investigate = {"name": "investigate", "arguments": {"symptom": symptom, "app_type": "console"}}
+    scenario = {"name": "debug-scenario", "arguments": {"problem": symptom, "app_type": "console", "file_hint": source}}
+    return {
+        "investigate": console_examples(await call("prompts/get", investigate), investigate,
+            f"# Investigation Plan: {symptom}\n\nApp type: console\n\n## {symptom} Investigation", (
+                ("### Step 1: Quick context (one call)", ("get_exception_context()",)),
+                ("### Step 2: Deeper investigation (if needed)", ("get_variables(variables_reference=...)",)),
+            )),
+        "debug-scenario": console_examples(await call("prompts/get", scenario), scenario,
+            f"# Debug Plan: {symptom}\n\n**App type: Console** — breakpoints before or after launch.", (
+                ("## Step 1: Start debug session", (
+                    'start_debug(program="bin/Debug/<framework>/App.dll", build_project="App.csproj", pre_build=True)',
+                )),
+                ("## Step 2: Set breakpoints", (f'add_breakpoint(file="{source}", line=<suspected_line>)',)),
+                ("## Step 3: Run to breakpoint", ("continue_execution()",)),
+                ("## Step 4: Inspect state", ("get_call_stack()", "get_scopes(frame_id=...)",
+                                             "get_variables(variables_reference=...)")),
+                ("## Step 6: Clean up", ("stop_debug()",)),
+            )),
+    }
+
+
 def stop(body, reason, pid=None):
     state = data(body, state="stopped")
     actual_pid = active.candidate_pid(state)
@@ -101,14 +161,21 @@ def journal_rows(text, nonce, identity):
 
 
 async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False):
+    source = Path(prepared["source"])
     rendered = examples(await call("prompts/get", PROMPT))
+    plans = await render_console_plans(call, str(source))
 
     async def tool(name, arguments, **extra):
-        exchange = await call("tools/call", {"name": name, "arguments": arguments, **extra})
+        params = {"name": name, "arguments": arguments, **extra}
+        exchange = await call("tools/call", params)
         reply = exchange["response"]
         value = active.payload(reply)
         active.refusal(value, name, reply)
-        return exchange["request"]["id"], value
+        request_id = exchange["request"]["id"]
+        for plan in plans.values():
+            if (anchor := plan.get(name)) is not None and "toolRequestId" not in anchor:
+                anchor.update(toolRequestId=request_id, params=params)
+        return request_id, value
 
     async def setup(name, **arguments):
         return (await tool(name, arguments))[1]
@@ -121,7 +188,6 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
         row["toolRequestId"], value = await tool(**params)
         return data(value, state="stopped")
 
-    source = Path(prepared["source"])
     _, launched = await tool("start_debug", {
         "program": prepared["program"], "cwd": str(source.parent), "pre_build": True, "stop_at_entry": True,
         "build_project": prepared["buildProject"], "build_configuration": "Debug",
@@ -197,7 +263,9 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
     stop_id, final = await tool("stop_debug", {})
     require(final.get("state") == "idle", "stop_debug did not return the exception session to idle")
     require(await witness("cleanup") == journal, "fixture advanced past the observed throw during cleanup")
-    return {"examples": rendered, "frame": top, "threadId": thread, "exception": info, "outputPhases": phases,
+    require(all("toolRequestId" in anchor for plan in plans.values() for anchor in plan.values()),
+            "a rendered console plan example did not resolve to an observed tool call")
+    return {"examples": rendered, "consolePlans": plans, "frame": top, "threadId": thread, "exception": info, "outputPhases": phases,
             "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE}
 
 

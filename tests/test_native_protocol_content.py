@@ -619,6 +619,26 @@ def test_corrected_examples_do_not_excuse_an_unrelated_text_change():
     assert explained_body_changes(original, "Read after the stop.") is None
 
 
+def test_exception_output_correction_does_not_excuse_a_nearby_change():
+    original = (
+        '```\nget_exception_context()\n```\n'
+        'Returns exception info + call stack + local variables + recent output in ONE call.\n'
+        'Use this FIRST. Only use the manual steps below if you need more detail.\n'
+    )
+    fixed = (
+        '```\nget_exception_context()\n```\n'
+        'Returns exception info + call stack + local variables in one call. '
+        'Use `get_output_tail(lines=30)` for recent output.\n'
+        'Use this FIRST. Only use the manual steps below if you need more detail.\n'
+    )
+    assert explained_body_changes(original, fixed, prompt_name="debug-exception", message_index=2) == [
+        "exception-output-tail"
+    ]
+    assert explained_body_changes(original, fixed.replace("this FIRST", "this LAST"),
+                                  prompt_name="debug-exception", message_index=2) is None
+    assert explained_body_changes(original, fixed, prompt_name="investigate", message_index=2) is None
+
+
 def test_a_dropped_prompt_variant_cannot_be_replaced_by_a_duplicate():
     reference, wire = capture_now()
     dropped = copy.deepcopy(reference)

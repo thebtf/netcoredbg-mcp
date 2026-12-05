@@ -44,6 +44,54 @@ get_output_tail(lines=30)
 ### Step 6: Decision
 - set_variable(...) — modify a value and continue (test hypothesis)
 """
+INVESTIGATE = """# Investigation Plan: InvalidOperationException
+
+App type: console
+
+## InvalidOperationException Investigation
+
+### Step 1: Quick context (one call)
+```
+get_exception_context()
+```
+
+### Step 2: Deeper investigation (if needed)
+```
+get_variables(variables_reference=...)
+```
+"""
+SCENARIO = """# Debug Plan: InvalidOperationException
+
+**App type: Console** — breakpoints before or after launch.
+
+## Step 1: Start debug session
+```
+start_debug(program="bin/Debug/<framework>/App.dll", build_project="App.csproj", pre_build=True)
+```
+## Step 2: Set breakpoints
+```
+add_breakpoint(file="{source}", line=<suspected_line>)
+```
+## Step 3: Run to breakpoint
+```
+continue_execution()
+```
+## Step 4: Inspect state
+```
+get_call_stack()           # where are we?
+get_scopes(frame_id=...)   # scope references
+get_variables(variables_reference=...)     # actual values
+get_output_tail(lines=20)  # recent log output
+```
+## Step 5: Iterate
+```
+continue_execution() # jump to next breakpoint
+```
+## Step 6: Clean up
+```
+stop_debug()
+```
+"""
 NONCE = "a" * 32
 PID = 2345
 BIRTH = 101.0
@@ -90,6 +138,13 @@ def evidence(tmp_path):
     add("initialize", {"protocolVersion": PROTOCOL}, {"protocolVersion": PROTOCOL})
     frames.append(frame("sent", {"method": "notifications/initialized", "params": {}}))
     ids["prompt"] = add("prompts/get", {"name": "debug-exception"}, rendered(GUIDE))
+    for name, arguments, text in (
+        ("investigate", {"symptom": "InvalidOperationException", "app_type": "console"}, INVESTIGATE),
+        ("debug-scenario", {"problem": "InvalidOperationException", "app_type": "console", "file_hint": source},
+         SCENARIO.format(source=source)),
+    ):
+        ids[name] = add("prompts/get", {"name": name, "arguments": arguments},
+                        {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]})
     tool("start_debug", body={"success": True}, arguments={
         "program": prepared["program"], "cwd": str(root), "pre_build": True, "stop_at_entry": True,
         "build_project": prepared["buildProject"], "build_configuration": "Debug",
@@ -158,6 +213,45 @@ def test_replay_binds_rendered_examples_and_observed_references(evidence):
                 ("variables", 2, evidence["ids"]["get_variables"], {"variables_reference": 907}),
                 ("tail", 2, evidence["ids"]["get_output_tail"], {"lines": 30}),
             ]
+
+
+def test_console_plans_reuse_the_observed_fixture_calls(evidence):
+    plans = verify(evidence)["consolePlans"]
+    prepared, ids = evidence["promptException"]["prepared"], evidence["ids"]
+    investigate = plans["investigate"]
+    assert [(name, row["promptRequestId"], row["toolRequestId"]) for name, row in investigate.items()] == [
+        ("get_exception_context", ids["investigate"], ids["get_exception_context"]),
+        ("get_variables", ids["investigate"], ids["get_variables"]),
+    ]
+    scenario = plans["debug-scenario"]
+    assert {name: row["toolRequestId"] for name, row in scenario.items()} == {
+        "start_debug": ids["start_debug"], "add_breakpoint": ids["add_breakpoint"],
+        "continue_execution": ids["checkpoint"], "get_call_stack": ids["get_call_stack"],
+        "get_scopes": ids["get_scopes"], "get_variables": ids["get_variables"], "stop_debug": ids["stop_debug"],
+    }
+    launch = scenario["start_debug"]["params"]["arguments"]
+    assert (launch["program"], launch["build_project"], launch["pre_build"]) == (
+        prepared["program"], prepared["buildProject"], True,
+    )
+    assert scenario["add_breakpoint"]["params"]["arguments"] == {
+        "file": prepared["source"], "line": prepared["setupLine"],
+    }
+    assert scenario["get_scopes"]["params"]["arguments"] == {"frame_id": 171}
+    assert investigate["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
+    assert scenario["get_variables"]["params"]["arguments"] == {"variables_reference": 907}
+
+
+@pytest.mark.parametrize("prompt, original, altered", [
+    ("investigate", "## InvalidOperationException Investigation", "## NullReferenceException Investigation"),
+    ("investigate", "get_variables(variables_reference=...)", "get_variables(variables_reference=908)"),
+    ("debug-scenario", "{source}", "Unrelated.cs"),
+])
+def test_console_plan_rejects_wrong_playbook_or_rendered_operand(evidence, prompt, original, altered):
+    prepared = evidence["promptException"]["prepared"]
+    replace_frame(evidence, "received", evidence["ids"][prompt], lambda row: row["result"]["messages"][0]["content"].update(
+        text=row["result"]["messages"][0]["content"]["text"].replace(original.format(source=prepared["source"]), altered)))
+    with pytest.raises(ValueError, match=prompt):
+        verify(evidence)
 
 
 @pytest.mark.parametrize("original, changed, message", [

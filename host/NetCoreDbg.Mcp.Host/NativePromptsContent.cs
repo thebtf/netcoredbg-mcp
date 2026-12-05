@@ -523,7 +523,7 @@ RIGHT: `"%z"`
 ```
 get_exception_context()
 ```
-Returns exception info + call stack + local variables + recent output in ONE call.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 Use this FIRST. Only use the manual steps below if you need more detail.
 
 Execute in order. Do NOT skip steps.

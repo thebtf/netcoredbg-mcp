@@ -861,9 +861,20 @@ GUIDE_CORRECTIONS = (
 )
 
 
-def explained_body_changes(released, candidate):
+EXCEPTION_OUTPUT_OLD = "\nReturns exception info + call stack + local variables + recent output in ONE call.\n"
+EXCEPTION_OUTPUT_NEW = (
+    "\nReturns exception info + call stack + local variables in one call. "
+    "Use `get_output_tail(lines=30)` for recent output.\n"
+)
+
+
+def explained_body_changes(released, candidate, *, prompt_name=None, message_index=None):
     if released == candidate:
         return []
+    if prompt_name == "debug-exception" and message_index == 2:
+        if released.count(EXCEPTION_OUTPUT_OLD) == 1 and released.replace(EXCEPTION_OUTPUT_OLD, EXCEPTION_OUTPUT_NEW) == candidate:
+            return ["exception-output-tail"]
+        return None
     applied = []
     for label, old, new in GUIDE_CORRECTIONS:
         if old in released:
@@ -969,7 +980,11 @@ def compare(reference, candidate, notice=NOTICE):
                 for position, (before, after) in enumerate(pairs)
                 if before["body_sha256"] != after["body_sha256"]
             ]
-            explained = {i: explained_body_changes(pairs[i][0]["body"], pairs[i][1]["body"]) for i in changed}
+            explained = {
+                i: explained_body_changes(pairs[i][0]["body"], pairs[i][1]["body"],
+                                          prompt_name=expected["name"], message_index=i)
+                for i in changed
+            }
             if row["boundary_match"] and changed and all(explained.values()):
                 row["documentedBodyChanges"] = list(explained.values())
             else:
