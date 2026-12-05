@@ -9,12 +9,16 @@ import re
 import time
 from pathlib import Path
 
+import psutil
+
 from . import native_protocol_active as active
 from .installed_reference_consumer import PROTOCOL, require
 from .native_protocol_content import NOTICE, encoded
 
 JOURNEY = "prompt-examples-console"
 PROMPT = {"name": "debug"}
+MISTAKES = {"name": "debug-mistakes"}
+CLEANUP_HEADING = "## 7. Using taskkill instead of the process manager"
 SECTIONS = (
     ("## CRITICAL: Check State Before Asking User to Act", (
         ("state", r"ALWAYS call `(?P<call>(?P<name>get_debug_state)\(\))` first\. If state is STOPPED:"),
@@ -79,6 +83,70 @@ def examples(exchange):
     return found
 
 
+def cleanup_example(exchange):
+    request, reply = exchange["request"], exchange["response"]
+    require(request.get("method") == "prompts/get" and request.get("params") == MISTAKES
+            and type(request.get("id")) is int and type(reply.get("id")) is int and reply["id"] == request["id"],
+            "wire does not contain the expected Debug Mistakes prompt request and reply")
+    messages = result(exchange).get("messages")
+    require(isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict),
+            "Debug Mistakes must render one user message")
+    message = messages[0]
+    content = message.get("content")
+    require(message.get("role") == "user" and isinstance(content, dict) and content.get("type") == "text"
+            and isinstance(content.get("text"), str), "invalid Debug Mistakes message")
+    text = content["text"]
+    lines = text.splitlines()
+    start = NOTICE.count("\n") if text.startswith(NOTICE) else 0
+    require(lines[start:start + 1] == ["# Debugging Anti-Patterns"]
+            and lines.count(CLEANUP_HEADING) == 1 and lines.index(CLEANUP_HEADING) > start,
+            "missing, repeated or moved Debug Mistakes cleanup section")
+    start = lines.index(CLEANUP_HEADING) + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+    labels = [i for i in range(start, end) if lines[i] in ("WRONG:", "CORRECT:")]
+    fences = [i for i in range(start, end) if lines[i] == "```"]
+    require(len(labels) == 2 and [lines[i] for i in labels] == ["WRONG:", "CORRECT:"]
+            and len(fences) == 4 and labels[0] < fences[0] < fences[1] < labels[1]
+            and fences[2:] == [labels[1] + 1, labels[1] + 3], "invalid Debug Mistakes cleanup blocks")
+    index = labels[1] + 2
+    literal = "cleanup_processes(force=True)"
+    require(lines[index] == literal + "  # kills only our processes", "altered Debug Mistakes CORRECT cleanup example")
+    return {"promptRequestId": request["id"], "messageIndex": 0, "heading": CLEANUP_HEADING, "block": "CORRECT",
+            "line": index + 1, "column": 1, "literal": literal, "renderedLine": lines[index],
+            "params": {"name": "cleanup_processes", "arguments": {"force": True}}}
+
+
+def cleanup_pids(value, pid):
+    require(value.get("state") == "idle", "cleanup_processes did not return idle")
+    report = value.get("data")
+    # Both installed peers report the same completion facts. Only native supplies observations_complete.
+    require("protocolError" not in value and isinstance(report, dict) and report.get("action") == "cleanup"
+            and report.get("complete") is True and type(report.get("terminated")) is int and report["terminated"] >= 0
+            and type(report.get("remaining_owners")) is int and report["remaining_owners"] == 0
+            and report.get("errors") == [] and report.get("observations_complete", True) is True,
+            "cleanup_processes did not report complete cleanup")
+    processes = report.get("processes")
+    require(isinstance(processes, list) and all(isinstance(row, dict) and type(row.get("pid")) is int
+            and row["pid"] > 0 and row.get("role") in ("debuggee", "netcoredbg", "adapter_guardian") for row in processes),
+            "cleanup_processes returned malformed process observations")
+    pids = {row["pid"] for row in processes}
+    require(len(pids) == len(processes) and [row["pid"] for row in processes if row["role"] == "debuggee"] == [pid]
+            and next(row for row in processes if row["pid"] == pid).get("alive") is True,
+            "cleanup_processes did not name the bound debuggee in its pre-cleanup observations")
+    return pids
+
+
+def require_cleanup_witness(record, request_id, pids):
+    descendants, cleanup, identity = record.get("cleanupDescendants"), record.get("cleanup"), record["identity"]
+    require(isinstance(descendants, list) and all(type(pid) is int and pid > 0 for pid in descendants)
+            and pids.issubset(descendants), "cleanup_processes reported an unobserved PID")
+    require(isinstance(cleanup, dict) and type(cleanup.get("pid")) is int and cleanup["pid"] == identity["pid"]
+            and type(cleanup.get("requestId")) is int and cleanup["requestId"] == request_id
+            and cleanup.get("createTime") == identity["createTime"] and cleanup.get("terminated") is True
+            and "error" in cleanup and cleanup["error"] is None,
+            "the bound console was not observed gone after cleanup_processes")
+
+
 def heartbeats(output):
     return [int(match[1]) for line in output.splitlines() if (match := HEARTBEAT.fullmatch(line))]
 
@@ -87,15 +155,21 @@ def same_source(actual, expected):
     return isinstance(actual, str) and os.path.normcase(os.path.normpath(actual)) == os.path.normcase(expected)
 
 
-async def exercise(call, bind_owner, prepared, *, live=False):
+async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
     rendered = examples(await call("prompts/get", PROMPT))
+    cleanup = cleanup_example(await call("prompts/get", MISTAKES))
 
     async def tool(params):
         exchange = await call("tools/call", params)
-        reply = exchange["response"]
+        request, reply = exchange["request"], exchange["response"]
+        request_id = request.get("id")
+        require(request.get("method") == "tools/call" and encoded(request.get("params")) == encoded(params)
+                and type(request_id) is int and type(reply.get("id")) is int and reply["id"] == request_id,
+                f"uncorrelated {params['name']} request and reply")
         value = active.payload(reply)
+        require(isinstance(value, dict), f"malformed {params['name']} payload")
         active.refusal(value, params["name"], reply)
-        return exchange["request"]["id"], value
+        return request_id, value
 
     async def rendered_tool(label):
         request_id, value = await tool(rendered[label]["params"])
@@ -176,11 +250,19 @@ async def exercise(call, bind_owner, prepared, *, live=False):
             and type(first_stop) in (int, float) and type(next_stop) in (int, float)
             and next_stop > first_stop, "the post-resume stop was not a fresh stop on the owned console")
 
-    stop_id, final = await setup("stop_debug")
-    require(final.get("state") == "idle", "stop_debug did not return the console to idle")
+    cleanup_id, cleaned = await tool(cleanup["params"])
+    await confirm_cleanup(cleanup_id, cleanup_pids(cleaned, identity["pid"]))
+    cleanup["toolRequestId"] = cleanup_id
+    idle_id, final = await setup("get_debug_state")
+    idle = final.get("data")
+    require("protocolError" not in final and isinstance(idle, dict)
+            and final.get("state") == idle.get("state") == idle.get("execState") == "idle"
+            and "processId" in idle and idle["processId"] is None
+            and "debuggeePid" in idle and idle["debuggeePid"] is None and idle.get("debuggeeAlive") is False,
+            "cleanup_processes did not leave an idle session without a debuggee")
     return {"examples": rendered, "frame": frame, "threadId": thread,
-            "baselineHeartbeat": baseline, "newHeartbeats": fresh,
-            "stopTimes": [first_stop, next_stop], "stopRequestId": stop_id}
+            "baselineHeartbeat": baseline, "newHeartbeats": fresh, "stopTimes": [first_stop, next_stop],
+            "debugMistakes": {"7": {"cleanup_processes": cleanup}}, "idleRequestId": idle_id}
 
 
 async def observe(wire, prepared, peer, sample_children):
@@ -193,9 +275,14 @@ async def observe(wire, prepared, peer, sample_children):
         if name == "start_debug":
             record["launchTime"] = time.time()
             needs_stop = True
-        elif name == "stop_debug":
-            sample_children()
-            needs_stop = False
+        elif name == "cleanup_processes":
+            descendants = sample_children()
+            identity = record["identity"]
+            target = next((child for child in descendants if child.pid == identity["pid"]), None)
+            require(target is not None and target.create_time() == identity["createTime"] and target.is_running()
+                    and target.status() != psutil.STATUS_ZOMBIE,
+                    "the bound console was not alive before cleanup_processes")
+            record["cleanupDescendants"] = sorted(child.pid for child in descendants)
         exchange = await wire.call(method, params)
         if name == "start_debug":
             program = Path(prepared["program"])
@@ -210,18 +297,28 @@ async def observe(wire, prepared, peer, sample_children):
         require(identity["error"] is None, f"cannot bind the owned console: {identity['error']}")
         return identity
 
+    async def confirm_cleanup(request_id, pids):
+        record["cleanup"] = {**await active.termination(record["identity"]),
+                             "createTime": record["identity"]["createTime"], "requestId": request_id}
+        require_cleanup_witness(record, request_id, pids)
+
     try:
-        record["observed"] = await exercise(call, bind, prepared, live=True)
+        record["observed"] = await exercise(call, bind, prepared, confirm_cleanup, live=True)
+        needs_stop = False
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
     finally:
         if needs_stop:
             try:
+                sample_children()
+            except psutil.Error as error:
+                record["cleanupSampleError"] = f"{type(error).__name__}: {error}"
+            try:
                 reply = (await wire.call("tools/call", {"name": "stop_debug", "arguments": {}}))["response"]
                 active.refusal(active.payload(reply), "cleanup stop_debug", reply)
             except Exception as error:
                 record["cleanupStopError"] = f"{type(error).__name__}: {error}"
-        if record["identity"] is not None:
+        if record["identity"] is not None and record["cleanup"] is None:
             record["cleanup"] = await active.termination(record["identity"])
     return record
 
@@ -287,16 +384,16 @@ async def verify(side, prepared):
                 and active.born_after(identity["createTime"], launched), "missing bound owned console identity")
         return identity
 
-    observed = await exercise(call, bind, prepared)
+    async def confirm_cleanup(request_id, pids):
+        require_cleanup_witness(record, request_id, pids)
+
+    observed = await exercise(call, bind, prepared, confirm_cleanup)
     require(next(exchanges, None) is None, "extra request in the prompt console wire")
     require(encoded(observed) == encoded(record["observed"]), "stored prompt evidence does not match the raw wire")
     digest = record.get("builtProgramSha256")
     require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
             "no assembly hash recorded for the peer-built fixture")
     cleanup = record["cleanup"]
-    require(isinstance(cleanup, dict) and cleanup.get("pid") == record["identity"]["pid"]
-            and cleanup.get("terminated") is True and cleanup.get("error") is None,
-            "the bound console was not observed gone at cleanup")
     return {**observed, "identity": record["identity"], "cleanup": cleanup,
             "builtProgramSha256": digest, "cleanEof": True}
 

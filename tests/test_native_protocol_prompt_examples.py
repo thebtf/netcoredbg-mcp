@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,24 @@ ALWAYS call `get_debug_state()` first. If state is STOPPED:
 ## Output Is Your Responsibility
 - get_output_tail(lines=30) — check for errors, warnings, log messages
 """
+
+
+MISTAKES = """# Debugging Anti-Patterns
+
+## 7. Using taskkill instead of the process manager
+
+WRONG:
+```
+taskkill /F /IM dotnet.exe   # kills ALL dotnet processes
+```
+
+CORRECT:
+```
+cleanup_processes(force=True)  # kills only our processes
+```
+"""
+CLEANUP_ID = 14
+IDLE_ID = 15
 
 
 def prompt_result(text):
@@ -66,6 +85,7 @@ def evidence(tmp_path):
     add("initialize", {"protocolVersion": PROTOCOL}, {"protocolVersion": PROTOCOL})
     frames.append(frame("sent", {"method": "notifications/initialized", "params": {}}))
     add("prompts/get", {"name": "debug"}, prompt_result(GUIDE))
+    add("prompts/get", {"name": "debug-mistakes"}, prompt_result(MISTAKES))
     tool("start_debug", "running", program=prepared["program"], cwd=str(Path(prepared["buildProject"]).parent),
          pre_build=True, build_project=prepared["buildProject"], build_configuration="Debug")
     resource("debug://output", "NATIVE_PAUSE_READY\n")
@@ -77,14 +97,22 @@ def evidence(tmp_path):
     tool("continue_execution", "stopped")
     tool("get_output_tail", "stopped", {"output": output, "total_lines": 2, "returned_lines": 2}, lines=30)
     resource("debug://state", json.dumps({**stopped, "lastStopAt": 113.5}))
-    tool("stop_debug", "idle")
+    tool("cleanup_processes", "idle", {
+        "action": "cleanup", "terminated": 0, "processes": [
+            {"pid": 12344, "role": "adapter_guardian", "alive": True},
+            {"pid": 12345, "role": "debuggee", "alive": True},
+        ], "observations_complete": True, "complete": True, "remaining_owners": 0, "errors": [],
+        "tree_terminated": None, "tree_drained": None,
+    }, force=True)
+    tool("get_debug_state", "idle", {"state": "idle", "execState": "idle", "processId": None,
+                                     "debuggeePid": None, "debuggeeAlive": False})
 
     expected = {}
     for label, line, heading, literal, request_id, arguments in (
-        ("state", 4, 3, "get_debug_state()", 7, {}),
-        ("context", 12, 11, "get_stop_context()", 8, {}),
-        ("resume", 6, 3, "continue_execution()", 10, {}),
-        ("tail", 15, 14, "get_output_tail(lines=30)", 11, {"lines": 30}),
+        ("state", 4, 3, "get_debug_state()", 8, {}),
+        ("context", 12, 11, "get_stop_context()", 9, {}),
+        ("resume", 6, 3, "continue_execution()", 11, {}),
+        ("tail", 15, 14, "get_output_tail(lines=30)", 12, {"lines": 30}),
     ):
         rendered = GUIDE.splitlines()[line - 1]
         expected[label] = {"promptRequestId": 2, "messageIndex": 0, "line": line,
@@ -96,10 +124,16 @@ def evidence(tmp_path):
         "promptExamples": {
             "prepared": prepared, "launchTime": 100, "error": None, "builtProgramSha256": "f" * 64,
             "identity": {"pid": 12345, "createTime": 101, "error": None},
-            "cleanup": {"pid": 12345, "terminated": True, "error": None},
+            "cleanupDescendants": [12344, 12345],
+            "cleanup": {"pid": 12345, "createTime": 101, "requestId": CLEANUP_ID, "terminated": True, "error": None},
             "observed": {"examples": expected, "frame": top, "threadId": 7,
                          "baselineHeartbeat": 0, "newHeartbeats": [20], "stopTimes": [112.5, 113.5],
-                         "stopRequestId": 13},
+                         "debugMistakes": {"7": {"cleanup_processes": {
+                             "promptRequestId": 3, "messageIndex": 0, "heading": MISTAKES.splitlines()[2],
+                             "line": 12, "column": 1, "block": "CORRECT", "renderedLine": MISTAKES.splitlines()[11],
+                             "literal": "cleanup_processes(force=True)", "toolRequestId": CLEANUP_ID,
+                             "params": {"name": "cleanup_processes", "arguments": {"force": True}},
+                         }}}, "idleRequestId": IDLE_ID},
         },
         "eof": {"forced": False, "natural": True, "exit_code": 0, "remaining_observed_processes": 0,
                 "stdout_residue": ""},
@@ -133,8 +167,8 @@ def test_replay_binds_rendered_locations_to_the_consuming_requests(evidence):
     verified = verify(evidence)
     assert [(example["line"], example["toolRequestId"], example["literal"])
             for example in verified["examples"].values()] == [
-                (4, 7, "get_debug_state()"), (6, 10, "continue_execution()"),
-                (12, 8, "get_stop_context()"), (15, 11, "get_output_tail(lines=30)"),
+                (4, 8, "get_debug_state()"), (6, 11, "continue_execution()"),
+                (12, 9, "get_stop_context()"), (15, 12, "get_output_tail(lines=30)"),
             ]
 
 
@@ -157,7 +191,7 @@ def test_invalid_prompt_is_refused_before_even_launching_the_fixture(rendered, e
                 "response": {"id": 2, "result": prompt_result(rendered)}}
 
     with pytest.raises(ValueError, match=expected):
-        asyncio.run(prompt_console.exercise(call, None, {}))
+        asyncio.run(prompt_console.exercise(call, None, {}, None))
     assert requests == ["prompts/get"]
 
 
@@ -219,34 +253,34 @@ def test_invented_location_is_not_credited_even_with_a_valid_call(evidence):
 
 @pytest.mark.parametrize("argument", [31, 30.0, "30"])
 def test_wrong_tail_operand_is_not_credited_even_with_a_meaningful_reply(evidence, argument):
-    replace_frame(evidence, "sent", 11, lambda message: message["params"]["arguments"].update(lines=argument))
+    replace_frame(evidence, "sent", 12, lambda message: message["params"]["arguments"].update(lines=argument))
     with pytest.raises(ValueError, match="wire does not contain the expected tools/call"):
         verify(evidence)
 
 
 def test_reusing_a_preceding_request_id_cannot_anchor_a_second_example(evidence):
     for direction in ("sent", "received"):
-        replace_frame(evidence, direction, 8, lambda message: message.update(id=7))
+        replace_frame(evidence, direction, 9, lambda message: message.update(id=8))
     with pytest.raises(ValueError, match="reused request ID"):
         verify(evidence)
 
 
 @pytest.mark.parametrize("fields", [{"line": 46}, {"source": "elsewhere/Program.cs"}, {"name": "Other.Main()"}])
 def test_an_unrelated_frame_cannot_prove_reading_the_owned_stop(evidence, fields):
-    replace_payload(evidence, 8, lambda payload: payload["data"]["frames"][0].update(fields))
+    replace_payload(evidence, 9, lambda payload: payload["data"]["frames"][0].update(fields))
     with pytest.raises(ValueError, match="owned fixture's stopped frame"):
         verify(evidence)
 
 
 def test_the_old_output_cannot_prove_that_the_rendered_continue_ran_the_fixture(evidence):
-    replace_frame(evidence, "received", 9, lambda message: message["result"]["contents"][0].update(
+    replace_frame(evidence, "received", 10, lambda message: message["result"]["contents"][0].update(
         text="NATIVE_PAUSE_READY\nNATIVE_PAUSE_HEARTBEAT iteration=20\n"))
     with pytest.raises(ValueError, match="new owned console heartbeat"):
         verify(evidence)
 
 
 def test_an_output_prefix_cannot_impersonate_a_full_fixture_marker(evidence):
-    replace_payload(evidence, 11, lambda payload: payload["data"].update(
+    replace_payload(evidence, 12, lambda payload: payload["data"].update(
         output="NATIVE_PAUSE_READY\nNATIVE_PAUSE_HEARTBEAT iteration=20 (not the marker)"))
     with pytest.raises(ValueError, match="new owned console heartbeat"):
         verify(evidence)
@@ -258,9 +292,113 @@ def test_the_first_stop_cannot_also_prove_the_post_resume_stop(evidence):
         stopped = json.loads(contents["text"])
         contents["text"] = json.dumps({**stopped, "lastStopAt": 112.5})
 
-    replace_frame(evidence, "received", 12, old_stop)
+    replace_frame(evidence, "received", 13, old_stop)
     with pytest.raises(ValueError, match="not a fresh stop"):
         verify(evidence)
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_replay_binds_section_seven_to_the_owned_cleanup_and_idle_read(evidence, released):
+    if released:
+        def release_shape(payload):
+            report = payload["data"]
+            report.pop("observations_complete")
+            report.pop("tree_drained")
+            report["processes"][0]["role"] = "netcoredbg"
+
+        replace_payload(evidence, CLEANUP_ID, release_shape)
+    verified = verify(evidence)
+    anchor = verified["debugMistakes"]["7"]["cleanup_processes"]
+    assert (anchor["promptRequestId"], anchor["block"], anchor["toolRequestId"], anchor["params"],
+            verified["idleRequestId"], verified["cleanup"]["requestId"]) == (
+        3, "CORRECT", CLEANUP_ID, {"name": "cleanup_processes", "arguments": {"force": True}}, IDLE_ID, CLEANUP_ID,
+    )
+
+
+@pytest.mark.parametrize("old, new", [("force=True", "force=False"), ("CORRECT:", "WRONG:")])
+def test_altered_rendered_cleanup_does_not_earn_credit(evidence, old, new):
+    replace_frame(evidence, "received", 3, lambda row: row.update(result=prompt_result(MISTAKES.replace(old, new))))
+    with pytest.raises(ValueError, match="cleanup (example|blocks)"):
+        verify(evidence)
+
+
+@pytest.mark.parametrize("params", [{"name": "cleanup_processes", "arguments": {"force": False}},
+                                    {"name": "cleanup_processes", "arguments": {"force": 1}},
+                                    {"name": "stop_debug", "arguments": {}}])
+def test_unissued_forced_cleanup_is_not_credited(evidence, params):
+    replace_frame(evidence, "sent", CLEANUP_ID, lambda row: row.update(params=params))
+    with pytest.raises(ValueError, match="expected tools/call.*cleanup_processes"):
+        verify(evidence)
+
+
+def test_omitted_cleanup_request_cannot_be_replaced_by_idle_evidence(evidence):
+    evidence["frames"] = [entry for entry in evidence["frames"] if json.loads(entry["text"]).get("id") != CLEANUP_ID]
+    for direction in ("sent", "received"):
+        replace_frame(evidence, direction, IDLE_ID, lambda row: row.update(id=CLEANUP_ID))
+    with pytest.raises(ValueError, match="expected tools/call.*cleanup_processes"):
+        verify(evidence)
+
+
+@pytest.mark.parametrize("request_id, change, message", [
+    (CLEANUP_ID, lambda row: row.update(state="stopped"), "cleanup.*idle"),
+    (CLEANUP_ID, lambda row: row["data"].update(complete=False), "cleanup.*complete"),
+    (CLEANUP_ID, lambda row: row["data"].update(remaining_owners=1), "cleanup.*complete"),
+    (CLEANUP_ID, lambda row: row["data"].update(errors=["incomplete"]), "cleanup.*complete"),
+    (CLEANUP_ID, lambda row: row["data"].update(observations_complete=False), "cleanup.*complete"),
+    (CLEANUP_ID, lambda row: row["data"]["processes"][1].update(pid=54321), "cleanup.*bound debuggee"),
+    (CLEANUP_ID, lambda row: row["data"]["processes"][0].update(pid=54321), "cleanup.*unobserved PID"),
+    (IDLE_ID, lambda row: row["data"].update(debuggeePid=12345, debuggeeAlive=True), "cleanup.*idle"),
+])
+def test_failed_cleanup_reply_cannot_prove_the_owned_effect(evidence, request_id, change, message):
+    replace_payload(evidence, request_id, change)
+    with pytest.raises(ValueError, match=message):
+        verify(evidence)
+
+
+@pytest.mark.parametrize("field, value", [("pid", 54321), ("createTime", 102), ("requestId", IDLE_ID),
+                                           ("terminated", False)])
+def test_other_or_unconfirmed_termination_cannot_prove_cleanup(evidence, field, value):
+    evidence["promptExamples"]["cleanup"][field] = value
+    with pytest.raises(ValueError, match="bound console was not observed gone"):
+        verify(evidence)
+
+
+@pytest.mark.parametrize("malformed, message", [(False, "cleanup_processes was refused"),
+                                                (True, "malformed cleanup_processes payload")])
+def test_observer_uses_emergency_stop_without_crediting_cleanup(evidence, monkeypatch, malformed, message):
+    initial = evidence["promptExamples"]
+    exchanges = iter(prompt_console.ordered_exchanges(evidence["frames"]))
+    next(exchanges)
+    requested = []
+
+    class Wire:
+        async def call(self, method, params):
+            if method == "tools/call":
+                name = params["name"]
+                requested.append(name)
+                if name == "stop_debug":
+                    return {"response": {"result": {"content": [{"type": "text", "text": '{"state":"idle"}'}]}}}
+            exchange = next(exchanges)
+            if exchange["request"]["id"] == CLEANUP_ID:
+                result = exchange["response"]["result"]
+                if malformed:
+                    result["content"][0]["text"] = "[]"
+                else:
+                    result["isError"] = True
+            return exchange
+
+    child = SimpleNamespace(pid=12345, create_time=lambda: 101, is_running=lambda: True, status=lambda: "stopped")
+
+    async def termination(identity):
+        assert (requested[-1], identity) == ("stop_debug", initial["identity"])
+        return {"pid": identity["pid"], "terminated": True, "error": None}
+
+    monkeypatch.setattr(prompt_console.active, "bind_identity", lambda *_args: initial["identity"])
+    monkeypatch.setattr(prompt_console.active, "termination", termination)
+    record = asyncio.run(prompt_console.observe(Wire(), initial["prepared"], None, lambda: [child]))
+    assert requested[-2:] == ["cleanup_processes", "stop_debug"]
+    assert message in record["error"]
+    assert "observed" not in record and "requestId" not in record["cleanup"]
 
 
 @pytest.mark.parametrize("eof", [{"forced": True}, {"remaining_observed_processes": 1}, {"stdout_residue": "\n"}])
@@ -352,7 +490,7 @@ def capture_case(monkeypatch, tmp_path):
 def test_debugger_lifetime_controls_eof_after_the_name_is_sampled(monkeypatch, capture_case, exited):
     _, owner, child, _, capture = capture_case
 
-    async def exercise(_call, bind, _prepared, *, live):
+    async def exercise(_call, bind, _prepared, _confirm_cleanup, *, live):
         owner.children_now = [child]
         bind({})
         child.gone = exited
