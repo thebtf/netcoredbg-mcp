@@ -3401,8 +3401,10 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
-    [Fact]
-    public async Task LegacyAttach_CancelledBeforeAdmissionNeverWritesAttachLater()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater(bool registryShutdown)
     {
         if (!OperatingSystem.IsWindows()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
@@ -3411,28 +3413,72 @@ public sealed class RegistryShutdownContractTests
         using var target = harness.Fixture.StartOwnedTarget();
         using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var caller = new CancellationTokenSource();
-        var attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-cancel-before-write", caller.Token);
+        var attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-close-before-write", caller.Token);
+        Task? shutdown = null;
         try
         {
             await harness.Fixture.WaitForTranscriptKindAsync("exception-filters-response-gated", observation.Token);
-            caller.Cancel();
-            var cancellation = await Record.ExceptionAsync(async () =>
-            {
-                var result = Content(await attach.WaitAsync(TimeSpan.FromSeconds(10)));
-                Assert.NotNull(result["error"]);
-            });
-            Assert.True(cancellation is null or OperationCanceledException);
+            if (registryShutdown) shutdown = harness.StopAsync(CancellationToken.None);
+            else caller.Cancel();
             harness.Fixture.ReleaseNextResponse();
-            await harness.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            var result = await Record.ExceptionAsync(async () =>
+                Assert.NotNull(Content(await attach.WaitAsync(observation.Token))["error"]));
+            Assert.True(result is null or OperationCanceledException, result?.ToString());
             Assert.False(target.HasExited);
             var transcript = await harness.Fixture.ReadTranscriptAsync();
-            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "attach");
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command is "attach" or "disconnect");
+            await (shutdown ??= harness.StopAsync(CancellationToken.None)).WaitAsync(observation.Token);
         }
         finally
         {
             harness.Fixture.ReleaseNextResponse();
             await FixtureProcess.StopOwnedTargetAsync(target);
             await Record.ExceptionAsync(async () => await attach.WaitAsync(TimeSpan.FromSeconds(10)));
+            if (shutdown is not null) await Record.ExceptionAsync(() => shutdown.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+    }
+
+    [Fact]
+    public async Task LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        object? session = null;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            SupportsTerminate: true, SuppressLifecycleEvents: true), holdLaunchResponse: true,
+            beforeAttachInitializeForTest: value =>
+            {
+                session = value;
+                value.GetType().GetField("_requestTimeout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(value, TimeSpan.FromSeconds(2));
+            });
+        harness.EnableLegacyCompat();
+        using var target = harness.Fixture.StartOwnedTarget();
+        using var observation = new CancellationTokenSource(ObservationTimeout);
+        using var caller = new CancellationTokenSource();
+        var attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-late-reply", caller.Token);
+        try
+        {
+            await harness.Fixture.WaitForTranscriptKindAsync("launch-response-gated", observation.Token);
+            var handshake = Assert.IsAssignableFrom<Task>(session!.GetType().GetProperty("AttachOperation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session));
+            caller.Cancel();
+            var result = await Record.ExceptionAsync(async () =>
+                Assert.NotNull(Content(await attach.WaitAsync(observation.Token))["error"]));
+            Assert.True(result is null or OperationCanceledException, result?.ToString());
+            Assert.NotSame(handshake, await Task.WhenAny(handshake, Task.Delay(TimeSpan.FromSeconds(3), observation.Token)));
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            harness.Fixture.ReleaseThreadsResponse();
+            await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
+            Assert.False(target.HasExited);
+            var transcript = await harness.Fixture.ReadTranscriptAsync();
+            var frame = Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            Assert.False(JsonNode.Parse(frame.RawPayload!)!["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
+        }
+        finally
+        {
+            harness.Fixture.ReleaseThreadsResponse();
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(() => attach.WaitAsync(TimeSpan.FromSeconds(10)));
         }
     }
 

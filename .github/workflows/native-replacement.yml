@@ -154,6 +154,7 @@ on:
             observations,
             restart,
             attach,
+            attach-managed,
             owner-tools,
             cleanup,
             stop-overlap,
@@ -1672,11 +1673,13 @@ jobs:
             10.0.x
 
       - name: Set up Python for the external diagnostic driver
+        if: inputs.lifecycle_journey != 'attach-managed'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Install the pinned runner dependencies
+        if: inputs.lifecycle_journey != 'attach-managed'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1715,6 +1718,7 @@ jobs:
           --logger 'console;verbosity=normal'
 
       - name: Run the two-sided lifecycle diagnostic
+        if: inputs.lifecycle_journey != 'attach-managed'
         env:
           LIFECYCLE_JOURNEY: ${{ inputs.lifecycle_journey || 'full' }}
         shell: pwsh
