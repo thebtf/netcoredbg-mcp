@@ -101,9 +101,11 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks), "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
     reference_frameworks = candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks)
+    provider_scope = env.get("PROVIDER_SLICE", "all")
+    assembled_fixtures = {"all": ("wpf", "winforms", "avalonia"), "wpf-assembled": ("wpf",)}
     require(not provider_idle or (card == "NCD-030" and profiles == ("primary", "fallback")
-            and frameworks == reference_frameworks == ("wpf", "winforms", "avalonia") and not candidate_slice),
-            "assembled provider run requires both peers in all six framework and backend cells")
+            and frameworks == reference_frameworks == assembled_fixtures.get(provider_scope) and not candidate_slice),
+            "assembled provider run requires both peers and backends on every selected framework")
     reference_bridge = None if not reference_frameworks else inside(scratch / "reference-bridge/FlaUIBridge.exe")
     stamp = identity(package, sha, env["PARITY_RUNNER_IMAGE"], run_id, attempt, job_id, paired=bool(reference_frameworks))
     stamp.update(
@@ -118,7 +120,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     )
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
-    stamp["journey"] = ("assembled-provider-matrix" if provider_idle else candidate_slice
+    stamp["journey"] = (("assembled-wpf-diagnostic" if provider_scope == "wpf-assembled" else "assembled-provider-matrix")
+                        if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window")

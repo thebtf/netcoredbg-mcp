@@ -11,6 +11,7 @@ run-name: >-
       inputs.card == 'NCD-030' && inputs.provider_slice == 'sibling-window' && 'Installed owned sibling invocation / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'action-repair' && 'Installed WinForms list write guard / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'first-named' && 'Installed first-action named provider / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'wpf-assembled' && 'Installed paired WPF provider lifecycle / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.scope == 'owned-reads' && (inputs.provider_slice || 'all') == 'all' && 'Assembled provider matrix / NCD-030' ||
       inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
       inputs.card == 'NCD-033' && inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
@@ -159,6 +160,7 @@ on:
             expanded-root,
             winforms-controls,
             wpf-pattern-gaps,
+            wpf-assembled,
             provider-read-gaps,
             provider-read-repair,
             named-no-id,
@@ -1501,7 +1503,7 @@ jobs:
           }
 
       - name: Check provider action contracts without opening a window
-        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss' && inputs.provider_slice != 'invoke-cancel' && inputs.provider_slice != 'first-named' && inputs.provider_slice != 'selection-removal' && inputs.provider_slice != 'sibling-window' && inputs.provider_slice != 'avalonia-selection' && inputs.provider_slice != 'required-fields'
+        if: env.PARITY_CARD == 'NCD-030' && env.PARITY_MODE == 'owned-reads' && inputs.provider_slice != 'selector-conflicts' && inputs.provider_slice != 'wpf-pattern-gaps' && inputs.provider_slice != 'wpf-assembled' && inputs.provider_slice != 'provider-read-gaps' && inputs.provider_slice != 'provider-read-repair' && inputs.provider_slice != 'invoke-reply-loss' && inputs.provider_slice != 'invoke-cancel' && inputs.provider_slice != 'first-named' && inputs.provider_slice != 'selection-removal' && inputs.provider_slice != 'sibling-window' && inputs.provider_slice != 'avalonia-selection' && inputs.provider_slice != 'required-fields'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeUiSelectionContractTests|FullyQualifiedName~NativeSelectionTargetsTests|FullyQualifiedName~ActionPipe_PreservesAnExplicitProviderFailure|FullyQualifiedName~LegacyCompat_WindowDiscoveryProvidesReleasedSchemaAndRefusesIdleTarget|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedElementCanConstrainOnlyASuccessfulFind|FullyQualifiedName~NamedObservationRequiresAFoundIdlessElementInTheOriginalWindow'

@@ -1029,13 +1029,14 @@ if __name__ == "__main__":
     from .native_window_read_pair import run
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "avalonia-selection", "sibling-window", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "avalonia-selection", "sibling-window", "wpf-pattern-gaps", "wpf-assembled", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
     action_repair = scope in ("action-repair", "selection-removal", "avalonia-selection")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins", "first-named")
     controls_only = scope == "winforms-controls"
     idless = scope if scope in ("named-no-id", "named-scope") else None
-    chosen = partial(journey, assembled=scope == "all", named_only=scope == "first-named", wpf_gaps=scope == "wpf-pattern-gaps", invoke_reply_loss=scope if scope in ("invoke-reply-loss", "invoke-cancel") else None, duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read", "provider-read-gaps", "provider-read-repair") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
+    assembled = scope in ("all", "wpf-assembled")
+    chosen = partial(journey, assembled=assembled, named_only=scope == "first-named", wpf_gaps=scope == "wpf-pattern-gaps", invoke_reply_loss=scope if scope in ("invoke-reply-loss", "invoke-cancel") else None, duplicate_ids=scope == "duplicate-ids", selection_only=selection_only, invoke_only=invoke_only, pins_only=scope == "invoke-pins", controls_only=controls_only, idless=idless, selectors_only=scope if scope in ("read-selectors", "selector-conflicts", "selected-read", "provider-read-gaps", "provider-read-repair") else None, pattern_edges=scope if scope in ("pattern-edges", "edge-repair") else None)
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only or idless else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     if scope in ("invoke-reply-loss", "invoke-cancel"):
         tools = ("ui_invoke",)
@@ -1063,4 +1064,4 @@ if __name__ == "__main__":
     run("NCD-030", tools, chosen, fallback=partial(chosen, fallback=True), profiles=("primary",) if controls_only or idless or scope in ("edge-repair", "duplicate-ids", "selector-conflicts", "invoke-reply-loss", "invoke-cancel", "first-named") else ("fallback",) if scope == "selection-fallback" else ("primary", "fallback"),
         frameworks=FRAMEWORKS if scope in ("all", "pattern-edges", "edge-repair", "first-named") else ("winforms",) if controls_only else ("winforms", "avalonia") if invoke_only or scope in ("winforms-avalonia", "provider-read-gaps", "provider-read-repair") else ("wpf",),
         candidate_slice=scope if scope in ("invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss", "invoke-cancel") else None,
-        reference_frameworks=("avalonia",) if scope == "edge-repair" else None, provider_idle=scope == "all")
+        reference_frameworks=("avalonia",) if scope == "edge-repair" else None, provider_idle=assembled)
