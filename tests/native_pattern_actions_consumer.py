@@ -282,10 +282,18 @@ UIA_E_ELEMENTNOTAVAILABLE = -2147220991
 INVALID_SELECTION_MODE_ERROR = "FlaUI bridge error: Internal error: Unknown multi_select mode. Use 'replace' or 'add'."
 AMBIGUOUS_READ = {"automation_id": "AmbiguousReadMarker", "root_id": "AmbiguousReadScope"}
 FIRST_MATCH_NAMES = ("First scoped match", "Second scoped match")
+EMPTY_SELECTION_ID = "PatternEmptyList"
+MISSING_SELECTION_ID = "MissingPatternList"
 PROVIDER_BOUNDARY_REQUESTS = {
     "invalid-mode": (("ui_select_items", {"automation_id": LIST, "indices": [0], "mode": "not-a-mode"}),),
     "first-match": (("ui_property", {"action": "read", "property": "Name", **AMBIGUOUS_READ}),
                     ("ui_read_text", AMBIGUOUS_READ)),
+    "empty-selection": (
+        ("ui_select_items", {"automation_id": EMPTY_SELECTION_ID, "indices": [], "mode": "replace"}),
+        ("ui_select_items", {"automation_id": EMPTY_SELECTION_ID, "indices": [], "mode": "add"}),
+        ("ui_select_items", {"automation_id": EMPTY_SELECTION_ID, "indices": [0]}),
+        ("ui_select_items", {"automation_id": MISSING_SELECTION_ID, "indices": []}),
+    ),
     "unreadable": (("ui_toggle", {"automation_id": TOGGLE}),),
 }
 
@@ -300,6 +308,20 @@ def provider_boundary_observation(case, reply, before, after):
         require_envelope(reply, "running", error=INVALID_SELECTION_MODE_ERROR)
         require("data" not in reply.envelope, "invalid selection mode returned data")
         return {"error": reply.error, "selected": after["patternControls"]["selected"]}
+
+    if case == "empty-selection":
+        args = reply.arguments
+        require(before["patternControls"]["selected"] == [2], "empty selection did not preserve the preset list")
+        if args["automation_id"] == MISSING_SELECTION_ID or args["indices"]:
+            require(bool(reply.error) and "data" not in reply.envelope, "invalid selection was not refused")
+            require_envelope(reply, "running", error=reply.error)
+            return {"refused": True, "selected": [2]}
+        require_envelope(reply, "running")
+        expected = {"selected": 0, "selected_count": 0, "automationId": EMPTY_SELECTION_ID,
+                    "indices": [], "mode": args["mode"], "method": "SelectionItemPattern"}
+        require(reply.body == expected and type(reply.body["selected"]) is int and type(reply.body["selected_count"]) is int,
+                "owned empty selection did not return the released zero-item payload")
+        return {"reply": expected, "selected": [2]}
 
     if case == "unreadable":
         require(before.get("selectorFaultArmed") is True and after.get("selectorFaultArmed") is True,
@@ -330,6 +352,13 @@ def require_first_match_witness(observed, bound):
     require(observed.get("rootId") == AMBIGUOUS_READ["root_id"] and observed.get("readMatches") == list(FIRST_MATCH_NAMES) and
             observed.get("windowMatches") == ["Outside requested scope", *FIRST_MATCH_NAMES],
             "independent UIA client did not distinguish the two scoped matches from the preceding outside match")
+
+
+def require_empty_selection_witness(observed, bound):
+    require_invoke_window(observed, bound)
+    expected = {"id": EMPTY_SELECTION_ID, "type": "ControlType.List", "children": 0}
+    require(observed.get("emptyList") == expected and type(observed["emptyList"]["children"]) is int,
+            "independent UIA client did not establish the owned zero-row list")
 
 
 def require_selector_fault_witness(observed, bound, *, armed):
@@ -378,6 +407,10 @@ async def observe_provider_boundaries(wire, recorder, directory, bound, decoy, *
             matches = await inspect_owned_patterns(bound, proof="ReadMatches")
             require_first_match_witness(matches, bound)
             witness_log(directory, key + "/uia", matches, next_request=wire.next_id)
+        if name == "empty-selection":
+            empty = await inspect_owned_patterns(bound, proof="EmptySelection")
+            require_empty_selection_witness(empty, bound)
+            witness_log(directory, key + "/uia", empty, next_request=wire.next_id)
         calls, facts = [], []
         for tool, args in requests:
             reply = await call(wire, tool, args)
@@ -510,6 +543,72 @@ def named_receiver(raw):
     require(all(type(button.get(k)) is int and button[k] >= 0 for k in ("activations", "replacementActivations", "duplicateActivations", "pointerDown", "keyDown")) and type(button.get("replaced")) is bool,
             "missing receiver counters")
     return button
+
+
+FALLBACK_IDLESS_SELECTOR = {"name": IDLESS_NAME, "control_type": "Button"}
+FALLBACK_IDLESS_STAGE = "tool:ui_invoke/idless-name"
+FALLBACK_IDLESS_STALE_STAGE = "candidate-safety/fallback-idless-stale"
+
+
+def fallback_idless_facts(reply, observations, *, found=None):
+    from .native_provider_reads_consumer import require_envelope
+
+    states = [named_receiver(sample) for sample in observations]
+    original = states[0]
+    require(all(sample["input"] == observations[0]["input"] and
+                sample["patternControls"] == observations[0]["patternControls"] for sample in observations),
+            "fallback named invocation changed unrelated controls or input")
+    require(not original["replaced"] and original["activations"] == int(found is not None) and
+            all(original[key] == 0 for key in ("replacementActivations", "duplicateActivations", "pointerDown", "keyDown")),
+            "fallback named receiver did not start from the expected owned state")
+    if found is None:
+        require(states == [original, {**original, "activations": 1}],
+                "fallback named invocation did not reach the owned receiver exactly once")
+        require_envelope(reply, "running")
+        require(reply.body == {"invoked": True, "method": "InvokePattern", "automationId": "", "name": IDLESS_NAME,
+                               "controlType": "Button"}, "fallback named invocation returned the wrong receiver or method")
+        return {"activations": 1, "method": "InvokePattern"}
+
+    require_envelope(found, "running")
+    require(found.body.get("found") is True and found.body.get("automationId") == "" and
+            found.body.get("name") == IDLESS_NAME and "Invoke" in found.body.get("patterns", []),
+            "previous find did not observe the original ID-less InvokePattern receiver")
+    require(states == [original, original, {**original, "replaced": True}, {**original, "replaced": True}],
+            "stale named invocation altered its original or replacement receiver")
+    require(reply.error is not None and "changed" in reply.error.lower(), "stale named invocation was not refused")
+    require_envelope(reply, "running", error=reply.error)
+    return {"replacementActivations": 0, "error": reply.error}
+
+
+async def observe_fallback_idless(wire, recorder, directory, bound, decoy, *, stale=False):
+    require(recorder.framework == "wpf" and recorder.cell == "fallback" and (not stale or recorder.side == "candidate"),
+            "fallback named proof must use its original owned WPF receiver")
+    label = "fallback-idless-stale" if stale else "fallback-idless"
+    oracle = PatternOracle(directory, recorder.framework, edges=True)
+    oracle.sequence = read_observation(directory)["seq"]
+    decoy_before = await decoy.bracket()
+    witness_log(decoy.directory, "before-" + label, decoy_before[1], next_request=wire.next_id)
+    observed = [await oracle.snapshot(bound, wire.next_id, label=label)]
+    original = named_receiver(observed[0])
+    require(not original["replaced"] and original["replacementActivations"] == original["duplicateActivations"] ==
+            original["pointerDown"] == original["keyDown"] == 0 and original["activations"] == int(stale),
+            "fallback named receiver was already used or replaced")
+    found = None
+    if stale:
+        found = await call(wire, "ui_find_element", FALLBACK_IDLESS_SELECTOR)
+        observed.append(await oracle.snapshot(bound, wire.next_id, label=label + "/found"))
+        require(not found.error and found.body.get("found") is True and found.body.get("automationId") == "" and
+                named_receiver(observed[-1]) == original, "did not establish the original named pin")
+        observed.append(await oracle.snapshot(bound, wire.next_id, label=label, action="replace-pattern-button"))
+        require(named_receiver(observed[-1]) == {**original, "replaced": True}, "fixture did not replace its named receiver")
+    answer = await call(wire, "ui_invoke", FALLBACK_IDLESS_SELECTOR)
+    observed.append(await oracle.snapshot(bound, wire.next_id, label=label))
+    facts = fallback_idless_facts(answer, observed, found=found)
+    foreign = require_fresh_pair(decoy_before, await decoy.bracket(), bound)
+    witness_log(decoy.directory, "after-" + label, foreign, next_request=wire.next_id)
+    recorder.record(FALLBACK_IDLESS_STALE_STAGE if stale else FALLBACK_IDLESS_STAGE,
+                    "original named receiver checked against the fixture and MCP result", facts,
+                    [found, answer] if found else [answer])
 
 
 async def observe_idless(wire, recorder, directory, bound, decoy, *, scope_only=False, assembled=False):

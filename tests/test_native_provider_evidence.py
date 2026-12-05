@@ -856,7 +856,7 @@ def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_
     ]
     if profile == "primary":
         names += ["selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text",
-                  "provider-boundaries/first-match", "provider-boundaries/invalid-mode"]
+                  "provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection"]
     if missing:
         names.remove(missing)
         with pytest.raises(ValueError, match=f"missing mandatory provider stages.*{missing}"):
@@ -872,6 +872,7 @@ def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_
     ("unreadable", None), ("unreadable", "property-still-readable"), ("unreadable", "other-window"),
     ("unreadable", "changed-runtime-id"), ("unreadable", "armed-getter-did-not-run"),
     ("unreadable", "different-observer"), ("unreadable", "fixture-is-observer"), ("unreadable", "observer-did-not-drain"),
+    ("unreadable", "late-effect"),
 ])
 def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evidence(case, gap):
     from .native_pattern_actions_consumer import (AMBIGUOUS_READ, FIRST_MATCH_NAMES, INVALID_SELECTION_MODE_ERROR,
@@ -935,7 +936,10 @@ def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evide
         calls.append(pair)
         sample.append(mark("", ident + 1, snapshot(ident + (2 if case == "unreadable" else 1))))
     if case == "unreadable":
-        sample += [mark("/disarmed", 11, snapshot(13)), mark("/restored", 11, readable),
+        disarmed = snapshot(13)
+        if gap == "late-effect":
+            disarmed["patternControls"]["checked"] = True
+        sample += [mark("/disarmed", 11, disarmed), mark("/restored", 11, readable),
                    mark("/observer-exit", 11, {"readerPid": reader_pid, "exitCode": 0,
                                                 "stdoutEof": gap != "observer-did-not-drain"})]
     if gap:
@@ -943,6 +947,120 @@ def test_provider_boundary_replay_does_not_accept_plausible_but_incomplete_evide
             replay_provider_boundary(case, {"calls": calls, "facts": {"cases": facts}}, (sample, bound))
     else:
         assert replay_provider_boundary(case, {"calls": calls, "facts": {"cases": facts}}, (sample, bound)) == list(range(10, 10 + len(args)))
+
+
+@pytest.mark.parametrize("gap", [None, "pipelined", "borrowed", "copied-outside"])
+def test_provider_boundary_stage_preserves_serial_calls_and_unique_samples(gap):
+    from .native_pattern_actions_consumer import AMBIGUOUS_READ, FIRST_MATCH_NAMES, INVALID_SELECTION_MODE_ERROR, PROVIDER_BOUNDARY_REQUESTS
+    from .native_provider_evidence import original_tool_pairs, replay_provider_boundary_stage
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 19, "patternControls": {"selected": [2]}}
+    bound = state(fixture, required=("main",))
+    def mark(label, next_request, seq):
+        return {"label": label, "nextRequest": next_request, "observation": {**fixture, "seq": seq}}
+
+    invalid, first = ("provider-boundaries/" + name for name in ("invalid-mode", "first-match"))
+    rows, origins, wire = {}, {}, []
+    arguments = (*PROVIDER_BOUNDARY_REQUESTS["invalid-mode"], *PROVIDER_BOUNDARY_REQUESTS["first-match"])
+    first_name = FIRST_MATCH_NAMES[0]
+    property_result = {"status": "PASS", "property": "Name", "value": first_name, "selector": AMBIGUOUS_READ}
+    text_result = {"text": first_name, "source": "Name"}
+    facts = ({"error": INVALID_SELECTION_MODE_ERROR, "selected": [2]}, property_result,
+             {"refused": False, **text_result})
+    for ident, ((tool, args), fact) in enumerate(zip(arguments, facts, strict=True), 10):
+        label = invalid if ident == 10 else first
+        pair = exchange(ident)
+        pair["request"]["params"] = {"name": tool, "arguments": args}
+        payload = released_envelope("running", error=INVALID_SELECTION_MODE_ERROR if ident == 10 else None)
+        if ident > 10:
+            payload["data"] = property_result if ident == 11 else text_result
+        pair["response"]["result"] = released_tool_result(payload)
+        wire.extend({"direction": direction, "text": json.dumps(pair[key])}
+                    for direction, key in (("sent", "request"), ("received", "response")))
+        row = rows.setdefault(label, {"calls": [], "facts": {"cases": []}})
+        row["calls"].append(pair)
+        row["facts"]["cases"].append(fact)
+        origins.setdefault(label, {"firstRequest": 10, "nextStageRequest": 13, "requestIds": []})["requestIds"].append(ident)
+    marker = {"rootId": AMBIGUOUS_READ["root_id"], "markers": [
+        {"automationId": AMBIGUOUS_READ["automation_id"], "name": text, "text": text} for text in FIRST_MATCH_NAMES]}
+    samples = [mark(invalid, 10, 22 if gap == "borrowed" else 20), mark(invalid, 11, 23 if gap == "borrowed" else 21),
+               mark(first, 11, 22), mark(first, 12, 23), mark(first, 13, 24)]
+    for sample in samples[2:]:
+        sample["observation"]["ambiguousRead"] = marker
+    samples.insert(3, {"label": first + "/uia", "nextRequest": 11, "observation": {
+        "pid": bound["pid"], "started": bound["started"], "hwnd": bound["windows"]["main"]["hwnd"],
+        "rootId": AMBIGUOUS_READ["root_id"], "readMatches": list(FIRST_MATCH_NAMES),
+        "windowMatches": ["Outside requested scope", *FIRST_MATCH_NAMES]}})
+    if gap == "pipelined":
+        wire[1], wire[2] = wire[2], wire[1]
+    if gap == "copied-outside":
+        samples.append(mark("pattern-sample", 13, 24))
+    args = (rows, origins, original_tool_pairs(wire), (samples, bound), "reference")
+    if gap is None:
+        result, interval = replay_provider_boundary_stage(*args, wire=wire)
+        assert result == {invalid: [10], first: [11, 12]} and interval == (10, 13)
+    else:
+        with pytest.raises(ValueError, match="occur serially" if gap == "pipelined" else "reused or reordered"):
+            replay_provider_boundary_stage(*args, wire=wire)
+
+
+@pytest.mark.parametrize("gap", [None, "wrong-selector", "pointer-already-used", "late-input", "wrong-earlier-count"])
+@pytest.mark.parametrize("stale", [False, True])
+def test_fallback_named_replay_requires_one_owned_effect_and_no_input(stale, gap):
+    from .native_pattern_actions_consumer import FALLBACK_IDLESS_SELECTOR, IDLESS_NAME
+    from .native_provider_evidence import replay_fallback_idless
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 19}
+    bound = state(fixture, required=("main",))
+    original = {"name": IDLESS_NAME, "automationId": "", "supportsInvoke": True, "hitTestVisible": False,
+                "focusable": False, "activations": int(stale), "replacementActivations": 0,
+                "duplicateActivations": 0, "pointerDown": 0, "keyDown": 0, "replaced": False}
+    terminal = {**original, **({"replaced": True} if stale else {"activations": 1})}
+    label = "fallback-idless-stale" if stale else "fallback-idless"
+    marks = [(label, 10, original)]
+    marks += [(label + "/found", 11, original), (label, 11, terminal), (label, 12, terminal)] if stale else [(label, 11, terminal)]
+    samples = [{"label": step, "nextRequest": ident, "observation": {**fixture, "seq": seq,
+                "patternControls": {"selected": [2]}, "namedButton": button.copy()}}
+               for seq, (step, ident, button) in enumerate(marks, 20)]
+    error = "The element changed before dispatch." if stale else None
+    invoke = exchange(10 + int(stale))
+    invoke["request"]["params"] = {"name": "ui_invoke", "arguments": dict(FALLBACK_IDLESS_SELECTOR)}
+    answer = released_envelope("running", error=error)
+    if not stale:
+        answer["data"] = {"invoked": True, "name": IDLESS_NAME, "automationId": "", "controlType": "Button", "method": "InvokePattern"}
+    invoke["response"]["result"] = released_tool_result(answer)
+    calls = [invoke]
+    if stale:
+        find = exchange(10)
+        find["request"]["params"] = {"name": "ui_find_element", "arguments": FALLBACK_IDLESS_SELECTOR}
+        find["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
+            "found": True, "name": IDLESS_NAME, "automationId": "", "patterns": ["Invoke"]}})
+        calls.insert(0, find)
+    facts = {"replacementActivations": 0, "error": error} if stale else {"activations": 1, "method": "InvokePattern"}
+    if gap == "wrong-selector":
+        invoke["request"]["params"]["arguments"]["name"] = "Other receiver"
+    elif gap == "late-input":
+        samples[-1]["observation"]["namedButton"]["keyDown"] = 1
+    elif gap in ("pointer-already-used", "wrong-earlier-count"):
+        key, value = ("pointerDown", 1) if gap == "pointer-already-used" else ("activations", 2)
+        for sample in samples:
+            sample["observation"]["namedButton"][key] = value
+    wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in calls
+            for direction, field in (("sent", "request"), ("received", "response"))]
+    args = ({"calls": calls, "facts": facts}, (samples, bound), original_tool_pairs(wire))
+    if gap is None:
+        assert replay_fallback_idless(*args, wire=wire, stale=stale) == facts
+        if stale:
+            wire[1], wire[2] = wire[2], wire[1]
+            with pytest.raises(ValueError, match="did not occur serially"):
+                replay_fallback_idless(*args, wire=wire, stale=True)
+    else:
+        with pytest.raises(ValueError):
+            replay_fallback_idless(*args, wire=wire, stale=stale)
 
 
 def test_unlisted_provider_request_inside_the_decoy_bracket_is_rejected():
@@ -955,7 +1073,7 @@ def test_unlisted_provider_request_inside_the_decoy_bracket_is_rejected():
     originals = {ident: exchange(ident) for ident in range(10, 15)}
     originals[14]["request"]["params"] = {"name": "ui_toggle", "arguments": {"automation_id": "PatternToggle"}}
     with pytest.raises(ValueError, match="unexpected original request or retry"):
-        replay_provider_boundary_stage(rows, origins, originals, ([], {}), "candidate")
+        replay_provider_boundary_stage(rows, origins, originals, ([], {}), "candidate", wire=[])
 
 
 @pytest.mark.parametrize("gap", ["wpf-only", "no-fallback", "no-winforms10", "diagnostic"])

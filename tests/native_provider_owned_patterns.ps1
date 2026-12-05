@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][Int64]$ExpectedStartTicks,
     [Parameter(Mandatory)][Int64]$WindowHandle,
     [switch]$SelectorFault,
-    [switch]$ReadMatches
+    [switch]$ReadMatches,
+    [switch]$EmptySelection
 )
 
 $ErrorActionPreference = 'Stop'
@@ -138,7 +139,19 @@ if ($SelectorFault)
     $report['rootId'] = $roots[0].Current.AutomationId
     $report['readMatches'] = $names
     $report['windowMatches'] = $all
-} else
+} elseif ($EmptySelection)
+{
+    $property = [Windows.Automation.AutomationElement]::AutomationIdProperty
+    $match = [Windows.Automation.PropertyCondition]::new($property, 'PatternEmptyList')
+    $lists = $window.FindAll([Windows.Automation.TreeScope]::Descendants, $match)
+    if ($lists.Count -ne 1 -or $lists[0].Current.ProcessId -ne $TargetPid)
+    {
+        throw 'The empty selection list is not uniquely owned.'
+    }
+    $report['emptyList'] = [ordered]@{ id = $lists[0].Current.AutomationId; type = $lists[0].Current.ControlType.ProgrammaticName;
+                                     children = $lists[0].FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition).Count }
+}
+else
 {
     $report['button'] = Get-NamedReceiver 'PatternInvoke' 'Pattern action' ([Windows.Automation.InvokePattern]::Pattern)
 }

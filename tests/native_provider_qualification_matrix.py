@@ -54,6 +54,11 @@ def assembled_report(output, stamp):
             keys.add("candidate-safety/stale-pin")
         if cell == "winforms/primary":
             keys.add("candidate-safety/hidden-root")
+        if cell == "wpf/fallback":
+            require(all(entry["sides"][side].get("fallbackIdless", {}).get("activations") == 1 for side in SIDES)
+                    and entry["sides"]["candidate"].get("fallbackIdlessStale", {}).get("replacementActivations") == 0,
+                    "missing independently replayed fallback named action or stale refusal")
+            keys.add("candidate-safety/fallback-idless-stale")
         if cell == "wpf/primary":
             require(entry["sides"]["candidate"].get("heldInvoke", {}).get("activations") == 1,
                     "missing independently replayed held invoke effect")

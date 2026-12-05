@@ -45,11 +45,12 @@ def save_boundary_diagnostic(output, label, side, rows) -> None:
         samples = [json.loads(line) for line in handle]
     first = next(mark["observation"] for mark in samples if mark["label"] == "provider-boundaries/invalid-mode")
     bound = state(first, required=("main",))
-    originals = original_tool_pairs(load(output / f"{label}-wire.json"))
+    wire = load(output / f"{label}-wire.json")
+    originals = original_tool_pairs(wire)
     with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as handle:
         origins = bind_stage_rows(rows, originals, map(json.loads, handle), bound)
     wire_lifetime = require_single_lifetime(originals, origins)
-    replay_provider_boundary_stage(rows, origins, originals, (samples, bound), side)
+    replay_provider_boundary_stage(rows, origins, originals, (samples, bound), side, wire=wire)
     save(output / f"{label}-provider-boundaries.json", {"cases": rows, "origins": origins, "lifetime": wire_lifetime})
 
 
@@ -354,6 +355,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                 keys.append("stale-pin")
                                 if framework == "winforms" and profile == "primary":
                                     keys.append("hidden-root")
+                            elif profile == "fallback":
+                                keys.append("fallback-idless-stale")
                             elif profile == "primary":
                                 keys.extend(("idless-invoke", "held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
                                              "tool:ui_set_value", "tool:ui_select_items", "unreadable-selector"))
@@ -415,7 +418,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         comparison = compare_foreground(sides["reference"], sides["candidate"])
                     elif boundary_diagnostic:
                         left, right = sides["reference"], sides["candidate"]
-                        comparison = left.merge(right, ["provider-boundaries/first-match", "provider-boundaries/invalid-mode"])
+                        comparison = left.merge(right, ["provider-boundaries/first-match", "provider-boundaries/invalid-mode",
+                                                        "provider-boundaries/empty-selection"])
                     else:
                         comparison = compare_pair(sides["reference"], sides["candidate"], tools)
                     save(output / f"{cell}-comparison.json", comparison)

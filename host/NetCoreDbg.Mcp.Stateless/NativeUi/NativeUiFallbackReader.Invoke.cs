@@ -27,18 +27,26 @@ internal static partial class NativeUiFallbackReader
                 SearchOutcome.Ambiguous => "UI_ACTION_AMBIGUOUS",
                 _ => NativeUiActionContract.RefusedSelectionUnreadable,
             });
-        if (!TryReadString(element, UiaAutomationId, out var id) || string.IsNullOrWhiteSpace(id) ||
-            (!string.IsNullOrEmpty(request.AutomationId) && !StringComparer.Ordinal.Equals(request.AutomationId, id)))
+        bool ExactName() => !string.IsNullOrWhiteSpace(request.Name) &&
+            TryReadString(element, UiaName, out var name) && StringComparer.Ordinal.Equals(name, request.Name);
+
+        if (!TryReadString(element, UiaAutomationId, out var id) ||
+            (!string.IsNullOrEmpty(request.AutomationId) && !StringComparer.Ordinal.Equals(request.AutomationId, id)) ||
+            (id.Length == 0 ? !ExactName() : string.IsNullOrWhiteSpace(id)))
             return RefusedAction(NativeUiActionContract.RefusedSelectionUnreadable);
-        var hwnd = new IntPtr(launch.RootHwnd);
-        var unique = Search(automation, top, id, null, null, launch.ProcessId, hwnd);
         var identity = ReadRuntimeId(element);
-        if (unique.Outcome != SearchOutcome.Unique || unique.Element is null || identity is not { Length: >= 1 and <= 64 } ||
-            ReadRuntimeId(unique.Element) is not { } exact || !identity.AsSpan().SequenceEqual(exact) ||
+        if (identity is not { Length: >= 1 and <= 64 } ||
             (observedElement is not null && !identity.AsSpan().SequenceEqual(observedElement)) ||
             (prepared is not null && !identity.AsSpan().SequenceEqual(prepared)) ||
             !InvokeBelongsToRoot(automation, element, launch, window))
             return RefusedAction(NativeUiActionContract.RefusedTargetChanged);
+        if (id.Length != 0)
+        {
+            var unique = Search(automation, top, id, null, null, launch.ProcessId, new IntPtr(launch.RootHwnd));
+            if (unique.Outcome != SearchOutcome.Unique || unique.Element is null ||
+                ReadRuntimeId(unique.Element) is not { } exact || !identity.AsSpan().SequenceEqual(exact))
+                return RefusedAction(NativeUiActionContract.RefusedTargetChanged);
+        }
         if (element.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId) is not IUIAutomationInvokePattern invoke)
             return RefusedAction(NativeUiActionContract.RefusedPatternUnsupported);
         runtimeId = identity;
@@ -55,7 +63,7 @@ internal static partial class NativeUiFallbackReader
         };
         if (!current() || ReadRuntimeId(element) is not { } last || !last.AsSpan().SequenceEqual(prepared) ||
             !TryReadString(element, UiaAutomationId, out var finalId) || !StringComparer.Ordinal.Equals(finalId, id) ||
-            !InvokeBelongsToRoot(automation, element, launch, window))
+            (id.Length == 0 && !ExactName()) || !InvokeBelongsToRoot(automation, element, launch, window))
             return RefusedAction(NativeUiActionContract.RefusedTargetChanged);
         try { invoke.Invoke(); }
         catch (Exception e) when (e is not OutOfMemoryException) { return new JsonObject { ["status"] = "unknown" }; }

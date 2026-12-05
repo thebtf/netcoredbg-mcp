@@ -36,6 +36,10 @@ def stage_for(key):
         return "duplicate-actions"
     if key == "candidate-safety/idless-invoke":
         return "named"
+    if key == "tool:ui_invoke/idless-name":
+        return "fallback-idless"
+    if key == "candidate-safety/fallback-idless-stale":
+        return "fallback-idless-stale"
     if key == "candidate-safety/held-invoke":
         return "invoke-reply-loss"
     if key == "candidate-safety/hidden-root":
@@ -476,7 +480,7 @@ def released_provider_call(pair):
 
 def replay_provider_boundary(case, row, journal):
     from .native_pattern_actions_consumer import (PROVIDER_BOUNDARY_REQUESTS, provider_boundary_observation,
-                                                 require_armed_getter, require_first_match_witness,
+                                                 require_armed_getter, require_empty_selection_witness, require_first_match_witness,
                                                  require_selector_fault_witness)
 
     samples, bound = journal
@@ -497,11 +501,12 @@ def replay_provider_boundary(case, row, journal):
                 "provider boundary sample changed its receiver or lifetime")
     require(all(a["seq"] < b["seq"] for a, b in zip(observations, observations[1:])),
             "provider boundary samples did not advance")
-    if case == "first-match":
+    if case in ("first-match", "empty-selection"):
         order = [mark for mark in samples if mark["label"] in (label, label + "/uia")]
-        require([mark["label"] for mark in order] == [label, label + "/uia", label, label] and
-                order[1]["nextRequest"] == ids[0], "UIA matching order was not observed before the first read")
-        require_first_match_witness(order[1]["observation"], bound)
+        require([mark["label"] for mark in order] == [label, label + "/uia", *([label] * len(ids))] and
+                order[1]["nextRequest"] == ids[0], "UIA target observation did not precede the first request")
+        checker = require_first_match_witness if case == "first-match" else require_empty_selection_witness
+        checker(order[1]["observation"], bound)
     if case == "unreadable":
         reading = [(idx, mark) for idx, mark in enumerate(samples) if mark["label"].startswith(label + "/")]
         phases = ("before", "armed", "observed", "disarmed", "restored", "observer-exit")
@@ -519,6 +524,8 @@ def replay_provider_boundary(case, row, journal):
             actual = state(extra, required=("main",))
             require(all(actual[key] == bound[key] for key in ("pid", "started", "windows", "input")),
                     "provider selector fault sample belongs to another receiver")
+        require(released["patternControls"] == observations[-1]["patternControls"] and
+                released["input"] == observations[-1]["input"], "disarming changed the owned controls or input")
         identities = [require_selector_fault_witness(reading[index][1]["observation"], bound, armed=is_armed)
                       for index, is_armed in ((0, False), (1, True), (4, False))]
         require(identities[0] == identities[1] == identities[2], "selector fault changed its observer or automation element")
@@ -532,8 +539,18 @@ def replay_provider_boundary(case, row, journal):
     return ids
 
 
-def replay_provider_boundary_stage(rows, origins, originals, journal, side):
+def require_serial_provider_calls(wire, originals, ids, reason):
+    expected = [(direction, originals[ident][key]) for ident in ids
+                for direction, key in (("sent", "request"), ("received", "response"))]
+    watched = set(ids)
+    frames = ((row["direction"], json.loads(row["text"])) for row in wire)
+    require([entry for entry in frames if entry[1].get("id") in watched] == expected, reason)
+
+
+def replay_provider_boundary_stage(rows, origins, originals, journal, side, *, wire):
     pairs = {"provider-boundaries/invalid-mode": "invalid-mode", "provider-boundaries/first-match": "first-match"}
+    if "provider-boundaries/empty-selection" in rows:
+        pairs["provider-boundaries/empty-selection"] = "empty-selection"
     if side == "candidate":
         pairs["candidate-safety/unreadable-selector"] = "unreadable"
     require(rows.keys() == pairs.keys(), "incomplete provider boundary cases")
@@ -543,7 +560,51 @@ def replay_provider_boundary_stage(rows, origins, originals, journal, side):
     wanted = [ident for key in pairs for ident in origins[key]["requestIds"]]
     require([ident for ident in originals if start <= ident < end] == wanted,
             "unexpected original request or retry in the provider boundary stage")
-    return {key: replay_provider_boundary(case, rows[key], journal) for key, case in pairs.items()}
+    neighbors = [ident for ident in (start - 1, *wanted, end) if ident in originals]
+    require_serial_provider_calls(wire, originals, neighbors, "provider boundary requests and replies did not occur serially")
+
+    snapshots = [(mark["label"].startswith("provider-boundaries/"), mark["observation"]["seq"])
+                 for mark in journal[0] if "seq" in mark["observation"]]
+    boundary_seqs = [seq for in_stage, seq in snapshots if in_stage]
+    elsewhere = {seq for in_stage, seq in snapshots if not in_stage}
+    require(all(type(seq) is int for seq in boundary_seqs) and
+            all(left < right for left, right in zip(boundary_seqs, boundary_seqs[1:])) and
+            not elsewhere.intersection(boundary_seqs), "provider boundary reused or reordered fixture samples")
+    result = {key: replay_provider_boundary(case, rows[key], journal) for key, case in pairs.items()}
+    return result, (start, end)
+
+
+def replay_fallback_idless(row, journal, originals, *, wire, stale=False):
+    from .native_pattern_actions_consumer import FALLBACK_IDLESS_SELECTOR, fallback_idless_facts
+
+    args = FALLBACK_IDLESS_SELECTOR
+    calls = row["calls"]
+    expected_tools = ("ui_find_element", "ui_invoke") if stale else ("ui_invoke",)
+    require([pair["request"]["params"] for pair in calls] == [{"name": tool, "arguments": args} for tool in expected_tools],
+            "fallback named requests were not the exact selector")
+    first = calls[0]["request"]["id"]
+    require_serial_provider_calls(wire, originals, [pair["request"]["id"] for pair in calls],
+                                  "fallback named requests and replies did not occur serially")
+    if not stale:
+        require(not any(pair["request"]["params"]["name"] == "ui_find_element" and ident < first
+                        for ident, pair in originals.items()), "fallback direct name action used an earlier find")
+    label = "fallback-idless-stale" if stale else "fallback-idless"
+    samples, bound = journal
+    marks = [mark for mark in samples if mark["label"] in (label, label + "/found")]
+    names = [label, label + "/found", label, label] if stale else [label, label]
+    require([mark["label"] for mark in marks] == names and
+            [mark["nextRequest"] for mark in marks] == ([first, first + 1, first + 1, first + 2] if stale else [first, first + 1]) and
+            calls[-1]["request"]["id"] == first + int(stale), "fallback named samples did not bracket their original calls")
+    observed = [mark["observation"] for mark in marks]
+    require(all(a["seq"] < b["seq"] for a, b in zip(observed, observed[1:])), "fallback named receiver samples did not advance")
+    for sample in observed:
+        actual = state(sample, required=("main",))
+        require(all(actual[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                "fallback named sample came from a different receiver")
+    facts = fallback_idless_facts(released_provider_call(calls[-1]), observed,
+                                 found=released_provider_call(calls[0]) if stale else None)
+    require(row["facts"] == facts, "fallback named facts differ from the original evidence")
+    return facts
 
 
 def preceding_provider_find(wire, originals, action, journal, selector, label):
@@ -772,7 +833,7 @@ def require_unchanged_read_receiver(samples, bound, fixture, scene, first_reques
                 "ordinary reads changed their bound receiver")
 
 
-def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualifying=False):
+def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualifying=False, boundary_interval=None):
     from . import native_provider_reads_consumer as reads
 
     samples, bound = journal
@@ -798,6 +859,10 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
         "tool:ui_read_text/miss": {"automation_id": reads.ABSENT_AUTOMATION_ID},
         "tool:ui_read_text/root_id": {"automation_id": reads.TEXT_AUTOMATION_ID, "name": marker["name"], "root_id": reads.ROOT_ID},
     }
+    fallback_misses = {f"tool:ui_property/miss-{alias.lower()}": {**by_missing, "property": alias}
+                       for alias in reads.FALLBACK_PROPERTY_MISS_ALIASES}
+    if profile == "fallback" and (qualifying or fallback_misses.keys() & rows.keys()):
+        ordinary_reads.update(fallback_misses)
     empty_selector = {"automation_id": reads.EMPTY_READ_MARKER_ID, "root_id": reads.ROOT_ID}
     empty_reads = {
         "selectors/tool:ui_read_text/empty-text": empty_selector,
@@ -811,8 +876,11 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
             reads_in_order = sorted(read["request"]["id"] for key in ordinary_reads for read in rows[key]["calls"])
             first_id = rows["tool:ui_property"]["calls"][0]["request"]["id"]
             end_id = reads_in_order[-1] + 1
-            require(reads_in_order == list(range(first_id, end_id)) and
-                    rows["tool:ui_invoke"]["calls"][0]["request"]["id"] == end_id,
+            first_invoke = rows["tool:ui_invoke"]["calls"][0]["request"]["id"]
+            adjacent = (first_invoke == end_id if boundary_interval is None else
+                        framework == "wpf" and profile == "primary" and boundary_interval == (end_id, first_invoke) and
+                        end_id < first_invoke)
+            require(reads_in_order == list(range(first_id, end_id)) and adjacent,
                     "ordinary reads are not a complete interval before provider actions")
             require_unchanged_read_receiver(samples, bound, fixture, scene, first_id, end_id, row["facts"])
             require(row["calls"] == rows["tool:ui_property"]["calls"] + rows["tool:ui_read_text"]["calls"],
@@ -903,6 +971,9 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
         if stage == "AC-030-2":
             require(actual["status"] in ("BLOCKED", "PASS") and actual.get("value") is None and actual.get("found") is not True,
                     "missing selector did not return a bounded miss")
+        if stage in fallback_misses:
+            require(profile == "fallback" and actual["status"] == "BLOCKED" and actual == rows["AC-030-2"]["facts"],
+                    "fallback text-family property miss did not preserve blocked data")
         require(actual == row["facts"], f"{stage}: saved read facts differ from original reply")
         replayed.add(stage)
     return replayed
@@ -933,7 +1004,7 @@ def require_qualification_stages(stages, tools, profile, framework):
     if profile == "primary":
         required.update(("selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"))
     if framework == "wpf" and profile == "primary":
-        required.update(("provider-boundaries/first-match", "provider-boundaries/invalid-mode"))
+        required.update(("provider-boundaries/first-match", "provider-boundaries/invalid-mode", "provider-boundaries/empty-selection"))
     missing = required - stages.keys()
     require(not missing, f"missing mandatory provider stages: {sorted(missing)}")
 
@@ -1120,6 +1191,7 @@ def review_capture(output, source):
                         require(held_key in safety, "missing held invoke safety observation")
                         side_result["heldInvoke"] = replay_held_invoke(output, label, safety[held_key], origins[held_key],
                                                                       wire, originals, lifetime, journal)
+                    boundary_interval = None
                     boundary_rows = {key for key in stages if key.startswith("provider-boundaries/")}
                     if framework == "wpf" and profile == "primary":
                         unreadable = "candidate-safety/unreadable-selector"
@@ -1127,13 +1199,23 @@ def review_capture(output, source):
                         if unreadable in safety:
                             witnesses[unreadable] = safety[unreadable]
                         if witnesses or stamp.get("scope") == "qualification":
-                            side_result["providerBoundaries"] = replay_provider_boundary_stage(witnesses, origins, originals, journal, side)
+                            side_result["providerBoundaries"], boundary_interval = replay_provider_boundary_stage(
+                                witnesses, origins, originals, journal, side, wire=wire)
                     else:
                         require(not boundary_rows, "unexpected primary WPF provider boundary witness")
-                    replayed = (boundary_rows | selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
+                    named_stage, stale_stage = "tool:ui_invoke/idless-name", "candidate-safety/fallback-idless-stale"
+                    named_replayed = set()
+                    if framework == "wpf" and profile == "fallback" and (named_stage in stages or stamp.get("scope") == "qualification"):
+                        require(named_stage in stages, "missing fallback named invocation")
+                        side_result["fallbackIdless"] = replay_fallback_idless(stages[named_stage], journal, originals, wire=wire)
+                        named_replayed.add(named_stage)
+                        if side == "candidate":
+                            require(stale_stage in safety, "missing fallback stale named refusal")
+                            side_result["fallbackIdlessStale"] = replay_fallback_idless(safety[stale_stage], journal, originals, wire=wire, stale=True)
+                    replayed = (boundary_rows | named_replayed | selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
                                                                        qualifying=stamp.get("scope") == "qualification") |
                                 replay_read_rows(stages, journal, fixture, framework, profile, side,
-                                                 qualifying=stamp.get("scope") == "qualification"))
+                                                 qualifying=stamp.get("scope") == "qualification", boundary_interval=boundary_interval))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     if stamp.get("scope") == "qualification" and profile == "primary":
                         require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal)

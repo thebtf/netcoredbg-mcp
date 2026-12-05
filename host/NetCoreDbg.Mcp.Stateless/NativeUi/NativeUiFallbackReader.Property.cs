@@ -50,15 +50,18 @@ internal static partial class NativeUiFallbackReader
             return refusal;
         if (resolved.Outcome != SearchOutcome.Unique)
         {
+            if (textRead && resolved.Outcome == SearchOutcome.Missing && !resolved.RootMissing &&
+                !string.IsNullOrEmpty(request.RootId))
+                return NativeUiFallbackDiscovery.Respond(window, null, "timed out");
+            if (resolved.RootMissing)
+                criteria = NativeUiFallbackDiscovery.CriteriaText(request.RootId, null, null);
             var reason = resolved.Outcome == SearchOutcome.Ambiguous
                 ? NativeUiFallbackDiscovery.AmbiguousReason(criteria, resolved.Matches)
                 : NativeUiFallbackDiscovery.NotFoundReason(criteria);
-            // The released backend raises here, so a property read reports the raised
-            // text inside the blocked selector and a text read reports it as an error.
-            return textRead
-                ? NativeUiFallbackDiscovery.Respond(window, null, reason)
-                : NativeUiFallbackDiscovery.Respond(window, NativeUiPropertyContract.SelectorBlocked(selector,
-                    new JsonObject { ["status"] = "BLOCKED", ["reason"] = reason }), null);
+            if (textRead && resolved.Outcome == SearchOutcome.Ambiguous)
+                return NativeUiFallbackDiscovery.Respond(window, null, reason);
+            return NativeUiFallbackDiscovery.Respond(window, NativeUiPropertyContract.SelectorBlocked(selector,
+                new JsonObject { ["status"] = "BLOCKED", ["reason"] = reason }), null);
         }
 
         var element = resolved.Element!;
@@ -128,7 +131,7 @@ internal static partial class NativeUiFallbackReader
                             NativeUiFallbackDiscovery.AmbiguousReason(
                                 NativeUiFallbackDiscovery.CriteriaText(rootId, null, null), root.Matches)));
                 case SearchOutcome.Missing:
-                    return new ResolvedElement(SearchOutcome.Missing, null, 0, null);
+                    return new ResolvedElement(SearchOutcome.Missing, null, 0, null, RootMissing: true);
                 default:
                     scope = root.Element!;
                     break;
@@ -232,5 +235,5 @@ internal static partial class NativeUiFallbackReader
     }
 
     private readonly record struct ResolvedElement(
-        SearchOutcome Outcome, IUIAutomationElement? Element, int Matches, JsonObject? Response);
+        SearchOutcome Outcome, IUIAutomationElement? Element, int Matches, JsonObject? Response, bool RootMissing = false);
 }

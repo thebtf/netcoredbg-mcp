@@ -334,7 +334,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         var mode = _request.Mode ?? NativeUiActionContract.ReplaceMode;
 
         var targets = NativeUiLegacyDiscoveryCommand.ActionSelectionTargets(container, _process.Id, windows, main);
-        if (targets.Count == 0)
+        if (targets.Count == 0 && requested.Length != 0)
             return Unsupported(container);
 
         foreach (var index in requested)

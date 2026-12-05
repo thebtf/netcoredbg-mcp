@@ -692,6 +692,9 @@ async def selector_reads(wire, recorder, directory, main, decoy, expected_text, 
 # ── one peer ─────────────────────────────────────────────────────────────────────
 
 
+FALLBACK_PROPERTY_MISS_ALIASES = ("Text", "Value", "ValueText")
+
+
 async def journey(
     wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False, reference_empty_probe=False, boundaries_only=False, reference_site_packages=None
 ) -> Recorder:
@@ -711,6 +714,7 @@ async def journey(
     boundary_cases = framework == "wpf" and not fallback and (assembled or boundaries_only)
     require(not boundaries_only or boundary_cases, "boundary diagnostic requires the primary WPF fixture")
     terminal_hold = assembled and framework == "wpf" and side == "candidate" and not fallback
+    fallback_idless = assembled and framework == "wpf" and fallback
     held_invoke = uuid4().hex if invoke_reply_loss or terminal_hold else None
     oracle = Oracle(oracle_dir)
     recorder = Recorder(framework, side, "fallback" if fallback else "primary")
@@ -726,11 +730,12 @@ async def journey(
             "cwd": str(fixture_dll.parent),
             "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_PATTERNS": "1",
                     "NATIVE_DISCOVERY_PATTERN_PRESELECT": "1" if fallback or selectors_only or pattern_edges or assembled or action_repair or boundaries_only else "0",
+                    **({"NATIVE_DISCOVERY_EMPTY_SELECTION_WITNESS": "1"} if boundary_cases else {}),
                     **({"NATIVE_DISCOVERY_SELECTOR_FAULT": "1"} if boundary_cases and side == "candidate" else {}),
                     "NATIVE_DISCOVERY_PATTERN_DUPLICATES": "1" if duplicate_ids else "0",
                     "NATIVE_DISCOVERY_PATTERN_EDGES": "1" if pattern_edges or wpf_gaps or held_invoke or assembled or action_repair else "0",
                     **({"NATIVE_DISCOVERY_HELD_INVOKE": held_invoke} if held_invoke else {}),
-                    "NATIVE_DISCOVERY_IDLESS": "1" if idless or terminal_hold else "0",
+                    "NATIVE_DISCOVERY_IDLESS": "1" if idless or terminal_hold or fallback_idless else "0",
                     **({"NATIVE_DISCOVERY_SELECTION_WITNESS": "1"}
                        if action_repair or (assembled and framework == "winforms" and not fallback) else {}),
                     "NATIVE_DISCOVERY_EMPTY_READ": "1" if assembled or action_repair or selectors_only in ("provider-read-gaps", "provider-read-repair") else "0"},
@@ -762,6 +767,11 @@ async def journey(
 
     # ── positive: both tools over the fixture's own marker ───────────────────────
     decoy = DecoyOracle(decoy_dir)
+    if fallback_idless:
+        await patterns.observe_fallback_idless(wire, recorder, oracle_dir, main_state, decoy)
+        bound = await call(wire, "get_debug_state")
+        require(bound.error is None and bound.body.get("debuggeePid") == main_state["pid"],
+                f"{side} lost the selected-row receiver after the first invoke")
     if boundaries_only:
         await patterns.observe_provider_boundaries(wire, recorder, oracle_dir, main_state, decoy, edges=False)
         return recorder
@@ -970,6 +980,16 @@ async def journey(
         [absent],
     )
 
+    if assembled and fallback:
+        for alias in FALLBACK_PROPERTY_MISS_ALIASES:
+            alias_miss = await call(wire, "ui_property",
+                                    {"action": "read", "property": alias, "automation_id": ABSENT_AUTOMATION_ID})
+            require_envelope(alias_miss, "running")
+            facts = property_facts(alias_miss)
+            require(facts["status"] == "BLOCKED" and facts == absent_facts,
+                    f"{alias} property miss did not preserve the fallback blocked result")
+            recorder.record(f"tool:ui_property/miss-{alias.lower()}", "missing text-family property returns blocked data", facts, [alias_miss])
+
     absent_text = await call(wire, "ui_read_text", {"automation_id": ABSENT_AUTOMATION_ID})
     absent_text_facts = text_facts(absent_text)
     require(
@@ -1025,6 +1045,8 @@ async def journey(
         await patterns.observe_foreign_invoke(wire, recorder, oracle_dir, main_state, decoy)
     if assembled and side == "candidate" and framework == "winforms" and not fallback:
         await patterns.observe_hidden_root(wire, recorder, oracle_dir, main_state, decoy)
+    if fallback_idless and side == "candidate":
+        await patterns.observe_fallback_idless(wire, recorder, oracle_dir, main_state, decoy, stale=True)
     if terminal_hold:
         await patterns.observe_idless(wire, recorder, oracle_dir, main_state, decoy, assembled=True)
         await patterns.observe_duplicate_actions(wire, recorder, oracle_dir, main_state, decoy, late=True)

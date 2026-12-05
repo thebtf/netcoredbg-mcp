@@ -86,6 +86,12 @@ internal sealed class PatternScene
         panel.Children.Add(tree);
         panel.Children.Add(_range);
         panel.Children.Add(_list);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_EMPTY_SELECTION_WITNESS") == "1")
+        {
+            var empty = new EmptySelectionList { Height = 24 };
+            AutomationProperties.SetAutomationId(empty, "PatternEmptyList");
+            panel.Children.Add(empty);
+        }
         if (NativeDiscoveryFixture.PatternCounters.EdgeSceneEnabled)
         {
             var tri = new CheckBox { Content = "Three states", IsThreeState = true, IsChecked = true };
@@ -115,6 +121,16 @@ internal sealed class PatternScene
     }
 
     internal void ExpandBranch() => _branch.IsExpanded = true;
+
+    private sealed class EmptySelectionList : ListBox
+    {
+        protected override AutomationPeer OnCreateAutomationPeer() => new EmptySelectionPeer(this);
+
+        private sealed class EmptySelectionPeer(ListBox owner) : ListBoxAutomationPeer(owner)
+        {
+            protected override List<AutomationPeer> GetChildrenCore() => [];
+        }
+    }
 
     private sealed class HeldInvokeButton(string oracle, Guid token) : Button
     {
