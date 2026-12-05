@@ -882,7 +882,7 @@ async def inspect_owned_patterns(bound):
     return json.loads(result.stdout)
 
 
-async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, assembled=False):
+async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_envelope, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, assembled=False, named_only=False):
     oracle = PatternOracle(directory, recorder.framework, edges=assembled)
     oracle.sequence = read_observation(directory)["seq"]
     previous = await oracle.sample(bound, wire.next_id)
@@ -896,12 +896,13 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     facts = {tool: [] for tool in tools}
     owned_patterns = None
     if not selection_only and not pins_only and not controls_only:
-        cases = [{"automation_id": "PatternInvoke"}]
+        cases = ([{"name": "Pattern action"}, {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}]
+                 if named_only else [{"automation_id": "PatternInvoke"}])
         if assembled:
             owned_patterns = await inspect_owned_patterns(bound)
             witness_log(directory, "owned-provider-patterns", owned_patterns, next_request=wire.next_id)
             require_invoke_window(owned_patterns, bound)
-        if invoke_only or assembled:
+        if not named_only and (invoke_only or assembled):
             cases += [{"name": "Pattern action"},
                       {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
                       {"xpath": "//*[@AutomationId='PatternInvoke']"}]
@@ -929,7 +930,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     if not invoke_only and not controls_only:
         previous = await observe_selection(wire, oracle, bound, previous, calls, facts, fallback, recorder.side,
                                            check_envelope, recorder.framework, assembled=assembled)
-    if recorder.side == "candidate" and (invoke_only or (assembled and recorder.framework != "wpf")):
+    if not named_only and recorder.side == "candidate" and (invoke_only or (assembled and recorder.framework != "wpf")):
         marker = {"automation_id": "PatternInvoke"}
         found = await call(wire, "ui_find_element", marker)
         initial = await oracle.sample(bound, wire.next_id)

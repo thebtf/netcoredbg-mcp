@@ -87,9 +87,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             var expectedElementId = observed
                 ? ((JsonArray)expected!["elementRuntimeId"]!).Select(value => value!.GetValue<int>()).ToArray()
                 : null;
-            var resolution = Resolve(root, automationId, pid, selectionMode, expectedElementId);
-            if (namedSelector is not null && !NamedMatch(automation, root, pid, handle, namedSelector, expectedElementId!))
-                return Refused("UI_INVOKE_TARGET_CHANGED");
+            var resolution = Resolve(automation, root, automationId, pid, selectionMode, expectedElementId, handle, namedSelector);
             if (resolution.Outcome != GuardedSelectorOutcome.Unique)
                 return SelectorRefusal(resolution.Outcome, selectionMode);
             var element = resolution.Element!;
@@ -141,14 +139,12 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             var root = _automation.FromHandle(_hwnd);
             if (!IsRootBound(root, _process.Id, _hwnd) || !ReadActionRuntimeId(root, _selectionMode).SequenceEqual(_rootRuntimeId))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
-            var resolution = Resolve(root, _automationId, _process.Id, _selectionMode, _elementRuntimeId);
+            var resolution = Resolve(_automation, root, _automationId, _process.Id, _selectionMode, _elementRuntimeId, _hwnd, _namedSelector);
             if (resolution.Outcome != GuardedSelectorOutcome.Unique)
                 return SelectorRefusal(resolution.Outcome, _selectionMode);
             var element = resolution.Element!;
             if (!ReadActionRuntimeId(element, _selectionMode).SequenceEqual(_elementRuntimeId) ||
                 (_selectionMode != SelectionMode.Legacy && !HasExpectedAutomationId(element, _automationId)))
-                return Refused("UI_INVOKE_TARGET_CHANGED");
-            if (_namedSelector is not null && !NamedMatch(_automation, root, _process.Id, _hwnd, _namedSelector, _elementRuntimeId))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
             if (!element.Patterns.Invoke.TryGetPattern(out var pattern))
                 return Refused("UI_INVOKE_PATTERN_UNSUPPORTED");
@@ -186,8 +182,15 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     public void Dispose() => _process.Dispose();
 
     private static GuardedSelectorResolution Resolve(
-        AutomationElement root, string automationId, int pid, SelectionMode mode, int[]? expectedRuntimeId)
+        UIA3Automation automation, AutomationElement root, string automationId, int pid, SelectionMode mode, int[]? expectedRuntimeId,
+        IntPtr hwnd, JsonObject? namedSelector)
     {
+        if (namedSelector is not null)
+        {
+            var element = NativeUiLegacyDiscoveryCommand.ResolveNamedInvoke(automation, root, pid, hwnd, namedSelector);
+            return new GuardedSelectorResolution(element is null ? GuardedSelectorOutcome.Missing : GuardedSelectorOutcome.Unique,
+                element, element is null ? 0 : 1, null);
+        }
         if (mode == SelectionMode.Legacy)
             return ElementCommands.ResolveUniqueBoundElement(
                 root, new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes, requireReadableAutomationId: true);
@@ -324,10 +327,6 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         (observedId == "" ? args["automation_id"] is null && args["xpath"] is null :
             ElementCommands.IsValidGuardedSelectorText(observedId) && (args["automation_id"] is null || ReadString(args, "automation_id") == observedId)) &&
         ReadString(args, "name") is { } name && ElementCommands.IsValidGuardedSelectorText(name);
-
-    private static bool NamedMatch(UIA3Automation automation, AutomationElement root, int pid, IntPtr hwnd, JsonObject selector, int[] expected) =>
-        NativeUiLegacyDiscoveryCommand.ResolveNamedInvoke(automation, root, pid, hwnd, selector) is { } match &&
-        ReadRuntimeId(match).AsSpan().SequenceEqual(expected);
 
     private static bool IsExpectation(JsonNode? node) => node is JsonObject expected && expected.Count == 4 &&
         expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId" or "elementRuntimeId") &&
