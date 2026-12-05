@@ -14,13 +14,19 @@ internal sealed partial class NativeUiActionCommand
     private const uint DialogRootAncestor = 2; // GA_ROOT
     private const string FileNameComboId = "1148";
     private const string ShellFileNameHostId = "FileNameControlHost";
-    private const string ShellFileNameEditId = "1001";
+    private const int ShellFileNameEditId = 1001;
+    private const string ShellFileNameEditAutomationId = "1001";
+    private const uint DialogWmSetText = 0x000C;
+    private const uint DialogWmGetText = 0x000D;
+    private const uint DialogSmtoAbortIfHung = 0x0002;
+    private const uint DialogSmtoErrorOnExit = 0x0020;
+    private const uint DialogEditTimeoutMs = 1_000;
     private const string StandardAcceptId = "1";
     private const int DialogCloseTimeoutMs = 1_000;
     private const int DialogObservationIntervalMs = 40;
 
     private sealed record DialogTarget(IntPtr Hwnd, int[] RuntimeId, DialogControl Combo, DialogControl Field,
-        DialogControl Button, string FileNameHostId, bool UsesCombo, bool UsesStandardButton);
+        DialogControl Button, string FileNameHostId, bool UsesCombo, bool UsesStandardButton, uint NativeEditThread);
 
     private sealed record DialogControl(IntPtr Hwnd, int[] RuntimeId);
 
@@ -65,8 +71,20 @@ internal sealed partial class NativeUiActionCommand
             if (before is null || !FileDialogControlsHold(before, target, windows, pid, _hwnd) || !OwnerHolds(root))
                 return DialogTargetRefusal("file-dialog-commit-controls");
 
+            var usesNativeEdit = target.FileNameHostId == ShellFileNameHostId;
+            if (usesNativeEdit && !ShellFileNameEditHolds(target, pid))
+                return DialogTargetRefusal("file-dialog-native-filename-edit");
+
             attempted = true;
-            before.Value.SetValue(path);
+            if (usesNativeEdit)
+            {
+                if (FileDialogSendText(target.Field.Hwnd, DialogWmSetText, UIntPtr.Zero, path,
+                        DialogSmtoAbortIfHung | DialogSmtoErrorOnExit, DialogEditTimeoutMs, out var setResult) == IntPtr.Zero ||
+                    setResult != new UIntPtr(1u))
+                    return Unknown();
+            }
+            else
+                before.Value.SetValue(path);
 
             if (!NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd))
                 return Unknown();
@@ -76,7 +94,11 @@ internal sealed partial class NativeUiActionCommand
                 ResolveFileDialog(windows, pid, _hwnd, _request.AcceptButton!, out var after) is not null ||
                 after is null || !IsEnabledDialogControl(after.Button) || !NoOtherOwnedDialogWindow(_hwnd, target.Hwnd) ||
                 !FileDialogControlsHold(after, target, windows, pid, _hwnd) || !OwnerHolds(currentOwner) ||
+                (usesNativeEdit && (!ShellFileNameEditHolds(target, pid) || !ShellFileNameTextMatches(target.Field.Hwnd, path))) ||
                 !after.Value.Value.TryGetValue(out var observed) || !RepresentsRequestedDialogPath(path, observed) ||
+                (usesNativeEdit && (!NoOtherOwnedDialogWindow(_hwnd, target.Hwnd) ||
+                    !FileDialogControlsHold(after, target, windows, pid, _hwnd) || !OwnerHolds(currentOwner) ||
+                    !ShellFileNameEditHolds(target, pid))) ||
                 FileDialogGetOwner(target.Hwnd, DialogOwnerRelationship) != _hwnd ||
                 !NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd))
                 return Unknown();
@@ -90,7 +112,8 @@ internal sealed partial class NativeUiActionCommand
             {
                 ["completed"] = true,
                 ["path"] = path,
-                ["editMethod"] = target.UsesCombo ? $"set_value(id={target.FileNameHostId})" :
+                ["editMethod"] = usesNativeEdit ? $"wm_settext(edit id={ShellFileNameEditId} within id={ShellFileNameHostId})" :
+                    target.UsesCombo ? $"set_value(id={target.FileNameHostId})" :
                     $"set_value(edit within id={target.FileNameHostId})",
                 ["buttonMethod"] = target.UsesStandardButton ? "invoke(id=1)" : $"invoke(name={_request.AcceptButton})",
             });
@@ -156,7 +179,7 @@ internal sealed partial class NativeUiActionCommand
                 }
                 else if (insideCombo && type == ControlType.Edit &&
                     (candidateHostId != ShellFileNameHostId ||
-                        element.Properties.AutomationId.ValueOrDefault == ShellFileNameEditId && element.ClassName == "Edit") &&
+                        element.Properties.AutomationId.ValueOrDefault == ShellFileNameEditAutomationId && element.ClassName == "Edit") &&
                     ReadWritableDialogValue(element) is { } writable)
                 {
                     candidateEdit = element;
@@ -211,9 +234,15 @@ internal sealed partial class NativeUiActionCommand
         if (button is null) return DialogTargetRefusal("file-dialog-no-requested-button");
         if (!button.Patterns.Invoke.TryGetPattern(out var invoke))
             return Refused(NativeUiActionContract.RefusedPatternUnsupported);
-        var target = new DialogTarget(ElementCommands.SafeHandle(dialog), NativeUiInvokeCommand.ReadRuntimeId(dialog),
-            CaptureDialogControl(combo!), CaptureDialogControl(field!), CaptureDialogControl(button),
-            fileNameHostId!, ReferenceEquals(combo, field), usesStandardButton);
+        var dialogHwnd = ElementCommands.SafeHandle(dialog);
+        var fieldControl = CaptureDialogControl(field!);
+        var nativeEditThread = fileNameHostId == ShellFileNameHostId
+            ? GetShellFileNameEditThread(fieldControl.Hwnd, dialogHwnd, pid) : 0;
+        if (fileNameHostId == ShellFileNameHostId && nativeEditThread == 0)
+            return DialogTargetRefusal("file-dialog-native-filename-edit");
+        var target = new DialogTarget(dialogHwnd, NativeUiInvokeCommand.ReadRuntimeId(dialog),
+            CaptureDialogControl(combo!), fieldControl, CaptureDialogControl(button),
+            fileNameHostId!, ReferenceEquals(combo, field), usesStandardButton, nativeEditThread);
         selected = new DialogFields(dialog, combo!, field!, button, value!, invoke, target);
         return null;
     }
@@ -229,6 +258,7 @@ internal sealed partial class NativeUiActionCommand
         List<AutomationElement> windows, int pid, IntPtr ownerHwnd) =>
         fields.Target.Hwnd == expected.Hwnd && fields.Target.UsesCombo == expected.UsesCombo &&
         fields.Target.FileNameHostId == expected.FileNameHostId &&
+        fields.Target.NativeEditThread == expected.NativeEditThread &&
         fields.Target.UsesStandardButton == expected.UsesStandardButton &&
         IsOwnedFileDialog(fields.Root, expected.Hwnd, pid, ownerHwnd) &&
         DialogControlHolds(fields.Combo, expected.Combo, fields.Root, expected, windows, pid) &&
@@ -259,6 +289,30 @@ internal sealed partial class NativeUiActionCommand
     private static bool IsDialogNativeContent(IntPtr hwnd, IntPtr dialog, int pid) =>
         FileDialogGetAncestor(hwnd, DialogRootAncestor) == dialog &&
         ElementCommands.GetWindowThreadProcessId(hwnd, out var nativePid) != 0 && nativePid == (uint)pid;
+
+    private static uint GetShellFileNameEditThread(IntPtr field, IntPtr dialog, int pid)
+    {
+        if (field == IntPtr.Zero || field == dialog || FileDialogGetAncestor(field, DialogRootAncestor) != dialog ||
+            FileDialogGetControlId(field) != ShellFileNameEditId) return 0;
+        var thread = ElementCommands.GetWindowThreadProcessId(field, out var fieldPid);
+        if (thread == 0 || fieldPid != (uint)pid ||
+            ElementCommands.GetWindowThreadProcessId(dialog, out var dialogPid) != thread || dialogPid != fieldPid)
+            return 0;
+        var name = new StringBuilder(16);
+        return FileDialogGetClassName(field, name, name.Capacity) == 4 && name.ToString() == "Edit" ? thread : 0;
+    }
+
+    private static bool ShellFileNameEditHolds(DialogTarget target, int pid) =>
+        target.NativeEditThread != 0 && GetShellFileNameEditThread(target.Field.Hwnd, target.Hwnd, pid) == target.NativeEditThread;
+
+    private static bool ShellFileNameTextMatches(IntPtr hwnd, string path)
+    {
+        // Leave room for one extra character so a longer value cannot match through truncation.
+        var text = new StringBuilder(path.Length + 2);
+        return FileDialogReadText(hwnd, DialogWmGetText, new UIntPtr((uint)text.Capacity), text,
+                   DialogSmtoAbortIfHung | DialogSmtoErrorOnExit, DialogEditTimeoutMs, out var copied) != IntPtr.Zero &&
+               copied == new UIntPtr((uint)path.Length) && RepresentsRequestedDialogPath(path, text.ToString());
+    }
 
     private static IValuePattern? ReadWritableDialogValue(AutomationElement element) =>
         IsEnabledDialogControl(element) && element.Patterns.Value.TryGetPattern(out var value) &&
@@ -349,6 +403,17 @@ internal sealed partial class NativeUiActionCommand
 
     [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int FileDialogGetClassName(IntPtr hwnd, StringBuilder name, int count);
+
+    [DllImport("user32.dll", EntryPoint = "GetDlgCtrlID", ExactSpelling = true)]
+    private static extern int FileDialogGetControlId(IntPtr hwnd);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr FileDialogSendText(IntPtr hwnd, uint message, UIntPtr wParam, string text,
+        uint flags, uint timeout, out UIntPtr result);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr FileDialogReadText(IntPtr hwnd, uint message, UIntPtr wParam, [Out] StringBuilder text,
+        uint flags, uint timeout, out UIntPtr result);
 
     [DllImport("user32.dll", EntryPoint = "IsWindow")]
     [return: MarshalAs(UnmanagedType.Bool)]
