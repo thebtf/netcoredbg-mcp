@@ -922,7 +922,6 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         _attachFrameWritten = true;
         _attachStreamUncertain = false;
         var replyLifetime = _attachReplyLifetime?.Token ?? CancellationToken.None;
-        var configurationAccepted = true;
         try
         {
             if (_supportsConfigurationDone)
@@ -935,12 +934,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _attachStreamUncertain = false;
                 try
                 {
-                    configurationAccepted = (await configuration.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false)).Success;
+                    var response = await configuration.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false);
+                    if (!response.Success) throw new InvalidDataException("The debugger refused configurationDone.");
                 }
                 finally { RemovePending(configuration); }
             }
             var attachResponse = await attach.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false);
-            if (!configurationAccepted) throw new InvalidDataException("The debugger refused configurationDone.");
             if (!attachResponse.Success) throw new DapLaunchRefusedException();
             if (!AttachTargetCurrent()) throw new InvalidOperationException("The requested process or its endpoints changed during attach.");
             lock (_stateGate)

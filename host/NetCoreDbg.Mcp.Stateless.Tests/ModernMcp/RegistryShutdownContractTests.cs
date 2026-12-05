@@ -3863,7 +3863,7 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
-    public async Task LegacyAttach_ConfigurationRefused_RetainsUnconfirmedOwner()
+    public async Task LegacyAttach_ConfigurationRefusedWithoutAttachReply_SendsOnePassiveDisconnect()
     {
         if (!OperatingSystem.IsWindows()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(
@@ -3871,23 +3871,64 @@ public sealed class RegistryShutdownContractTests
             outputScript: new JsonObject { ["configurationDoneRefused"] = true });
         harness.EnableLegacyCompat();
         using var target = harness.Fixture.StartOwnedTarget();
+        var targetStart = target.StartTime.ToUniversalTime();
+        const string releaseVariable = "CONTROLLED_DAP_CONFIGURATION_REFUSAL_RELEASE";
+        var previousRelease = Environment.GetEnvironmentVariable(releaseVariable);
+        var release = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "configuration-refusal.release");
+        using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        Task<CallToolResult>? attach = null;
         try
         {
-            var result = Content(await harness.CallLegacyAsync("attach_debug",
-                new JsonObject { ["process_id"] = target.Id }, "attach-config-refused"));
-            Assert.False(string.IsNullOrWhiteSpace(result["error"]?.GetValue<string>()));
+            Environment.SetEnvironmentVariable(releaseVariable, release);
+            attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id },
+                "attach-config-refused", caller.Token);
+            await harness.Fixture.WaitForTranscriptKindAsync("configuration-refusal-held", readiness.Token);
+            var ready = await harness.Fixture.ReadTranscriptAsync();
+            var attachRequest = Assert.Single(ready, static entry => entry.Kind == "request" && entry.Command == "attach");
+            var configurationRequest = Assert.Single(ready, static entry => entry.Kind == "request" && entry.Command == "configurationDone");
+            Assert.Equal(target.Id, JsonNode.Parse(attachRequest.RawPayload!)!["arguments"]?["processId"]?.GetValue<int>());
+            Assert.DoesNotContain(ready, static entry => entry.Kind == "response" && entry.Command is "attach" or "configurationDone");
+
+            await File.WriteAllTextAsync(release, string.Empty);
+            using var observation = new CancellationTokenSource(ObservationTimeout);
+            await harness.Fixture.WaitForDapResponseAsync("configurationDone", Assert.IsType<int>(configurationRequest.Sequence), observation.Token);
+            var response = Assert.Single(await harness.Fixture.ReadTranscriptAsync(),
+                static entry => entry.Kind == "response" && entry.Command == "configurationDone");
+            Assert.False(JsonNode.Parse(response.RawPayload!)!["success"]?.GetValue<bool>());
+
+            var result = Content(await attach.WaitAsync(observation.Token));
+            Assert.Equal("Attach outcome and cleanup are unconfirmed; do not retry automatically.", result["error"]?.GetValue<string>());
+            Assert.Equal("unknown", result["state"]?.GetValue<string>());
             Assert.Null(result["data"]);
+            await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
+            var token = harness.LegacySessionId;
+            var slot = harness.OwnedSlot(token);
+            Assert.NotNull(slot);
+
+            var stop = Content(await harness.CallLegacyAsync("stop_debug", new JsonObject(), "attach-config-stop").WaitAsync(ObservationTimeout));
+            Assert.Equal("CLR detach is unconfirmed; the attach owner is retained until safe cleanup.", stop["error"]?.GetValue<string>());
+            Assert.Same(slot, harness.OwnedSlot(token));
             Assert.False(target.HasExited);
+            using var currentTarget = Process.GetProcessById(target.Id);
+            Assert.Equal(targetStart, currentTarget.StartTime.ToUniversalTime());
+
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
+            Assert.Null(harness.OwnedSlot(token));
             var transcript = await harness.Fixture.ReadTranscriptAsync();
-            Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "attach");
             var detach = JsonNode.Parse(Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect").RawPayload!)!;
+            Assert.False(detach["arguments"]?["restart"]?.GetValue<bool>());
             Assert.False(detach["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
-            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
+            Assert.DoesNotContain(transcript, static entry =>
+                (entry.Kind == "request" && entry.Command == "terminate") || (entry.Kind == "response" && entry.Command == "attach"));
         }
         finally
         {
+            Environment.SetEnvironmentVariable(releaseVariable, previousRelease);
+            caller.Cancel();
             await FixtureProcess.StopOwnedTargetAsync(target);
-            await Record.ExceptionAsync(async () => await harness.CallLegacyAsync("stop_debug", new JsonObject(), "attach-config-cleanup"));
+            if (attach is not null) await Record.ExceptionAsync(() => attach.WaitAsync(ObservationTimeout));
         }
     }
 

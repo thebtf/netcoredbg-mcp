@@ -146,12 +146,16 @@ public static class ScreenshotCommands
         }
     }
 
-    internal static LosslessPngCapture CaptureLosslessPng(IntPtr hwnd, bool rejectProbablyBlack = false)
+    internal static LosslessPngCapture CaptureLosslessPng(IntPtr hwnd, bool rejectProbablyBlack = false,
+        (uint ProcessId, int Width, int Height)? admittedRaster = null)
     {
         if (hwnd == IntPtr.Zero)
             throw new ArgumentException("Target HWND must be non-zero.", nameof(hwnd));
 
         var before = ReadCaptureSnapshot(hwnd);
+        if (admittedRaster is { } admitted &&
+            (before.ProcessId != admitted.ProcessId || before.RasterWidth != admitted.Width || before.RasterHeight != admitted.Height))
+            throw new InvalidOperationException("Observed raster changed before capture.");
         var bitmap = CaptureBitmapWithPrintWindow(hwnd, before.RasterWidth, before.RasterHeight)
             ?? throw new InvalidOperationException("Evidence capture requires a PrintWindow raster");
         using (bitmap)
