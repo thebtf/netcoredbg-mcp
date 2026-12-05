@@ -892,6 +892,7 @@ async def observe_avalonia_selection(wire, recorder, oracle, bound, before, chec
     recorder.record("tool:ui_select_items", "Avalonia replacement checked against the owned list",
                     {"changed": after["selected"] == [0], "refusal": result.error,
                      "before": before, "after": after}, [result])
+    require(result.error is None, "Avalonia selection must change the real owned list")
 
 
 def require_selection_witness(sample, expected):

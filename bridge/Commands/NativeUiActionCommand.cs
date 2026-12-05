@@ -472,9 +472,14 @@ internal sealed class NativeUiActionCommand : IDisposable
         bool ContainerCurrent() => ElementHolds(main, container, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId, windows) &&
             NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd);
 
-        bool BelongsToContainer(ISelectionItemPattern pattern) => pattern.SelectionContainer.TryGetValue(out var owner) &&
-            owner is not null && owner.Properties.ProcessId.TryGetValue(out var pid) && pid == _process.Id &&
-            NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId);
+        bool BelongsToContainer(ISelectionItemPattern pattern)
+        {
+            var owner = pattern is FlaUI.UIA3.Patterns.SelectionItemPattern current
+                ? _automation.WrapNativeElement(current.NativePattern.CurrentSelectionContainer)
+                : null;
+            return owner is not null && owner.Properties.ProcessId.TryGetValue(out var pid) && pid == _process.Id &&
+                NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId);
+        }
 
         bool CheckAggregate(bool beforeDispatch, bool original = false)
         {
