@@ -105,17 +105,21 @@ def test_two_occurrences_inside_one_stage_cannot_share_a_named_selector_sample()
                         marks, bound, fixture_journal=fixture)
 
 
-@pytest.mark.parametrize("gap", [None, "reopened", "outside"])
+@pytest.mark.parametrize("gap", [None, "reopened", "outside", "unacknowledged-stop", "running-stop"])
 def test_only_one_bound_launch_and_stop_can_supply_a_provider_observation(gap):
     start = exchange(5)
     start["request"]["params"] = {"name": "start_debug", "arguments": {"pre_build": False}}
     start["response"]["result"] = {"structuredContent": {"data": {"success": True}}}
     stop = exchange(11)
     stop["request"]["params"] = {"name": "stop_debug", "arguments": {}}
-    stop["response"]["result"] = {"structuredContent": {"state": "idle"}}
+    stop["response"]["result"] = {"structuredContent": {"state": "idle", "data": {"success": True}}}
     originals = {5: start, 10: exchange(10), 11: stop}
     origins = {"tool:ui_set_value": {"requestIds": [10], "firstRequest": 10, "nextStageRequest": 11}}
-    if gap == "reopened":
+    if gap == "unacknowledged-stop":
+        stop["response"]["result"]["structuredContent"]["data"]["success"] = False
+    elif gap == "running-stop":
+        stop["response"]["result"]["structuredContent"]["state"] = "running"
+    elif gap == "reopened":
         originals[12] = deepcopy(start)
         originals[12]["request"]["id"] = 12
         originals[12]["response"]["id"] = 12

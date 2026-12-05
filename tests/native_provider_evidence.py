@@ -61,7 +61,8 @@ def require_single_lifetime(originals, origins):
             continue
         require(tool not in controls, f"multiple {tool} calls in one provider cell")
         reply = Call(tool, params.get("arguments", {}), pair["request"], pair["response"])
-        require(not reply.error and (tool != "start_debug" or reply.body.get("success") is True),
+        require(not reply.error and reply.body.get("success") is True
+                and (tool != "stop_debug" or reply.envelope.get("state") == "idle"),
                 f"provider lifetime {tool} failed")
         controls[tool] = ident
     require(set(controls) == {"start_debug", "stop_debug"}, "expected one launched and stopped target")
