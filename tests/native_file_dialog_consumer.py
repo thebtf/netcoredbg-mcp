@@ -13,6 +13,7 @@ from .native_window_read_pair import run
 
 TOOL = "ui_file_dialog"
 TITLE = "Discovery File Dialog"
+PREFILLED = "not-the-requested-file.txt"
 PROFILE = {"NATIVE_DISCOVERY_FILE_DIALOGS": "1"}
 FILES = {"open": ("dialog-open-input.txt", "markerRead", "ncd-034-open-input"),
          "save": ("dialog-save-output.txt", "markerWritten", "ncd-034-save-output")}
@@ -102,17 +103,31 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, prob
         args = {"path": path} if kind == "open" else {"path": path, "accept_button": "Save"}
         answer = await call(wire, TOOL, args)
         phase = "closed" if not answer.error else ("open", "closed")
-        closed = await own.command(wire, "sample-file-dialog", phase, f"{kind}:after", retain_receiver_error=probe)
+        closed = await own.command(wire, "sample-file-dialog", phase, f"{kind}:after",
+                                   retain_receiver_error=probe or side == "reference")
         if probe and kind == "open":
             require(closed.get("phase") == "closed", "the frozen Open did not close; no next dialog can be admitted")
             continue  # Raw frames and the actual returned path are retained, not graded as a success.
         require(not answer.error, f"{side} refused {kind}: {answer.error}")
+        key = f"tool:{TOOL}" if probe or kind == "open" else f"{TOOL}/save"
+        if side == "reference" and not probe and closed.get("outcome") == "rejected":
+            require(closed.get("dialogResult") is True and closed.get("dialogDestroyed") is True and
+                    closed.get("fileOkCount") == 1 and opened["generation"] == closed["generation"] and
+                    opened["dialogHandle"] == closed["dialogHandle"] and closed.get("acceptedPath") is None and
+                    closed.get("returnedPath") == str(oracle_dir / "file-dialog-data" / PREFILLED) and
+                    closed.get("markerRead") is None and closed.get("markerWritten") is None and
+                    answer.body.get("completed") is True and answer.body.get("path") == path,
+                    "the frozen returned-path failure is not the independently confirmed prefilled-file case")
+            recorder.record(key, f"Frozen {kind} accepted the wrong filename instead of the requested path",
+                            {"kind": kind, "accepted": False, "retainedDifference": "prefilled-file"}, [answer])
+            continue
         require_accepted(kind, path, opened, closed, answer.body)
         if side == "candidate":
-            require(answer.body["editMethod"] in ("set_value(id=1148)", "set_value(edit within id=1148)") and
+            require(answer.body["editMethod"] in ("set_value(id=1148)", "set_value(edit within id=1148)",
+                                                  "set_value(edit within id=FileNameControlHost)") and
                     answer.body["buttonMethod"] in ("invoke(id=1)", f"invoke(name={kind.title()})"),
                     "native dialog did not use the bounded provider methods")
-        recorder.record(f"tool:{TOOL}" if probe or kind == "open" else f"{TOOL}/save", f"The real dialog accepted the exact {kind} path",
+        recorder.record(key, f"The real dialog accepted the exact {kind} path",
                         {"kind": kind, "accepted": True, "observedMarker": closed[FILES[kind][1]]}, [answer])
 
     if side == "candidate" and not probe:
@@ -143,9 +158,26 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, prob
     return recorder
 
 
+def compare_dialogs(reference, candidate, tools):
+    require(tuple(tools) == (TOOL,), "unexpected dialog evidence contract")
+    keys = (f"tool:{TOOL}", f"{TOOL}/save")
+    require(set(reference.rows) == set(candidate.rows) == set(keys), "missing installed dialog observations")
+    paired = {}
+    for key in keys:
+        left, right = reference.rows[key], candidate.rows[key]
+        require(right["facts"]["accepted"] is True and left["facts"]["kind"] == right["facts"]["kind"],
+                "native acceptance is missing or belongs to another dialog kind")
+        require(left["facts"] == right["facts"] or left["facts"].get("retainedDifference") == "prefilled-file",
+                "unexplained dialog acceptance difference")
+        paired[key] = {"reference": left["facts"], "candidate": right["facts"],
+                       "referenceCalls": left["raw"], "candidateCalls": right["raw"]}
+    return paired
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", action="store_true", help="capture the frozen Open result and isolate Save")
     args = parser.parse_args()
+    options = {} if args.probe else {"compare_observations": compare_dialogs}
     run("NCD-034", (TOOL,), partial(journey, probe=args.probe), profiles=("primary",),
-        scope="file-dialog-probe" if args.probe else "file-dialogs", decoy_environment=PROFILE)
+        scope="file-dialog-probe" if args.probe else "file-dialogs", decoy_environment=PROFILE, **options)

@@ -103,7 +103,8 @@ async def capture_winforms10(peers, fixture, adapter, runtime, root, output, sta
 
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
         reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None,
-        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False, decoy_environment=None):
+        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False, decoy_environment=None,
+        compare_observations=compare_pair):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -422,7 +423,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         comparison = left.merge(right, ["provider-boundaries/first-match", "provider-boundaries/invalid-mode",
                                                         "provider-boundaries/empty-selection"])
                     else:
-                        comparison = compare_pair(sides["reference"], sides["candidate"], tools)
+                        comparison = compare_observations(sides["reference"], sides["candidate"], tools)
                     save(output / f"{cell}-comparison.json", comparison)
                     completed.add((profile, framework))
                 except ValueError as exc:

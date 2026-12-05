@@ -13,12 +13,14 @@ internal sealed partial class NativeUiActionCommand
     private const uint DialogOwnerRelationship = 4; // GW_OWNER
     private const uint DialogRootAncestor = 2; // GA_ROOT
     private const string FileNameComboId = "1148";
+    private const string ShellFileNameHostId = "FileNameControlHost";
+    private const string ShellFileNameEditId = "1001";
     private const string StandardAcceptId = "1";
     private const int DialogCloseTimeoutMs = 1_000;
     private const int DialogObservationIntervalMs = 40;
 
     private sealed record DialogTarget(IntPtr Hwnd, int[] RuntimeId, DialogControl Combo, DialogControl Field,
-        DialogControl Button, bool UsesCombo, bool UsesStandardButton);
+        DialogControl Button, string FileNameHostId, bool UsesCombo, bool UsesStandardButton);
 
     private sealed record DialogControl(IntPtr Hwnd, int[] RuntimeId);
 
@@ -88,7 +90,8 @@ internal sealed partial class NativeUiActionCommand
             {
                 ["completed"] = true,
                 ["path"] = path,
-                ["editMethod"] = target.UsesCombo ? "set_value(id=1148)" : "set_value(edit within id=1148)",
+                ["editMethod"] = target.UsesCombo ? $"set_value(id={target.FileNameHostId})" :
+                    $"set_value(edit within id={target.FileNameHostId})",
                 ["buttonMethod"] = target.UsesStandardButton ? "invoke(id=1)" : $"invoke(name={_request.AcceptButton})",
             });
         }
@@ -105,6 +108,7 @@ internal sealed partial class NativeUiActionCommand
         AutomationElement? dialog = null;
         AutomationElement? combo = null;
         AutomationElement? field = null;
+        string? fileNameHostId = null;
         IValuePattern? value = null;
         AutomationElement? button = null;
         bool usesStandardButton = false;
@@ -121,6 +125,7 @@ internal sealed partial class NativeUiActionCommand
             pending.Enqueue((window, false));
             var discovered = 1;
             AutomationElement? candidateCombo = null;
+            string? candidateHostId = null;
             AutomationElement? candidateEdit = null;
             IValuePattern? editValue = null;
             var edits = 0;
@@ -141,14 +146,18 @@ internal sealed partial class NativeUiActionCommand
                 if (type == ControlType.ComboBox)
                 {
                     if (!element.Properties.AutomationId.TryGetValue(out var id)) return SelectionRefusal("file-dialog-combo-id");
-                    if (id == FileNameComboId)
+                    if (id == FileNameComboId || id == ShellFileNameHostId && element.ClassName == "AppControlHost")
                     {
                         if (candidateCombo is not null) return Refused(NativeUiActionContract.RefusedAmbiguous);
                         candidateCombo = element;
+                        candidateHostId = id;
                         insideCombo = true;
                     }
                 }
-                else if (insideCombo && type == ControlType.Edit && ReadWritableDialogValue(element) is { } writable)
+                else if (insideCombo && type == ControlType.Edit &&
+                    (candidateHostId != ShellFileNameHostId ||
+                        element.Properties.AutomationId.ValueOrDefault == ShellFileNameEditId && element.ClassName == "Edit") &&
+                    ReadWritableDialogValue(element) is { } writable)
                 {
                     candidateEdit = element;
                     editValue = writable;
@@ -183,7 +192,7 @@ internal sealed partial class NativeUiActionCommand
             if (candidateCombo is null) continue;
             noMatch = "file-dialog-no-writable-filename";
             if (edits > 1) return Refused(NativeUiActionContract.RefusedAmbiguous);
-            var candidateValue = editValue ?? ReadWritableDialogValue(candidateCombo);
+            var candidateValue = editValue ?? (candidateHostId == FileNameComboId ? ReadWritableDialogValue(candidateCombo) : null);
             if (candidateValue is null) continue;
             // A second standard dialog is ambiguous even if it has no button matching this request.
             if (dialog is not null) return Refused(NativeUiActionContract.RefusedAmbiguous);
@@ -192,6 +201,7 @@ internal sealed partial class NativeUiActionCommand
             dialog = window;
             combo = candidateCombo;
             field = candidateEdit ?? candidateCombo;
+            fileNameHostId = candidateHostId;
             value = candidateValue;
             button = standardButton ?? namedButton;
             usesStandardButton = standardButton is not null;
@@ -203,7 +213,7 @@ internal sealed partial class NativeUiActionCommand
             return Refused(NativeUiActionContract.RefusedPatternUnsupported);
         var target = new DialogTarget(ElementCommands.SafeHandle(dialog), NativeUiInvokeCommand.ReadRuntimeId(dialog),
             CaptureDialogControl(combo!), CaptureDialogControl(field!), CaptureDialogControl(button),
-            ReferenceEquals(combo, field), usesStandardButton);
+            fileNameHostId!, ReferenceEquals(combo, field), usesStandardButton);
         selected = new DialogFields(dialog, combo!, field!, button, value!, invoke, target);
         return null;
     }
@@ -218,6 +228,7 @@ internal sealed partial class NativeUiActionCommand
     private static bool FileDialogControlsHold(DialogFields fields, DialogTarget expected,
         List<AutomationElement> windows, int pid, IntPtr ownerHwnd) =>
         fields.Target.Hwnd == expected.Hwnd && fields.Target.UsesCombo == expected.UsesCombo &&
+        fields.Target.FileNameHostId == expected.FileNameHostId &&
         fields.Target.UsesStandardButton == expected.UsesStandardButton &&
         IsOwnedFileDialog(fields.Root, expected.Hwnd, pid, ownerHwnd) &&
         DialogControlHolds(fields.Combo, expected.Combo, fields.Root, expected, windows, pid) &&
