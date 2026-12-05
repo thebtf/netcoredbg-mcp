@@ -1110,8 +1110,14 @@ internal static partial class Program
                         LegacyEventInputResult(name, LegacySnapshotArguments(arguments), state, CurrentEventStore(muxId)) is { } pureEvent)
                         return pureEvent;
                     if (InvalidResize(name, arguments, state) is { } invalidSize) return invalidSize;
-                    if ((IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front") && state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
-                        return WindowStateReply(state, null, "No debug session is active. Start debugging first.");
+                    if (state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
+                    {
+                        const string noSession = "No debug session is active. Start debugging first.";
+                        if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem)
+                            return LegacyError(noSession, state);
+                        if (IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front")
+                            return WindowStateReply(state, null, noSession);
+                    }
                     if ((_legacyAttachSession is not null && name != "ui_text") || _legacySessionId is not { } id ||
                         !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
                     {

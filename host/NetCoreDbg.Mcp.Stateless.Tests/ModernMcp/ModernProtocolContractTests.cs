@@ -836,6 +836,16 @@ public sealed class ModernProtocolContractTests
         }
         var nullable = await LegacyConsoleCallAsync(driver, "ui_find_element", new() { ["root_id"] = null }, new());
         Assert.Contains("owned local launch", nullable["error"]!.GetValue<string>());
+
+        var stopped = await LegacyConsoleCallAsync(driver, "stop_debug", new(), new());
+        Assert.Equal(true, stopped["data"]?["success"]?.GetValue<bool>());
+        foreach (var (name, id) in new[] { ("ui_read_text", "ScopedMarker"), ("ui_get_selected_item", "PatternList") })
+        {
+            var refused = await LegacyConsoleCallAsync(driver, name, new() { ["automation_id"] = id }, new());
+            Assert.Equal("idle", refused["state"]?.GetValue<string>());
+            Assert.Equal("No debug session is active. Start debugging first.", refused["error"]?.GetValue<string>());
+            Assert.False(refused.ContainsKey("data"));
+        }
     }
 
     [Fact]
