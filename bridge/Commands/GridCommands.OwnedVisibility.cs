@@ -101,7 +101,7 @@ public static partial class GridCommands
                 throw new OwnedVisibilityEvidenceException("target_data_unavailable");
             var target = attempted ? ConfirmAfterEffect(RefreshTarget) : RefreshTarget();
             phase = "scroll_item_pattern";
-            var usedScrollItem = target.Element.Patterns.ScrollItem.TryGetPattern(out _);
+            var usedScrollItem = !OwnedVisibilityIntersects(grid, target.Element) && target.Element.Patterns.ScrollItem.TryGetPattern(out _);
             if (usedScrollItem)
             {
                 ObserveSelection();
@@ -117,7 +117,7 @@ public static partial class GridCommands
             {
                 target = ConfirmAfterEffect(() =>
                 {
-                    var confirmed = RefreshTarget();
+                    var confirmed = usedScrollItem ? RefreshTarget() : target;
                     ObserveSelection();
                     phase = "target_bounds";
                     if (!OwnedVisibilityIntersects(grid, confirmed.Element))

@@ -11,6 +11,7 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 internal sealed partial class NativeUiInvokeBridgeClient
 {
     private const int MaximumActionFrameBytes = 8_192;
+    private const int MaximumGridActionFrameBytes = 64 * 1024;
 
     /// <summary>
     /// Runs one authorized pattern action. The caller has already admitted the released
@@ -33,6 +34,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
         }
 
         var dispatchStarted = false;
+        var grid = NativeUiActionContract.ReadText(request, "action") is "grid_ensure_visible" or "grid_select_row" or "grid_select_range";
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_timeout);
         try
@@ -70,8 +72,8 @@ internal sealed partial class NativeUiInvokeBridgeClient
                 },
                 deadline.Token).ConfigureAwait(false);
 
-            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
-                .ConfigureAwait(false);
+            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token,
+                    grid ? MaximumGridActionFrameBytes : MaximumActionFrameBytes).ConfigureAwait(false);
             TraceProviderRefusal(request, response);
             return NativeUiActionContract.ReadStatus(response) switch
             {
@@ -81,8 +83,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
                 _ => Unknown(),
             };
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            if (grid && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                Console.Error.WriteLine($"native-ui-grid: {(dispatchStarted ? "commit" : "prepare")} {error.GetType().Name}");
             // A partial commit write, cancellation, lost reply or provider exception can hide
             // a completed action; only a failure before the commit write is a refusal.
             return dispatchStarted ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
@@ -94,12 +98,12 @@ internal sealed partial class NativeUiInvokeBridgeClient
     }
 
     private async Task<JsonObject> ReadActionResponseAsync(string nonce, string correlationId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, int maximumBytes = MaximumActionFrameBytes)
     {
         var header = new byte[sizeof(int)];
         await _pipe.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (length is < 1 or > MaximumActionFrameBytes)
+        if (length < 1 || length > maximumBytes)
             throw new InvalidDataException("The action helper response frame is invalid.");
         var payload = new byte[length];
         await _pipe.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
