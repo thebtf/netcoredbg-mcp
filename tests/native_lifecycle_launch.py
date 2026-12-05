@@ -441,13 +441,12 @@ def launch_request(
     generation: str,
     project: Path | None = None,
     stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
-    fixture_environment: dict[str, str] | None = None,
+    fixture_environment: dict[str, str] | None = None, pre_build: bool = False,
 ) -> dict[str, Any]:
     """The snake_case launch both released peers accept on the implicit route.
 
-    ``pre_build`` stays false, so this is still the plain fresh launch. ``build_project``
-    is only a saved setting for a later restart: with ``pre_build`` false neither peer
-    builds it now, and both require it before a restart may rebuild.
+    A saved project supports the later rebuild. A pre-build additionally produces
+    symbols for the staged source path before a scope binds one of its lines.
 
     ``stop_at_entry`` is saved with the launch configuration, so a restart of
     that launch must also stop at entry.
@@ -463,7 +462,7 @@ def launch_request(
             **(fixture_environment or {}),
         },
         "launch_profile": PROFILE_NAME,
-        "pre_build": False,
+        "pre_build": pre_build,
         "stop_at_entry": stop_at_entry,
     }
     if stealth_mode is not None:
@@ -1178,12 +1177,14 @@ async def await_running(peer: Peer, generation: str, timeout: float = STATE_TIME
 async def start_session(
     peer: Peer, program: Path, cwd: Path, generation: str, project: Path | None = None,
     stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
-    fixture_environment: dict[str, str] | None = None,
+    fixture_environment: dict[str, str] | None = None, pre_build: bool = False,
 ) -> dict[str, Any]:
     """Issue one launch and admit the processes it creates while they are alive."""
     is_error, body = await peer.call(
         "start_debug", launch_request(program, cwd, generation, project, stop_at_entry,
-                                      stealth_mode=stealth_mode, fixture_environment=fixture_environment)
+                                      stealth_mode=stealth_mode, fixture_environment=fixture_environment,
+                                      pre_build=pre_build),
+        timeout=RESTART_TIMEOUT if pre_build else CALL_TIMEOUT,
     )
     refusal = refusal_of(is_error, body)
     require(refusal is None, f"Launch {generation} was refused: {refusal}")
@@ -1370,9 +1371,11 @@ async def launch_and_observe(
     cwd: Path,
     generation: str,
     project: Path | None = None, *, fixture_environment: dict[str, str] | None = None,
+    pre_build: bool = False,
 ) -> dict[str, Any]:
-    """The plain fresh launch: start, wait for the facts, then prove the lifetime."""
-    body = await start_session(peer, program, cwd, generation, project, fixture_environment=fixture_environment)
+    """Start, wait for fixture facts, then prove the original process lifetime."""
+    body = await start_session(peer, program, cwd, generation, project,
+                               fixture_environment=fixture_environment, pre_build=pre_build)
     # Admit the adapter and the fixture while both are alive: a later read cannot prove it.
     owned.sample()
     facts, text = await await_facts(peer, generation)
@@ -2517,6 +2520,7 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
     oracle.mkdir()
     shutil.copyfile(target, oracle / PROJECT_SOURCE)
     first = await launch_and_observe(peer, owned, program, cwd, f"{secrets.token_hex(6)}-terminate",
+                                     project=cwd, pre_build=True,
                                      fixture_environment={"NCD037_HYGIENE_ORACLE_DIR": str(oracle)})
     stages["launches"].append(first)
     status = await read("cleanup_processes", {"force": False})
@@ -2678,7 +2682,8 @@ async def journey(
         required = {"start_debug", "get_build_diagnostics", "get_debug_state", "get_output",
                     "verify_debug_freshness", "debuggee_activity", "stop_debug"}
         require(required <= set(tools), f"The installed peer lacks launch options: {sorted(required - set(tools))}")
-        await launch_options.observe(peer, owned, profile, program, cwd, stages)
+        await launch_options.observe(peer, owned, profile, program, cwd, stages,
+                                     allow_coarse_minimum=inputs.peer == "python" and inputs.platform == "windows-x64")
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "launchOptions": stages["launchOptions"],
                 "stops": stages["stops"]}

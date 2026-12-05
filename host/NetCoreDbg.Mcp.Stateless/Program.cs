@@ -6008,11 +6008,17 @@ internal static partial class Program
                     { return Error("start_debug_program_unavailable", "START_DEBUG_PROGRAM_UNAVAILABLE"); }
                 }
 
-                if (profile.Environment is not null)
+                var legacyDefaultCwd = cleanupAuthority.IsLegacy && launchOptions?.WorkingDirectory is null
+                    ? Path.GetDirectoryName(program!) : null;
+                if (legacyDefaultCwd is not null || profile.Environment is not null)
                 {
                     launchOptions = launchOptions is null
-                        ? new DapLaunchOptions(null, null, null, null, profile.Environment)
-                        : launchOptions with { Environment = profile.Environment };
+                        ? new DapLaunchOptions(legacyDefaultCwd, null, null, null, profile.Environment)
+                        : launchOptions with
+                        {
+                            WorkingDirectory = legacyDefaultCwd ?? launchOptions.WorkingDirectory,
+                            Environment = profile.Environment ?? launchOptions.Environment,
+                        };
                 }
                 if (launchOptions?.Environment is { } environment
                     && environment.TryGetValue("PATH", out var pathOverride) && pathOverride is null

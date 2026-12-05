@@ -65,7 +65,10 @@ def require_window_refusal(is_error: bool, body: dict[str, Any]) -> dict[str, An
     return {"kind": "window_ms_out_of_range", "error": body["error"], "state": "running"}
 
 
-def require_running_window(record: dict[str, Any], pid: int, window_ms: int) -> None:
+def require_running_window(
+    record: dict[str, Any], pid: int, window_ms: int, *,
+    allow_coarse_minimum: bool = False, client_elapsed_ms: float = 0,
+) -> str:
     launch.require(
         record["windowMs"] == window_ms,
         f"Expected exactly {window_ms} ms, got {record['windowMs']!r}",
@@ -86,6 +89,10 @@ def require_running_window(record: dict[str, Any], pid: int, window_ms: int) -> 
         ),
         "Activity did not report finite timing readings",
     )
+    if allow_coarse_minimum and window_ms == 1 and started == ended and elapsed == 0:
+        launch.require(math.isfinite(client_elapsed_ms) and client_elapsed_ms >= 1,
+                       "The coarse released clock provided no independent one-millisecond bracket")
+        return "coarse-released-clock"
     launch.require(
         ended > started
         and elapsed > 0
@@ -94,6 +101,7 @@ def require_running_window(record: dict[str, Any], pid: int, window_ms: int) -> 
         f"Activity readings do not establish a {window_ms} ms window: "
         f"{started}, {ended}, {elapsed}",
     )
+    return "monotonic-window"
 
 
 def require_running_state(body: dict[str, Any], pid: int) -> dict[str, Any]:
@@ -167,6 +175,8 @@ async def observe(
     program: Path,
     project: Path,
     stages: dict,
+    *,
+    allow_coarse_minimum: bool = False,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {"activity": {}, "requests": []}
     stages["launchOptions"] = report
@@ -271,9 +281,17 @@ async def observe(
             if key == "default":
                 await _align_default_window(peer)
             before = await _output(peer) if expected_ms > 1 else ""
-            record = observations.activity(await _read(peer, observations.ACTIVITY, args))
-            sample = report["activity"][key] = {"window": record}
-            require_running_window(record, pid, expected_ms)
+            client_start = time.perf_counter_ns()
+            body = await _read(peer, observations.ACTIVITY, args)
+            client_elapsed_ms = (time.perf_counter_ns() - client_start) / 1_000_000
+            record = observations.activity(body)
+            sample = report["activity"][key] = {
+                "window": record, "clientElapsedMs": client_elapsed_ms,
+            }
+            sample["timing"] = require_running_window(
+                record, pid, expected_ms, allow_coarse_minimum=allow_coarse_minimum,
+                client_elapsed_ms=client_elapsed_ms,
+            )
             if expected_ms > 1:
                 after = await _output(peer)
                 observations.require_activity(record, pid, expected_ms)

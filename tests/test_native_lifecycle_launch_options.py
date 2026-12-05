@@ -90,6 +90,21 @@ def test_activity_refuses_a_nearby_window_even_if_its_timing_is_consistent(repor
         options.require_running_window(activity_window(reported), 42, requested)
 
 
+def test_only_released_minimum_may_report_zero_with_independent_client_timing():
+    record = activity_window(1)
+    record.update(endedAt=record["startedAt"], elapsedMs=0)
+    with pytest.raises(ValueError, match="do not establish a 1 ms window"):
+        options.require_running_window(record, 42, 1, client_elapsed_ms=1.5)
+    with pytest.raises(ValueError, match="independent one-millisecond bracket"):
+        options.require_running_window(
+            record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=0.7,
+        )
+    assert options.require_running_window(
+        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=1.5,
+    ) == "coarse-released-clock"
+    assert record["elapsedMs"] == 0
+
+
 def test_maximum_activity_window_rejects_fabricated_short_timing():
     record = activity_window(30000)
     options.require_running_window(record, 42, 30000)

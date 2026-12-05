@@ -555,8 +555,11 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
-    [Fact]
-    public async Task LegacyStartDebug_ResolvesRelativeExecutableToManagedAssembly()
+    [Theory]
+    [InlineData("omitted")]
+    [InlineData("null")]
+    [InlineData("explicit")]
+    public async Task LegacyStartDebug_ResolvesRelativeExecutableAndWorkingDirectory(string cwdMode)
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
@@ -566,16 +569,18 @@ public sealed class RegistryShutdownContractTests
         var relative = Path.GetRelativePath(Environment.CurrentDirectory, executable);
         try
         {
-            var response = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
-            {
-                ["program"] = relative,
-                ["pre_build"] = false,
-            }, "launch-resolved-target").WaitAsync(ObservationTimeout));
+            var request = new JsonObject { ["program"] = relative, ["pre_build"] = false };
+            if (cwdMode != "omitted") request["cwd"] = cwdMode == "explicit" ? Environment.CurrentDirectory : null;
+            var response = Content(await harness.CallLegacyAsync("start_debug", request,
+                "launch-resolved-target").WaitAsync(ObservationTimeout));
             Assert.True(response["data"]?["success"]?.GetValue<bool>());
             Assert.Equal(harness.ProgramPath, response["data"]?["program"]?.GetValue<string>());
             var launch = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Command == "launch");
             using var payload = JsonDocument.Parse(Assert.IsType<string>(launch.RawPayload));
-            Assert.Equal(harness.ProgramPath, payload.RootElement.GetProperty("arguments").GetProperty("program").GetString());
+            var arguments = payload.RootElement.GetProperty("arguments");
+            Assert.Equal(harness.ProgramPath, arguments.GetProperty("program").GetString());
+            var expectedCwd = cwdMode == "explicit" ? Environment.CurrentDirectory : Path.GetDirectoryName(harness.ProgramPath);
+            Assert.Equal(expectedCwd, arguments.GetProperty("cwd").GetString());
         }
         finally
         {
