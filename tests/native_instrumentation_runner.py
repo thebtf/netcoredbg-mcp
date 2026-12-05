@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from itertools import count
 from pathlib import Path
 from shutil import copyfile, copytree
@@ -40,6 +41,7 @@ def marker(source: Path, label: str) -> int:
 class Journey:
     def __init__(self, wire, directory, program, source, family, side):
         self.side = side
+        self.reference_difference = None
         self.wire, self.directory, self.program, self.source, self.family = (
             wire,
             directory,
@@ -141,7 +143,7 @@ class Journey:
                         return rows
                 await asyncio.sleep(0.035)
 
-    async def continue_to(self, *expected):
+    async def continue_to(self, *expected, known_wheel_stop=None):
         # Never issue another continue to clear a tracepoint's internal stop. The fixture
         # must reach the next actual user breakpoint after this single client request.
         reply = await self.wire.tool(
@@ -159,6 +161,18 @@ class Journey:
             location.get("line") in (None, expected[3]),
             f"Unexpected stop before {expected[1]}: {location.get('file')}:{location.get('line')}",
         )
+        if known_wheel_stop is not None and location.get("line") == known_wheel_stop[3]:
+            reported = location.get("file")
+            if (
+                isinstance(reported, str)
+                and Path(reported).resolve() == known_wheel_stop[2].resolve()
+            ):
+                await self.stop_at(*known_wheel_stop)
+                self.reference_difference = {
+                    "kind": "stopped-after-acknowledged-file-clear",
+                    "location": self.stops[-1],
+                }
+                return None
         rows = await self.stop_at(*expected)
         require(
             reply.get("state") == "stopped"
@@ -192,7 +206,9 @@ class Journey:
         function = "NativeInstrumentApp.Program.FunctionSite"
         condition = 'phase == "second"'
         require(
-            (await self.call("add_function_breakpoint", function_name=function))["function"]
+            (await self.call("add_function_breakpoint", function_name=function, condition=None))[
+                "function"
+            ]
             == function,
             "Could not set the fixture function breakpoint",
         )
@@ -212,10 +228,35 @@ class Journey:
             is True,
             "The actual function breakpoint was not removed",
         )
+        if self.side == "candidate":
+            other = src.with_name("ControlSites.cs")
+            line = marker(other, "OTHER_FILE")
+            refused = await self.wire.tool(
+                f"{next(self.ordinal)}:hit-count-not-advertised",
+                "add_breakpoint",
+                file=str(other),
+                line=line,
+                hit_condition="2",
+            )
+            require(
+                refused.get("state") == "stopped"
+                and "does not advertise support" in refused.get("error", ""),
+                "The stock adapter's unsupported hit condition looked applied",
+            )
+            require(
+                (
+                    await self.call(
+                        "remove_breakpoint", "remove-unsupported-intent", file=str(other), line=line
+                    )
+                )["removed"]
+                is True,
+                "The unapplied hit-condition intent could not be retired",
+            )
         self.release("second")
         reached = await self.continue_to(
             "second", "before-checkpoint", src, conditional_line, "RunPass"
         )
+        assert reached is not None
         require(
             any(row["phase"] == "first" and row["site"] == "completed" for row in reached)
             and any(
@@ -264,6 +305,9 @@ class Journey:
         (grouped,) = group["tracepoints"]
         group_id = grouped["id"]
         cursor = (await self.call("mark_trace_cursor"))["cursor"]
+        filtered_cursor = (
+            await self.call("mark_trace_cursor", "mark-filtered-cursor", tracepoint_id=trace_id)
+        )["cursor"]
         self.release("first")
         # The secondary-file stop is inside OtherFile, before the next journal row.
         await self.stop_at("first", "after-function", other, other_line, "OtherFile")
@@ -271,6 +315,7 @@ class Journey:
         require(removed["removed"] == 1, "File clear did not select only the secondary file")
         await self.call("list_breakpoints", "readback-after-file-clear", file=str(other))
         rows = await self.continue_to("first", "before-group-point", src, group_line, "RunPass")
+        assert rows is not None
         inspected = await self.call("instrumentation_group_inspect", name=GROUP)
         require(
             inspected["status"] == "PASS"
@@ -287,6 +332,17 @@ class Journey:
             log = await self.call("get_trace_log", tracepoint_id=ident, since=None)
             check_entries(delta["entries"], ident, src, line, expression, expected)
             check_entries(log["entries"], ident, src, line, expression, expected)
+        first_only = await self.call(
+            "get_trace_delta", "filtered-limit-one", cursor=filtered_cursor, limit=1
+        )
+        check_entries(
+            first_only["entries"],
+            trace_id,
+            src,
+            trace_line,
+            "counter",
+            trace_values(rows, "first", group_trace=False)[:1],
+        )
         cleared = await self.call("instrumentation_group_clear", name=GROUP)
         require(cleared["status"] == "PASS", "Group clear did not settle")
         await self.continue_to(*primary("first"))
@@ -303,7 +359,13 @@ class Journey:
             "Cleared cursor returned old trace evaluations",
         )
         self.release("second")
-        await self.continue_to(*primary("second"))
+        difference = (
+            ("second", "after-function", other, other_line, "OtherFile")
+            if self.side == "reference" and os.name == "nt"
+            else None
+        )
+        if await self.continue_to(*primary("second"), known_wheel_stop=difference) is None:
+            return
         old = self.generations[-1][0]
         self.family.begin()
         async with self.family.monitor_shutdown():
@@ -418,12 +480,14 @@ async def observe(side, entry, adapter, environment, directory, output, program,
                     "side": side,
                     "entry": str(entry),
                     "arguments": arguments,
+                    "adapter": {"path": str(adapter.resolve()), "sha256": sha256(adapter)},
                     "calls": wire.calls,
                     "stops": journey.stops,
                     "generations": [identity for identity, _ in journey.generations],
                     "nonce": journey.nonce,
                     "cleanup": cleanup,
                     "error": error,
+                    "confirmedReferenceDifference": journey.reference_difference,
                     "eof": eof,
                     "forced": forced,
                     "peerExit": process.returncode,
@@ -541,9 +605,12 @@ async def stock_capabilities(adapter, environment, cwd, evidence):
     require(peer.returncode == 0, "The stock capability-only probe did not close normally")
 
 
-async def capture(platform, *, profile):
-    root, inputs = prepare(platform, FIXTURE)
-    evidence = root / "evidence"
+async def capture(platform, *, profile, prepared=None):
+    if prepared is None:
+        root, inputs = prepare(platform, FIXTURE)
+        evidence = root / "evidence"
+    else:
+        root, inputs, evidence = prepared
     native, wheel, project, sdk = (
         Path(inputs[key]) for key in ("host", "reference", "project", "buildSdk")
     )
