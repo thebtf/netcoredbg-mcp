@@ -1,0 +1,190 @@
+"""Offline socket custody and archive replay. No sockets or debug sessions are started."""
+
+import json
+import socket
+from dataclasses import dataclass
+
+import psutil
+import pytest
+
+from tests.native_lifecycle_port_custody import residual, sample, verify_port_custody
+
+
+@dataclass
+class Connection:
+    family: int
+    type: int
+    laddr: tuple
+    raddr: tuple
+    status: str
+
+
+PEER, ADAPTER, FIXTURE, EXTERNAL = (10, 1.0), (11, 2.0), (12, 3.0), (13, 4.0)
+LISTENER = {"family": "ipv4", "protocol": "tcp", "state": "listen", "address": "127.0.0.1", "port": 8080}
+
+
+def row(role, incarnation):
+    return {"role": role, "pid": incarnation[0], "birth": incarnation[1]}
+
+
+def test_process_census_keeps_only_owned_local_bind_metadata():
+    class OwnedProcess:
+        def net_connections(self, *, kind):
+            assert kind == "inet"
+            return [
+                Connection(socket.AF_INET, socket.SOCK_STREAM, ("127.0.0.1", 8080), (), "LISTEN"),
+                Connection(socket.AF_INET6, socket.SOCK_STREAM, ("::1", 9), (), "BOUND"),
+                Connection(socket.AF_INET, socket.SOCK_STREAM, ("127.0.0.1", 8081), ("1.2.3.4", 443), "ESTABLISHED"),
+                Connection(socket.AF_INET6, socket.SOCK_DGRAM, ("::1", 5050), ("::2", 42), "NONE"),
+                Connection(socket.AF_INET, socket.SOCK_DGRAM, (), (), "NONE"),
+            ]
+
+    observations = sample([row("adapter", ADAPTER)], lambda *_: OwnedProcess())
+    assert observations == [{**row("adapter", ADAPTER), "status": "live", "endpoints": [
+        LISTENER,
+        {"family": "ipv6", "protocol": "tcp", "state": "bound", "address": "::1", "port": 9},
+        {"family": "ipv6", "protocol": "udp", "state": "bound", "address": "::1", "port": 5050},
+    ]}]
+
+
+@pytest.mark.parametrize("failure", ["permission", "changed"])
+def test_unreadable_census_preserves_partial_evidence_without_claiming_absence(failure):
+    reads = iter([True, False])
+
+    class OwnedProcess:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def net_connections(self, *, kind):
+            if self.pid == ADAPTER[0] and failure == "permission":
+                raise psutil.AccessDenied(ADAPTER[0])
+            return []
+
+    def live(pid, birth):
+        if (pid, birth) == ADAPTER and failure == "changed" and not next(reads):
+            return None
+        return OwnedProcess(pid)
+
+    first, second = sample([row("peer", PEER), row("adapter", ADAPTER)], live)
+    assert first == {**row("peer", PEER), "status": "live", "endpoints": []}
+    assert second == {**row("adapter", ADAPTER), "status": "unavailable",
+                      "note": "AccessDenied" if failure == "permission" else "lifetime-changed"}
+
+
+def test_eof_census_rechecks_only_original_keys_without_recording_other_sockets():
+    record = {"beforeStop": [{"endpoints": [LISTENER]}]}
+
+    def read_table(*, kind):
+        assert kind == "inet"
+        return [Connection(socket.AF_INET, socket.SOCK_STREAM, ("127.0.0.1", port), (), "LISTEN")
+                for port in (8080, 9090)]
+
+    assert residual(record, read_table) == {"checked": 1, "retained": [["ipv4", "tcp", "127.0.0.1", 8080]]}
+
+
+def test_empty_readiness_census_has_no_endpoint_to_recheck():
+    def unexpected_read(*, kind):
+        pytest.fail("No owned endpoint key exists")
+
+    record = {"beforeStop": [{"endpoints": []}], "afterStop": [{"endpoints": []}]}
+    assert residual(record, unexpected_read) == {"checked": 0, "retained": []}
+
+
+def test_eof_permission_failure_is_not_an_empty_residual_census():
+    def denied(*, kind):
+        raise PermissionError
+
+    assert residual({"beforeStop": [{"endpoints": [LISTENER]}]}, denied) == {"note": "PermissionError"}
+
+
+def _archive(output, identity, defect=None):
+    for side, peer in (("candidate", "native"), ("reference", "python")):
+        for scope, ready_stage, tool in (("full", "terminalStop", "stop_debug"),
+                                         ("attach", "attach", "stop_debug"),
+                                         ("cleanup", "cleanup", "cleanup_processes"),
+                                         ("stop-overlap", "stopOverlap", "stop_debug")):
+            path = output / "scopes" / scope / "raw" / side
+            path.mkdir(parents=True)
+            if defect == "missing-scope" and side == "reference" and scope == "cleanup":
+                continue
+            anchor, adapter, fixture, external = [row(role, who) for role, who in zip(
+                ("peer", "adapter", "fixture", "external"), (PEER, ADAPTER, FIXTURE, EXTERNAL), strict=True)]
+            anchor["parent"] = [80, 0.5]
+            owned = [anchor, adapter, fixture]
+            target = {"pid": EXTERNAL[0], "birth": EXTERNAL[1], "parent": 80}
+            independent = {"pid": EXTERNAL[0], "startedUnixMs": EXTERNAL[1] * 1000}
+            stages = {
+                "terminalStop": {"target": fixture, "adaptersBefore": [adapter], "remainingBeforeEof": [anchor]},
+                "cleanup": {"target": fixture, "adapters": [adapter],
+                            "attempts": [{"remainingCleanupScope": []}]},
+                "attach": {"target": target, "adapter": adapter, "route": "attached",
+                           "adapterExitedBeforeTarget": True, "managedTransition": "observed-detached",
+                           "targetExit": {"code": 0, "forcedByObserver": False}},
+                "stopOverlap": {"adapter": ADAPTER, "child": FIXTURE, "decoyIdentity": target,
+                                "ownedTerminated": True, "decoyBefore": independent, "decoyAfter": independent,
+                                "decoyExit": {"exitCode": 0, "forced": False}},
+            }
+            owners = [row("peer", PEER), adapter, external if scope == "attach" else fixture]
+            if scope == "stop-overlap":
+                owners.append(external)
+            before = [{**owner, "status": "live", "endpoints": [LISTENER] if owner == adapter else []}
+                      for owner in owners]
+            stopped = [{**owner, "status": "live", "endpoints": [LISTENER] if owner == external else []}
+                       if owner["role"] == "external" or (owner["role"] == "peer" and scope != "stop-overlap")
+                       else {**owner, "status": "exited", "endpoints": []} for owner in owners]
+            after_eof = [{**owner, "status": "exited", "endpoints": []} for owner in owners]
+            record = {"method": "psutil-process-inet", "stopRequestId": 5, "beforeStop": before,
+                      "afterStop": stopped, "afterEof": after_eof, "residual": {"checked": 1, "retained": []}}
+            if side == "candidate" and scope == "attach":
+                if defect == "altered-lifetime":
+                    for snapshot in (before, stopped, after_eof):
+                        snapshot[-1]["birth"] += 1
+                elif defect == "retained-endpoint":
+                    after_eof[1]["endpoints"].append(LISTENER)
+                elif defect == "residual-binding":
+                    record["residual"]["retained"] = [["ipv4", "tcp", "127.0.0.1", 8080]]
+                elif defect == "unchecked-residual":
+                    record["residual"] = {"checked": 0, "retained": []}
+                elif defect == "truncated":
+                    before.pop(1)
+                elif defect == "missing-field":
+                    record = None
+                elif defect == "unavailable":
+                    stopped[-1].update(status="unavailable", note="AccessDenied")
+                    del stopped[-1]["endpoints"]
+                elif defect == "not-eof":
+                    after_eof[-1]["status"] = "live"
+                elif defect == "wrong-boundary":
+                    record["stopRequestId"] = 4
+            frames = [{"direction": "sent", "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                       "params": {"name": tool, "arguments": {"force": True} if scope == "cleanup" else {}}},
+                      {"direction": "received", "jsonrpc": "2.0", "id": 5, "result": {}}]
+            if defect == "truncated-wire" and side == "candidate" and scope == "attach":
+                frames.pop()
+            for name, value in {
+                "cleanup": {"eof": {"exit_code": 0, "escalated": False, "stdout_eof": True, "residual_stdout": ""},
+                            "remaining": [], "failure": None, "peerIdentity": anchor,
+                            "observedProcesses": owned, "stages": {ready_stage: stages[ready_stage], "portCustody": record}},
+                "observation": {"journey": scope, "peer": peer, "platform": identity["platform"],
+                                "eof": {"exit_code": 0, "remaining": 0}, "portCustody": record},
+                "frames": frames,
+            }.items():
+                (path / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_replay_requires_and_retains_both_peers_in_each_scope(tmp_path):
+    identity = {"platform": "linux-x64"}
+    _archive(tmp_path, identity)
+    result = verify_port_custody(tmp_path, identity)
+    assert {side: set(rows) for side, rows in result.items()} == {
+        side: {"full", "attach", "cleanup", "stop-overlap"} for side in ("candidate", "reference")}
+
+
+@pytest.mark.parametrize("defect", ["altered-lifetime", "retained-endpoint", "truncated", "missing-field",
+                                     "missing-scope", "unavailable", "not-eof", "wrong-boundary",
+                                     "residual-binding", "unchecked-residual", "truncated-wire"])
+def test_replay_rejects_incomplete_or_inconsistent_socket_proof(tmp_path, defect):
+    identity = {"platform": "windows-x64"}
+    _archive(tmp_path, identity, defect)
+    with pytest.raises(ValueError, match="port custody"):
+        verify_port_custody(tmp_path, identity)

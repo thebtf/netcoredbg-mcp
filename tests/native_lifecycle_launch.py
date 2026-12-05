@@ -51,6 +51,7 @@ from typing import Any, TypeVar
 import psutil
 
 from . import native_lifecycle_observations as observations
+from . import native_lifecycle_port_custody as ports
 from . import native_lifecycle_shim_alternate as alternate_shim
 from . import native_lifecycle_startup_failure as startup_failure
 
@@ -222,21 +223,24 @@ def admit(platform_label: str, sha: str) -> None:
 # ------------------------------------------------------------- facts contract
 
 
-def parse_facts(text: str, generation: str) -> list[dict[str, Any]]:
-    """Return every well-formed facts line of ``text`` carrying ``generation``."""
-    found: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        line = line.strip()
+def _fact_lines(text: str):
+    # get_output is a growing DAP snapshot; its last chunk can end mid-line.
+    lines = text.split("\n")
+    lines.pop()
+    for raw in lines:
+        line = raw.strip()
         if not line.startswith(FACTS_PREFIX):
             continue
         try:
             facts = json.loads(line[len(FACTS_PREFIX) :])
         except json.JSONDecodeError as error:
             raise ValueError(f"Malformed facts line: {line!r}") from error
-        validate_facts(facts)
-        if facts["generation"] == generation:
-            found.append(facts)
-    return found
+        yield line, validate_facts(facts)
+
+
+def parse_facts(text: str, generation: str) -> list[dict[str, Any]]:
+    """Return complete facts lines carrying ``generation``."""
+    return [facts for _, facts in _fact_lines(text) if facts["generation"] == generation]
 
 
 def validate_facts(facts: Any) -> dict[str, Any]:
@@ -435,13 +439,9 @@ def output_text(body: dict[str, Any]) -> str:
 def facts_line(text: str, facts: dict[str, Any]) -> str:
     """The exact wire line one lifetime emitted, kept as observed rather than reformatted."""
     wanted = (facts["pid"], facts["startedUnixMs"])
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith(FACTS_PREFIX):
-            continue
-        candidate = json.loads(stripped[len(FACTS_PREFIX) :])
-        if (candidate.get("pid"), candidate.get("startedUnixMs")) == wanted:
-            return stripped
+    for line, candidate in _fact_lines(text):
+        if (candidate["pid"], candidate["startedUnixMs"]) == wanted:
+            return line
     raise ValueError(f"No facts line on the wire carries the identity {wanted}")
 
 
@@ -2204,6 +2204,8 @@ async def attach_sibling(
         result["route"] = "attached"
         try:
             result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
+            ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor),
+                        ports.owner("adapter", adapters[0]), ports.owner("external", incarnation)], live)
         finally:
             stopped = await peer.call("stop_debug", {})
             result["stopReply"] = stopped[1]
@@ -2220,6 +2222,7 @@ async def attach_sibling(
             require("CLR detach is unconfirmed" in stopped[1].get("message", ""),
                     "Adapter retirement claimed generic CLR detach confirmation")
         require_installed_passive_stop(result, stopped)
+        ports.snapshot(stages["portCustody"], "afterStop", live)
     finally:
         (directory / "finish").touch()
         forced = False
@@ -2347,8 +2350,11 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
         decoy_id = identity(process)
         require(process.ppid() == os.getpid() and owned.names_program(process, process.cmdline())
                 and live(*decoy_id) is not None and not owned.ancestry(decoy_id), "Decoy is not an independent fixture")
+        proof["decoyIdentity"] = {"pid": decoy_id[0], "birth": decoy_id[1], "parent": os.getpid()}
         proof["decoyBefore"] = await sample_sibling(directory, 1, decoy_id)
         require(not release.exists(), "Disconnect is already released")
+        ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("adapter", adapter),
+                    ports.owner("fixture", child), ports.owner("external", decoy_id)], live)
         stop_id = await peer.begin_tool("stop_debug", {})
         frame_start = len(peer.frames)
         reader = asyncio.create_task(drain_stop_frames(peer, stop_id, child, proof))
@@ -2390,6 +2396,7 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
                 "The exact owned process tree survived EOF")
         proof["ownedTerminated"] = True
         proof["decoyAfter"] = await sample_sibling(directory, 2, decoy_id)
+        ports.snapshot(stages["portCustody"], "afterStop", live)
     finally:
         if reader is not None:
             if not reader.done():
@@ -2472,6 +2479,8 @@ async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, st
     require(adapters, "No live adapter identity was established before cleanup")
     roots = (incarnation, *adapters)
     report["adapters"] = [{"pid": pid, "birth": birth} for pid, birth in adapters]
+    ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("fixture", incarnation),
+                *(ports.owner("adapter", adapter) for adapter in adapters)], live)
     for repeated in (False, True):
         reply = await peer.call("cleanup_processes", {"force": True})
         sample()
@@ -2485,6 +2494,8 @@ async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, st
         report["attempts"][-1]["state"] = state
         require(state_event(state) == "idle" and data_of(state).get("debuggeePid") != incarnation[0],
                 "Successful cleanup did not retire the original debug session")
+        if not repeated:
+            ports.snapshot(stages["portCustody"], "afterStop", live)
 
 
 def owner_termination_kind(result: tuple[bool, dict], exited: bool, *, released: bool) -> str:
@@ -2788,12 +2799,15 @@ async def journey(
         stages["terminalStop"] = terminal = {"target": final["osProcess"], "adaptersBefore": adapters}
         require(live(final["pid"], final["birth"]) is not None and bool(adapters),
                 "The final owned fixture and stock adapter were not both live before terminal stop")
+        ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("fixture", final),
+                    *(ports.owner("adapter", adapter) for adapter in adapters)], live)
         stages["stops"].append(await stop_and_confirm(peer, owned, final["label"]))
         stages["stopped"] = await observe_stopped(peer)
         owned.sample()
         terminal["remainingBeforeEof"] = remaining = owned.remaining()
         require(not any(row["role"] in ("adapter", "fixture") for row in remaining),
                 "A stock adapter or fixture survived the terminal stop")
+        ports.snapshot(stages["portCustody"], "afterStop", live)
         await failed_startup(peer, owned, program, target_cwd, cwd, nonce, stages)
         selection = stages["shimSelection"]
         selection["stockAfterStops"] = stock_shim_baseline(inputs)
@@ -2920,12 +2934,19 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         spoken = await quiet(peer)
         diagnostics = await recover(process)
         remaining = await owned.settled()
+        custody = stages.get("portCustody")
+        if custody is not None:
+            ports.snapshot(custody, "afterEof", live)
+            custody["residual"] = ports.residual(custody, psutil.net_connections)
         if failure is None:
             try:
                 if shim is not None:
                     alternate_shim.require_teardown(shim, stages["shimSelection"], spoken, remaining)
                 elif inputs.journey == "startup-failure":
                     startup_failure.require_teardown(stages[startup_failure.STAGE], spoken, remaining)
+                if inputs.journey in ports.SCOPES:
+                    ports.verify_record(custody, inputs.journey, stages, owned.known[owned.anchor[0]],
+                                        owned.known.values(), spoken, remaining, frames)
             except Exception as error:
                 failure = error
         write_evidence(inputs.output, "frames.json", frames)
@@ -2968,6 +2989,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         require(not spoken["residual_stdout"].strip(), "Unexpected stdout after the last reply")
     require(not remaining, f"Owned processes outlived the peer: {remaining}")
     outcome["eof"] = {"exit_code": 0, "remaining": 0}
+    if custody is not None:
+        outcome["portCustody"] = custody
     write_evidence(inputs.output, "observation.json", outcome)
     return outcome
 

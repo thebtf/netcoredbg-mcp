@@ -450,6 +450,7 @@ def test_parse_facts_selects_only_the_requested_generation() -> None:
             line(facts(generation="gen-1")),
             "NATIVE_PAUSE_HEARTBEAT iteration=20",
             line(facts(generation="gen-2")),
+            "",
         ]
     )
     found = observer.parse_facts(text, "gen-2")
@@ -462,7 +463,7 @@ def test_parse_facts_ignores_ordinary_output() -> None:
 
 def test_parse_facts_rejects_a_malformed_line() -> None:
     with pytest.raises(ValueError, match="Malformed facts line"):
-        observer.parse_facts(observer.FACTS_PREFIX + "{not json", "gen-1")
+        observer.parse_facts(observer.FACTS_PREFIX + "{not json\r\n", "gen-1")
 
 
 @pytest.mark.parametrize(
@@ -1327,15 +1328,24 @@ def test_restart_request_names_only_the_rebuild_flag() -> None:
 
 
 class FactsPeer:
-    """A peer whose ``get_output`` serves a fixed text, to test facts selection."""
-
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *snapshots: str) -> None:
         self.text = text
+        self.snapshots = iter(snapshots)
 
     async def call(
         self, name: str, arguments: dict[str, Any], timeout: float | None = None
     ) -> tuple[bool, dict[str, Any]]:
-        return False, {"state": "running", "data": {"output": self.text}}
+        text = self.text
+        self.text = next(self.snapshots, text)
+        return False, {"state": "running", "data": {"output": text}}
+
+
+def test_await_facts_waits_for_terminated_line_after_partial_dap_chunk() -> None:
+    report = facts(argv=["dotnet", "NativePauseApp.dll", "x" * 270])
+    raw = line(report)
+    partial = "NATIVE_PAUSE_READY\r\n" + raw[:256]
+    whole = "NATIVE_PAUSE_READY\r\n" + raw + "\r\n"
+    assert asyncio.run(observer.await_facts(FactsPeer(partial, whole), "gen-1")) == (report, whole)
 
 
 def test_restart_facts_exclude_the_replaced_lifetime() -> None:
@@ -1344,6 +1354,7 @@ def test_restart_facts_exclude_the_replaced_lifetime() -> None:
         [
             line(facts(pid=4242, startedUnixMs=1_700_000_000_000)),
             line(facts(pid=5252, startedUnixMs=1_700_000_060_000)),
+            "",
         ]
     )
     found, _ = asyncio.run(
@@ -1363,6 +1374,7 @@ def test_restart_facts_accept_a_recycled_pid_from_a_new_lifetime() -> None:
         [
             line(facts(pid=4242, startedUnixMs=1_700_000_000_000)),
             line(facts(pid=4242, startedUnixMs=1_700_000_060_000)),
+            "",
         ]
     )
     found, _ = asyncio.run(
@@ -1390,7 +1402,7 @@ def test_restart_facts_wait_for_a_second_lifetime_instead_of_reusing_the_first()
 
 
 def test_fresh_launch_still_requires_exactly_one_facts_line() -> None:
-    text = "\n".join([line(facts(pid=4242)), line(facts(pid=5252))])
+    text = "\n".join([line(facts(pid=4242)), line(facts(pid=5252)), ""])
     with pytest.raises(ValueError, match="reported 2 facts lines"):
         asyncio.run(observer.await_facts(FactsPeer(text), "gen-1", timeout=1.0))
 
@@ -1398,7 +1410,7 @@ def test_fresh_launch_still_requires_exactly_one_facts_line() -> None:
 def test_facts_line_returns_the_wire_bytes_of_that_lifetime() -> None:
     older = facts(pid=4242, startedUnixMs=1_700_000_000_000)
     newer = facts(pid=5252, startedUnixMs=1_700_000_060_000)
-    text = "\n".join(["NATIVE_PAUSE_READY", line(older), line(newer)])
+    text = "\n".join(["NATIVE_PAUSE_READY", line(older), line(newer), ""])
     assert observer.facts_line(text, newer) == line(newer)
     assert observer.facts_line(text, older) == line(older)
 

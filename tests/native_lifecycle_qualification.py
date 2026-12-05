@@ -117,9 +117,23 @@ def profile_records(output: Path, platform: str) -> dict[str, list[dict]]:
     return records
 
 
+def retain_indexed_trace(path: Path, content: dict, *, store: bool) -> None:
+    data = encoded(content) + b"\n"
+    require(len(data) <= MAX_INDEXED_MEMBER, f"Oversized indexed trace: {path.name}")
+    if store:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(data)
+    else:
+        with path.open("rb") as stream:
+            require(stream.read(len(data) + 1) == data,
+                    f"Trace differs from its authentic raw evidence: {path.name}")
+
+
 def assemble(output: Path, identity: dict, *, store: bool) -> dict:
     from .native_lifecycle_acceptance_launch import prove_launch
     from .native_lifecycle_acceptance_ownership import prove_ownership
+    from .native_lifecycle_port_custody import verify_port_custody
 
     header = {
         field: identity[field] for field in ("card", "sourceSha", "platform", "packageSha256")
@@ -148,15 +162,13 @@ def assemble(output: Path, identity: dict, *, store: bool) -> dict:
         for key in ("request", "reference", "actual"):
             launch[key]["stealth"] = stealth[key]
     require(not gaps, f"Required lifecycle behavior was not covered: {gaps}")
+    ports = verify_port_custody(output, identity)
+    ownership["request"]["portCustodyScopes"] = list(ports["candidate"])
+    ownership["actual"]["portCustody"] = ports["candidate"]
+    ownership["reference"]["portCustody"] = ports["reference"]
 
     def retain(name: str, records: list[dict]) -> list[dict]:
-        path = output / name
-        content = {**header, "records": records}
-        require(len(encoded(content)) <= MAX_INDEXED_MEMBER, f"Oversized indexed trace: {name}")
-        if store:
-            pair.save(path, content)
-        else:
-            require(load(path) == content, f"Trace differs from its authentic raw evidence: {name}")
+        retain_indexed_trace(output / name, {**header, "records": records}, store=store)
         return [
             {
                 "id": row["id"],
@@ -199,15 +211,7 @@ def assemble(output: Path, identity: dict, *, store: bool) -> dict:
         for tool, records in profile_records(output, identity["platform"]).items()
         for row in retain(f"traces/{tool}.json", records)
     ]
-    index = {**header, "rows": profiles}
-    require(len(encoded(index)) <= MAX_INDEXED_MEMBER, "Oversized per-option profile index")
-    if store:
-        pair.save(output / "profiles.json", index)
-    else:
-        require(
-            load(output / "profiles.json") == index,
-            "Profile index differs from its original exchanges",
-        )
+    retain_indexed_trace(output / "profiles.json", {**header, "rows": profiles}, store=store)
     return {
         **header,
         **{field: identity[field] for field in ("runId", "attempt", "jobId", "hostSha256")},

@@ -32,6 +32,18 @@ def test_effect_evidence_uses_the_correlated_reply_without_inventing_an_eof_repl
     assert result == [{"request": first, "response": None}, {"request": second, "response": reply}]
 
 
+def test_index_round_trips_lifetimes_but_refuses_a_substituted_birth(tmp_path):
+    path = tmp_path / "traces" / "lifecycle-cases.json"
+    observed = {"records": [{"target": (6147, 1796511897.43)}]}
+    qualification.retain_indexed_trace(path, observed, store=True)
+    qualification.retain_indexed_trace(path, observed, store=False)
+    changed = json.loads(path.read_bytes())
+    changed["records"][0]["target"][1] += 1
+    path.write_text(json.dumps(changed, separators=(",", ":")) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Trace differs from its authentic raw evidence"):
+        qualification.retain_indexed_trace(path, observed, store=False)
+
+
 def test_profile_cannot_borrow_an_explicit_argument_from_another_peer(tmp_path, monkeypatch):
     monkeypatch.setattr(
         qualification, "TOOL_SCOPES", {"debuggee_activity": ("full", "launch-options")}
