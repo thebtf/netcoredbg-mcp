@@ -1236,6 +1236,7 @@ def review_capture(output, source):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
     from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
     from .native_provider_reads_consumer import FRAMEWORKS, SIDES
+    from .native_provider_safety_replay import replay_additional_safety
     from .native_window_read_pair import drained
 
     stamp = load(output / "identity.json")
@@ -1329,6 +1330,8 @@ def review_capture(output, source):
                     if side == "candidate":
                         side_result["foreignInvokes"] = replay_foreign_invokes(
                             safety, origins, journal, after_named_toggle=named_toggle in named_replayed)
+                        side_result["additionalSafety"] = replay_additional_safety(
+                            safety, origins, journal, wire, originals, framework=framework, profile=profile)
                     if framework == "wpf" and profile == "fallback" and (named_stage in stages or stamp.get("scope") == "qualification"):
                         require(named_stage in stages, "missing fallback named invocation")
                         side_result["fallbackIdless"] = replay_fallback_idless(

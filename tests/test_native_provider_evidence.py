@@ -390,6 +390,54 @@ def test_foreign_invoke_requires_the_original_refusal_and_unchanged_window(gap):
             replay_foreign_invokes(safety, origins, (samples, bound), after_named_toggle=after_named)
 
 
+@pytest.mark.parametrize("gap", [None, "false-success", "stale-effect", "changed-birth", "invented-effect"])
+def test_stale_pin_replays_exact_refusal_and_fresh_receiver(gap):
+    from .native_pattern_actions_consumer import FALLBACK_IDLESS_STALE_ERROR
+    from .native_provider_reads_consumer import released_envelope
+    from .native_provider_safety_replay import replay_stale_pin
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 12, "rejections": []}
+    bound = state(fixture, required=("main",))
+    key = "candidate-safety/stale-pin"
+    receiver = {"invokeCount": 3, "replacementInvokeCount": 0, "buttonPointerCount": 0}
+    invoked = {**receiver, "invokeCount": 4}
+    replacement = {**invoked, "replacementInvokeCount": 1}
+    target = {"automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button"}
+    success = {**target, "invoked": True, "method": "InvokePattern"}
+    refusal = FALLBACK_IDLESS_STALE_ERROR
+    calls = []
+    for ident, (tool, payload, error) in enumerate([
+            ("ui_find_element", {**target, "found": True}, None), ("ui_invoke", success, None),
+            ("ui_invoke", success if gap == "false-success" else None, None if gap == "false-success" else refusal),
+            ("ui_find_element", {**target, "found": True}, None), ("ui_invoke", success, None)], 20):
+        item = exchange(ident)
+        item["request"]["params"] = {"name": tool, "arguments": {"automation_id": "PatternInvoke"}}
+        reply = released_envelope("running", error=error)
+        if payload is not None:
+            reply["data"] = payload
+        item["response"]["result"] = released_tool_result(reply)
+        calls.append(item)
+    samples = [{"label": label, "nextRequest": ident, "observation": {**fixture, "seq": index + 12,
+                "patternControls": controls, "processStartTicks": "201" if gap == "changed-birth" and ident == 23 else "200"}}
+               for index, (ident, label, controls) in enumerate([
+        (20, "pattern-sample", receiver), (21, "pattern-sample", receiver), (22, "pattern-sample", invoked),
+        (22, "replace-pattern-button", invoked), (23, "pattern-sample", replacement if gap == "stale-effect" else invoked),
+        (24, "pattern-sample", invoked), (25, "pattern-sample", replacement),
+    ])]
+    facts = {"originalBefore": receiver, "afterOriginal": invoked, "staleRefusal": refusal, "afterStale": invoked,
+             "afterFreshFind": invoked, "afterFreshInvoke": invoked if gap == "invented-effect" else replacement}
+    wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in calls
+            for direction, field in (("sent", "request"), ("received", "response"))]
+    args = ({key: {"calls": calls, "facts": facts}}, {key: {"firstRequest": 20, "nextStageRequest": 25}},
+            (samples, bound), wire, original_tool_pairs(wire))
+    if gap is None:
+        assert replay_stale_pin(*args, fallback=True) == key
+    else:
+        with pytest.raises(ValueError):
+            replay_stale_pin(*args, fallback=True)
+
+
 @pytest.mark.parametrize("gap", [None, "missing-effect", "missing-return", "extra-effect", "wrong-cancellation",
                                  "duplicate-dispatch", "no-activation", "other-lifetime"])
 def test_held_invoke_requires_the_effect_and_entire_mcp_interval(tmp_path, gap):
