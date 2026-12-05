@@ -49,22 +49,27 @@ def test_related_retired_token_must_reach_the_adapter_after_the_stop():
         require_current_after_step(records)
 
 
-@pytest.mark.parametrize("defect", ["default-lookup", "early-evaluate", "different-frame"])
+@pytest.mark.parametrize("defect", ["default-lookup", "early-evaluate", "different-frame", "wrong-stop"])
 def test_explicit_evaluation_rejects_an_unrelated_stop_or_frame(defect):
     pause = {"kind": "request", "command": "pause", "sequence": 10, "arguments": '{"threadId":1}'}
     gate = {"kind": "pause-stop-releasing", "sequence": 10}
-    evaluation = {"kind": "request", "command": "evaluate", "arguments": '{"frameId":1,"expression":"6 * 7"}'}
+    stop = {"kind": "wire-event", "rawPayload": '{"event":"stopped","body":{"reason":"pause","threadId":1}}'}
+    evaluation = {"kind": "request", "command": "evaluate", "arguments": '{"frameId":2,"expression":"6 * 7"}'}
     resume = {"kind": "request", "command": "continue", "arguments": '{"threadId":1}'}
-    records = [pause, gate, evaluation, resume]
-    require_explicit_evaluation(records, 1)
+    lookup = {"kind": "request", "command": "stackTrace"}
+    records = [pause, gate, stop, evaluation, resume]
+    require_explicit_evaluation(records, 2)
+    require_explicit_evaluation([*records[:-1], lookup, resume], 2)
     if defect == "default-lookup":
-        records.insert(2, {"kind": "request", "command": "stackTrace"})
+        records.insert(3, lookup)
     elif defect == "early-evaluate":
-        records[1:3] = [evaluation, gate]
+        records[2:4] = [evaluation, stop]
+    elif defect == "wrong-stop":
+        stop["rawPayload"] = '{"event":"stopped","body":{"reason":"breakpoint","threadId":1}}'
     else:
-        evaluation["arguments"] = '{"frameId":2,"expression":"6 * 7"}'
+        evaluation["arguments"] = '{"frameId":1,"expression":"6 * 7"}'
     with pytest.raises(ValueError):
-        require_explicit_evaluation(records, 1)
+        require_explicit_evaluation(records, 2)
 
 
 @pytest.mark.parametrize("witness", [3, 7], ids=["refused", "partial"])

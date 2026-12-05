@@ -62,12 +62,17 @@ def require_current_after_step(records):
 def require_explicit_evaluation(records, frame):
     sequence = [(i, row) for i, row in enumerate(records) if row.get("kind") == "request"
                 and row.get("command") in ("pause", "stackTrace", "evaluate", "continue")]
-    require([row["command"] for _, row in sequence] == ["pause", "evaluate", "continue"],
-            "Explicit evaluation must pause, use the requested frame without a default lookup, and resume once")
-    (pause, pause_request), (evaluate, evaluate_request), (_, continued) = sequence
+    require([row["command"] for _, row in sequence] in (
+        ["pause", "evaluate", "continue"], ["pause", "evaluate", "stackTrace", "continue"],
+    ), "Explicit evaluation used a default frame lookup or did not resume exactly once")
+    (pause, pause_request), (evaluate, evaluate_request) = sequence[:2]
+    _, continued = sequence[-1]
     release = [i for i, row in enumerate(records) if row.get("kind") == "pause-stop-releasing"
                and row.get("sequence") == pause_request["sequence"]]
     require(len(release) == 1 and pause < release[0] < evaluate, "Evaluation ran before the held stop was released")
+    stops = [json.loads(row["rawPayload"]) for row in records[release[0] + 1:evaluate] if row.get("kind") == "wire-event"]
+    require(any(stop.get("event") == "stopped" and stop["body"].get("reason") == "pause"
+                and stop["body"].get("threadId") == 1 for stop in stops), "Evaluation ran without the confirmed fixture pause")
     method = json.loads(evaluate_request["arguments"])
     require(method.get("expression") == "6 * 7" and method.get("frameId") == frame
             and json.loads(continued["arguments"]).get("threadId") == json.loads(pause_request["arguments"]).get("threadId") == 1,
@@ -83,7 +88,8 @@ class ValueMemory(ControlledInspection):
                                        "--stop-reason=entry;--next-response=hold;--variables-response=paging;"
                                        "--pause-response=ack-before-stopped-held"),
             "CONTROLLED_DAP_OUTPUT_SCRIPT": json.dumps({"acknowledgeLaunchBeforeConfiguration": True,
-                "initialStopRelease": str(self.initial_stop_release), "syntheticValueBuffer": True, "continue": {"entries": []}}),
+                "initialStopRelease": str(self.initial_stop_release), "syntheticValueBuffer": True,
+                "continue": {"entries": [{"event": "continued", "body": {"threadId": 1, "allThreadsContinued": True}}]}}),
         }
 
     async def capture(self, wire, family, program):
@@ -157,8 +163,10 @@ class ValueMemory(ControlledInspection):
         self.observed["write-effect-sequences"] = [row["sequence"] for row in exact_effects(records)]
 
     async def evaluate_explicit_frame(self, wire, family):
-        stack = await wire.tool("explicit-frame-stack", "get_call_stack", levels=1)
-        frame = data(stack, state="stopped")["frames"][0]["id"]
+        stack = await wire.tool("explicit-frame-stack", "get_call_stack", levels=2)
+        top, selected = data(stack, state="stopped")["frames"][:2]
+        frame = selected["id"]
+        require(frame != top["id"], "The fixture did not expose a distinct nondefault frame")
         continuation = await wire.request_tool("run-explicit-frame", "continue_execution", thread_id=1)
         await self.until(family, lambda rows: any(row.get("kind") == "output-continue-acknowledged" for row in rows))
         for ordinal in range(1, 21):

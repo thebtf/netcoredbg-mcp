@@ -167,8 +167,10 @@ def buffer_witness(root, inputs, side):
     acknowledgements = [i for i, row in enumerate(rows) if row.get("kind") == "output-continue-acknowledged"]
     require(len(acknowledgements) == 2, "Expected one initial continue and one explicit evaluation resume")
     started, _ = acknowledgements
-    selected = data(calls["explicit-frame-stack"])["frames"][0]["id"]
+    top, chosen = data(calls["explicit-frame-stack"])["frames"][:2]
+    selected = chosen["id"]
     explicit = calls["explicit-frame-evaluation"]
+    require(selected != top["id"], "Explicit evaluation selected the default frame")
     require_explicit_evaluation(rows[started + 1:], selected)
     require(args(explicit) == {"frame_id": selected, "expression": "6 * 7"} and data(explicit, "running")["result"] == "42"
             and data(calls["controlled-stop"], "idle")["success"] is True, "Explicit frame did not evaluate, resume and close")
