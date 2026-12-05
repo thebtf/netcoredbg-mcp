@@ -543,8 +543,9 @@ def test_qualification_rejects_an_edge_selection_without_its_final_case(profile)
         replay_pattern_rows(rows, ([], {}), "wpf", profile, "candidate", qualifying=True)
 
 
-@pytest.mark.parametrize("length", [1, 3])
-def test_a_matched_prefix_cannot_claim_the_full_tri_state_cycle(length):
+@pytest.mark.parametrize(("length", "witness_gap"), [(1, None), (3, None), (3, "valid"), (3, "missing"),
+                                                       (3, "stale"), (3, "duplicate"), (3, "other-element")])
+def test_a_cycle_requires_its_complete_transitions_and_owned_avalonia_witness(length, witness_gap):
     from .native_provider_evidence import replay_pattern_rows
     from .native_provider_reads_consumer import released_envelope
     from .native_window_discovery_consumer import state
@@ -564,7 +565,22 @@ def test_a_matched_prefix_cannot_claim_the_full_tri_state_cycle(length):
             calls.append(pair)
             facts.append({"state": choice, "transitions": index})
     rows = {"edges/tool:ui_toggle": {"calls": calls, "facts": {"cases": facts}}}
-    if length == 3:
+    if witness_gap is not None:
+        if witness_gap != "missing":
+            samples.insert(1, {"label": "owned-provider-patterns/tri-edge", "nextRequest": 9 if witness_gap == "stale" else 10,
+                               "observation": {"pid": bound["pid"], "started": bound["started"],
+                                               "hwnd": bound["windows"]["main"]["hwnd"], "readerPid": 123,
+                                               "tri": {"roots": 1, "rootPid": bound["pid"], "ids": 2 if witness_gap == "duplicate" else 1,
+                                                       "scoped": 1, "scopedRuntimeId": [42, 8 if witness_gap == "other-element" else 9],
+                                                       "receiver": {"pid": bound["pid"], "runtimeId": [42, 9],
+                                                                    "automationId": "PatternTriState", "type": "ControlType.CheckBox",
+                                                                    "enabled": True, "hasPattern": True}}}})
+        if witness_gap == "valid":
+            assert replay_pattern_rows(rows, (samples, bound), "avalonia", "primary", "candidate", qualifying=True) == set(rows)
+        else:
+            with pytest.raises(ValueError, match="three-state receiver witness"):
+                replay_pattern_rows(rows, (samples, bound), "avalonia", "primary", "candidate", qualifying=True)
+    elif length == 3:
         assert replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate") == set(rows)
     else:
         with pytest.raises(ValueError, match="three-state cycle"):

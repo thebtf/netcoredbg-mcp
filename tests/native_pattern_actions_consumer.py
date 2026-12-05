@@ -111,6 +111,32 @@ def require_tri_cycle(states):
             "provider did not complete a three-state cycle")
 
 
+TRI_STATE_SELECTOR = {"automation_id": "PatternTriState"}
+TRI_STATE_WITNESS = "owned-provider-patterns/tri-edge"
+
+
+def has_tri_state_pattern(reply):
+    body = reply.body
+    return (not reply.error and body.get("found") is True and body.get("automationId") == "PatternTriState" and
+            body.get("controlType") == "CheckBox" and isinstance(body.get("patterns"), list) and "Toggle" in body["patterns"])
+
+
+def has_owned_tri_state(report, bound):
+    require_invoke_window(report, bound)
+    reader = report.get("readerPid")
+    tri = report["tri"]
+    receiver = tri.get("receiver") or {}
+    runtime = receiver.get("runtimeId")
+    scoped = tri.get("scopedRuntimeId")
+    return (type(reader) is int and reader > 0 and reader != bound["pid"] and
+            all(type(tri.get(key)) is int and tri[key] == 1 for key in ("roots", "ids", "scoped")) and
+            tri.get("rootPid") == bound["pid"] and receiver.get("pid") == bound["pid"] and
+            isinstance(runtime, list) and isinstance(scoped, list) and 0 < len(runtime) <= 64 and
+            all(type(part) is int for part in runtime) and all(type(part) is int for part in scoped) and runtime == scoped and
+            receiver.get("automationId") == "PatternTriState" and receiver.get("type") == "ControlType.CheckBox" and
+            receiver.get("enabled") is True and receiver.get("hasPattern") is True)
+
+
 PRIMARY_SELECTION_EDGES = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD"), ([0, 99], None))
 FALLBACK_SELECTION_MODES = ("ADD", "RePlAcE", "")
 PRIMARY_RANGE_EDGES = (-1, 0, 10, 10)
@@ -138,8 +164,7 @@ def edge_selection_requests(fallback):
             for indices, mode in batches]
 
 
-async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback, *, repair=False, owned_patterns=None):
-    assembled = owned_patterns is not None
+async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback, *, repair=False, assembled=False):
     oracle = PatternOracle(directory, recorder.framework, edges=True)
     oracle.sequence = read_observation(directory)["seq"]
     legacy_winforms = assembled and recorder.framework == "winforms" and not fallback
@@ -171,16 +196,16 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         note("ui_toggle", refusal, {"blocked": data})
     cycles = 0 if repair else 3
     if assembled and recorder.framework == "avalonia" and not fallback:
-        exact, after = await checked("ui_find_element", {"automation_id": "PatternTriState"})
+        exact, after = await checked("ui_find_element", TRI_STATE_SELECTOR)
         require(after == before, "read-only three-state identity lookup changed a receiver")
-        tri = owned_patterns["tri"]
-        found = not exact.error and exact.body.get("automationId") == "PatternTriState" and "Toggle" in (exact.body.get("patterns") or [])
-        if not (tri["ids"] == 1 and (tri["receiver"] or {}).get("hasPattern") is True and found):
-            note("ui_toggle", exact, {"cycleObserved": False, "provider": tri,
+        report = await inspect_owned_patterns(bound, proof="TriState")
+        witness_log(directory, TRI_STATE_WITNESS, report, next_request=wire.next_id)
+        if not (has_owned_tri_state(report, bound) and has_tri_state_pattern(exact)):
+            note("ui_toggle", exact, {"cycleObserved": False, "provider": report["tri"],
                                      "read": {k: exact.body.get(k) for k in ("automationId", "patterns", "status")}})
             cycles = 0
     for _ in range(cycles):
-        reply, after = await checked("ui_toggle", {"automation_id": "PatternTriState"})
+        reply, after = await checked("ui_toggle", TRI_STATE_SELECTOR)
         require(not reply.error, f"three-state provider refused: {reply.error}")
         if reply.body.get("status") == "BLOCKED":
             require(not states and after == before and reply.body.get("reason") == "selector result did not match exact automation_id" and
@@ -1360,7 +1385,7 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
         if calls[tool]:
             recorder.record("tool:" + tool, f"{tool}: compared the public reply with independent {recorder.framework} state",
                             {"observations": facts[tool]}, calls[tool])
-    return owned_patterns
+
 
 
 async def observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope, *, expand_only=False):

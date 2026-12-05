@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][Int64]$ExpectedStartTicks,
     [Parameter(Mandatory)][Int64]$WindowHandle,
     [switch]$SelectorFault,
-    [switch]$ReadMatches
+    [switch]$ReadMatches,
+    [switch]$TriState
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,19 +82,23 @@ if ($SelectorFault)
     }
     while ($null -ne ($command = [Console]::ReadLine()))
     {
-        if ($command -cne 'read') { throw 'Unknown selector observation command.' }
+        if ($command -cne 'read')
+        {
+            throw 'Unknown selector observation command.'
+        }
         $process.Refresh()
         if ($process.HasExited -or $process.StartTime.ToUniversalTime().Ticks -ne $ExpectedStartTicks)
         {
             throw 'The target process retired during selector inspection.'
         }
         $report = [ordered]@{ pid = $TargetPid; started = "$ExpectedStartTicks"; hwnd = "$WindowHandle";
-                             readerPid = $PID; runtimeId = $fault[0].GetRuntimeId() }
+            readerPid = $PID
+            runtimeId = $fault[0].GetRuntimeId()
+        }
         try
         {
             $report['property'] = $fault[0].GetCurrentPropertyValue($byId, $true)
-        }
-        catch
+        } catch
         {
             $failure = $_.Exception.GetBaseException()
             $report['propertyError'] = [ordered]@{ type = $failure.GetType().FullName; hresult = $failure.HResult }
@@ -102,8 +107,7 @@ if ($SelectorFault)
         [Console]::WriteLine(($report | ConvertTo-Json -Compress -Depth 5))
     }
     return
-}
-elseif ($ReadMatches)
+} elseif ($ReadMatches)
 {
     $id = [Windows.Automation.AutomationElement]::AutomationIdProperty
     $scope = [Windows.Automation.TreeScope]::Descendants
@@ -115,25 +119,63 @@ elseif ($ReadMatches)
     $names = @(
         foreach ($match in $roots[0].FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadMarker')))
         {
-            if ($match.Current.ProcessId -ne $TargetPid) { throw 'Foreign read marker.' }
+            if ($match.Current.ProcessId -ne $TargetPid)
+            {
+                throw 'Foreign read marker.'
+            }
             $match.Current.Name
         }
     )
     $all = @(
         foreach ($match in $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadMarker')))
         {
-            if ($match.Current.ProcessId -ne $TargetPid) { throw 'Foreign window-wide read marker.' }
+            if ($match.Current.ProcessId -ne $TargetPid)
+            {
+                throw 'Foreign window-wide read marker.'
+            }
             $match.Current.Name
         }
     )
     $report['rootId'] = $roots[0].Current.AutomationId
     $report['readMatches'] = $names
     $report['windowMatches'] = $all
+} elseif ($TriState)
+{
+    $id = [Windows.Automation.AutomationElement]::AutomationIdProperty
+    $scope = [Windows.Automation.TreeScope]::Descendants
+    $exact = [Windows.Automation.PropertyCondition]::new($id, 'PatternTriState')
+    $roots = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'PatternGroup'))
+    $matches = $window.FindAll($scope, $exact)
+    $tri = [ordered]@{ roots = $roots.Count; ids = $matches.Count; scoped = 0; rootPid = $null;
+                       scopedRuntimeId = $null; receiver = $null }
+    if ($roots.Count -eq 1)
+    {
+        $tri['rootPid'] = $roots[0].Current.ProcessId
+        if ($tri['rootPid'] -eq $TargetPid)
+        {
+            $scoped = $roots[0].FindAll($scope, $exact)
+            $tri['scoped'] = $scoped.Count
+            if ($scoped.Count -eq 1 -and $scoped[0].Current.ProcessId -eq $TargetPid)
+            {
+                $tri['scopedRuntimeId'] = $scoped[0].GetRuntimeId()
+            }
+        }
+    }
+    if ($matches.Count -eq 1 -and $matches[0].Current.ProcessId -eq $TargetPid)
+    {
+        $receiver = $matches[0]
+        $pattern = $null
+        $tri['receiver'] = [ordered]@{ pid = $receiver.Current.ProcessId; runtimeId = $receiver.GetRuntimeId();
+                                      automationId = $receiver.Current.AutomationId; type = $receiver.Current.ControlType.ProgrammaticName;
+                                      enabled = $receiver.Current.IsEnabled;
+                                      hasPattern = $receiver.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern) }
+    }
+    $report['readerPid'] = $PID
+    $report['tri'] = $tri
 }
 else
 {
     $report['button'] = Get-NamedReceiver 'PatternInvoke' 'Pattern action' ([Windows.Automation.InvokePattern]::Pattern)
-    $report['tri'] = Get-NamedReceiver 'PatternTriState' 'Three states' ([Windows.Automation.TogglePattern]::Pattern)
 }
 $process.Refresh()
 if ($process.HasExited -or $process.StartTime.ToUniversalTime().Ticks -ne $ExpectedStartTicks)

@@ -546,26 +546,42 @@ def replay_provider_boundary_stage(rows, origins, originals, journal, side):
     return {key: replay_provider_boundary(case, rows[key], journal) for key, case in pairs.items()}
 
 
-def require_read_only_range_probe(wire, originals, origin, journal):
-    from .native_pattern_actions_consumer import READ_ONLY_RANGE_SELECTOR, has_read_only_range
+def preceding_provider_find(wire, originals, action, journal, selector, label):
     from .native_provider_reads_consumer import require_envelope
 
-    *prior, refusal = origin["requestIds"]
-    probe = refusal - 1
+    probe = action - 1
     pair = originals.get(probe)
-    require(prior and origin["firstRequest"] <= prior[-1] < probe < refusal < origin["nextStageRequest"] and
-            pair is not None and pair["request"]["params"] == {"name": "ui_find_element", "arguments": READ_ONLY_RANGE_SELECTOR},
-            "missing original read-only range capability probe immediately before the refusal")
+    require(pair is not None and pair["request"]["params"] == {"name": "ui_find_element", "arguments": selector},
+            f"missing original {label} immediately before the action")
     read_reply = "received", pair["response"]
-    write_request = "sent", originals[refusal]["request"]
+    write_request = "sent", originals[action]["request"]
     messages = ((frame["direction"], json.loads(frame["text"])) for frame in wire)
     require([event for event in messages if event == read_reply or event == write_request] == [read_reply, write_request],
-            "read-only range capability probe did not reply before write dispatch")
+            f"{label} did not reply before write dispatch")
     answer = released_provider_call(pair)
     require_envelope(answer, "running", error=answer.error)
-    require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
     before, after = selection_controls(journal, probe)
-    require(before == after, "read-only range capability probe changed its bound receiver")
+    require(before == after, f"{label} changed its bound receiver")
+    return answer
+
+
+def require_read_only_range_probe(wire, originals, origin, journal):
+    from .native_pattern_actions_consumer import READ_ONLY_RANGE_SELECTOR, has_read_only_range
+
+    *prior, refusal = origin["requestIds"]
+    require(prior and origin["firstRequest"] <= prior[-1] < refusal - 1 < refusal < origin["nextStageRequest"],
+            "read-only range capability probe is outside the staged actions")
+    answer = preceding_provider_find(wire, originals, refusal, journal, READ_ONLY_RANGE_SELECTOR, "read-only range capability probe")
+    require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
+
+
+def tri_edge_witness(journal, next_request):
+    from .native_pattern_actions_consumer import TRI_STATE_WITNESS
+
+    reports = [mark for mark in journal[0] if mark["label"] == TRI_STATE_WITNESS]
+    require(len(reports) == 1 and reports[0]["nextRequest"] == next_request,
+            "missing or misplaced three-state receiver witness")
+    return reports[0]["observation"]
 
 
 def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=False):
@@ -599,16 +615,11 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
                 # The Avalonia capability probe can suppress an unsafe action; it is not an action anchor.
                 require(not qualifying, "a capability miss cannot qualify a required provider edge")
                 require(framework == "avalonia" and not fallback and before == after, "wrong edge capability probe")
-                if name == "ui_toggle" and args == {"automation_id": "PatternTriState"}:
-                    samples, bound = journal
-                    reports = [mark["observation"] for mark in samples if mark["label"] == "owned-provider-patterns"]
-                    require(len(reports) == 1, "missing tri-state capability witness")
-                    patterns.require_invoke_window(reports[0], bound)
-                    tri = reports[0]["tri"]
-                    found = not answer.error and answer.body.get("automationId") == "PatternTriState" and "Toggle" in (answer.body.get("patterns") or [])
-                    require(not (tri["ids"] == 1 and (tri["receiver"] or {}).get("hasPattern") is True and found),
+                if name == "ui_toggle" and args == patterns.TRI_STATE_SELECTOR:
+                    report = tri_edge_witness(journal, request["id"] + 1)
+                    require(not (patterns.has_owned_tri_state(report, journal[1]) and patterns.has_tri_state_pattern(answer)),
                             "available tri-state operation replaced with a read")
-                    reconstructed.append({"cycleObserved": False, "provider": tri,
+                    reconstructed.append({"cycleObserved": False, "provider": report["tri"],
                                           "read": {k: answer.body.get(k) for k in ("automationId", "patterns", "status")}})
                 else:
                     require(name == "ui_set_value" and args == patterns.READ_ONLY_RANGE_SELECTOR and
@@ -711,6 +722,10 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
         if edge and name == "ui_toggle":
             transitions = [item for item in reconstructed if "transitions" in item]
             if transitions:
+                if qualifying and framework == "avalonia" and not fallback:
+                    first = row["calls"][0]["request"]["id"]
+                    require(patterns.has_owned_tri_state(tri_edge_witness(journal, first), journal[1]),
+                            "three-state receiver witness did not establish a unique owned TogglePattern")
                 patterns.require_tri_cycle([item["state"] for item in transitions])
                 require(transitions == reconstructed and [item["transitions"] for item in transitions] == [1, 2, 3],
                         "incomplete or reordered three-state receiver history")
@@ -1108,6 +1123,13 @@ def review_capture(output, source):
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     if stamp.get("scope") == "qualification" and profile == "primary":
                         require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal)
+                        if framework == "avalonia":
+                            from .native_pattern_actions_consumer import TRI_STATE_SELECTOR, has_tri_state_pattern
+
+                            first = origins["edges/tool:ui_toggle"]["requestIds"][0]
+                            answer = preceding_provider_find(wire, originals, first, journal, TRI_STATE_SELECTOR,
+                                                             "three-state capability probe")
+                            require(has_tri_state_pattern(answer), "three-state capability probe did not confirm the exact CheckBox and Toggle")
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")

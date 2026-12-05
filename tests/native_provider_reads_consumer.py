@@ -1017,12 +1017,10 @@ async def journey(
     )
     if boundary_cases:
         await patterns.observe_provider_boundaries(wire, recorder, oracle_dir, main_state, decoy, edges=True)
-    owned_patterns = await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
-                                            check_envelope=require_envelope, assembled=assembled)
+    await patterns.observe(wire, recorder, oracle_dir, main_state, decoy, fallback=fallback,
+                           check_envelope=require_envelope, assembled=assembled)
     if assembled:
-        require(owned_patterns is not None, "no independent owned pattern witness")
-        await patterns.observe_pattern_edges(wire, recorder, oracle_dir, main_state, decoy, fallback,
-                                             owned_patterns=owned_patterns)
+        await patterns.observe_pattern_edges(wire, recorder, oracle_dir, main_state, decoy, fallback, assembled=True)
     if assembled and side == "candidate":
         await patterns.observe_foreign_invoke(wire, recorder, oracle_dir, main_state, decoy)
     if assembled and side == "candidate" and framework == "winforms" and not fallback:
