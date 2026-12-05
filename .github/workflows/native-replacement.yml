@@ -33,6 +33,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-transport' && 'Linux stock CLR transport / NCD-037' ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'restart' && 'Installed owned restart / NCD-037' ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'cleanup' && 'Installed owned cleanup / NCD-037' ||
       inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
@@ -155,6 +156,7 @@ on:
             owner-tools,
             cleanup,
             stop-overlap,
+            linux-clr-transport,
           ]
         default: full
       lifecycle_platform:
@@ -1603,9 +1605,47 @@ jobs:
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
 
+  lifecycle-linux-clr-transport:
+    name: NCD-037 stock CLR transport / linux-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-transport'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require the Linux lifecycle platform
+        if: inputs.lifecycle_platform != 'linux-x64'
+        run: |
+          echo 'Select lifecycle_platform=linux-x64 for linux-clr-transport.' >&2
+          exit 1
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check the stock transport witness without starting a process
+        run: |
+          python -m pip install psutil==7.2.2 pytest==9.0.2
+          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_linux_clr_attach.py
+      - name: Compare empty TMPDIR and exact original CLR FIFO links
+        run: >-
+          python -m tests.native_linux_clr_attach --journey linux-clr-transport --platform linux-x64
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Retain stock DAP and original fixture observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-037-clr-transport-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-037-clr-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
   lifecycle:
     name: NCD-037 diagnostic / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && inputs.lifecycle_journey != 'linux-clr-transport'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
