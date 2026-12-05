@@ -41,7 +41,8 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
         if (File.Exists(path) && long.TryParse(File.ReadAllText(path), NumberStyles.None, CultureInfo.InvariantCulture, out var next) && next > _sequence)
         {
             if (next != _sequence + 1) throw new InvalidOperationException("Skipped clipboard observation.");
-            _state = Observe(hwnd);
+            try { _state = Observe(hwnd); }
+            catch (ClipboardObservationException error) { _state = error.Message; }
             _sequence = next;
         }
         return new JsonObject { ["sequence"] = _sequence, ["state"] = _state };
@@ -88,17 +89,19 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
         finally { if (memory != IntPtr.Zero) GlobalFree(memory); }
     }
 
+    private sealed class ClipboardObservationException(string code) : InvalidOperationException(code);
+
     // No unbounded conversion and no capture of an unfamiliar value. Compare at most a known
     // sentinel and its terminator, all under the same OpenClipboard admission as any clear.
     private string Identify()
     {
         if (EmptyFormats()) return "no-text";
-        if (!HasOnlyTextFormats()) throw new InvalidOperationException("Unexpected clipboard format; not inspected or cleared.");
+        RequireTextFormats();
         var handle = GetClipboardData(UnicodeText);
-        if (handle == IntPtr.Zero) throw new InvalidOperationException("Unexpected clipboard format; not cleared.");
+        if (handle == IntPtr.Zero) throw new ClipboardObservationException("unreadable-unicode-format");
         var size = GlobalSize(handle);
         var p = GlobalLock(handle);
-        if (p == IntPtr.Zero) throw new InvalidOperationException("Cannot inspect synthetic clipboard.");
+        if (p == IntPtr.Zero) throw new ClipboardObservationException("unreadable-unicode-handle");
         try
         {
             bool Matches(string value)
@@ -108,7 +111,7 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
                 return Marshal.ReadInt16(p, value.Length * 2) == 0;
             }
             return Matches(seed) ? "seed" : Matches(expected) ? "written" : Matches("") ? "empty-text" :
-                throw new InvalidOperationException("Unexpected clipboard value; left untouched.");
+                throw new ClipboardObservationException("unrecognised-unicode-value");
         }
         finally { GlobalUnlock(handle); }
     }
@@ -159,22 +162,35 @@ internal sealed class ClipboardWitness(string root, string seed, string expected
     private static uint NextFormat(uint format)
     {
         var next = EnumClipboardFormats(format);
-        if (next == 0 && Marshal.GetLastPInvokeError() != 0) throw new InvalidOperationException("Cannot establish clipboard formats.");
+        if (next == 0 && Marshal.GetLastPInvokeError() != 0) throw new ClipboardObservationException("unreadable-format-list");
         return next;
     }
 
     private static bool EmptyFormats() => NextFormat(0) == 0;
 
-    private static bool HasOnlyTextFormats()
+    private static void RequireTextFormats()
     {
         bool unicode = false;
         for (uint format = NextFormat(0); format != 0; format = NextFormat(format))
         {
-            if (format is not (1 or 7 or UnicodeText or 16)) return false; // text, OEM text, Unicode text, locale
+            if (format is not (1 or 7 or UnicodeText or 16))
+            {
+                var code = "unexpected-clipboard-format";
+                if (format >= 0xc000)
+                {
+                    var name = new System.Text.StringBuilder(64);
+                    if (GetClipboardFormatNameW(format, name, name.Capacity) > 0 &&
+                        name.ToString() == "Ole Private Data") code = "ole-private-format";
+                }
+                throw new ClipboardObservationException(code);
+            }
             unicode |= format == UnicodeText;
         }
-        return unicode;
+        if (!unicode) throw new ClipboardObservationException("missing-explicit-unicode");
     }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClipboardFormatNameW(uint format, System.Text.StringBuilder name, int size);
 
     [DllImport("user32.dll", SetLastError = true)] private static extern uint EnumClipboardFormats(uint format);
     [DllImport("user32.dll")] private static extern bool EmptyClipboard();

@@ -44,10 +44,12 @@ def observation(fallback):
             row = await sample(directory, pid, previous["sequence"])
             while row.get("clipboard", {}).get("sequence", 0) < index:
                 row = await sample(directory, pid, row["sequence"])
-            require(row["clipboard"] == {"sequence": index, "state": state}, f"clipboard witness did not confirm {state}")
             provider_transition(previous, row, first["target"])
+            witness = row["clipboard"]
+            record({"clipboard_witness": witness, "pid": row["pid"], "birth": row["processStartTicks"], "sequence": row["sequence"]})
+            require(witness == {"sequence": index, "state": state},
+                    f"clipboard witness reported {witness['state']!r} instead of {state!r}")
             previous = row
-            record({"clipboard_witness": row["clipboard"], "pid": row["pid"], "birth": row["processStartTicks"], "sequence": row["sequence"]})
             return row
 
         async def run(label, name, args, data, next_state):
