@@ -177,7 +177,7 @@ internal static partial class Program
             var slot = _legacyAttachSlot ?? _slots.GetValueOrDefault(id);
             if (session is null || slot is null || slot.TryAcquire() is not { } lifetime)
                 return Reply(ProviderTextWire.Blocked("no_active_session"));
-            var target = session.AcquireProviderTextTarget();
+            var target = clipboard ? session.AcquireProviderTextTarget() : session.AcquireProviderTextWriteTarget();
             if (target is null)
             {
                 lifetime.Dispose();

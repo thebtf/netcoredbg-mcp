@@ -17,6 +17,7 @@ internal sealed partial class NetCoreDbgSession
         private NetCoreDbgSession? _session;
         private SafeProcessHandle? _source;
         private readonly SafeProcessHandle _held;
+        private readonly bool _requireExactLaunch;
         public int ProcessId { get; }
         public long CreationFileTime { get; }
         private string? _processIdentity;
@@ -24,12 +25,15 @@ internal sealed partial class NetCoreDbgSession
             FormattableString.Invariant($"process_{ProcessId}_start_{DateTime.FromFileTimeUtc(CreationFileTime).Ticks}");
 
         private ProviderTextTargetLease(NetCoreDbgSession session, SafeProcessHandle source, SafeProcessHandle held,
-            int pid, long birth) => (_session, _source, _held, ProcessId, CreationFileTime) = (session, source, held, pid, birth);
+            int pid, long birth, bool requireExactLaunch) =>
+            (_session, _source, _held, ProcessId, CreationFileTime, _requireExactLaunch) =
+            (session, source, held, pid, birth, requireExactLaunch);
 
-        internal static ProviderTextTargetLease? Acquire(NetCoreDbgSession session)
+        internal static ProviderTextTargetLease? Acquire(NetCoreDbgSession session, bool write)
         {
-            var source = session.ProviderTextSource(out var pid);
-            if (source is null) return null;
+            var source = session.ProviderTextSource(out var pid, out var launched);
+            var requireExactLaunch = write && launched;
+            if (source is null || (requireExactLaunch && !session.HasNativeLaunchHistory(pid))) return null;
             SafeProcessHandle? held = null;
             try
             {
@@ -37,7 +41,7 @@ internal sealed partial class NetCoreDbgSession
                 const uint sameAccess = 2;
                 if (!DuplicateProviderHandle(-1, source, -1, out held, 0, false, sameAccess) ||
                     !WindowsNativeSceneProcess.TryReadCreationFileTime(held, out var birth)) return null;
-                var lease = new ProviderTextTargetLease(session, source, held, pid, birth);
+                var lease = new ProviderTextTargetLease(session, source, held, pid, birth, requireExactLaunch);
                 if (!lease.IsCurrent) return null;
                 held = null;
                 return lease;
@@ -47,7 +51,7 @@ internal sealed partial class NetCoreDbgSession
         }
 
         public bool IsCurrent => Volatile.Read(ref _session) is { } session && Volatile.Read(ref _source) is { } source &&
-            !_held.IsClosed && ReferenceEquals(source, session.ProviderTextSource(out var pid)) &&
+            !_held.IsClosed && ReferenceEquals(source, session.ProviderTextSource(out var pid, out _)) &&
             pid == ProcessId && WindowsNativeSceneProcess.IsAlive(_held);
 
         public bool TryMark(Func<bool> marker)
@@ -58,7 +62,8 @@ internal sealed partial class NetCoreDbgSession
                 // Never take a DAP lifecycle lock under this gate. All target-changing lifecycle
                 // paths close the grant before retiring their original identity.
                 if (session._providerGrantsClosed || !ReferenceEquals(Volatile.Read(ref _session), session) ||
-                    !session.IsUsable || !WindowsNativeSceneProcess.IsAlive(_held)) return false;
+                    !session.IsUsable || !WindowsNativeSceneProcess.IsAlive(_held) ||
+                    (_requireExactLaunch && !session.HasNativeLaunchHistory(ProcessId))) return false;
                 return marker();
             }
         }
@@ -78,9 +83,10 @@ internal sealed partial class NetCoreDbgSession
         }
     }
 
-    private SafeProcessHandle? ProviderTextSource(out int pid)
+    private SafeProcessHandle? ProviderTextSource(out int pid, out bool launched)
     {
         pid = 0;
+        launched = false;
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _nativeUiInvokeAuthorityInvalidated) != 0 || !IsUsable) return null;
         lock (_cleanupGate)
         {
@@ -95,13 +101,16 @@ internal sealed partial class NetCoreDbgSession
         lock (_nativeSceneTargetIdentityGate)
         {
             if (!_providerLaunchAccepted || _nativeSceneCaptureAuthorityInvalidated != 0 ||
-                _nativeSceneTargetIdentity is not { } identity || _nativeSceneLaunchTarget is not { } launched) return null;
+                _nativeSceneTargetIdentity is not { } identity || _nativeSceneLaunchTarget is not { } target) return null;
             pid = identity.ProcessId;
-            return launched;
+            launched = true;
+            return target;
         }
     }
 
-    internal ProviderTextTargetLease? AcquireProviderTextTarget() => ProviderTextTargetLease.Acquire(this);
+    internal ProviderTextTargetLease? AcquireProviderTextTarget() => ProviderTextTargetLease.Acquire(this, write: false);
+
+    internal ProviderTextTargetLease? AcquireProviderTextWriteTarget() => ProviderTextTargetLease.Acquire(this, write: true);
 
     [DllImport("kernel32.dll", EntryPoint = "DuplicateHandle", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

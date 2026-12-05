@@ -200,14 +200,16 @@ public partial class MainWindow : Window
                 File.Exists(Path.Combine(_root, "post-disconnect.marker")) ? "post-disconnect" : "active",
         });
         var temporary = Path.Combine(_root, "app.tmp");
+        var published = Path.Combine(_root, "app.json");
         File.WriteAllText(temporary, receipt);
         try
         {
-            File.Move(temporary, Path.Combine(_root, "app.json"), overwrite: true);
+            File.Move(temporary, published, overwrite: true);
         }
-        catch (IOException)
+        catch (Exception error) when (error is IOException ||
+            (error is UnauthorizedAccessException && File.Exists(published)))
         {
-            // The consumer may still hold the old snapshot open on Windows.
+            // Windows may report access denied while the reader holds the previous snapshot.
             return;
         }
         if (exit)
