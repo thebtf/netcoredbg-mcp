@@ -98,6 +98,7 @@ internal static partial class Program
         {
             ProjectRootResolver = ProjectRootResolver.FromHostArguments(arguments, Environment.CurrentDirectory),
             LegacyCompat = legacyCompat,
+            LegacyTraceDiagnostics = diagnostics?.CreateLogger("NetCoreDbg.Mcp.LegacyTrace"),
         };
         var host = BuildHost(sessions, diagnostics);
         await host.RunAsync().ConfigureAwait(false);
@@ -475,6 +476,7 @@ internal static partial class Program
         private readonly Func<IntPtr, IntPtr, bool>? _launchTerminateForTest;
         private readonly Func<IntPtr, uint, uint>? _launchWaitForTest;
         internal bool LegacyCompat { get; init; }
+        internal ILogger? LegacyTraceDiagnostics { get; init; }
         private readonly SemaphoreSlim _legacyGate = new(1, 1);
         private readonly LegacyOutputEvidence _legacyOutputEvidence = new();
         private readonly LegacyRuntimeSmokeFacade _legacySmoke = new();
@@ -3415,6 +3417,19 @@ internal static partial class Program
             var counted = false;
             var close = false;
             var callerClassifies = requestedStop is not null;
+            var diagnostic = callerClassifies && LegacyTraceDiagnostics?.IsEnabled(LogLevel.Debug) == true
+                ? LegacyTraceDiagnostics : null;
+            var stage = "admit";
+            var stageStarted = diagnostic is null ? 0L : Stopwatch.GetTimestamp();
+            void TraceProgress(string next, string? failure = null)
+            {
+                if (diagnostic is null) return;
+                var elapsed = (long)Stopwatch.GetElapsedTime(stageStarted).TotalMilliseconds;
+                diagnostic.Log(LogLevel.Debug, default, (stage, elapsed, failure), null,
+                    static (value, _) => $"Stage {value.stage}: {value.elapsed} ms{(value.failure is null ? string.Empty : $"; {value.failure}")}");
+                stage = next;
+                stageStarted = Stopwatch.GetTimestamp();
+            }
             try
             {
                 while (true)
@@ -3448,10 +3463,14 @@ internal static partial class Program
                 }
 
                 var operation = lease?.AbortToken ?? traceToken;
+                TraceProgress("execution-settlement");
                 await session.WaitForExecutionSettlementAsync().WaitAsync(operation).ConfigureAwait(false);
+                TraceProgress("breakpoint-attribution");
                 await session.WaitForLegacyHitObservationAsync().WaitAsync(operation).ConfigureAwait(false);
                 if (!session.IsStoppedContextCurrent(threadId, context)) return default;
+                TraceProgress("stack");
                 var stack = await session.GetCallStackAsync(threadId, 0, 1, true, operation).ConfigureAwait(false);
+                TraceProgress("classify");
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != context
                     || stack.Frames[0].Source is not { } source || stack.Frames[0].Line is < 1 or > int.MaxValue
                     || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(source, out var file, requireExistingFile: false)) return default;
@@ -3508,7 +3527,9 @@ internal static partial class Program
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation);
                     timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
+                    TraceProgress("condition");
                     var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, condition, revision, observationRevision, timeout.Token).ConfigureAwait(false);
+                    TraceProgress("classified-condition", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
                     if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
                     mayContinue = result is { Outcome: DapEvaluateOutcome.Success, Type: "bool", Result: "false" };
                 }
@@ -3524,7 +3545,9 @@ internal static partial class Program
                         point.LastHit = now;
                         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(operation);
                         timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
+                        TraceProgress("expression");
                         var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, point.Expression, revision, observationRevision, timeout.Token).ConfigureAwait(false);
+                        TraceProgress("evaluated-expression", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
                         if (result is null) { mayContinue = false; break; }
                         if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
                         if (result.Outcome != DapEvaluateOutcome.Success) { mayContinue = false; value = "<error: evaluation failed>"; }
@@ -3545,6 +3568,7 @@ internal static partial class Program
                         try
                         {
                             var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            TraceProgress("trace-only-resume");
                             continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation, classifyLegacyTrace: callerClassifies);
                             await admitted.Task.ConfigureAwait(false);
                         }
@@ -3561,6 +3585,7 @@ internal static partial class Program
                 if (continuation is not null)
                 {
                     var result = await continuation.ConfigureAwait(false);
+                    TraceProgress("resumed", result.RequiresDrain ? "drain-required" : null);
                     close = result.RequiresDrain;
                     return (result, false);
                 }
@@ -3568,6 +3593,7 @@ internal static partial class Program
             }
             catch (Exception exception)
             {
+                TraceProgress("failed", exception.GetBaseException().GetType().Name);
                 close |= session?.RequiresInspectionDrain() == true || exception is DapContinueCanceledException { RequiresDrain: true }
                     || exception is not OperationCanceledException;
                 if (callerClassifies && exception is OperationCanceledException && traceToken.IsCancellationRequested) throw;

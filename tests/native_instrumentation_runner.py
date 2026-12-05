@@ -271,7 +271,7 @@ class Journey:
         )
         await self.finish()
 
-    async def exercise(self):
+    async def exercise(self, *, candidate_prefix=False):
         src = self.source
         other = src.with_name("ControlSites.cs")
         other_line, main_line = marker(other, "OTHER_FILE"), marker(src, "CHECKPOINT")
@@ -316,6 +316,8 @@ class Journey:
         await self.call("list_breakpoints", "readback-after-file-clear", file=str(other))
         rows = await self.continue_to("first", "before-group-point", src, group_line, "RunPass")
         assert rows is not None
+        if candidate_prefix:
+            return
         inspected = await self.call("instrumentation_group_inspect", name=GROUP)
         require(
             inspected["status"] == "PASS"
@@ -451,7 +453,7 @@ async def observe(side, entry, adapter, environment, directory, output, program,
             if profile == "programmable":
                 await journey.exercise_programmable()
             else:
-                await journey.exercise()
+                await journey.exercise(candidate_prefix=profile == "candidate-prefix")
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -643,10 +645,15 @@ async def capture(platform, *, profile, prepared=None):
     if profile == "programmable":
         await stock_capabilities(stock, env, setup_dir, evidence)
     failures = []
-    for side, entry in (("candidate", native), ("reference", wheel)):
+    peers = (("candidate", native),)
+    if profile != "candidate-prefix":
+        peers += (("reference", wheel),)
+    for side, entry in peers:
         directory = root / side
         directory.mkdir()
         environment = private_env(directory, platform, sdk, entry, side == "candidate")
+        if profile == "candidate-prefix":
+            environment["LOG_LEVEL"] = "DEBUG"
         copytree(stock.parent, directory / "stock")
         adapter = directory / "stock" / stock.name
         require(sha256(adapter) == digest, "Installed peer would use a different debugger")
@@ -674,6 +681,8 @@ async def capture(platform, *, profile, prepared=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument("--profile", choices=("stock", "programmable"), default="stock")
+    parser.add_argument(
+        "--profile", choices=("stock", "programmable", "candidate-prefix"), default="stock"
+    )
     args = parser.parse_args()
     asyncio.run(capture(args.platform, profile=args.profile))
