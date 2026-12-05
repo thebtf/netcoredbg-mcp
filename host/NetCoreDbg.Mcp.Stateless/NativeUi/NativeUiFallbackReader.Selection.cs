@@ -96,7 +96,7 @@ internal static partial class NativeUiFallbackReader
             }
             catch (Exception exception) when (exception is COMException or InvalidOperationException)
             {
-                return null;
+                // The aggregate lookup did not identify a row. Direct children can still report selection.
             }
         }
 
