@@ -4986,6 +4986,58 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume()
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame-hold-first-hit"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+        var owner = new JsonObject { ["muxSessionId"] = "trace-hit-owner" };
+        Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
+        {
+            ["file"] = source,
+            ["line"] = 2,
+            ["expression"] = "6 * 7",
+        }, owner))["data"]?["id"]);
+        var group = await LegacyConsoleCallAsync(driver, "instrumentation_group_create", new JsonObject
+        {
+            ["name"] = "watched",
+            ["breakpoints"] = new JsonArray(new JsonObject { ["file"] = source, ["line"] = 3 }),
+        }, owner);
+        Assert.Equal("PASS", group["data"]?["status"]?.GetValue<string>());
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        try
+        {
+            await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var pending = LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject(), owner, TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureRecordAsync("hit-stack-held", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_output", new JsonObject(), owner);
+            Assert.Single(await driver.ReadNativeActionsAsync(), action => action.Command == "continue");
+            driver.ReleaseStackTraceResponse();
+            var resumed = await pending;
+            Assert.Equal(3, resumed["location"]?["line"]?.GetValue<int>());
+            var observed = await LegacyConsoleCallAsync(driver, "instrumentation_group_inspect",
+                new JsonObject { ["name"] = "watched" }, owner);
+            Assert.True(observed["data"]?["status"]?.GetValue<string>() == "PASS", observed.ToJsonString());
+            Assert.Equal(1, observed["data"]?["summary"]?["hit_count"]?.GetValue<int>());
+        }
+        finally
+        {
+            driver.ReleaseStackTraceResponse();
+            await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+        }
+    }
+
+    [Fact]
     public async Task LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes()
     {
         var source = Path.GetFullPath(BreakpointSourcePath);
