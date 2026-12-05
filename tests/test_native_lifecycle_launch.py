@@ -71,12 +71,20 @@ def test_managed_detach_requires_three_fresh_samples_from_the_original_fixture()
         observer.managed_attachment_transition({**before, "debuggerAttached": True}, attached, after, incarnation)
 
 
-def test_linux_attach_refusal_attests_the_original_fixture_is_still_responding(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("effect", "error"), [
+    (None, None),
+    ("debugger", "changed the target's managed debugger state"),
+    ("state", "changed the MCP session state"),
+    ("descendant", "created an observed peer descendant"),
+])
+def test_linux_attach_refusal_attests_the_original_fixture_and_idle_peer(tmp_path, monkeypatch, effect, error):
     from types import SimpleNamespace
 
     process = SimpleNamespace(pid=47, ppid=os.getpid, cmdline=list)
     birth = (process.pid, 1_700_000_000.345)
     checks = []
+    calls = []
+    known = {10: {"pid": 10, "birth": birth[1], "role": "peer"}}
 
     async def spawn(*_args):
         async def wait():
@@ -87,10 +95,15 @@ def test_linux_attach_refusal_attests_the_original_fixture_is_still_responding(t
         assert directory == tmp_path / "attach-oracle"
         assert lifetime == birth
         checks.append(sequence)
-        return {"sequence": sequence, "pid": lifetime[0]}
+        return {"sequence": sequence, "pid": lifetime[0], "debuggerAttached": effect == "debugger" and sequence == 2}
 
     async def call(name, arguments):
+        calls.append(name)
+        if name == "get_debug_state":
+            return False, {"state": "running" if effect == "state" and "attach_debug" in calls else "idle"}
         assert (name, arguments) == ("attach_debug", {"process_id": process.pid})
+        if effect == "descendant":
+            known[11] = {"pid": 11, "birth": birth[1], "role": "adapter"}
         return False, {"error": "Safe process-bound attach is supported only on Windows."}
 
     monkeypatch.setattr(observer.shutil, "which", lambda _name: str(tmp_path))
@@ -101,12 +114,17 @@ def test_linux_attach_refusal_attests_the_original_fixture_is_still_responding(t
     monkeypatch.setattr(observer, "live", lambda *_identity: process)
     monkeypatch.setattr(observer, "sample_sibling", sample)
     inputs = cast(observer.Inputs, SimpleNamespace(root=tmp_path, debugger=tmp_path, platform="linux-x64", peer="native"))
-    owned = cast(observer.Owned, SimpleNamespace(names_program=lambda *_args: True))
+    owned = cast(observer.Owned, SimpleNamespace(names_program=lambda *_args: True, sample=lambda: [], known=known))
     peer = cast(observer.Peer, SimpleNamespace(call=call))
     stages = {}
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            asyncio.run(observer.attach_sibling(inputs, peer, owned, tmp_path, tmp_path, stages))
+        return
     asyncio.run(observer.attach_sibling(inputs, peer, owned, tmp_path, tmp_path, stages))
     attach = stages["attach"]
-    assert (attach["route"], attach["afterRefusal"], checks) == ("refused", {"sequence": 2, "pid": process.pid}, [1, 2])
+    assert attach["route"] == "refused" and attach["afterRefusal"]["pid"] == process.pid
+    assert checks == [1, 2] and calls == ["get_debug_state", "attach_debug", "get_debug_state"]
 
 
 @pytest.mark.parametrize("error", [

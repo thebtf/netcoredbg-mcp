@@ -1905,6 +1905,13 @@ async def attach_sibling(
         result["target"] = {"pid": incarnation[0], "birth": incarnation[1], "parent": os.getpid()}
 
         result["before"] = await sample_sibling(directory, 1, incarnation)
+        before_children = None
+        if inputs.platform == "linux-x64" and inputs.peer == "native":
+            require(result["before"].get("debuggerAttached") is False, "The owned fixture is not attested detached before attach")
+            result["stateBefore"] = await state_body(peer)
+            require(state_event(result["stateBefore"]) == "idle", "The MCP session is not idle before attach")
+            owned.sample()
+            before_children = {(row["pid"], row["birth"]) for row in owned.known.values()}
         attached = await peer.call("attach_debug", {"process_id": target.pid})
         result["attachReply"] = attached[1]
         refusal = refusal_of(*attached)
@@ -1915,7 +1922,18 @@ async def attach_sibling(
             if inputs.peer == "native":
                 require(refusal == "Safe process-bound attach is supported only on Windows.",
                         "The native Linux response did not identify its platform boundary")
+            if before_children is not None:
+                owned.sample()
             result["afterRefusal"] = await sample_sibling(directory, 2, incarnation)
+            if before_children is not None:
+                result["stateAfterRefusal"] = await state_body(peer)
+                owned.sample()
+                result["refusalNewDescendants"] = [row for row in owned.known.values()
+                                                   if (row["pid"], row["birth"]) not in before_children]
+                require(result["afterRefusal"].get("debuggerAttached") is False,
+                        "The refused attach changed the target's managed debugger state")
+                require(state_event(result["stateAfterRefusal"]) == "idle", "The refused attach changed the MCP session state")
+                require(not result["refusalNewDescendants"], "The refused attach created an observed peer descendant")
             return
 
         require(data_of(attached[1]) == {"success": True, "processId": target.pid},
