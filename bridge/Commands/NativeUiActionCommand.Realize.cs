@@ -41,16 +41,21 @@ internal sealed partial class NativeUiActionCommand
         {
             if (needsRealization) placeholder!.Realize();
 
+            // A WPF item peer can report the grid as its logical parent and synthesize
+            // its name and ID from a detached wrapper. The same runtime identity must
+            // be reachable by walking down from the prepared container.
+            var realized = ReachableItem(container, pid, NativeUiInvokeCommand.ReadRuntimeId(item),
+                new NativeRootBoundary(windows, root));
+            if (realized is null || !realized.Properties.AutomationId.TryGetValue(out var elementId) || elementId is null)
+                return Unconfirmed();
             var matched = _request.ItemProperty switch
             {
-                "AutomationId" => item.AutomationId,
-                "Name" => item.Name,
-                "ClassName" => item.ClassName,
+                "AutomationId" => elementId,
+                "Name" => realized.Name,
+                "ClassName" => realized.ClassName,
                 _ => null,
             };
-            if (!string.Equals(matched, _request.ItemValue, StringComparison.Ordinal) ||
-                !item.Properties.AutomationId.TryGetValue(out var elementId) || elementId is null ||
-                !IsInsideContainer(item, pid))
+            if (!string.Equals(matched, _request.ItemValue, StringComparison.Ordinal))
                 return Unconfirmed();
 
             var result = new JsonObject
@@ -61,7 +66,7 @@ internal sealed partial class NativeUiActionCommand
             };
             try
             {
-                var bounds = item.BoundingRectangle;
+                var bounds = realized.BoundingRectangle;
                 result["bounding_rect"] = new JsonObject
                 {
                     ["x"] = bounds.X,
@@ -84,17 +89,25 @@ internal sealed partial class NativeUiActionCommand
         JsonObject Unconfirmed() => needsRealization ? Unknown() : SelectionRefusal("realized-item");
     }
 
-    private bool IsInsideContainer(AutomationElement item, int pid)
+    private static AutomationElement? ReachableItem(AutomationElement container, int pid, int[] identity,
+        NativeRootBoundary boundary)
     {
-        AutomationElement? current = item;
-        for (var depth = 0; current is not null && depth < 128; ++depth, current = current.Parent)
+        var walker = container.Automation.TreeWalkerFactory.GetRawViewWalker();
+        var remaining = MaximumNodes;
+        return Visit(container, 0);
+
+        AutomationElement? Visit(AutomationElement parent, int depth)
         {
-            if (!current.Properties.ProcessId.TryGetValue(out var process) || process != pid) return false;
-            var identity = NativeUiInvokeCommand.ReadRuntimeId(current).AsSpan();
-            if (identity.SequenceEqual(_elementRuntimeId)) return depth != 0;
-            if (identity.SequenceEqual(_rootRuntimeId)) return false;
+            for (var child = walker.GetFirstChild(parent); child is not null; child = walker.GetNextSibling(child))
+            {
+                if (depth >= 128 || --remaining < 0 || !child.Properties.ProcessId.TryGetValue(out var owner) || owner != pid)
+                    throw new InvalidOperationException("The realized item's container membership could not be established.");
+                if (!boundary.IsContentOfRoot(child)) continue;
+                if (NativeUiInvokeCommand.ReadRuntimeId(child).AsSpan().SequenceEqual(identity)) return child;
+                if (Visit(child, depth + 1) is { } match) return match;
+            }
+            return null;
         }
-        return false;
     }
 
     private static JsonObject NotRealized(string reason) => Succeeded(new JsonObject

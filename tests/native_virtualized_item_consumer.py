@@ -84,6 +84,10 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
     args = {"container_automation_id": GRID, "prop_name": "Name", "value": NAME}
     realized = await call(wire, TOOL, args)
     after = await oracle.sample(bound, wire, "after-realization")
+    foreign_realized = await decoy.bracket()
+    witness_log(decoy_dir, "after-realization", foreign_realized[1], next_request=wire.next_id)
+    require_fresh_pair(foreign_before, foreign_realized, bound)
+    require(grid_sample(foreign_realized[1]) == grid_sample(foreign_before[1]), "the realization changed the foreign grid")
     lookup = await call(wire, "ui_find_element", {"name": NAME})
     require(not realized.error, f"{side} realization error: {realized.error}")
     require_realization(before, after, realized.body, find_facts(lookup))
@@ -103,8 +107,8 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
         recorder.record(f"{TOOL}/{name}", "No realization on the owned receiver", reply.body, [reply])
 
     foreign_after = await decoy.bracket()
-    witness_log(decoy_dir, "after-realization", foreign_after[1], next_request=wire.next_id)
-    require_fresh_pair(foreign_before, foreign_after, bound)
+    witness_log(decoy_dir, "after-boundaries", foreign_after[1], next_request=wire.next_id)
+    require_fresh_pair(foreign_realized, foreign_after, bound)
     require(grid_sample(foreign_after[1]) == grid_sample(foreign_before[1]), "the foreign grid changed")
     recorder.record(f"tool:{TOOL}", "Exact offscreen row was realized and became discoverable",
                     {"row": NAME, "elementId": realized.body["element_id"], "repeated": True}, [realized, lookup, repeated])

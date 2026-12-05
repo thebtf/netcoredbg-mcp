@@ -1,0 +1,53 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
+using ModelContextProtocol.Protocol;
+using NetCoreDbg.Mcp.Stateless.DebugAdapter;
+using NetCoreDbg.Mcp.Stateless.NativeScene;
+
+namespace NetCoreDbg.Mcp.Stateless;
+
+internal static partial class Program
+{
+    private sealed partial class DebugSessionRegistry
+    {
+        private static bool ValidLegacyGridArguments(Dictionary<string, JsonElement> args) =>
+            args.ContainsKey("action") && args.All(pair =>
+                NativeUiGridContract.ValidArgument(pair.Key, pair.Value, static value => JsonIntegerInput.TryRead(value, out _)));
+
+        private static CallToolResult? AdmitLegacyGrid(Dictionary<string, JsonElement> args, string state, out JsonObject? observation)
+        {
+            observation = null;
+            var arguments = JsonSerializer.SerializeToNode(args)!.AsObject();
+            var action = args["action"].GetString()!;
+            var start = GridIndex(args, "start_index");
+            var end = GridIndex(args, "end_index");
+            if (NativeUiGridContract.Refusal(action, arguments, start, end) is { } refusal)
+                return LegacyResponse(refusal, state);
+            observation = NativeUiGridContract.Observation(action, arguments, start, end);
+            return null;
+        }
+
+        private static long? GridIndex(Dictionary<string, JsonElement> args, string key) =>
+            args.TryGetValue(key, out var input) && JsonIntegerInput.TryRead(input, out var index) ? index : null;
+
+        private static async Task<CallToolResult> CallLegacyGridAsync(JsonObject observation, string action, string state,
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
+        {
+            if (!binding.ActionsUseConfiguredBridge)
+                return LegacyError("The owned Grid read requires a configured provider.", state);
+            if (scope.Window is null) await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
+            if (!current() || (scope.Window ?? scope.InitialStateWindow?.Window) is not { } selected)
+                return LegacyError("The selected window is no longer observable.", state);
+
+            var result = await binding.ObserveLegacyDiscoveryAsync(NativeUiGridContract.ToolGrid, observation, selected,
+                scope.InitialStateWindow, current, token).ConfigureAwait(false);
+            if (!current() || (string?)result["kind"] != "legacy_discovery")
+                return RefuseLegacyDiscovery(scope, state, result);
+            if (result["data"] is not JsonObject data)
+                return LegacyError((string?)result["error"] ?? "No grid observation was returned.", state);
+            if (scope.Window is null) scope.Window = selected;
+            return LegacyResponse(NativeUiGridContract.Project(data, action), state);
+        }
+    }
+}

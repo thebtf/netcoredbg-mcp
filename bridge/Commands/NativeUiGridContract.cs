@@ -1,0 +1,196 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace FlaUIBridge.Commands;
+
+internal static class NativeUiGridContract
+{
+    internal const string ToolGrid = "ui_grid";
+    internal const string DescriptionGrid = "Read, select, or assert WPF DataGrid row evidence.";
+    internal const string SchemaGrid =
+        """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"column":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Column"},"columns":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"type":"null"}],"default":null,"title":"Columns"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"end_index":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"End Index"},"ensure_visible":{"default":false,"title":"Ensure Visible","type":"boolean"},"expect":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"null"}],"default":null,"title":"Expect"},"identity":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"null"}],"default":null,"title":"Identity"},"max_scrolls":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Max Scrolls"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"phase":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Phase"},"probe_name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Probe Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"row_index":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Row Index"},"row_key":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Row Key"},"rows":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"null"}],"default":null,"title":"Rows"},"scroll_settle_ms":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Scroll Settle Ms"},"start_index":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Start Index"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action"],"title":"ui_gridArguments","type":"object"}""";
+
+    private static readonly string[] AcceptedActions =
+    [
+        "visible_rows", "rows", "snapshot", "cells", "cell_values", "selected_rows", "selected", "selection",
+        "ensure_visible", "viewport", "select_range", "select_row", "click_row", "right_click_row", "double_click_row",
+        "assert_range", "get_state", "state",
+    ];
+
+    private static readonly Dictionary<string, string> Aliases = new(StringComparer.Ordinal)
+    {
+        ["rows"] = "visible_rows",
+        ["cells"] = "snapshot",
+        ["cell_values"] = "snapshot",
+        ["selected"] = "selected_rows",
+        ["selection"] = "selected_rows",
+        ["state"] = "get_state",
+    };
+
+    private const string ViewportExpectation = "selected_payload_preserved";
+
+    internal static bool ValidArgument(string key, JsonElement value, Func<JsonElement, bool> isInteger) => key switch
+    {
+        "action" => value.ValueKind == JsonValueKind.String,
+        "automation_id" or "name" or "control_type" or "root_id" or "xpath" or "row_key" or "column" or
+            "phase" or "probe_name" => value.ValueKind is JsonValueKind.String or JsonValueKind.Null,
+        "start_index" or "end_index" or "row_index" or "max_scrolls" or "scroll_settle_ms" =>
+            value.ValueKind == JsonValueKind.Null || isInteger(value),
+        "rows" or "identity" or "expect" => value.ValueKind is JsonValueKind.Object or JsonValueKind.Null,
+        "columns" => value.ValueKind == JsonValueKind.Null || value.ValueKind == JsonValueKind.Array &&
+            value.EnumerateArray().All(static item => item.ValueKind == JsonValueKind.String),
+        "ensure_visible" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+        _ => false,
+    };
+
+    internal static string CanonicalAction(string action) => Aliases.GetValueOrDefault(action, action);
+
+    private static bool IsReadAction(string action) => action is
+        "visible_rows" or "snapshot" or "selected_rows" or "get_state" or "assert_range";
+
+    internal static JsonObject? Refusal(string action, JsonObject args, long? start, long? end)
+    {
+        if (string.IsNullOrEmpty(Text(args, "automation_id")) && string.IsNullOrEmpty(Text(args, "name")) &&
+            string.IsNullOrEmpty(Text(args, "control_type")) && string.IsNullOrEmpty(Text(args, "root_id")) &&
+            string.IsNullOrEmpty(Text(args, "xpath")))
+            return new JsonObject { ["status"] = "FAIL", ["reason"] = "invalid selector" };
+
+        if (!AcceptedActions.Contains(action, StringComparer.Ordinal))
+            return new JsonObject
+            {
+                ["status"] = "FAIL",
+                ["reason"] = "unknown grid action",
+                ["action"] = action,
+                ["accepted_actions"] = Strings(AcceptedActions),
+                ["aliases"] = JsonSerializer.SerializeToNode(Aliases),
+                ["next_step"] = "Use one of the accepted ui_grid actions.",
+            };
+
+        var canonical = CanonicalAction(action);
+        if (canonical == "viewport" && args["expect"] is JsonObject expect)
+        {
+            var unsupported = expect.Select(static pair => pair.Key).Where(static key => key != ViewportExpectation)
+                .Order(StringComparer.Ordinal).ToArray();
+            if (unsupported.Length != 0)
+                return WithActions(new JsonObject
+                {
+                    ["status"] = "FAIL",
+                    ["reason"] = "unsupported viewport expectations for direct ui_grid helper",
+                    ["requested"] = new JsonObject
+                    {
+                        ["expect"] = expect.DeepClone(),
+                        ["unsupported_expectations"] = Strings(unsupported),
+                    },
+                    ["accepted"] = new JsonObject
+                    {
+                        ["direct_expectations"] = new JsonArray(ViewportExpectation),
+                        ["comparison_route"] = "runtime_smoke_run_probe ui.grid.viewport",
+                    },
+                    ["next_step"] = "Use runtime_smoke_run_probe or runtime_smoke_run_plan with kind='ui.grid.viewport' for before/after comparison expectations.",
+                }, action);
+        }
+
+        if (!IsReadAction(canonical))
+            return WithActions(new JsonObject
+            {
+                ["status"] = "BLOCKED",
+                ["reason"] = canonical == "viewport"
+                    ? "grid viewport evidence is not available in the draft native capability"
+                    : "grid action is not supported by the draft native read-only capability",
+            }, action);
+
+        if (canonical != "assert_range") return null;
+        var error = (start, end) switch
+        {
+            (null, _) or (_, null) => "start_index and end_index are required for range actions",
+            ( < 0, _) or (_, < 0) => "start_index and end_index must be non-negative",
+            _ when end < start => "end_index must be greater than or equal to start_index",
+            _ when start > int.MaxValue || end > int.MaxValue => "start_index and end_index must fit the native grid index range",
+            _ => null,
+        };
+        return error is null ? null : new JsonObject
+        {
+            ["status"] = "FAIL",
+            ["reason"] = "invalid grid request",
+            ["error"] = error,
+        };
+    }
+
+    internal static JsonObject Observation(string action, JsonObject args, long? start, long? end)
+    {
+        var canonical = CanonicalAction(action);
+        var observation = new JsonObject { ["action"] = canonical };
+        foreach (var key in new[] { "automation_id", "name", "control_type", "root_id" })
+            if (Text(args, key) is { Length: > 0 } text) observation[key] = text;
+        // ResolveGrid never applies XPath. It counts for the public selector check but does not narrow the grid search.
+        if ((canonical is "snapshot" or "selected_rows" or "get_state") && args["columns"] is { } columns)
+            observation["columns"] = columns.DeepClone();
+        if (canonical == "get_state" && args["identity"] is { } identity)
+            observation["identity"] = identity.DeepClone();
+        if (canonical == "assert_range")
+        {
+            observation["start_index"] = (int)start!.Value;
+            observation["end_index"] = (int)end!.Value;
+        }
+        return observation;
+    }
+
+    internal static bool IsReadObservation(JsonObject arguments)
+    {
+        var action = Text(arguments, "action");
+        if (action is null || !IsReadAction(action)) return false;
+        if (action == "assert_range" && (!TryIndex(arguments["start_index"], out var start) ||
+            !TryIndex(arguments["end_index"], out var end) || start < 0 || end < start)) return false;
+        return arguments.All(pair => pair.Key switch
+        {
+            "action" => true,
+            "automation_id" or "name" or "control_type" or "root_id" =>
+                pair.Value is JsonValue value && value.TryGetValue<string>(out var text) && text.Length != 0,
+            "columns" => (action is "snapshot" or "selected_rows" or "get_state") && pair.Value is JsonArray columns &&
+                columns.All(static column => column is JsonValue item && item.TryGetValue<string>(out _)),
+            "identity" => action == "get_state" && pair.Value is JsonObject,
+            "start_index" or "end_index" => action == "assert_range",
+            _ => false,
+        });
+    }
+
+    internal static JsonObject Project(JsonObject data, string action)
+    {
+        StripUnboundedEvidence(data);
+        return WithActions(data, action);
+    }
+
+    private static void StripUnboundedEvidence(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            obj.Remove("full_tree");
+            obj.Remove("raw_tree");
+            obj.Remove("ui_tree");
+            obj.Remove("window_tree");
+            foreach (var property in obj) StripUnboundedEvidence(property.Value);
+        }
+        else if (node is JsonArray array)
+        {
+            foreach (var item in array) StripUnboundedEvidence(item);
+        }
+    }
+
+    private static JsonObject WithActions(JsonObject data, string action)
+    {
+        data["requested_action"] = action;
+        data["canonical_action"] = CanonicalAction(action);
+        return data;
+    }
+
+    internal static string? Text(JsonObject args, string key) =>
+        args[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static bool TryIndex(JsonNode? node, out int value)
+    {
+        value = 0;
+        return node is JsonValue number && number.TryGetValue<int>(out value);
+    }
+
+    private static JsonArray Strings(IEnumerable<string> values) => new(values.Select(static value => (JsonNode?)value).ToArray());
+}

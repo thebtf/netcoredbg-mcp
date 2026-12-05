@@ -39,11 +39,12 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     private readonly UIA3Automation _automation;
     private readonly int[] _rootRuntimeId;
     private readonly int[] _elementRuntimeId;
+    private readonly DialogTarget? _fileDialog;
     private int _commitStarted;
 
     private NativeUiActionCommand(
         Process process, string processIdentity, IntPtr hwnd, UiActionKind kind, UiActionRequest request,
-        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId)
+        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId, DialogTarget? fileDialog = null)
     {
         _process = process;
         _processIdentity = processIdentity;
@@ -53,6 +54,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
         _automation = automation;
         _rootRuntimeId = rootRuntimeId;
         _elementRuntimeId = elementRuntimeId;
+        _fileDialog = fileDialog;
     }
 
     internal static JsonObject Prepare(
@@ -98,6 +100,18 @@ internal sealed partial class NativeUiActionCommand : IDisposable
             var rootId = NativeUiInvokeCommand.ReadRuntimeId(main);
             if (!RuntimeIdMatches(expected["rootRuntimeId"], rootId)) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
+            if (kind == UiActionKind.FileDialog)
+            {
+                if (PrepareFileDialog(main, windows, pid, handle, action, out var dialog) is { } denied)
+                    return denied;
+                if (!NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
+                    return Refused(NativeUiActionContract.RefusedTargetChanged);
+                command = new NativeUiActionCommand(process, identity, handle, kind, action, automation,
+                    rootId, dialog!.RuntimeId, dialog);
+                process = null;
+                return Ready(dialog.RuntimeId);
+            }
+
             var resolution = Resolve(kind, main, action, pid, handle, windows, automation);
             switch (resolution.Status)
             {
@@ -125,11 +139,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
 
             command = new NativeUiActionCommand(process, identity, handle, kind, action, automation, rootId, elementId);
             process = null;
-            return new JsonObject
-            {
-                ["status"] = "ready",
-                ["elementRuntimeId"] = new JsonArray(elementId.Select(value => (JsonNode)JsonValue.Create(value)!).ToArray()),
-            };
+            return Ready(elementId);
         }
         catch (Exception)
         {
@@ -161,6 +171,8 @@ internal sealed partial class NativeUiActionCommand : IDisposable
             if (main is null || !NativeUiInvokeCommand.IsRootBound(main, _process.Id, _hwnd) ||
                 !NativeUiInvokeCommand.ReadRuntimeId(main).SequenceEqual(_rootRuntimeId))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
+
+            if (_fileDialog is { } dialog) return AcceptFileDialog(dialog, main, windows);
 
             var resolution = Resolve(_kind, main, _request, _process.Id, _hwnd, windows, _automation);
             if (resolution.Status != ResolutionStatus.Resolved)
@@ -913,6 +925,12 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     private static JsonObject Refused(string code) => new() { ["status"] = "refused", ["code"] = code };
 
     private static JsonObject Failed(string message) => new() { ["status"] = "failed", ["message"] = message };
+
+    private static JsonObject Ready(int[] runtimeId) => new()
+    {
+        ["status"] = "ready",
+        ["elementRuntimeId"] = new JsonArray(runtimeId.Select(value => (JsonNode)JsonValue.Create(value)!).ToArray()),
+    };
 
     private static JsonObject Unknown() => new() { ["status"] = "unknown" };
 
