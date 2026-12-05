@@ -1023,8 +1023,8 @@ if __name__ == "__main__":
     import os
 
     scope = os.environ.get("PROVIDER_SLICE", "all")
-    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
-    action_repair = scope == "action-repair"
+    require(scope in ("selection", "selection-fallback", "all", "winforms-avalonia", "invoke", "invoke-pins", "first-named", "winforms-controls", "named-no-id", "named-scope", "read-selectors", "selector-conflicts", "selected-read", "pattern-edges", "edge-repair", "duplicate-ids", "action-repair", "selection-removal", "wpf-pattern-gaps", "provider-read-gaps", "provider-read-repair", "invoke-reply-loss", "invoke-cancel"), f"unknown provider diagnostic slice: {scope}")
+    action_repair = scope in ("action-repair", "selection-removal")
     selection_only = scope in ("selection", "selection-fallback")
     invoke_only = scope in ("invoke", "invoke-pins", "first-named")
     controls_only = scope == "winforms-controls"

@@ -467,7 +467,10 @@ internal sealed class DiscoveryScene
         {
             observation["patternControls"] = _patterns.Observe();
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SELECTION_WITNESS") == "1" && _main?.Visible == true)
+            {
                 observation["nativeListSelection"] = _patterns.ReadNativeSelection();
+                observation["winFormsAssemblyMajor"] = typeof(ListBox).Assembly.GetName().Version!.Major;
+            }
         }
         if (_main is not null && _emptyReadMarker is not null)
             observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject

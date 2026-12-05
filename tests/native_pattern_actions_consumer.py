@@ -836,20 +836,30 @@ def require_selection_witness(sample, expected):
 async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope):
     sample = await oracle.snapshot(bound, wire.next_id, label="selection-before-first")
     require(require_selection_witness(sample, [2]) == previous, "preselection or sibling state changed")
-    refusal = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [0]})
-    sample = await oracle.snapshot(bound, wire.next_id, label="selection-after-refusal")
-    error = "FlaUI bridge error: Internal error: This WinForms list cannot replace the existing selection safely. No items were changed."
-    check_envelope(refusal, "running", error=error)
-    require(require_selection_witness(sample, [2]) == previous, "refused replacement changed a list or sibling")
-    calls, cases = [refusal], []
-    for indices, supplied_mode in (([0], "add"), ([2, 0, 2], "RePlAcE")):
-        expected = [0, 2]
-        selector = {"automation_id": LIST, "indices": indices, "mode": supplied_mode}
+    modern = os.environ.get("PROVIDER_SLICE") == "selection-removal"
+    major = 10 if modern else 8
+    require(sample.get("winFormsAssemblyMajor") == major, "fixture loaded the wrong managed list provider")
+    calls, cases = [], []
+    if modern:
+        batches = (([0], None, [0]), ([2], "add", [0, 2]),
+                   ([2, 0, 2], "RePlAcE", [0, 2]), ([1], "replace", [1]))
+    else:
+        refusal = await call(wire, "ui_select_items", {"automation_id": LIST, "indices": [0]})
+        sample = await oracle.snapshot(bound, wire.next_id, label="selection-after-refusal")
+        error = "FlaUI bridge error: Internal error: This WinForms list cannot replace the existing selection safely. No items were changed."
+        check_envelope(refusal, "running", error=error)
+        require(require_selection_witness(sample, [2]) == previous, "refused replacement changed a list or sibling")
+        calls.append(refusal)
+        batches = (([0], "add", [0, 2]), ([2, 0, 2], "RePlAcE", [0, 2]))
+    for indices, supplied_mode, expected in batches:
+        selector = {"automation_id": LIST, "indices": indices}
+        if supplied_mode is not None:
+            selector["mode"] = supplied_mode
         answer = await call(wire, "ui_select_items", selector)
         sample = await oracle.snapshot(bound, wire.next_id, label=f"selection-after-{len(calls)}")
         current = require_selection_witness(sample, expected)
         check_envelope(answer, "running")
-        mode = supplied_mode.lower()
+        mode = (supplied_mode or "replace").lower()
         require(not answer.error and answer.body == {"selected": len(indices), "selected_count": len(indices),
                 "automationId": LIST, "indices": indices, "mode": mode, "method": "SelectionItemPattern"},
                 f"list selection reported the wrong result: {answer.envelope}")
@@ -862,8 +872,9 @@ async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previ
     same = require_selection_witness(sample, previous["selected"])
     require(invalid.error and "Index 99 out of range (0..2)" in invalid.error and same == previous,
             "invalid mixed selection was not rejected before any row changed")
-    recorder.record("tool:ui_select_items", "WinForms refusal precedes writes; add and keep-existing replace agree on both representations",
-                    {"unsupportedReplace": refusal.error, "cases": cases, "invalidError": invalid.error}, [*calls, invalid])
+    recorder.record("tool:ui_select_items", "WinForms replacement checked against native and managed selection",
+                    {"winFormsAssemblyMajor": major, "unsupportedReplace": None if modern else calls[0].error,
+                     "cases": cases, "invalidError": invalid.error}, [*calls, invalid])
 
 
 async def inspect_owned_patterns(bound):

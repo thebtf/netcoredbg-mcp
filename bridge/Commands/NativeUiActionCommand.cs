@@ -375,13 +375,14 @@ internal sealed class NativeUiActionCommand : IDisposable
         catch (Exception) { return Unknown(); }
     }
 
-    private readonly record struct SelectionRow(string RuntimeKey, ISelectionItemPattern Pattern);
+    private readonly record struct SelectionRow(string RuntimeKey, ISelectionItemPattern Pattern, bool WasSelected);
 
     private JsonObject? ReplaceSelection(AutomationElement container, List<AutomationElement> windows,
         AutomationElement main, List<AutomationElement> targets, int[] requested)
     {
         var before = new SelectionRow[targets.Count];
         var hasSelectionToClear = false;
+        var hasUnlistedSelection = false;
         var indices = new Dictionary<string, int>(targets.Count, StringComparer.Ordinal);
         var expected = new bool[targets.Count];
         foreach (var index in requested) expected[index] = true;
@@ -394,11 +395,12 @@ internal sealed class NativeUiActionCommand : IDisposable
                 (expected[i] && !BelongsToContainer(pattern)))
                 return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
             hasSelectionToClear |= selected && !expected[i];
-            before[i] = new(key, pattern);
+            before[i] = new(key, pattern, selected);
         }
         if (!CheckAggregate(beforeDispatch: true))
             return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
 
+        var clearWithProvider = false;
         if (hasSelectionToClear && container.FrameworkType == FrameworkType.WinForms && container.ControlType == ControlType.List &&
             NativeUiActionContract.IsWinFormsListBoxClass(container.Properties.ClassName.ValueOrDefault))
         {
@@ -408,30 +410,63 @@ internal sealed class NativeUiActionCommand : IDisposable
             var style = GetWindowLong(handle, GwlStyle);
             if (style == 0 && Marshal.GetLastPInvokeError() != 0)
                 return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
-            // UIA adds via SelectedIndex on this control; MSAA changes HWND selection without updating WinForms.
-            if (NativeUiActionContract.IsMultiSelectListBoxStyle(style))
-                return Failed(NativeUiActionContract.StockListReplacementUnsupported);
+            // Select uses SelectedIndex on this provider, so it can add without dropping old rows.
+            clearWithProvider = NativeUiActionContract.IsMultiSelectListBoxStyle(style);
+            if (clearWithProvider)
+            {
+                if (hasUnlistedSelection) return Failed(NativeUiActionContract.StockListReplacementUnsupported);
+                for (int i = 0; i < before.Length; ++i)
+                    if (before[i].WasSelected && !expected[i] && !BelongsToContainer(before[i].Pattern))
+                        return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
+            }
         }
         if (!ContainerCurrent()) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
         try
         {
+            if (clearWithProvider)
+            {
+                var removedAny = false;
+                for (int i = 0; i < before.Length; ++i)
+                {
+                    var row = before[i];
+                    if (!row.WasSelected || expected[i]) continue;
+                    if (!ContainerCurrent()) return removedAny ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
+                    row.Pattern.RemoveFromSelection();
+                    if (!row.Pattern.IsSelected.TryGetValue(out var stillSelected)) return Unknown();
+                    if (stillSelected)
+                    {
+                        // Some WinForms versions advertise the pattern but do nothing here.
+                        // Do not add a row, retry, or claim a clean refusal after a partial removal.
+                        return !removedAny && SelectionMatches(original: true)
+                            ? Failed(NativeUiActionContract.StockListReplacementUnsupported) : Unknown();
+                    }
+                    removedAny = true;
+                }
+                if (!ContainerCurrent()) return Unknown();
+            }
+
             before[requested[0]].Pattern.Select();
             for (int i = 1; i < requested.Length; ++i) before[requested[i]].Pattern.AddToSelection();
+            return SelectionMatches(original: false) ? null : Unknown();
+        }
+        catch (Exception) { return Unknown(); }
 
-            if (!ContainerCurrent()) return Unknown();
+        bool SelectionMatches(bool original)
+        {
+            if (!ContainerCurrent()) return false;
             var current = NativeUiLegacyDiscoveryCommand.ActionSelectionTargets(container, _process.Id, windows, main);
-            if (current.Count != before.Length) return Unknown();
+            if (current.Count != before.Length) return false;
             for (int i = 0; i < current.Count; ++i)
             {
                 if (SelectionRuntimeKey(current[i]) != before[i].RuntimeKey ||
                     !current[i].Patterns.SelectionItem.TryGetPattern(out var pattern) ||
-                    !pattern.IsSelected.TryGetValue(out var selected) || expected[i] != selected ||
-                    (selected && !BelongsToContainer(pattern))) return Unknown();
+                    !pattern.IsSelected.TryGetValue(out var selected) ||
+                    selected != (original ? before[i].WasSelected : expected[i]) ||
+                    (selected && !BelongsToContainer(pattern))) return false;
             }
-            return CheckAggregate(beforeDispatch: false) && ContainerCurrent() ? null : Unknown();
+            return CheckAggregate(beforeDispatch: false, original: original) && ContainerCurrent();
         }
-        catch (Exception) { return Unknown(); }
 
         bool ContainerCurrent() => ElementHolds(main, container, _process.Id, _hwnd, _rootRuntimeId, _elementRuntimeId, windows) &&
             NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd);
@@ -440,7 +475,7 @@ internal sealed class NativeUiActionCommand : IDisposable
             owner is not null && owner.Properties.ProcessId.TryGetValue(out var pid) && pid == _process.Id &&
             NativeUiInvokeCommand.ReadRuntimeId(owner).AsSpan().SequenceEqual(_elementRuntimeId);
 
-        bool CheckAggregate(bool beforeDispatch)
+        bool CheckAggregate(bool beforeDispatch, bool original = false)
         {
             if (!container.Patterns.Selection.TryGetPattern(out var selection)) return true;
             if (!selection.Selection.TryGetValue(out var selected) || selected is null || selected.Length > MaximumNodes) return false;
@@ -449,13 +484,17 @@ internal sealed class NativeUiActionCommand : IDisposable
                 if (!row.Properties.ProcessId.TryGetValue(out var pid) || pid != _process.Id) return false;
                 if (indices.TryGetValue(SelectionRuntimeKey(row), out var index))
                 {
-                    if (expected[index]) continue;
+                    if (original ? before[index].WasSelected : expected[index]) continue;
                     if (!beforeDispatch) return false;
                 }
                 // A virtualized but genuinely owned row can be selected before replacement.
                 // It cannot remain selected once the exact requested set has been applied.
-                else if (!beforeDispatch || !row.Patterns.SelectionItem.TryGetPattern(out var pattern) ||
-                    !BelongsToContainer(pattern)) return false;
+                else
+                {
+                    if (!beforeDispatch || !row.Patterns.SelectionItem.TryGetPattern(out var pattern) ||
+                        !BelongsToContainer(pattern)) return false;
+                    hasUnlistedSelection = true;
+                }
                 hasSelectionToClear = true;
             }
             return true;
