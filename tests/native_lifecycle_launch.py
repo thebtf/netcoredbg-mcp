@@ -1873,6 +1873,15 @@ def require_unconfirmed_attach_stop(reply: tuple[bool, dict[str, Any]]) -> None:
         "The native passive stop must not claim confirmed CLR detach")
 
 
+def require_linux_passive_stop(attach: dict, stopped: tuple[bool, dict]) -> None:
+    require(attach["managedTransition"] == "observed-detached", "The original Linux target did not prove CLR detach")
+    require(refusal_of(*stopped) is None and data_of(stopped[1]).get("success") is True and
+            state_event(stopped[1]) == state_event(attach["stateAfterStop"]) == "idle",
+            "The installed Linux peer did not publish a completed passive stop")
+    require(attach["adapterExitedBeforeTarget"] is True and not attach["remainingAttachScratch"],
+            "The adapter or attach scratch survived the passive stop")
+
+
 async def sample_sibling(directory: Path, number: int, incarnation: tuple[int, float]) -> dict:
     (directory / f"sample-{number}.request").touch(exist_ok=False)
     path = directory / f"sample-{number}.json"
@@ -1894,6 +1903,10 @@ async def attach_sibling(
     directory.mkdir()
     env = child_environment(inputs.root, dotnet, inputs.debugger, dotnet)
     env["NCD037_ATTACH_ORACLE_DIR"] = str(directory)
+    temporary = Path(env.get("TMPDIR", str(inputs.root)))
+    if inputs.platform == "linux-x64" and "TMPDIR" in env:
+        temporary.chmod(0o700)
+    scratch_before = {entry.name for entry in temporary.iterdir() if entry.is_dir()}
     result: dict[str, Any] = {}
     stages["attach"] = result
     target = await spawn(dotnet, [str(program)], cwd, env)
@@ -1919,9 +1932,6 @@ async def attach_sibling(
             result["route"] = "refused"
             if inputs.platform == "windows-x64":
                 raise ValueError(f"Windows did not attach to the owned console: {refusal}")
-            if inputs.peer == "native":
-                require(refusal == "Safe process-bound attach is supported only on Windows.",
-                        "The native Linux response did not identify its platform boundary")
             if before_children is not None:
                 owned.sample()
             result["afterRefusal"] = await sample_sibling(directory, 2, incarnation)
@@ -1944,18 +1954,21 @@ async def attach_sibling(
                 "The peer does not own exactly one stock adapter separate from the fixture")
         result["adapter"] = adapters[0]
         result["route"] = "attached"
-        track_managed_state = inputs.platform == "windows-x64"
         try:
-            if track_managed_state:
-                result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
+            result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
         finally:
             stopped = await peer.call("stop_debug", {})
             result["stopReply"] = stopped[1]
-        result["afterPassiveStop"] = await sample_sibling(directory, 3 if track_managed_state else 2, incarnation)
-        if track_managed_state:
-            result["managedTransition"] = managed_attachment_transition(
-                result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation)
-        if inputs.peer == "native":
+        result["afterPassiveStop"] = await sample_sibling(directory, 3, incarnation)
+        result["managedTransition"] = managed_attachment_transition(
+            result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation)
+        if inputs.platform == "linux-x64":
+            result["stateAfterStop"] = await state_body(peer)
+            result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
+            result["remainingAttachScratch"] = sorted(entry.name for entry in temporary.iterdir()
+                                                      if entry.is_dir() and entry.name not in scratch_before)
+            require_linux_passive_stop(result, stopped)
+        elif inputs.peer == "native":
             require_unconfirmed_attach_stop(stopped)
     finally:
         (directory / "finish").touch()
@@ -2320,6 +2333,8 @@ async def journey(
     if inputs.journey == "attach":
         require({"attach_debug", "stop_debug"} <= set(tools), "The installed peer lacks attach or stop")
         await attach_sibling(inputs, peer, owned, program, cwd, stages)
+        require(stages["attach"]["route"] == "attached",
+                f"The installed peer did not attach to the independently owned console: {stages['attach']['attachReply']}")
         require(stages["attach"]["targetExit"] == {"code": 0, "forcedByObserver": False},
                 "The independent target did not clean up naturally")
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,

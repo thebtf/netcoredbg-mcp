@@ -684,7 +684,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         },
         "hashes": hashes,
         "protocol": "implicit route (2025-11-25); native host started with --legacy-compat",
-        "limits": (["Attach and passive stop observations only. Linux outcomes remain separate by peer. No CLR detach confirmation or product receipt."]
+        "limits": (["Attach and passive stop observations only. Linux requires three managed samples from the original target, a terminal public reply and adapter/scratch cleanup before the target exits. Windows retains the explicit unconfirmed reply. No product receipt."]
                    if hashes.get("journey") == "attach" else
                    ["Only scoped idle hygiene, read-only process status and termination of one owned console; no product receipt."]
                    if hashes.get("journey") == "owner-tools" else

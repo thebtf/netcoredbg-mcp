@@ -1,0 +1,317 @@
+using System.ComponentModel;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+
+public sealed class LinuxClrAttachPipeLeaseTests
+{
+    private const int ProcessId = 345678;
+    private const ulong StartTicks = 987654321;
+    private const string Input = "clr-debug-pipe-345678-987654321-in";
+    private const string Output = "clr-debug-pipe-345678-987654321-out";
+    private const uint PrivateMode = 0x1c0; // 0700
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    private const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+
+    private static readonly Type LeaseType = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(
+        RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"))
+        .GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxClrAttachPipeLease", throwOnError: true)!;
+
+    [Fact]
+    public void Open_OriginalPair_LeasesOnlyItsTwoNamesAndLeavesOriginalsOnDispose()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        File.WriteAllText(Path.Combine(fixture.Source, "unrelated"), "preserve");
+
+        using var lease = Open(fixture.Source);
+        var destination = Destination(lease);
+
+        Assert.True(Matches(lease));
+        Assert.Equal(OwnerOnly, File.GetUnixFileMode(destination));
+        Assert.Equal(new[] { Input, Output }, Names(destination));
+        lease.Dispose();
+        lease.Dispose();
+        Assert.False(Matches(lease));
+        Assert.False(Directory.Exists(destination));
+        Assert.Equal(new[] { Input, Output, "unrelated" }, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Recheck_LinkModeChanged_ObservesSameInodeAndDisqualifiesTheLease()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        using var lease = Open(fixture.Source);
+        const UnixFileMode readWrite = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        File.SetUnixFileMode(Path.Combine(Destination(lease), Input), readWrite);
+
+        Assert.Equal(readWrite, File.GetUnixFileMode(fixture.InputPath));
+        Assert.False(Matches(lease));
+    }
+
+    [Theory]
+    [InlineData("relative")]
+    [InlineData("repeat-separator")]
+    [InlineData("trailing-separator")]
+    [InlineData("dot")]
+    [InlineData("dot-dot")]
+    [InlineData("embedded-null")]
+    [InlineData("invalid-utf16")]
+    public void Open_NonCanonicalPath_RejectsWithoutEchoingThePath(string variant)
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        var candidate = variant switch
+        {
+            "relative" => "redact-this-relative-path",
+            "repeat-separator" => fixture.Root + "//source",
+            "trailing-separator" => fixture.Source + "/",
+            "dot" => fixture.Root + "/./source",
+            "dot-dot" => fixture.Source + "/../source",
+            "embedded-null" => fixture.Source + "\0hidden",
+            "invalid-utf16" => fixture.Source + "\ud800",
+            _ => throw new ArgumentOutOfRangeException(nameof(variant)),
+        };
+
+        var error = Assert.Throws<ArgumentException>(() => Open(candidate));
+
+        Assert.DoesNotContain(fixture.Root, error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("redact-this-relative-path", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_SymlinkedSourceOrAncestor_RejectsWithoutEchoingThePath(bool symlinkIsAncestor)
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var symlink = Path.Combine(fixture.Root, "redirect");
+        Directory.CreateSymbolicLink(symlink, symlinkIsAncestor ? fixture.Root : fixture.Source);
+        var candidate = symlinkIsAncestor ? Path.Combine(symlink, "source") : symlink;
+
+        var error = Assert.Throws<IOException>(() => Open(candidate));
+
+        Assert.DoesNotContain(fixture.Root, error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_GroupWritableSourceOrAncestor_RejectsThePair(bool writableAncestor)
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        File.SetUnixFileMode(writableAncestor ? fixture.Root : fixture.Source, OwnerOnly | UnixFileMode.GroupWrite);
+
+        Assert.Throws<IOException>(() => Open(fixture.Source));
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("symlink")]
+    [InlineData("regular")]
+    [InlineData("aliased")]
+    [InlineData("permissive")]
+    [InlineData("owner-cannot-read")]
+    public void Open_UnsafeEndpoint_LeavesNoLeaseDirectory(string variant)
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreateFifo(fixture.InputPath);
+        switch (variant)
+        {
+            case "missing": break;
+            case "symlink": File.CreateSymbolicLink(fixture.OutputPath, fixture.InputPath); break;
+            case "regular": File.WriteAllText(fixture.OutputPath, "not a pipe"); break;
+            case "aliased": CheckNative(Link(fixture.InputPath, fixture.OutputPath)); break;
+            case "permissive":
+                fixture.CreateFifo(fixture.OutputPath);
+                File.SetUnixFileMode(fixture.OutputPath, OwnerOnly | UnixFileMode.OtherWrite);
+                break;
+            case "owner-cannot-read":
+                fixture.CreateFifo(fixture.OutputPath);
+                File.SetUnixFileMode(fixture.OutputPath, UnixFileMode.UserWrite);
+                break;
+            default: throw new ArgumentOutOfRangeException(nameof(variant));
+        }
+        var before = Names(fixture.Source);
+
+        var error = Assert.Throws<IOException>(() => Open(fixture.Source));
+
+        Assert.DoesNotContain(fixture.Root, error.ToString(), StringComparison.Ordinal);
+        Assert.Equal(before, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Recheck_OriginalReplacedWithAnotherFifo_RejectsTheNewInodeAndPreservesIt()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        using var lease = Open(fixture.Source);
+        File.Delete(fixture.InputPath);
+        fixture.CreateFifo(fixture.InputPath);
+
+        Assert.False(Matches(lease));
+        lease.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Dispose_ReplacedLeaseLink_ReportsFailureAndPreservesReplacementAndOriginals()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        using var lease = Open(fixture.Source);
+        var destination = Destination(lease);
+        var replacedLink = Path.Combine(destination, Input);
+        File.Delete(replacedLink);
+        File.WriteAllText(replacedLink, "replacement");
+
+        Assert.False(Matches(lease));
+        Assert.Throws<IOException>(lease.Dispose);
+        Assert.Equal(new[] { Input }, Names(destination));
+        Assert.Equal("replacement", File.ReadAllText(replacedLink));
+        Assert.Equal(new[] { Input, Output, Path.GetFileName(destination) }, Names(fixture.Source));
+        Assert.Throws<IOException>(lease.Dispose);
+        File.Delete(replacedLink);
+        lease.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Dispose_RenamedAndReplacedLeaseDirectory_ReportsFailureAndOnlyRemovesLinksFromPinnedDirectory()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        using var lease = Open(fixture.Source);
+        var destination = Destination(lease);
+        var moved = Path.Combine(fixture.Root, "moved");
+        Directory.Move(destination, moved);
+        CheckNative(MakeDirectory(destination, PrivateMode));
+
+        Assert.False(Matches(lease));
+        Assert.Throws<IOException>(lease.Dispose);
+        Assert.Empty(Names(moved));
+        Assert.Empty(Names(destination));
+        Directory.Delete(destination);
+        Directory.Move(moved, destination);
+        lease.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Recheck_WholeSourceDirectoryReplaced_RefusesNamesUnderTheNewPath()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        using var lease = Open(fixture.Source);
+        var moved = Path.Combine(fixture.Root, "original-source");
+        Directory.Move(fixture.Source, moved);
+        CheckNative(MakeDirectory(fixture.Source, PrivateMode));
+        fixture.CreatePair();
+
+        Assert.False(Matches(lease));
+        lease.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(moved));
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Dispose_UnrelatedEntryInLeaseDirectory_ReportsNonemptyDirectoryAndPreservesEntry()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        using var lease = Open(fixture.Source);
+        var destination = Destination(lease);
+        File.WriteAllText(Path.Combine(destination, "unrelated"), "preserve");
+
+        Assert.Throws<IOException>(lease.Dispose);
+        Assert.Equal(new[] { "unrelated" }, Names(destination));
+        File.Delete(Path.Combine(destination, "unrelated"));
+        lease.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    private static bool SupportedArchitecture => RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64;
+
+    private static string[] Names(string directory) => Directory.EnumerateFileSystemEntries(directory)
+        .Select(path => Path.GetFileName(path)!).Order(StringComparer.Ordinal).ToArray();
+
+    private static IDisposable Open(string path)
+    {
+        try
+        {
+            return (IDisposable)LeaseType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, [path, ProcessId, StartTicks])!;
+        }
+        catch (TargetInvocationException failure) when (failure.InnerException is not null)
+        {
+            ExceptionDispatchInfo.Throw(failure.InnerException);
+            throw;
+        }
+    }
+
+    private static string Destination(IDisposable lease) =>
+        (string)LeaseType.GetProperty("TemporaryDirectory", NonPublicInstance)!.GetValue(lease)!;
+
+    private static bool Matches(IDisposable lease) =>
+        (bool)LeaseType.GetMethod("OriginalsAndLinksMatch", NonPublicInstance)!.Invoke(lease, null)!;
+
+    private static void CheckNative(int result)
+    {
+        if (result != 0) throw new Win32Exception(Marshal.GetLastPInvokeError());
+    }
+
+    private sealed class TempFixture : IDisposable
+    {
+        internal TempFixture()
+        {
+            // Use an isolated directory on Linux tmpfs, as in LinuxRegularJsonFileTests.
+            Root = $"/dev/shm/native-clr-lease-test-{Guid.NewGuid():N}";
+            CheckNative(MakeDirectory(Root, PrivateMode));
+            Source = Path.Combine(Root, "source");
+            CheckNative(MakeDirectory(Source, PrivateMode));
+        }
+
+        internal string Root { get; }
+        internal string Source { get; }
+        internal string InputPath => Path.Combine(Source, Input);
+        internal string OutputPath => Path.Combine(Source, Output);
+
+        internal void CreatePair()
+        {
+            CreateFifo(InputPath);
+            CreateFifo(OutputPath);
+        }
+
+        internal void CreateFifo(string path) => CheckNative(MakeFifo(path, PrivateMode));
+
+        public void Dispose() => Directory.Delete(Root, recursive: true);
+    }
+
+    [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
+    private static extern int MakeDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+
+    [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]
+    private static extern int MakeFifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int Link([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
+}

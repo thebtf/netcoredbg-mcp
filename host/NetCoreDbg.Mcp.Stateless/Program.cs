@@ -1831,7 +1831,7 @@ internal static partial class Program
                 }
                 if (name == AttachDebug)
                 {
-                    if (!OperatingSystem.IsWindows()) return LegacyError("Safe process-bound attach is supported only on Windows.");
+                    if (!NetCoreDbgSession.SupportsProcessBoundAttach) return LegacyError("Safe process-bound attach is unavailable on this platform.");
                     if (!arguments.TryGetValue("process_id", out var requestedPid) || requestedPid.ValueKind != JsonValueKind.Number
                         || !requestedPid.TryGetInt32(out var processId) || processId <= 0) return LegacyError("Invalid process_id.");
                     if (string.IsNullOrWhiteSpace(_debuggerPath)) return LegacyError("Debugger is unavailable.");
@@ -1888,7 +1888,7 @@ internal static partial class Program
                         attachSlot = new SessionSlot(StopTimeout, attached.StopForOwnerAsync,
                             () => DisposeSlotResourcesAsync(attached!, attachBinding!),
                             () => RemoveSlot(attachToken, attached!, attachBinding!, attachSlot!, attachOutput),
-                            () => DrainAttachedSessionAsync(attached!));
+                            () => attached!.RetirePassiveAttachAsync());
                         lock (_lifetimeGate)
                         {
                             if (_shutdownRequested) throw new InvalidOperationException("The debug-session registry is shutting down.");
@@ -2795,6 +2795,7 @@ internal static partial class Program
                 }
                 if (name == StopDebug && _legacyAttachSession is not null && _legacyAttachSlot is { } attachedSlot)
                 {
+                    var passiveSession = _legacyAttachSession;
                     _legacyAttachClosing = true;
                     _legacySessionGeneration++;
                     _legacyInspectionSessionId = null;
@@ -2838,6 +2839,8 @@ internal static partial class Program
                         if (retiringOutput?.Buffer.Snapshot(false, null).Length > 0) idleGeneration.Observe("output");
                         idleGeneration.Observe("thread");
                         _legacyResources.Publish(idleGeneration);
+                        if (passiveSession.LinuxPassiveAdapterStopped && !smokeDrainPending)
+                            return cleanupForce ? LegacyCleanupResult(cleanupObservations!, true) : LegacyResponse(new { success = true });
                         return cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")
                             : LegacyError("CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
@@ -5233,7 +5236,7 @@ internal static partial class Program
 
         private static string[] LegacyActions(string state) => state switch
         {
-            "idle" => OperatingSystem.IsWindows() ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
+            "idle" => NetCoreDbgSession.SupportsProcessBoundAttach ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
             "stopped" => ["get_debug_state", "get_threads", "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "step_over", "step_into", "step_out", "continue_execution", "get_progress", "apply_code_change", "get_output", "get_output_tail", "search_output", "stop_debug"],
             "running" => ReleasedActions(state),
             _ => ["get_debug_state", "get_output", "get_output_tail", "stop_debug"],
@@ -8769,15 +8772,6 @@ internal static partial class Program
             }
         }
 
-        private static async Task DrainAttachedSessionAsync(NetCoreDbgSession session)
-        {
-            try { await session.DisconnectAttachOnceAsync(CancellationToken.None).ConfigureAwait(false); }
-            catch (Exception) { }
-            if (session.AttachMayHaveDispatched)
-                await session.WaitForAttachTargetExitAsync().ConfigureAwait(false);
-            await session.StopForOwnerAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-
         private sealed class SessionCleanupUnconfirmedException(Exception inner)
             : InvalidOperationException("Debug session cleanup is unconfirmed.", inner)
         { }
@@ -10087,7 +10081,7 @@ internal static partial class Program
                 Tool("runtime_smoke_mark_event_cursor", "Mark an owned native lifecycle cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_event_delta", "Read lifecycle events after an owned cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_cleanup_contract", "Check native runtime-smoke cleanup; unconfirmed cleanup remains blocked.", """{"type":"object","properties":{},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("attach_debug", "Attach to an existing Windows process. Stop reports unconfirmed CLR detach; do not attach to a process that cannot be lost.", """{"type":"object","properties":{"process_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["process_id"],"additionalProperties":false}"""),
+                Tool("attach_debug", "Attach to an existing local process (Windows or qualified Linux x64 stock CLR transport). Stop never terminates an attached target; CLR detach may remain unconfirmed.", """{"type":"object","properties":{"process_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["process_id"],"additionalProperties":false}"""),
                 Tool("restart_debug", "Restart with the saved launch configuration; rebuild defaults to true and requires build_project.", """{"type":"object","properties":{"rebuild":{"type":"boolean","default":true}},"additionalProperties":false}"""),
                 Tool("terminate_debug", "Terminate the owned debuggee or disconnect if terminate is unsupported.", """{"type":"object","properties":{},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true }),
                 Tool("apply_code_change", "Apply sequential same-line Edit-and-Continue deltas while the source and observed module state remain compatible. Windows and an EnC-enabled debugger are required; unconfirmed outcomes are not retried.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"edits":{"type":"array","items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"},"new_text":{"type":"string"}},"required":["start_line","end_line","new_text"]}}},"required":["file","edits"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),

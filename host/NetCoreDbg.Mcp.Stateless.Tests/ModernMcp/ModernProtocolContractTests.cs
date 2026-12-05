@@ -744,7 +744,8 @@ public sealed class ModernProtocolContractTests
         Assert.Empty(Assert.IsType<JsonArray>(data["modules"]));
         Assert.Empty(Assert.IsType<JsonObject>(data["loadedSources"]));
         Assert.Empty(Assert.IsType<JsonObject>(data["activeProgress"]));
-        var expectedActions = OperatingSystem.IsWindows()
+        var expectedActions = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() &&
+            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64
             ? new[] { "start_debug", "attach_debug", "get_progress" }
             : new[] { "start_debug", "get_progress" };
         Assert.Equal(expectedActions, Assert.IsType<JsonArray>(state["next_actions"]).Select(static item => item?.GetValue<string>()));
