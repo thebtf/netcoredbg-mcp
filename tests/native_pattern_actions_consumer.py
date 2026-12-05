@@ -112,7 +112,17 @@ def require_tri_cycle(states):
 PRIMARY_SELECTION_EDGES = (([0, 2], "RePlAcE"), ([2, 1, 1], "ADD"), ([0, 99], None))
 FALLBACK_SELECTION_MODES = ("ADD", "RePlAcE", "")
 PRIMARY_RANGE_EDGES = (-1, 0, 10, 10)
-READ_ONLY_RANGE_EDGE = {"automation_id": "PatternReadOnlyRange", "value": 6}
+READ_ONLY_RANGE_SELECTOR = {"automation_id": "PatternReadOnlyRange"}
+READ_ONLY_RANGE_EDGE = {**READ_ONLY_RANGE_SELECTOR, "value": 6}
+READ_ONLY_RANGE_REFUSAL = "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object."
+
+
+def has_read_only_range(reply):
+    body = reply.body
+    return (not reply.error and body.get("found") is True and
+            body.get("automationId") == READ_ONLY_RANGE_SELECTOR["automation_id"] and
+            body.get("controlType") == "ProgressBar" and isinstance(body.get("patterns"), list) and
+            "RangeValue" in body["patterns"])
 
 
 def edge_range_requests(fallback):
@@ -230,10 +240,9 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
             require_receiver(before, after, "value", "valueChangedCount", before["value"] if value < 0 else value)
             note("ui_set_value", reply, {"reply": reply.body, "value": after["value"]})
             before = after
-        progress, after = await checked("ui_find_element", {"automation_id": "PatternReadOnlyRange"})
+        progress, after = await checked("ui_find_element", READ_ONLY_RANGE_SELECTOR)
         require(after == before, "range capability read changed the receiver")
-        read_only_proven = not progress.error and progress.body.get("controlType") == "ProgressBar" and (
-            "RangeValue" in (progress.body.get("patterns") or []))
+        read_only_proven = has_read_only_range(progress)
         if not read_only_proven:
             require(assembled and recorder.framework == "avalonia", "no independent read-only range capability")
             note("ui_set_value", progress, {"patternObserved": False, "providerFound": progress.body.get("found")})
@@ -241,7 +250,7 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         reply, after = await checked("ui_set_value", READ_ONLY_RANGE_EDGE)
         require(bool(reply.error) and after == before, "read-only/control-profile refusal missing, or receiver changed")
         if repair and not fallback and recorder.framework in ("wpf", "winforms"):
-            require(reply.error == "FlaUI bridge error: Internal error: Operation is not valid due to the current state of the object.",
+            require(reply.error == READ_ONLY_RANGE_REFUSAL,
                     "a known read-only refusal was mislabeled as an uncertain write")
         note("ui_set_value", reply, {"error": reply.error, "value": after["edges"]["readOnlyValue"]})
     if assembled:

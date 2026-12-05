@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
+using FlaUI.Core.Exceptions;
 using FlaUI.Core.Patterns;
 using FlaUI.UIA3;
 
@@ -396,7 +397,7 @@ internal sealed class NativeUiActionCommand : IDisposable
 
     private readonly record struct SelectionAddition(AutomationElement Element, int[] RuntimeId, ISelectionItemPattern Pattern);
 
-    private readonly record struct SelectionRow(string RuntimeKey, ISelectionItemPattern Pattern, bool WasSelected);
+    private readonly record struct SelectionRow(int[] RuntimeId, bool WasSelected);
 
     private JsonObject? ReplaceSelection(AutomationElement container, List<AutomationElement> windows,
         AutomationElement main, NativeRootBoundary boundary, List<AutomationElement> targets, int[] requested)
@@ -412,14 +413,14 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             if (!targets[i].Patterns.SelectionItem.TryGetPattern(out var pattern))
                 return Refused(NativeUiActionContract.RefusedPatternUnsupported);
-            var key = SelectionRuntimeKey(targets[i]);
-            if (!indices.TryAdd(key, i) || !pattern.IsSelected.TryGetValue(out var selected))
+            var identity = NativeUiInvokeCommand.ReadRuntimeId(targets[i]);
+            if (!indices.TryAdd(string.Join(',', identity), i) || !pattern.IsSelected.TryGetValue(out var selected))
                 return SelectionRefusal("row-read");
             if (expected[i] && RowOwnerRefusal(targets[i], pattern, boundary, enumerated: true) is { } ownerRefusal)
                 return SelectionRefusal("row-container-" + ownerRefusal);
             hadEnumeratedSelection |= selected;
             hasSelectionToClear |= selected && !expected[i];
-            before[i] = new(key, pattern, selected);
+            before[i] = new(identity, selected);
         }
 
         var stockMultiSelect = false;
@@ -441,39 +442,57 @@ internal sealed class NativeUiActionCommand : IDisposable
         var clearWithProvider = stockMultiSelect && hasSelectionToClear;
         if (clearWithProvider)
             for (int i = 0; i < before.Length; ++i)
-                if (before[i].WasSelected && !expected[i] && RowOwnerRefusal(targets[i], before[i].Pattern, boundary, enumerated: true) is not null)
+                if (before[i].WasSelected && !expected[i] && CurrentPattern(i) is null)
                     return Refused(NativeUiActionContract.RefusedSelectionUnreadable);
-        if (!SelectionContainerCurrent(container, windows, main)) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
+        var attempted = false;
         try
         {
             if (clearWithProvider)
             {
-                var removedAny = false;
                 for (int i = 0; i < before.Length; ++i)
                 {
-                    var row = before[i];
-                    if (!row.WasSelected || expected[i]) continue;
-                    if (!SelectionContainerCurrent(container, windows, main)) return removedAny ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
-                    row.Pattern.RemoveFromSelection();
-                    if (!row.Pattern.IsSelected.TryGetValue(out var stillSelected)) return Unknown();
+                    if (!before[i].WasSelected || expected[i]) continue;
+                    var pattern = CurrentPattern(i);
+                    if (pattern is null) return ChangedTarget();
+                    var earlierWrite = attempted;
+                    attempted = true;
+                    pattern.RemoveFromSelection();
+                    if (!pattern.IsSelected.TryGetValue(out var stillSelected)) return Unknown();
                     if (stillSelected)
                     {
                         // Some WinForms versions advertise the pattern but do nothing here.
                         // Do not add a row, retry, or claim a clean refusal after a partial removal.
-                        return !removedAny && SelectionMatches(original: true)
+                        return !earlierWrite && SelectionMatches(original: true)
                             ? Failed(NativeUiActionContract.StockListReplacementUnsupported) : Unknown();
                     }
-                    removedAny = true;
                 }
-                if (!SelectionContainerCurrent(container, windows, main)) return Unknown();
             }
 
-            before[requested[0]].Pattern.Select();
-            for (int i = 1; i < requested.Length; ++i) before[requested[i]].Pattern.AddToSelection();
+            if (!NativeSelectionTargets.TryApplyReplacement<ISelectionItemPattern>(requested, CurrentPattern, ApplyRequestedRow))
+                return ChangedTarget();
             return SelectionMatches(original: false) ? null : Unknown();
         }
-        catch (Exception) { return Unknown(); }
+        catch (Exception) when (attempted) { return Unknown(); }
+
+        JsonObject ChangedTarget() => attempted ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
+
+        ISelectionItemPattern? CurrentPattern(int index)
+        {
+            var row = targets[index];
+            return SelectionContainerCurrent(container, windows, main) && IsOwnedProcess(row) &&
+                boundary.IsContentOfRoot(row) &&
+                NativeUiInvokeCommand.ReadRuntimeId(row).AsSpan().SequenceEqual(before[index].RuntimeId) &&
+                row.Patterns.SelectionItem.TryGetPattern(out var pattern) &&
+                RowOwnerRefusal(row, pattern, boundary, enumerated: true) is null ? pattern : null;
+        }
+
+        void ApplyRequestedRow(ISelectionItemPattern pattern, bool first)
+        {
+            attempted = true;
+            if (first) pattern.Select();
+            else pattern.AddToSelection();
+        }
 
         bool SelectionMatches(bool original)
         {
@@ -482,7 +501,7 @@ internal sealed class NativeUiActionCommand : IDisposable
             if (current.Count != before.Length) return false;
             for (int i = 0; i < current.Count; ++i)
             {
-                if (SelectionRuntimeKey(current[i]) != before[i].RuntimeKey ||
+                if (!NativeUiInvokeCommand.ReadRuntimeId(current[i]).AsSpan().SequenceEqual(before[i].RuntimeId) ||
                     !current[i].Patterns.SelectionItem.TryGetPattern(out var pattern) ||
                     !pattern.IsSelected.TryGetValue(out var selected) ||
                     selected != (original ? before[i].WasSelected : expected[i]) ||
@@ -542,7 +561,7 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             return ObserveRowOwner(automation, processId, containerId, row, pattern, boundary, enumerated);
         }
-        catch (Exception exception) when (exception is InvalidOperationException or COMException)
+        catch (Exception exception) when (exception is InvalidOperationException or COMException or PropertyNotSupportedException)
         {
             return "provider-owner-unreadable";
         }

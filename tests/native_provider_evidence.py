@@ -472,6 +472,23 @@ def released_provider_call(pair):
     return Call(name, args, request, response)
 
 
+def require_read_only_range_probe(originals, origin, journal):
+    from .native_pattern_actions_consumer import READ_ONLY_RANGE_SELECTOR, has_read_only_range
+    from .native_provider_reads_consumer import require_envelope
+
+    *prior, refusal = origin["requestIds"]
+    probe = refusal - 1
+    pair = originals.get(probe)
+    require(prior and origin["firstRequest"] <= prior[-1] < probe < refusal < origin["nextStageRequest"] and
+            pair is not None and pair["request"]["params"] == {"name": "ui_find_element", "arguments": READ_ONLY_RANGE_SELECTOR},
+            "missing original read-only range capability probe immediately before the refusal")
+    answer = released_provider_call(pair)
+    require_envelope(answer, "running", error=answer.error)
+    require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
+    before, after = selection_controls(journal, probe)
+    require(before == after, "read-only range capability probe changed its bound receiver")
+
+
 def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=False):
     from . import native_pattern_actions_consumer as patterns
     from .native_provider_reads_consumer import require_envelope
@@ -515,9 +532,8 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
                     reconstructed.append({"cycleObserved": False, "provider": tri,
                                           "read": {k: answer.body.get(k) for k in ("automationId", "patterns", "status")}})
                 else:
-                    require(name == "ui_set_value" and args == {"automation_id": "PatternReadOnlyRange"} and
-                            (answer.error or answer.body.get("controlType") != "ProgressBar" or
-                             "RangeValue" not in (answer.body.get("patterns") or [])),
+                    require(name == "ui_set_value" and args == patterns.READ_ONLY_RANGE_SELECTOR and
+                            not patterns.has_read_only_range(answer),
                             "available read-only range operation replaced with a read")
                     reconstructed.append({"patternObserved": False, "providerFound": answer.body.get("found")})
                 continue
@@ -573,6 +589,8 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
                     require(answer.error and before == after, "unsupported range changed a control or claimed success")
                     if fallback:
                         require(answer.error == "FlaUI bridge required for RangeValuePattern", "wrong optional range refusal")
+                    elif qualifying and edge:
+                        require(answer.error == patterns.READ_ONLY_RANGE_REFUSAL, "wrong primary read-only range refusal")
                     fact = ({"error": answer.error, "value": after["edges"]["readOnlyValue"]} if edge else
                             {"reply": {"error": answer.error}, "observedValue": after["value" if fallback else "unsupportedValue"]})
                 else:
@@ -997,6 +1015,8 @@ def review_capture(output, source):
                                 replay_read_rows(stages, journal, fixture, framework, profile, side,
                                                  qualifying=stamp.get("scope") == "qualification"))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
+                    if stamp.get("scope") == "qualification" and profile == "primary":
+                        require_read_only_range_probe(originals, origins["edges/tool:ui_set_value"], journal)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")

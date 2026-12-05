@@ -70,6 +70,18 @@ internal static class NativeSelectionTargets
         return true;
     }
 
+    internal static bool TryApplyReplacement<TPattern>(int[] indices, Func<int, TPattern?> current,
+        Action<TPattern, bool> write) where TPattern : class
+    {
+        for (int i = 0; i < indices.Length; ++i)
+        {
+            var pattern = current(indices[i]);
+            if (pattern is null) return false;
+            write(pattern, i == 0);
+        }
+        return true;
+    }
+
     // SelectionCommands.SelectionTargets in the release resolves the first nonempty group.
     internal static List<T> Choose<T>(List<T> children, Predicate<T> row, Predicate<T> selectable,
         Func<List<T>> descendantRows)

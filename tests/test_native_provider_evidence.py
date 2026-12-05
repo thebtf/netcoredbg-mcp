@@ -494,6 +494,35 @@ def test_qualification_checks_operand_types_and_read_only_range(gap):
                             "wpf", "primary", "candidate", qualifying=True)
 
 
+@pytest.mark.parametrize("gap", [None, "missing", "selector", "receiver", "pattern", "moved", "changed"])
+def test_read_only_refusal_needs_the_original_adjacent_capability_probe(gap):
+    from .native_provider_evidence import require_read_only_range_probe
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"edges": {"readOnlyValue": 4}}}
+    bound = state(fixture, required=("main",))
+    changes = {"edges": {"readOnlyValue": 6}} if gap == "changed" else fixture["patternControls"]
+    samples = [{"label": "pattern-sample", "nextRequest": ident,
+                "observation": {**fixture, "seq": seq, "patternControls": controls}}
+               for ident, seq, controls in ((10, 3, fixture["patternControls"]), (11, 4, changes))]
+    expected = "PatternReadOnlyRange"
+    probe = 8 if gap == "moved" else 10
+    reply = exchange(probe)
+    reply["request"]["params"] = {"name": "ui_find_element", "arguments": {
+        "automation_id": "OtherRange" if gap == "selector" else expected}}
+    reply["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
+        "found": True, "automationId": "OtherRange" if gap == "receiver" else expected,
+        "controlType": "ProgressBar", "patterns": ["Value" if gap == "pattern" else "RangeValue"]}})
+    originals = {} if gap == "missing" else {probe: reply}
+    args = (originals, {"requestIds": [9, 11], "firstRequest": 8, "nextStageRequest": 12}, (samples, bound))
+    if gap is None:
+        require_read_only_range_probe(*args)
+    else:
+        with pytest.raises(ValueError, match="read-only range capability probe"):
+            require_read_only_range_probe(*args)
+
+
 @pytest.mark.parametrize("profile", ["primary", "fallback"])
 def test_qualification_rejects_an_edge_selection_without_its_final_case(profile):
     from .native_provider_evidence import replay_pattern_rows

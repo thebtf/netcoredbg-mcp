@@ -42,6 +42,28 @@ public sealed class NativeSelectionTargetsTests
     }
 
     [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void ReplacementStopsWhenARowLeavesTheList(int lostIndex)
+    {
+        string[] rows = ["A", "B", "C"];
+        bool[] stillOwned = [lostIndex != 0, true, true];
+        var writes = new List<string>();
+
+        var applied = NativeSelectionTargets.TryApplyReplacement<string>([0, 1, 2],
+            index => stillOwned[index] ? rows[index] : null, (row, first) =>
+            {
+                writes.Add(first ? $"select:{row}" : $"add:{row}");
+                if (first && lostIndex == 1) stillOwned[1] = false;
+            });
+
+        Assert.Equal(lostIndex == -1, applied);
+        string[] expectedWrites = lostIndex switch { -1 => ["select:A", "add:B", "add:C"], 1 => ["select:A"], _ => [] };
+        Assert.Equal(expectedWrites, writes);
+    }
+
+    [Theory]
     [InlineData("", "A", "Contradiction")]
     [InlineData("C", "A", "Contradiction")]
     [InlineData("AC", "", "Contradiction")]
