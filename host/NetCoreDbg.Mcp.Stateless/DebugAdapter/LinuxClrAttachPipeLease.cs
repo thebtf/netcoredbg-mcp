@@ -15,6 +15,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     private const int AtRemoveDirectory = 0x200;
     private const int AtEmptyPath = 0x1000;
     private const int NoSuchEntry = 2;
+    private const int Interrupted = 4;
     private const ulong PathOnly = 0x200000;
     private const ulong CloseOnExec = 0x80000;
     private const ulong NoMounts = 0x1;
@@ -156,28 +157,21 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         if (MakeDirectory(source, directoryName, OwnerOnly) != 0)
             throw NativeError("Could not create the private CLR FIFO lease directory.");
         createdDirectory = true;
-        SafeFileHandle directory;
-        try { directory = OpenDirectory(beforeDirectoryOpenForTest); }
-        catch (IOException openFailure)
-        {
-            try
-            {
-                beforeDirectoryStatForTest?.Invoke(TemporaryDirectory, false);
-                createdDirectoryIdentity = ReadDirectoryEntry();
-            }
-            catch (IOException statFailure)
-            {
-                throw new IOException("Could not pin or identify the newly created CLR FIFO lease directory.",
-                    new AggregateException(openFailure, statFailure));
-            }
-            throw;
-        }
-
-        // Keep the descriptor even if its first stat fails. A later name lookup cannot replace this evidence.
-        destination = directory;
-        var identity = ReadPinnedDirectory(directory, beforeDirectoryStatForTest);
-        if (!IsPrivateDirectory(identity) || (identity.Mask & (BirthTime | ChangeTime)) == 0)
+        beforeDirectoryStatForTest?.Invoke(TemporaryDirectory, false);
+        var entry = ReadDirectoryEntry();
+        if (!IsRemovableDirectory(entry) || (entry.Mask & (BirthTime | ChangeTime)) == 0)
             throw new IOException("Could not identify the newly created private CLR FIFO lease directory.");
+        createdDirectoryIdentity = entry;
+
+        // A failed descriptor stat can be retried against the independent pre-open snapshot.
+        var directory = OpenDirectory(beforeDirectoryOpenForTest);
+        destination = directory;
+        var pinned = ReadPinnedDirectory(directory, beforeDirectoryStatForTest);
+        if (!IsPrivateDirectory(pinned))
+            throw new IOException("Could not identify the newly created private CLR FIFO lease directory.");
+
+        // Linking changes ctime. The validated descriptor now carries the identity.
+        createdDirectoryIdentity = null;
         Link(input, directory);
         Link(output, directory);
     }
@@ -197,7 +191,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         }
         if (createdDirectoryIdentity is not { } expected)
             throw new IOException("The CLR FIFO lease directory identity was not captured at creation. The entry was preserved.");
-        if (!MatchesUnpinnedDirectory(expected, current))
+        if (!MatchesCreatedDirectory(expected, current))
             throw new IOException("The unpinned CLR FIFO lease directory changed. The entry was preserved.");
         return destination = OpenDirectory(beforeDirectoryOpenForTest);
     }
@@ -211,10 +205,22 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     private StatInfo ReadPinnedDirectory(SafeFileHandle directory, Action<string, bool>? beforeDirectoryStatForTest)
     {
         beforeDirectoryStatForTest?.Invoke(TemporaryDirectory, true);
-        return ReadStat(directory, mask: DirectoryStat);
+        var pinned = ReadStat(directory, mask: DirectoryStat);
+        if (createdDirectoryIdentity is { } expected && !MatchesCreatedDirectory(expected, pinned))
+        {
+            DiscardDirectoryPin(directory);
+            throw new IOException("The CLR FIFO lease directory differs from the creation snapshot. The entry was preserved.");
+        }
+        return pinned;
     }
 
-    private bool MatchesUnpinnedDirectory(StatInfo expected, StatInfo current) =>
+    private void DiscardDirectoryPin(SafeFileHandle directory)
+    {
+        destination = null;
+        directory.Dispose();
+    }
+
+    private bool MatchesCreatedDirectory(StatInfo expected, StatInfo current) =>
         IsRemovableDirectory(expected) && IsRemovableDirectory(current) && current.SameInode(expected) &&
         current.MatchesCreationStamp(expected);
 
@@ -277,20 +283,15 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         if (!IsSafeSource(ReadStat(source), uid))
             throw new IOException("The CLR FIFO source directory no longer permits safe lease cleanup.");
         var pinned = ReadPinnedDirectory(directory, beforeDirectoryStatForTest);
-        if (createdDirectoryIdentity is { } expected)
-        {
-            if (!MatchesUnpinnedDirectory(expected, pinned))
-            {
-                destination = null;
-                directory.Dispose();
-                throw new IOException("The unpinned CLR FIFO lease directory changed. The entry was preserved.");
-            }
-            createdDirectoryIdentity = null;
-        }
+        var expected = createdDirectoryIdentity;
         using var current = OpenChild(source, directoryName);
-        var entry = ReadStat(current);
-        if (!IsRemovableDirectory(pinned) || !IsRemovableDirectory(entry) || !entry.SameInode(pinned))
+        var entry = ReadStat(current, mask: expected.HasValue ? DirectoryStat : RequiredStat);
+        if (!IsRemovableDirectory(pinned) || !IsRemovableDirectory(entry) || !entry.SameInode(pinned) ||
+            (expected is { } snapshot && !MatchesCreatedDirectory(snapshot, entry)))
+        {
+            if (expected.HasValue) DiscardDirectoryPin(directory);
             throw new IOException("The CLR FIFO lease directory was replaced. The replacement was preserved.");
+        }
         if (UnlinkAt(source, directoryName, AtRemoveDirectory) != 0)
             throw NativeError("Could not remove the owned CLR FIFO lease directory.");
     }
@@ -371,8 +372,13 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     private static StatInfo ReadStat(SafeFileHandle file, string path = "", int flags = AtEmptyPath,
         uint mask = RequiredStat)
     {
-        if (Stat(file, path, flags, mask, out var info) != 0)
-            throw NativeError("Could not identify a CLR FIFO lease inode.");
+        StatInfo info;
+        while (Stat(file, path, flags, mask, out info) != 0)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if (error != Interrupted)
+                throw new IOException("Could not identify a CLR FIFO lease inode.", new Win32Exception(error));
+        }
         if ((info.Mask & RequiredStat) != RequiredStat || info.Inode == 0)
             throw new IOException("The filesystem did not report the required CLR FIFO inode metadata.");
         return info;

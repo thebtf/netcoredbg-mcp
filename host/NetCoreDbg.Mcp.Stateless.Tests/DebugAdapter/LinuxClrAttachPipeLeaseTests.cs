@@ -230,8 +230,7 @@ public sealed class LinuxClrAttachPipeLeaseTests
             beforeDirectoryOpen: _ => ++opens,
             beforeDirectoryStat: (_, byDescriptor) =>
             {
-                Assert.True(byDescriptor);
-                if (++probes <= (needsDisposeRetry ? 2 : 1)) throw statFailure;
+                if (byDescriptor && ++probes <= (needsDisposeRetry ? 2 : 1)) throw statFailure;
             }));
 
         if (needsDisposeRetry)
@@ -261,8 +260,7 @@ public sealed class LinuxClrAttachPipeLeaseTests
 
         var failure = Record.Exception(() => Open(fixture.Source, beforeDirectoryStat: (path, byDescriptor) =>
         {
-            if (Directory.Exists(moved)) return;
-            Assert.True(byDescriptor);
+            if (!byDescriptor || Directory.Exists(moved)) return;
             Directory.Move(path, moved);
             CheckNative(MakeDirectory(path, PrivateMode));
             throw statFailure;
@@ -277,7 +275,7 @@ public sealed class LinuxClrAttachPipeLeaseTests
         Assert.Empty(Names(destination));
         Assert.Empty(Names(moved));
         Directory.Delete(destination);
-        Directory.Move(moved, destination);
+        Directory.Delete(moved);
         retained.Dispose();
         Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
     }
@@ -311,16 +309,58 @@ public sealed class LinuxClrAttachPipeLeaseTests
         }
     }
 
-    [Fact]
-    public void Open_DirectoryPinAndPathStatBothFail_DoesNotAdoptAnUnidentifiedEntryOnRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_DirectoryReplacedBetweenSnapshotAndFirstPin_PreservesBothEntries(bool descriptorStatFails)
     {
         if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
         using var fixture = new TempFixture();
         fixture.CreatePair();
-        var pinFailure = new IOException("Directory descriptor open failed.", new Win32Exception(TooManyOpenFiles));
-        var statFailure = new IOException("Directory path stat failed.");
+        var moved = Path.Combine(fixture.Root, "original-lease");
+        var statFailure = new IOException("Directory descriptor stat failed.");
+        var opens = 0;
+        var descriptorProbes = 0;
 
-        var failure = Record.Exception(() => Open(fixture.Source, beforeDirectoryOpen: _ => throw pinFailure,
+        var failure = Record.Exception(() =>
+        {
+            using var admitted = Open(fixture.Source, beforeDirectoryOpen: path =>
+            {
+                if (++opens != 1) return;
+                Assert.Empty(Names(path));
+                Directory.Move(path, moved);
+                CheckNative(MakeDirectory(path, PrivateMode));
+            }, beforeDirectoryStat: (_, byDescriptor) =>
+            {
+                if (byDescriptor && ++descriptorProbes == 1 && descriptorStatFails) throw statFailure;
+            });
+        });
+
+        Assert.NotNull(failure);
+        var retained = RetainedLease(failure);
+        var destination = Destination(retained);
+        if (descriptorStatFails)
+            Assert.Same(statFailure, Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions[0]);
+        Assert.False(Matches(retained));
+        Assert.Throws<IOException>(retained.Dispose);
+        Assert.Empty(Names(destination));
+        Assert.Empty(Names(moved));
+        Directory.Delete(destination);
+        Directory.Delete(moved);
+        retained.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Fact]
+    public void Open_DirectoryPathStatFails_DoesNotPinOrAdoptAnUnidentifiedEntryOnRetry()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var statFailure = new IOException("Directory path stat failed.");
+        var opens = 0;
+
+        var failure = Record.Exception(() => Open(fixture.Source, beforeDirectoryOpen: _ => ++opens,
             beforeDirectoryStat: (_, byDescriptor) =>
             {
                 Assert.False(byDescriptor);
@@ -328,10 +368,8 @@ public sealed class LinuxClrAttachPipeLeaseTests
             }));
 
         Assert.NotNull(failure);
-        var errors = Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions;
-        var admission = Assert.IsType<IOException>(errors[0]);
-        Assert.Equal(new Exception[] { pinFailure, statFailure },
-            Assert.IsType<AggregateException>(admission.InnerException).InnerExceptions);
+        Assert.Equal(0, opens);
+        Assert.Same(statFailure, Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions[0]);
         var retained = RetainedLease(failure);
         var destination = Destination(retained);
         Assert.False(Matches(retained));
