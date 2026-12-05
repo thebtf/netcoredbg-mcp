@@ -228,6 +228,15 @@ def test_state_change_check_refuses_to_recommend_repeating_evaluation_or_clearin
     assert 'instrumentation_group_create' not in state_change_differences(descriptors)
 
 
+def test_breakpoint_configuration_is_bounded_but_not_promised_repeatable():
+    from tests.native_protocol_encoding import state_change_differences
+
+    names = {'add_breakpoint', 'add_function_breakpoint', 'add_tracepoint'}
+    for bad_hint in (None, {'openWorldHint': False, 'idempotentHint': True}):
+        assert names <= set(state_change_differences(dict.fromkeys(names, bad_hint)))
+    assert names.isdisjoint(state_change_differences(dict.fromkeys(names, {'openWorldHint': False})))
+
+
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"

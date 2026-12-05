@@ -9,6 +9,24 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 public class LegacyResultEncodingTests
 {
     [Theory]
+    [InlineData("add_breakpoint")]
+    [InlineData("add_function_breakpoint")]
+    [InlineData("add_tracepoint")]
+    public void BreakpointConfigurationIsBoundedWithoutRecommendingRetry(string name)
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var catalog = host.GetType("NetCoreDbg.Mcp.Stateless.Program+ToolCatalog", true)!.GetMethod(
+            "LegacyList", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var listed = Assert.IsType<ListToolsResult>(catalog.Invoke(null, null));
+        var hints = Assert.IsType<ToolAnnotations>(Assert.Single(listed.Tools, tool => tool.Name == name).Annotations);
+        Assert.False(hints.OpenWorldHint);
+        Assert.False(hints.ReadOnlyHint ?? false);
+        Assert.False(hints.IdempotentHint ?? false);
+        Assert.True(hints.DestructiveHint ?? true);
+    }
+
+    [Theory]
     [InlineData("get_source_context", "{\"file\":\"private-name.cs\"}", "line")]
     [InlineData("get_source_context", "{\"line\":1}", "file")]
     [InlineData("find_code_symbol", "{}", "name")]
