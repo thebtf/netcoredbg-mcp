@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
@@ -65,8 +66,6 @@ internal static class NativeUiFallbackDiscovery
 
     internal const string EmptyCriteriaReason = "At least one search criterion must be provided";
 
-    internal static readonly string[] Tools =
-        [ToolTree, ToolSwitch, ToolFind, ToolQuery, ToolFocus, ToolFocusedElement, FlaUIBridge.Commands.NativeTextObservation.Extract, FlaUIBridge.Commands.NativeTextObservation.State];
     private static readonly string[] EnvelopeProperties =
         ["operation", "processId", "processIdentity", "hwnd", "tool", "arguments", "selectedWindow"];
     private static readonly string[] ElementArgumentProperties =
@@ -201,7 +200,7 @@ internal static class NativeUiFallbackDiscovery
             !IsProcessIdentity(identity, processId) ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd <= 0 ||
             NativeUiDiscoveryContract.Text(request, "tool") is not { } tool ||
-            !Tools.Contains(tool, StringComparer.Ordinal) ||
+            !NativeUiReadContract.SupportsObservation(tool) ||
             request["arguments"] is not JsonObject arguments)
         {
             return false;
@@ -500,6 +499,14 @@ internal static class NativeUiFallbackDiscovery
         target = number;
         return true;
     }
+
+    /// <summary>
+    /// The released optional scoping root: absent, null or a fitting string. It is the same
+    /// rule every selector field uses, exposed so the selected-item read admits
+    /// <c>root_id</c> exactly as the text read does.
+    /// </summary>
+    internal static bool AcceptsRoot(JsonObject arguments, ref string? rootId) =>
+        OptionalSelector(arguments, "root_id", ref rootId);
 
     private static bool OptionalSelector(JsonObject arguments, string name, ref string? target)
     {

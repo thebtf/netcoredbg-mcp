@@ -17,13 +17,14 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     private readonly int[] _rootRuntimeId;
     private readonly int[] _elementRuntimeId;
     private readonly SelectionMode _selectionMode;
+    private readonly JsonObject? _namedSelector;
     private int _commitStarted;
 
     private enum SelectionMode { Legacy, StrictId, Observed }
 
     private NativeUiInvokeCommand(
         Process process, string processIdentity, IntPtr hwnd, string automationId, UIA3Automation automation,
-        int[] rootRuntimeId, int[] elementRuntimeId, SelectionMode selectionMode)
+        int[] rootRuntimeId, int[] elementRuntimeId, SelectionMode selectionMode, JsonObject? namedSelector)
     {
         _process = process;
         _processIdentity = processIdentity;
@@ -33,6 +34,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         _rootRuntimeId = rootRuntimeId;
         _elementRuntimeId = elementRuntimeId;
         _selectionMode = selectionMode;
+        _namedSelector = namedSelector;
     }
 
     internal static JsonObject Prepare(
@@ -41,15 +43,20 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         command = null;
         var hasExpected = request.TryGetPropertyValue("expectedTarget", out var expectedNode);
         var operation = ReadString(request, "operation");
-        var observed = operation == "prepare_observed";
-        if (request.Count != (hasExpected ? 6 : 5) ||
-            request.Any(property => property.Key is not ("operation" or "processId" or "processIdentity" or "hwnd" or "automationId" or "expectedTarget")) ||
+        var named = operation == "prepare_legacy_named";
+        var namedSelector = request["namedSelector"] as JsonObject;
+        var observed = named || operation == "prepare_observed";
+        var automationId = ReadString(request, "automationId");
+        if (request.Count != (named ? 7 : hasExpected ? 6 : 5) ||
+            request.Any(property => property.Key is not ("operation" or "processId" or "processIdentity" or "hwnd" or "automationId" or "expectedTarget" or "namedSelector")) ||
             (hasExpected && !IsExpectation(expectedNode)) ||
-            operation is not ("prepare" or "prepare_observed") || (observed && !hasExpected) ||
+            operation is not ("prepare" or "prepare_observed" or "prepare_legacy_named") || (observed && !hasExpected) ||
             request["processId"] is not JsonValue pidValue || !pidValue.TryGetValue<int>(out var pid) || pid != boundProcessId ||
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
-            ReadString(request, "automationId") is not { } automationId || !ElementCommands.IsValidGuardedSelectorText(automationId))
+            automationId is null || (named
+                ? namedSelector is null || !IsNamedSelector(namedSelector, automationId)
+                : request.ContainsKey("namedSelector") || !ElementCommands.IsValidGuardedSelectorText(automationId)))
         {
             return Refused("INVALID_TOOL_ARGUMENTS");
         }
@@ -80,7 +87,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             var expectedElementId = observed
                 ? ((JsonArray)expected!["elementRuntimeId"]!).Select(value => value!.GetValue<int>()).ToArray()
                 : null;
-            var resolution = Resolve(root, automationId, pid, selectionMode, expectedElementId);
+            var resolution = Resolve(automation, root, automationId, pid, selectionMode, expectedElementId, handle, namedSelector);
             if (resolution.Outcome != GuardedSelectorOutcome.Unique)
                 return SelectorRefusal(resolution.Outcome, selectionMode);
             var element = resolution.Element!;
@@ -103,9 +110,13 @@ internal sealed class NativeUiInvokeCommand : IDisposable
                      !ReadActionRuntimeId(element, selectionMode).SequenceEqual(elementId))) ||
                 !IsElementBound(element, pid, handle, automationId) || !IsTargetCurrent(process, identity, handle))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
-            command = new NativeUiInvokeCommand(process, identity, handle, automationId, automation, rootId, elementId, selectionMode);
+            command = new NativeUiInvokeCommand(process, identity, handle, automationId, automation, rootId, elementId, selectionMode, namedSelector);
             process = null;
             return new JsonObject { ["status"] = "ready" };
+        }
+        catch (System.Reflection.AmbiguousMatchException)
+        {
+            return Refused("UI_INVOKE_NAMED_AMBIGUOUS");
         }
         catch (Exception)
         {
@@ -128,7 +139,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             var root = _automation.FromHandle(_hwnd);
             if (!IsRootBound(root, _process.Id, _hwnd) || !ReadActionRuntimeId(root, _selectionMode).SequenceEqual(_rootRuntimeId))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
-            var resolution = Resolve(root, _automationId, _process.Id, _selectionMode, _elementRuntimeId);
+            var resolution = Resolve(_automation, root, _automationId, _process.Id, _selectionMode, _elementRuntimeId, _hwnd, _namedSelector);
             if (resolution.Outcome != GuardedSelectorOutcome.Unique)
                 return SelectorRefusal(resolution.Outcome, _selectionMode);
             var element = resolution.Element!;
@@ -158,6 +169,10 @@ internal sealed class NativeUiInvokeCommand : IDisposable
                 return new JsonObject { ["status"] = "unknown" };
             }
         }
+        catch (System.Reflection.AmbiguousMatchException)
+        {
+            return Refused("UI_INVOKE_NAMED_AMBIGUOUS");
+        }
         catch (Exception)
         {
             return Refused("UI_INVOKE_SELECTION_UNREADABLE");
@@ -167,8 +182,15 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     public void Dispose() => _process.Dispose();
 
     private static GuardedSelectorResolution Resolve(
-        AutomationElement root, string automationId, int pid, SelectionMode mode, int[]? expectedRuntimeId)
+        UIA3Automation automation, AutomationElement root, string automationId, int pid, SelectionMode mode, int[]? expectedRuntimeId,
+        IntPtr hwnd, JsonObject? namedSelector)
     {
+        if (namedSelector is not null)
+        {
+            var element = NativeUiLegacyDiscoveryCommand.ResolveNamedInvoke(automation, root, pid, hwnd, namedSelector);
+            return new GuardedSelectorResolution(element is null ? GuardedSelectorOutcome.Missing : GuardedSelectorOutcome.Unique,
+                element, element is null ? 0 : 1, null);
+        }
         if (mode == SelectionMode.Legacy)
             return ElementCommands.ResolveUniqueBoundElement(
                 root, new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes, requireReadableAutomationId: true);
@@ -300,6 +322,12 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     }
 
 
+    private static bool IsNamedSelector(JsonObject args, string observedId) =>
+        args.All(pair => pair.Key is "name" or "control_type" or "root_id" or "automation_id" or "xpath") &&
+        (observedId == "" ? args["automation_id"] is null && args["xpath"] is null :
+            ElementCommands.IsValidGuardedSelectorText(observedId) && (args["automation_id"] is null || ReadString(args, "automation_id") == observedId)) &&
+        ReadString(args, "name") is { } name && ElementCommands.IsValidGuardedSelectorText(name);
+
     private static bool IsExpectation(JsonNode? node) => node is JsonObject expected && expected.Count == 4 &&
         expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId" or "elementRuntimeId") &&
         !string.IsNullOrWhiteSpace(ReadString(expected, "processIdentity")) && !string.IsNullOrWhiteSpace(ReadString(expected, "hwnd")) &&
@@ -337,14 +365,16 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         return runtimeId;
     }
 
-    internal static bool IsTargetCurrent(Process process, string identity, IntPtr hwnd)
+    internal static bool IsTargetCurrent(Process process, string identity, IntPtr hwnd) =>
+        IsProcessWindowCurrent(process, identity, hwnd) && process.MainWindowHandle == hwnd;
+
+    internal static bool IsProcessWindowCurrent(Process process, string identity, IntPtr hwnd)
     {
         process.Refresh();
         return !process.HasExited &&
             StringComparer.Ordinal.Equals(identity, string.Concat(
                 "process_", process.Id.ToString(CultureInfo.InvariantCulture), "_start_",
                 process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture))) &&
-            process.MainWindowHandle == hwnd &&
             ElementCommands.GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == (uint)process.Id;
     }
 

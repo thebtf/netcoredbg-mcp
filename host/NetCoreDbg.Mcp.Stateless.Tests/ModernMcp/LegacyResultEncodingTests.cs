@@ -6,7 +6,7 @@ using Xunit;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 
-public class LegacyResultEncodingTests
+public sealed class LegacyResultEncodingTests
 {
     [Theory]
     [InlineData("add_breakpoint")]
@@ -61,6 +61,18 @@ public class LegacyResultEncodingTests
     [InlineData("get_source_context", "2025-11-25", true, false, false)]
     [InlineData("get_threads", "2026-07-28", false, true, true)]
     [InlineData("get_threads", null, false, true, true)]
+    [InlineData("ui_property", "2025-11-25", false, false, false)]
+    [InlineData("ui_invoke", "2025-11-25", false, false, false)]
+    [InlineData("find_code_symbol", "2025-11-25", false, true, false)]
+    [InlineData("find_code_references", "2025-11-25", false, true, false)]
+    [InlineData("search_source", "2025-11-25", false, true, false)]
+    [InlineData("apply_code_change", "2025-11-25", false, true, false)]
+    [InlineData("write_memory", "2025-11-25", false, true, false)]
+    [InlineData("disassemble", "2025-11-25", false, false, false)]
+    [InlineData("ui_snapshot", null, false, false, false)]
+    [InlineData("ui_snapshot", "2026-07-28", false, true, true)]
+    [InlineData("ui_property", "2026-07-28", false, true, true)]
+    [InlineData("ui_property", null, false, true, true)]
     public void CompletedResultKeepsTheContentBlocksAndUsesTheNegotiatedRepresentation(
         string name, string? version, bool error, bool structured, bool completionKind)
     {
@@ -80,7 +92,7 @@ public class LegacyResultEncodingTests
         Assert.Same(blocks, result.Content);
         Assert.Equal("original text", Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text);
         Assert.Equal(error, result.IsError);
-        Assert.Equal(structured, result.StructuredContent.HasValue);
+        Assert.Equal(structured ? """{"error":"diagnostic"}""" : null, result.StructuredContent?.GetRawText());
         Assert.Equal(completionKind ? "complete" : null, result.ResultType);
     }
 }

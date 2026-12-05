@@ -1395,9 +1395,9 @@ internal sealed record ModernMcpRequestObservation(RequestId Id, string Method, 
     internal JsonObject? Result { get; set; }
     internal bool ControlledProcessesExited { get; set; }
     internal bool NoLaunchConfirmed { get; set; }
-    internal bool ReleasedEncoding { get; set; }
     internal bool CancellationNotified { get; set; }
     internal bool CancellationCleanupConfirmed { get; set; }
+    internal bool ReleasedEncoding { get; set; }
     internal Process? CancellationAdapterWitness { get; set; }
     internal long StartedOrder { get; set; }
     internal long CompletedOrder { get; set; }

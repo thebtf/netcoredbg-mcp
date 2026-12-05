@@ -63,7 +63,7 @@ def frozen(name):
     return json.loads(subprocess.check_output(["git", "cat-file", "blob", FROZEN[name]], cwd=TESTS))
 
 
-def identity(package, sha, runner_image, run_id, attempt, job_id):
+def identity(package, sha, runner_image, run_id, attempt, job_id, *, paired=True):
     head = subprocess.check_output(
         ["git", "rev-parse", "--verify", "HEAD"], cwd=TESTS, text=True
     ).strip()
@@ -93,8 +93,7 @@ def identity(package, sha, runner_image, run_id, attempt, job_id):
         "jobId": job_id,
         "hostSha256": host_sha,
         "packageSha256": sha256(package),
-        "wheelSha256": DIGEST,
-        "referenceCommit": RELEASE,
+        **({"wheelSha256": DIGEST, "referenceCommit": RELEASE} if paired else {}),
     }
 
 

@@ -1,7 +1,24 @@
 import pytest
 
 from .native_window_discovery_consumer import Call, ObservationError, Recorder
-from .native_window_read_pair import compare_pair, diagnostic_profiles, drained
+from .native_window_read_pair import (
+    candidate_reference_frameworks,
+    compare_pair,
+    diagnostic_profiles,
+    drained,
+)
+
+
+def test_first_named_action_keeps_all_three_primary_fixtures_and_never_uses_the_wheel():
+    frameworks = ("wpf", "winforms", "avalonia")
+    assert candidate_reference_frameworks("NCD-030", ("ui_invoke",), ("primary",), frameworks,
+                                          "first-named", None) == ()
+    with pytest.raises(ValueError, match="requires only native primary invoke"):
+        candidate_reference_frameworks("NCD-030", ("ui_invoke",), ("fallback",), frameworks,
+                                       "first-named", None)
+    with pytest.raises(ValueError, match="wrong reference fixture set"):
+        candidate_reference_frameworks("NCD-030", ("ui_invoke",), ("primary",), frameworks,
+                                       "first-named", ("wpf",))
 
 
 def test_only_the_requested_backend_runs_in_a_diagnostic():

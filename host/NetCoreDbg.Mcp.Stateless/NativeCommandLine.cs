@@ -25,6 +25,16 @@ internal static class NativeCommandLine
             return true;
         }
 
+        // The bridge-less action helper is a second private one-shot mode: it performs the
+        // released two-frame toggle exchange and must also be handled before MCP serving.
+        if (arguments.Length != 0 &&
+            string.Equals(arguments[0], NativeUi.NativeUiFallbackAction.PipeMode, StringComparison.Ordinal))
+        {
+            NativeUi.NativeUiFallbackAction.TryHandle(arguments, out var actionExitCode);
+            Environment.ExitCode = actionExitCode;
+            return true;
+        }
+
         if (!arguments.Contains("--legacy-compat", StringComparer.Ordinal))
             return false;
 

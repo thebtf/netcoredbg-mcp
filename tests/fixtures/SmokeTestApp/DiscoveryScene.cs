@@ -23,6 +23,9 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private PatternScene? _patterns;
+    private Form? _patternSibling;
+    private PatternScene? _siblingControls;
 
     private string _rejectionReason = string.Empty;
 
@@ -31,6 +34,7 @@ internal sealed class DiscoveryScene
     private long _sequence;
     private bool _exitRequested;
     private Form? _main;
+    private Label? _emptyReadMarker;
     private Form? _modal;
     private Form? _popup;
     private string? _mainHandle;
@@ -86,6 +90,24 @@ internal sealed class DiscoveryScene
     {
         var marker = CreateMarker(DiscoveryContract.MarkerName(role));
         var root = CreateRoot(role, marker);
+        if (role == "main" && Environment.GetEnvironmentVariable(DiscoveryContract.EmptyReadMarkerVariable) == "1")
+        {
+            _emptyReadMarker = new Label
+            {
+                Name = DiscoveryContract.EmptyReadMarkerAutomationId,
+                Text = "",
+                AccessibleName = "",
+                Location = new System.Drawing.Point(290, 30),
+                Size = new System.Drawing.Size(120, 18),
+            };
+            root.Controls.Add(_emptyReadMarker);
+        }
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
+        {
+            _patterns = new PatternScene();
+            root.Controls.Add(_patterns.Root);
+            height = 380;
+        }
 
         window.Text = title;
         window.Name = DiscoveryContract.WindowAutomationId(role);
@@ -302,6 +324,21 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.HidePatternRoot:
+            case DiscoveryContract.ShowPatternSibling:
+                if (_patterns is null || _main is null || _patternSibling is not null) return Refuse("no unique original pattern window");
+                _siblingControls = new PatternScene();
+                _patternSibling = new Form { Text = "Pattern sibling", Name = "PatternSibling", Width = 520, Height = 380 };
+                _patternSibling.Controls.Add(_siblingControls.Root);
+                _patternSibling.Show();
+                if (command.Action == DiscoveryContract.HidePatternRoot) _main.Hide();
+                return true;
+            case DiscoveryContract.OpenPatternDropdown:
+                return _patterns?.OpenDropdown() == true || Refuse("no closed pattern dropdown");
+            case DiscoveryContract.ReplacePatternButton:
+                return _patterns?.ReplaceButton() == true || Refuse("no original button to replace");
+            case DiscoveryContract.PatternSample:
+                return _patterns is not null || Refuse("pattern controls are not enabled");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.Exit:
@@ -389,6 +426,8 @@ internal sealed class DiscoveryScene
         _exitRequested = true;
         _timer.Stop();
 
+        _patternSibling?.Close();
+        _patternSibling = null;
         _popup?.Close();
         _modal?.Close();
         _main?.Close();
@@ -425,6 +464,28 @@ internal sealed class DiscoveryScene
 
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        if (_patterns is not null)
+        {
+            observation["patternControls"] = _patterns.Observe();
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SELECTION_WITNESS") == "1" && _main?.Visible == true)
+            {
+                observation["nativeListSelection"] = _patterns.ReadNativeSelection();
+                observation["winFormsAssemblyMajor"] = typeof(ListBox).Assembly.GetName().Version!.Major;
+            }
+        }
+        if (_main is not null && _emptyReadMarker is not null)
+            observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["automationId"] = _emptyReadMarker.Name,
+                ["text"] = _emptyReadMarker.Text,
+            };
+        if (_patternSibling is not null && _siblingControls is not null)
+            observation["patternSibling"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["handle"] = DiscoveryContract.HandleText(_patternSibling.Handle),
+                ["visible"] = _patternSibling.Visible,
+                ["controls"] = _siblingControls.Observe()
+            };
         _writer.Write(observation, force);
     }
 }
