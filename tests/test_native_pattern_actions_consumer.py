@@ -286,6 +286,38 @@ def test_released_invoke_uses_only_the_proved_selectors_on_the_exact_bound_windo
         assert not can_invoke_released_button({**proof, "button": wrong}, scoped)
 
 
+@pytest.mark.parametrize(("initial_counts", "replacement", "reads", "error"), [
+    ({"roots": 0, "scoped": 0}, {}, 1, None),
+    ({"roots": 2, "scoped": 0}, {}, 0, "unconfirmed"),
+    ({"roots": 0, "scoped": 0}, {"started": "1201"}, 1, "owned window"),
+    ({"roots": 0, "scoped": 0}, {"button": {"roots": 0, "scoped": 0}}, 1, "unconfirmed"),
+])
+def test_scoped_reference_invoke_reobserves_only_the_missing_owned_root(initial_counts, replacement, reads, error):
+    import asyncio
+
+    from .native_pattern_actions_consumer import require_released_invoke
+
+    bound = {"pid": 47, "started": "1200", "windows": {"main": {"hwnd": "6500"}}}
+    target = {"automationId": "PatternInvoke", "name": "Pattern action", "type": "ControlType.Button",
+              "enabled": True, "hasPattern": True}
+    button = {"roots": 1, "ids": 1, "names": 1, "scoped": 1, "receiver": target}
+    stable = {"pid": 47, "started": "1200", "hwnd": "6500", "button": button}
+    first = {**stable, "button": {**button, **initial_counts}}
+    selector = {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}
+    refreshes = []
+
+    async def refresh():
+        refreshes.append(True)
+        return {**stable, **replacement, "button": {**button, **replacement.get("button", {})}}
+
+    if error is None:
+        asyncio.run(require_released_invoke(first, selector, bound, refresh))
+    else:
+        with pytest.raises(ObservationError, match=error):
+            asyncio.run(require_released_invoke(first, selector, bound, refresh))
+    assert len(refreshes) == reads
+
+
 def test_scope_refusal_must_identify_the_missing_target_not_an_unavailable_helper():
     from types import SimpleNamespace
 

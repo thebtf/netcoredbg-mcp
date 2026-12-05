@@ -904,6 +904,20 @@ def can_invoke_released_button(report, selector):
                                       "type": "ControlType.Button", "enabled": True, "hasPattern": True})
 
 
+async def require_released_invoke(report, selector, bound, refresh):
+    require_invoke_window(report, bound)
+    if "root_id" in selector and not can_invoke_released_button(report, selector):
+        button = report.get("button", {})
+        unscoped = {key: value for key, value in selector.items() if key != "root_id"}
+        roots, scoped = button.get("roots"), button.get("scoped")
+        if (type(roots) is int and roots in (0, 1) and type(scoped) is int and scoped == 0
+                and can_invoke_released_button(report, unscoped)):
+            report = await refresh()
+            require_invoke_window(report, bound)
+    require(can_invoke_released_button(report, selector),
+            f"reference InvokePattern target unconfirmed for {selector!r}; no request sent")
+
+
 def stock_winforms_removal():
     return os.environ.get("PROVIDER_SLICE") == "selection-removal" or (
         os.environ.get("PARITY_MODE") == "qualification" and os.environ.get("PARITY_CARD") == "NCD-030"
@@ -1038,11 +1052,14 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
             cases += [{"name": "Pattern action"},
                       {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
                       {"xpath": "//*[@AutomationId='PatternInvoke']"}]
+        async def refresh_scoped_witness():
+            observed = await inspect_owned_patterns(bound)
+            witness_log(directory, "owned-provider-patterns/scoped-refresh", observed, next_request=wire.next_id)
+            return observed
+
         for args in cases:
-            if (assembled and recorder.side == "reference" and not (fallback and "xpath" in args)
-                    and not can_invoke_released_button(owned_patterns, args)):
-                facts["ui_invoke"].append({"selector": args, "dispatched": False, "reason": "InvokePattern target unconfirmed"})
-                continue
+            if assembled and recorder.side == "reference" and not (fallback and "xpath" in args):
+                await require_released_invoke(owned_patterns, args, bound, refresh_scoped_witness)
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
             xpath_refusal = fallback and "xpath" in args
