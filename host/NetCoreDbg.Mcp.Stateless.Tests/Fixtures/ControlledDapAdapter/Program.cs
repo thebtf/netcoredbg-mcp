@@ -2267,6 +2267,10 @@ internal sealed class ControlledDapAdapter
 
         switch (_options.NextResponseMode)
         {
+            case "continue-trace-then-user-stop":
+                await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
+                await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken, reason: "breakpoint");
+                return false;
             case "continue-ack-only":
                 await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
                 await RecordAsync(new { kind = "continue-acknowledged", sequence }, cancellationToken);
@@ -3102,7 +3106,8 @@ internal sealed class ControlledDapAdapter
                 var breakpointSource = Environment.GetEnvironmentVariable("CONTROLLED_DAP_BREAKPOINT_SOURCE")
                     ?? throw new InvalidOperationException("CONTROLLED_DAP_BREAKPOINT_SOURCE is required.");
                 var breakpointFrames = StackFrames(1, "frame", breakpointSource);
-                breakpointFrames[0]["line"] = 2;
+                breakpointFrames[0]["line"] = _options.NextResponseMode == "continue-trace-then-user-stop"
+                    && _continueRequests > 1 ? 3 : 2;
                 await WriteResponseAsync(sequence, "stackTrace", new { stackFrames = breakpointFrames }, cancellationToken);
                 if (_options.LifecycleMode == "all-stop-threads-release-breakpoint-restop")
                 {

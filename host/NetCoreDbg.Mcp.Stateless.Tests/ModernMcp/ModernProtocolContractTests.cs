@@ -4946,6 +4946,50 @@ public sealed class ModernProtocolContractTests
         }
     }
 
+    [Theory]
+    [InlineData(false, 3, 2)]
+    [InlineData(true, 2, 1)]
+    public async Task LegacyCompat_Continue_ReportsUserStopAfterInternalTrace(bool coincident, int visibleLine, int writes)
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+        var owner = new JsonObject { ["muxSessionId"] = "trace-continue-owner" };
+        var point = new JsonObject { ["file"] = source, ["line"] = 2 };
+        if (coincident)
+            Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_breakpoint", point, owner))["data"]);
+        var traceArgs = point.DeepClone().AsObject();
+        traceArgs["expression"] = "6 * 7";
+        Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", traceArgs, owner))["data"]?["id"]);
+        if (!coincident)
+            Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_breakpoint",
+                new JsonObject { ["file"] = source, ["line"] = 3 }, owner))["data"]);
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var continued = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject(), owner, TimeSpan.FromSeconds(12));
+            Assert.Equal("stopped", continued["state"]?.GetValue<string>());
+            Assert.Equal(visibleLine, continued["location"]?["line"]?.GetValue<int>());
+            var actions = await driver.ReadNativeActionsAsync();
+            Assert.Equal(writes, actions.Count(action => action.Command == "continue"));
+            var actual = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
+            Assert.Equal(visibleLine, actual["data"]?["frames"]?[0]?["line"]?.GetValue<int>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
     [Fact]
     public async Task LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves()
     {

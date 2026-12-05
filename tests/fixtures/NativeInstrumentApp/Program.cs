@@ -48,6 +48,8 @@ internal static class Program
             var grouped = traced + 5; // NCD039_GROUP_TRACE
             oracle.Record(phase, "after-iteration", iteration, grouped);
             sum += grouped;
+            // Both peers limit each tracepoint to one evaluation per 100 ms.
+            if (iteration < 3) Thread.Sleep(150);
         }
 
         oracle.Record(phase, "before-group-point", value: sum);
