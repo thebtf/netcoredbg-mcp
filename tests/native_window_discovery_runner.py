@@ -26,7 +26,7 @@ from .native_replacement_bootstrap import unpack
 from .native_replacement_probe import RecordingWire, environment
 from .native_replacement_verify import identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_consumer import DECOY_EXIT_SEQUENCE
+from .native_window_discovery_consumer import DECOY_EXIT_SEQUENCE, publish_fixture_command
 from .native_window_discovery_receipt import (
     CARD,
     CASES,
@@ -218,7 +218,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                 # The reserved exit sequence is the only command the runner ever writes here;
                 # it is above every sample the consumer can ask for.
                 save(tmp, {"seq": DECOY_EXIT_SEQUENCE, "action": "exit"})
-                tmp.replace(decoy_dir / "decoy.command.json")
+                publish_fixture_command(tmp, decoy_dir / "decoy.command.json")
             if proc.stdin is not None:
                 proc.stdin.close()
             tail, _ = await asyncio.wait_for(proc.communicate(), 20)
