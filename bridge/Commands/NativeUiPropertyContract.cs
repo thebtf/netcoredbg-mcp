@@ -409,6 +409,27 @@ internal static class NativeUiPropertyContract
         return (string.Empty, "None");
     }
 
+    internal static string ReadDescendantText<T>(T root, Func<T, T[]> children, Predicate<T> inScope, Func<T, string?> readText)
+    {
+        var pending = new Stack<T>();
+        PushChildren(root);
+        var texts = new List<string>();
+        while (pending.TryPop(out var node))
+        {
+            if (!inScope(node)) continue;
+            if (readText(node) is { Length: > 0 } text) texts.Add(text);
+            PushChildren(node);
+        }
+        return string.Join(" ", texts);
+
+        void PushChildren(T parent)
+        {
+            var siblings = children(parent);
+            for (int index = siblings.Length - 1; index >= 0; --index)
+                pending.Push(siblings[index]);
+        }
+    }
+
     /// <summary>The released source label for text joined from visible Text descendants.</summary>
     internal const string DescendantsSource = "TextDescendants";
 

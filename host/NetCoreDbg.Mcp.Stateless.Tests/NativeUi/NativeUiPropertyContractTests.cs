@@ -394,6 +394,21 @@ public sealed class NativeUiPropertyContractTests
         Assert.IsType<InvalidOperationException>(failure.InnerException);
     }
 
+    private sealed record TextNode(string? Text, TextNode[] Children, bool Excluded = false);
+
+    [Fact]
+    public void DescendantTextFollowsProviderOrderAndKeepsExcludedBranchesOut()
+    {
+        var root = new TextNode(null,
+            [new("First", [new("Inner", [])]), new("Excluded", [new("Outside", [])], Excluded: true), new("Second", [])]);
+        var method = Contract.GetMethod("ReadDescendantText", Flags)!.MakeGenericMethod(typeof(TextNode));
+        var text = (string)Invoke(method, root,
+            (Func<TextNode, TextNode[]>)(node => node.Children), (Predicate<TextNode>)(node => !node.Excluded),
+            (Func<TextNode, string?>)(node => node.Text))!;
+
+        Assert.Equal(("First Inner Second", "TextDescendants"), ReadFirstText(_ => null, () => text));
+    }
+
     private static string? StrategyAnswer(string source) => source == "TextPattern" ? "TextPattern text" : null;
 
     private static string? ClrName(string source) => source == "Name" ? "MyApp.Views.CuePanel" : null;

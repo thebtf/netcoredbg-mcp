@@ -472,7 +472,7 @@ def released_provider_call(pair):
     return Call(name, args, request, response)
 
 
-def require_read_only_range_probe(originals, origin, journal):
+def require_read_only_range_probe(wire, originals, origin, journal):
     from .native_pattern_actions_consumer import READ_ONLY_RANGE_SELECTOR, has_read_only_range
     from .native_provider_reads_consumer import require_envelope
 
@@ -482,6 +482,11 @@ def require_read_only_range_probe(originals, origin, journal):
     require(prior and origin["firstRequest"] <= prior[-1] < probe < refusal < origin["nextStageRequest"] and
             pair is not None and pair["request"]["params"] == {"name": "ui_find_element", "arguments": READ_ONLY_RANGE_SELECTOR},
             "missing original read-only range capability probe immediately before the refusal")
+    read_reply = "received", pair["response"]
+    write_request = "sent", originals[refusal]["request"]
+    messages = ((frame["direction"], json.loads(frame["text"])) for frame in wire)
+    require([event for event in messages if event == read_reply or event == write_request] == [read_reply, write_request],
+            "read-only range capability probe did not reply before write dispatch")
     answer = released_provider_call(pair)
     require_envelope(answer, "running", error=answer.error)
     require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
@@ -1016,7 +1021,7 @@ def review_capture(output, source):
                                                  qualifying=stamp.get("scope") == "qualification"))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     if stamp.get("scope") == "qualification" and profile == "primary":
-                        require_read_only_range_probe(originals, origins["edges/tool:ui_set_value"], journal)
+                        require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")

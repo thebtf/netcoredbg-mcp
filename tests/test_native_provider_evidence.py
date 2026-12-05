@@ -494,7 +494,7 @@ def test_qualification_checks_operand_types_and_read_only_range(gap):
                             "wpf", "primary", "candidate", qualifying=True)
 
 
-@pytest.mark.parametrize("gap", [None, "missing", "selector", "receiver", "pattern", "moved", "changed"])
+@pytest.mark.parametrize("gap", [None, "missing", "selector", "receiver", "pattern", "moved", "late-reply", "changed"])
 def test_read_only_refusal_needs_the_original_adjacent_capability_probe(gap):
     from .native_provider_evidence import require_read_only_range_probe
     from .native_provider_reads_consumer import released_envelope
@@ -514,8 +514,14 @@ def test_read_only_refusal_needs_the_original_adjacent_capability_probe(gap):
     reply["response"]["result"] = released_tool_result({**released_envelope("running"), "data": {
         "found": True, "automationId": "OtherRange" if gap == "receiver" else expected,
         "controlType": "ProgressBar", "patterns": ["Value" if gap == "pattern" else "RangeValue"]}})
-    originals = {} if gap == "missing" else {probe: reply}
-    args = (originals, {"requestIds": [9, 11], "firstRequest": 8, "nextStageRequest": 12}, (samples, bound))
+    write = exchange(11)
+    originals = {11: write} if gap == "missing" else {probe: reply, 11: write}
+    middle = [("received", reply["response"]), ("sent", write["request"])]
+    if gap == "late-reply":
+        middle.reverse()
+    wire = [{"direction": direction, "text": json.dumps(message)} for direction, message in
+            [("sent", reply["request"]), *middle, ("received", write["response"])]]
+    args = (wire, originals, {"requestIds": [9, 11], "firstRequest": 8, "nextStageRequest": 12}, (samples, bound))
     if gap is None:
         require_read_only_range_probe(*args)
     else:

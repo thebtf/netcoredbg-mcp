@@ -298,7 +298,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
         if (textRead)
         {
-            if (!TryReadText(automation, element, pid, boundary, windows.Count, out var text, out var source))
+            if (!TryReadText(element, pid, boundary, windows.Count, out var text, out var source))
                 return ToolOutcome.Refused(RefusedUnreadable);
             return ToolOutcome.Success(
                 NativeUiPropertyContract.PropertyResult(selector, property, JsonValue.Create(text), source),
@@ -359,7 +359,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
         if (element is null)
             return Raised(MissingElementText(request));
-        if (!TryReadText(automation, element, pid, boundary, windows.Count, out var text, out var source))
+        if (!TryReadText(element, pid, boundary, windows.Count, out var text, out var source))
             return ToolOutcome.Refused(RefusedUnreadable);
         return ToolOutcome.Success(NativeUiPropertyContract.ReadTextPayload(text, source), null, null) with
         { Window = scope };
@@ -467,14 +467,13 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// budget, and <paramref name="text"/> is empty with source <c>None</c> when no
     /// strategy answers.
     /// </summary>
-    private static bool TryReadText(UIA3Automation automation, AutomationElement element, int pid,
+    private static bool TryReadText(AutomationElement element, int pid,
         NativeRootBoundary boundary, int rootCount, out string text, out string source)
     {
         try
         {
             (text, source) = NativeUiPropertyContract.ReadFirstText(NativeUiPropertyContract.BridgeStrategies,
-                strategy => ReadStrategy(element, strategy), () => DescendantText(automation, element, pid, boundary,
-                    rootCount));
+                strategy => ReadStrategy(element, strategy), () => DescendantText(element, pid, boundary, rootCount));
             return true;
         }
         catch (Exception)
@@ -525,31 +524,20 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// closed if it would exceed the observation budget instead of publishing a shorter
     /// text than the tree holds.
     /// </summary>
-    private static string DescendantText(UIA3Automation automation, AutomationElement element, int pid,
-        NativeRootBoundary boundary, int rootCount)
+    private static string DescendantText(AutomationElement element, int pid, NativeRootBoundary boundary, int rootCount)
     {
         var walk = DiscoveryWalk.For(rootCount);
-        var pending = new Stack<AutomationElement>();
-        foreach (var child in element.FindAllChildren())
-            pending.Push(child);
-        var texts = new List<string>();
-        while (pending.Count != 0)
+        return NativeUiPropertyContract.ReadDescendantText(element, static node => node.FindAllChildren(), InScope,
+            static node => node.ControlType == ControlType.Text ? node.Name : null);
+
+        bool InScope(AutomationElement node)
         {
-            var current = pending.Pop();
             if (!walk.TryAdmit())
                 throw new InvalidOperationException("The bounded text read did not cover the selected window.");
-            if (!current.Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
+            if (!node.Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
                 throw new InvalidOperationException("An element outside the bound process was observed.");
-            if (!boundary.IsContentOfRoot(current))
-                continue;
-            if (current.ControlType == ControlType.Text && current.Name is { Length: > 0 } name)
-                texts.Add(name);
-
-            foreach (var child in current.FindAllChildren())
-                pending.Push(child);
+            return boundary.IsContentOfRoot(node);
         }
-
-        return texts.Count > 0 ? string.Join(" ", texts) : string.Empty;
     }
 
     /// <summary>
