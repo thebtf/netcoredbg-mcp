@@ -160,6 +160,48 @@ def bind_stage_rows(rows, originals, decoy_journal, bound, *, fixture_journal=()
     return origins
 
 
+def invalid_selection_correction(reference, candidate, journals):
+    from .native_pattern_actions_consumer import LIST, require_receiver
+    from .native_provider_reads_consumer import require_envelope
+
+    args = {"automation_id": LIST, "indices": [0, 99]}
+    error = ("FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. "
+             "(Parameter 'Index 99 out of range (0..2)')")
+    retained = []
+    for side, row, selected in (("reference", reference, [0]), ("candidate", candidate, [0, 1, 2])):
+        cases = row["facts"]["cases"]
+        require(len(cases) == len(row["calls"]) == 3 and cases[-1] == {"error": error, "selected": selected},
+                f"{side}: wrong invalid selection observation")
+        pair = row["calls"][-1]
+        name = "ui_select_items"
+        require(pair["request"]["params"] == {"name": name, "arguments": args}, "wrong invalid selection request")
+        answer = Call(name, args, pair["request"], pair["response"])
+        require_envelope(answer, "running", error=error)
+        require("data" not in answer.envelope, "invalid selection returned data")
+        ident = pair["request"]["id"]
+        samples, bound = journals[side]
+        controls, sequences = [], []
+        for next_id in (ident, ident + 1):
+            matched = [sample["observation"] for sample in samples
+                       if sample["label"] == "pattern-sample" and sample["nextRequest"] == next_id]
+            require(len(matched) == 1, "missing or ambiguous invalid selection receiver sample")
+            snapshot = matched[0]
+            observed = state(snapshot, required=("main",))
+            require(all(observed[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                    "invalid selection receiver is not the bound fixture")
+            controls.append(snapshot["patternControls"])
+            sequences.append(snapshot["seq"])
+        before, after = controls
+        require(sequences[0] < sequences[1] and before["selected"] == [0, 1, 2],
+                "invalid selection did not reach the original preselected receiver")
+        require_receiver(before, after, "selected", "selectionChangedCount", selected)
+        retained.append(ident)
+    require(reference["facts"]["cases"][:-1] == candidate["facts"]["cases"][:-1],
+            "the valid selection cases must also match")
+    return {"kind": "released-invalid-selection-changed-rows", "referenceRequestId": retained[0],
+            "candidateRequestId": retained[1]}
+
+
 def review_capture(output, source):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
     from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
@@ -184,7 +226,7 @@ def review_capture(output, source):
     for framework in frameworks:
         for profile in ("primary", "fallback"):
             name = framework + "/" + profile
-            sides, observations = {}, {}
+            sides, observations, journals = {}, {}, {}
             for side in SIDES:
                 label = ("fallback-" if profile == "fallback" else "") + framework + "-" + side
                 error = output / f"{label}-error.json"
@@ -211,9 +253,10 @@ def review_capture(output, source):
                         require({"facts": row["facts"], "calls": row["calls"]} == stages.get(key),
                                 "saved selected row differs from original witness")
                     originals = original_tool_pairs(wire)
+                    bound = state(fixture, required=("main",))
                     with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
                         origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
-                                                  state(fixture, required=("main",)), fixture_journal=fixture_samples)
+                                                  bound, fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
@@ -230,19 +273,33 @@ def review_capture(output, source):
                     continue
                 side_result.update(status="REPLAYED", pairedRows=len(stages), safetyRows=len(safety))
                 observations[side] = stages
+                journals[side] = fixture_samples, bound
 
             differences = {}
+            corrections = {}
             matched = {}
             if set(observations) == set(SIDES):
                 left, right = (observations[side] for side in SIDES)
                 for key in sorted(left.keys() | right.keys()):
+                    if key not in left or key not in right:
+                        differences[key] = "one peer did not observe this stage row"
+                        continue
+                    requests = [[pair["request"]["params"] for pair in rows[key]["calls"]] for rows in (left, right)]
+                    if requests[0] != requests[1]:
+                        differences[key] = "different staged requests"
+                        continue
                     try:
-                        require(key in left and key in right, "one peer did not observe this stage row")
-                        requests = [[pair["request"]["params"] for pair in rows[key]["calls"]] for rows in (left, right)]
-                        require(requests[0] == requests[1], "different staged requests")
                         compare_facts(key, left[key]["facts"], right[key]["facts"])
                     except ValueError as exc:
                         differences[key] = str(exc)
+                        if (profile == "primary" and framework in ("wpf", "avalonia")
+                                and key == "edges/tool:ui_select_items"):
+                            try:
+                                corrections[key] = invalid_selection_correction(left[key], right[key], journals)
+                            except ValueError:
+                                pass
+                            else:
+                                del differences[key]
                         continue
                     for reference, native in zip(left[key]["calls"], right[key]["calls"], strict=True):
                         params = native["request"]["params"]
@@ -255,7 +312,7 @@ def review_capture(output, source):
                             for field in tools[tool]:
                                 if params["arguments"].get(field) is not None:
                                     matched.setdefault(anchor + "/" + field, locator)
-            result[name] = {"sides": sides, "differences": differences,
+            result[name] = {"sides": sides, "differences": differences, "verifiedCorrections": corrections,
                             "missingInputAnchors": input_coverage[name]["missingAnchors"],
                             "missingMatchedAnchors": sorted(expected - matched.keys()), "matchedLocators": matched}
     return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "cells": result}

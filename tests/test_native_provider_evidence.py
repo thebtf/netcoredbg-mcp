@@ -132,6 +132,52 @@ def test_only_one_bound_launch_and_stop_can_supply_a_provider_observation(gap):
             require_single_lifetime(originals, origins)
 
 
+@pytest.mark.parametrize("gap", [None, "copied-facts", "foreign-receiver", "stale-sample", "wrong-request"])
+def test_invalid_selection_correction_needs_original_wire_and_receiver(gap):
+    from .native_provider_evidence import invalid_selection_correction
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, state
+
+    error = ("FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. "
+             "(Parameter 'Index 99 out of range (0..2)')")
+    marker = {"automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}
+    fixture = {"schemaVersion": 1, "exitRequested": False, "phase": "main", "pid": 47,
+               "processStartTicks": "200", "rootAutomationId": ROOT_ID, "markerAutomationId": MARKER_ID,
+               "markerNames": MARKERS, "input": {"mainPointer": 0},
+               "windows": [{"role": "main", "title": TITLES["main"], "visible": True, "handle": "500",
+                            "identityKind": "hwnd", "automationId": "DiscoveryMainWindow",
+                            "root": {"automationId": ROOT_ID}, "marker": marker}],
+               "markers": [{"windowRole": "main", **marker}]}
+    journals, rows = {}, []
+    for side, ident, selected in (("reference", 10, [0]), ("candidate", 20, [0, 1, 2])):
+        pair = exchange(ident)
+        pair["request"]["params"] = {"name": "ui_select_items", "arguments": {"automation_id": "PatternList", "indices": [0, 99]}}
+        pair["response"]["result"] = {"structuredContent": released_envelope("running", error=error)}
+        before = {**fixture, "seq": 3, "patternControls": {"selected": [0, 1, 2], "selectionChangedCount": 6}}
+        after = {**fixture, "seq": 4, "patternControls": {"selected": selected, "selectionChangedCount": 7 if side == "reference" else 6}}
+        journals[side] = ([{"label": "pattern-sample", "nextRequest": ident + offset, "observation": sample}
+                           for offset, sample in enumerate((before, after))], state(before, required=("main",)))
+        rows.append({"calls": [exchange(ident - 2), exchange(ident - 1), pair],
+                     "facts": {"cases": [{"selected": [0, 2]}, {"selected": [0, 1, 2]}, {"error": error, "selected": selected}]}})
+    candidate_after = journals["candidate"][0][-1]["observation"]
+    if gap == "copied-facts":
+        candidate_after["patternControls"] = {"selected": [0], "selectionChangedCount": 7}
+    elif gap == "foreign-receiver":
+        for sample in journals["candidate"][0]:
+            sample["observation"]["pid"] = 48
+    elif gap == "stale-sample":
+        candidate_after["seq"] = 3
+    elif gap == "wrong-request":
+        rows[-1]["calls"][-1]["request"]["params"]["arguments"]["indices"] = [1, 99]
+    reference, candidate = rows
+    if gap is None:
+        outcome = invalid_selection_correction(reference, candidate, journals)
+        assert outcome == {"kind": "released-invalid-selection-changed-rows", "referenceRequestId": 10, "candidateRequestId": 20}
+    else:
+        with pytest.raises(ValueError):
+            invalid_selection_correction(reference, candidate, journals)
+
+
 def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
     from .native_provider_evidence import review_capture
     from .native_replacement_verify import save
