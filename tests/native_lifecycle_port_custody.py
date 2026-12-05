@@ -101,9 +101,13 @@ def residual(record, read_table):
         return {"note": type(error).__name__}
 
 
-def begin(stages, request_id, owners, live):
+def begin(stages, request_id, owners, owned, live):
+    owned.sample()
+    ready = [_ident(row) for row in owned.remaining()]
+    named = {_ident(row) for row in owners}
+    participants = [*owners, *(owner("helper", ident) for ident in ready if ident not in named)]
     stages["portCustody"] = {"method": METHOD, "stopRequestId": request_id,
-                            "beforeStop": sample(owners, live)}
+                            "ownedAtShutdown": ready, "beforeStop": sample(participants, live)}
 
 
 def snapshot(record, phase, live):
@@ -124,7 +128,7 @@ def _ident(row):
     return pid, birth
 
 
-def _authorities(scope, stages, anchor, processes):
+def _authorities(scope, stages, anchor, processes, at_shutdown):
     stage = stages[SCOPES[scope][0]]
     expected = {"peer": {_ident(anchor)}}
     if scope == "stop-overlap":
@@ -154,11 +158,23 @@ def _authorities(scope, stages, anchor, processes):
         else:
             _require(stage["attempts"][0]["remainingCleanupScope"] == [], "the cleanup scope remained live")
     known = {_ident(row)[0]: row for row in processes}
-    owned = set().union(*expected.values())
+    attached = set().union(*expected.values())
+    ready = {_ident(row) for row in at_shutdown}
     _require(anchor["role"] == "peer" and known.get(anchor["pid"]) == anchor and expected["adapter"] and
-             len(owned) == sum(map(len, expected.values())) and
-             all(pid in known and _ident(known[pid]) == (pid, birth) for pid, birth in owned),
-             "missing or overlapping owned lifetimes")
+             len(attached) == sum(map(len, expected.values())) and len(ready) == len(at_shutdown) and
+             attached <= ready, "missing or overlapping owned lifetimes")
+    root = _ident(anchor)
+    for ident in ready:
+        current = ident
+        visited = set()
+        while current != root:
+            _require(current not in visited, "cyclic owned process ancestry")
+            visited.add(current)
+            row = known.get(current[0])
+            _require(row is not None and _ident(row) == current, "unobserved owned process identity")
+            current = _ident(row["parent"])
+            _require(current in ready, "missing an admitted parent in the pre-stop socket census")
+    expected["helper"] = ready - attached
     if external is not None:
         _require(external["parent"] == _ident(anchor["parent"])[0] and _ident(external)[0] not in known,
                  "the external fixture was not independent")
@@ -178,10 +194,14 @@ def _validate_phase(rows, phase, scope, expected):
             raise ValueError(f"unavailable {phase} census of {role}: {row['note']}")
         should_live = phase == "beforeStop" or (phase == "afterStop" and
                       (role == "external" or (role == "peer" and scope != "stop-overlap")))
-        _require(row["status"] == ("live" if should_live else "exited"), f"wrong {role} state in {phase}")
+        if phase == "afterStop" and role == "helper":
+            permitted = ("live", "exited")
+        else:
+            permitted = ("live",) if should_live else ("exited",)
+        _require(row["status"] in permitted, f"wrong {role} state in {phase}")
         _require(set(row) == {"role", "pid", "birth", "status", "endpoints"}, f"unexpected socket row in {phase}")
         endpoints = row["endpoints"]
-        _require(isinstance(endpoints, list) and (should_live or not endpoints),
+        _require(isinstance(endpoints, list) and (row["status"] == "live" or not endpoints),
                  f"retained endpoint or missing endpoint list in {phase}")
         for endpoint in endpoints:
             _require(set(endpoint) == {"family", "protocol", "state", "address", "port"}, "invalid endpoint metadata")
@@ -209,7 +229,7 @@ def verify_record(record, scope, stages, anchor, processes, eof, remaining, fram
     if scope != "stop-overlap":
         _require(any(frame.get("direction") == "received" and frame.get("id") == stop_id and "result" in frame
                      for frame in frames), "missing owner shutdown reply")
-    expected = _authorities(scope, stages, anchor, processes)
+    expected = _authorities(scope, stages, anchor, processes, record["ownedAtShutdown"])
     for phase in ("beforeStop", "afterStop", "afterEof"):
         _validate_phase(record[phase], phase, scope, expected)
     _require(record["residual"] == {"checked": len(_tracked(record)), "retained": []},

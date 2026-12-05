@@ -2205,7 +2205,7 @@ async def attach_sibling(
         try:
             result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
             ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor),
-                        ports.owner("adapter", adapters[0]), ports.owner("external", incarnation)], live)
+                        ports.owner("adapter", adapters[0]), ports.owner("external", incarnation)], owned, live)
         finally:
             stopped = await peer.call("stop_debug", {})
             result["stopReply"] = stopped[1]
@@ -2354,7 +2354,7 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
         proof["decoyBefore"] = await sample_sibling(directory, 1, decoy_id)
         require(not release.exists(), "Disconnect is already released")
         ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("adapter", adapter),
-                    ports.owner("fixture", child), ports.owner("external", decoy_id)], live)
+                    ports.owner("fixture", child), ports.owner("external", decoy_id)], owned, live)
         stop_id = await peer.begin_tool("stop_debug", {})
         frame_start = len(peer.frames)
         reader = asyncio.create_task(drain_stop_frames(peer, stop_id, child, proof))
@@ -2480,7 +2480,7 @@ async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, st
     roots = (incarnation, *adapters)
     report["adapters"] = [{"pid": pid, "birth": birth} for pid, birth in adapters]
     ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("fixture", incarnation),
-                *(ports.owner("adapter", adapter) for adapter in adapters)], live)
+                *(ports.owner("adapter", adapter) for adapter in adapters)], owned, live)
     for repeated in (False, True):
         reply = await peer.call("cleanup_processes", {"force": True})
         sample()
@@ -2800,7 +2800,7 @@ async def journey(
         require(live(final["pid"], final["birth"]) is not None and bool(adapters),
                 "The final owned fixture and stock adapter were not both live before terminal stop")
         ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("fixture", final),
-                    *(ports.owner("adapter", adapter) for adapter in adapters)], live)
+                    *(ports.owner("adapter", adapter) for adapter in adapters)], owned, live)
         stages["stops"].append(await stop_and_confirm(peer, owned, final["label"]))
         stages["stopped"] = await observe_stopped(peer)
         owned.sample()

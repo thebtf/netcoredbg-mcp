@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import psutil
 import pytest
 
-from tests.native_lifecycle_port_custody import residual, sample, verify_port_custody
+from tests.native_lifecycle_port_custody import residual, sample, verify_port_custody, verify_record
 
 
 @dataclass
@@ -19,7 +19,7 @@ class Connection:
     status: str
 
 
-PEER, ADAPTER, FIXTURE, EXTERNAL = (10, 1.0), (11, 2.0), (12, 3.0), (13, 4.0)
+PEER, ADAPTER, FIXTURE, EXTERNAL, SERVER = (10, 1.0), (11, 2.0), (12, 3.0), (13, 4.0), (14, 1.5)
 LISTENER = {"family": "ipv4", "protocol": "tcp", "state": "listen", "address": "127.0.0.1", "port": 8080}
 
 
@@ -110,7 +110,10 @@ def _archive(output, identity, defect=None):
             anchor, adapter, fixture, external = [row(role, who) for role, who in zip(
                 ("peer", "adapter", "fixture", "external"), (PEER, ADAPTER, FIXTURE, EXTERNAL), strict=True)]
             anchor["parent"] = [80, 0.5]
-            owned = [anchor, adapter, fixture]
+            server = {**row("descendant", SERVER), "parent": list(PEER)}
+            adapter["parent"] = list(SERVER)
+            fixture["parent"] = list(ADAPTER)
+            owned = [anchor, server, adapter, fixture]
             target = {"pid": EXTERNAL[0], "birth": EXTERNAL[1], "parent": 80}
             independent = {"pid": EXTERNAL[0], "startedUnixMs": EXTERNAL[1] * 1000}
             stages = {
@@ -124,21 +127,28 @@ def _archive(output, identity, defect=None):
                                 "ownedTerminated": True, "decoyBefore": independent, "decoyAfter": independent,
                                 "decoyExit": {"exitCode": 0, "forced": False}},
             }
-            owners = [row("peer", PEER), adapter, external if scope == "attach" else fixture]
+            owners = [row("peer", PEER), row("adapter", ADAPTER),
+                      external if scope == "attach" else row("fixture", FIXTURE)]
             if scope == "stop-overlap":
                 owners.append(external)
-            before = [{**owner, "status": "live", "endpoints": [LISTENER] if owner == adapter else []}
+            include_server = not (defect == "missing-real-server" and side == "reference" and scope == "full")
+            shutdown_owned = [owner for owner in owners if owner["role"] != "external"]
+            if include_server:
+                owners.append(row("helper", SERVER))
+                shutdown_owned.append(server)
+            before = [{**owner, "status": "live", "endpoints": [LISTENER] if owner["role"] == "adapter" else []}
                       for owner in owners]
             stopped = [{**owner, "status": "live", "endpoints": [LISTENER] if owner == external else []}
-                       if owner["role"] == "external" or (owner["role"] == "peer" and scope != "stop-overlap")
+                       if owner["role"] in ("external", "helper") or (owner["role"] == "peer" and scope != "stop-overlap")
                        else {**owner, "status": "exited", "endpoints": []} for owner in owners]
             after_eof = [{**owner, "status": "exited", "endpoints": []} for owner in owners]
             record = {"method": "psutil-process-inet", "stopRequestId": 5, "beforeStop": before,
+                      "ownedAtShutdown": [[owner["pid"], owner["birth"]] for owner in shutdown_owned],
                       "afterStop": stopped, "afterEof": after_eof, "residual": {"checked": 1, "retained": []}}
             if side == "candidate" and scope == "attach":
                 if defect == "altered-lifetime":
                     for snapshot in (before, stopped, after_eof):
-                        snapshot[-1]["birth"] += 1
+                        next(row for row in snapshot if row["role"] == "external")["birth"] += 1
                 elif defect == "retained-endpoint":
                     after_eof[1]["endpoints"].append(LISTENER)
                 elif defect == "residual-binding":
@@ -150,8 +160,9 @@ def _archive(output, identity, defect=None):
                 elif defect == "missing-field":
                     record = None
                 elif defect == "unavailable":
-                    stopped[-1].update(status="unavailable", note="AccessDenied")
-                    del stopped[-1]["endpoints"]
+                    blocked = next(row for row in stopped if row["role"] == "external")
+                    blocked.update(status="unavailable", note="AccessDenied")
+                    del blocked["endpoints"]
                 elif defect == "not-eof":
                     after_eof[-1]["status"] = "live"
                 elif defect == "wrong-boundary":
@@ -178,6 +189,18 @@ def test_replay_requires_and_retains_both_peers_in_each_scope(tmp_path):
     result = verify_port_custody(tmp_path, identity)
     assert {side: set(rows) for side, rows in result.items()} == {
         side: {"full", "attach", "cleanup", "stop-overlap"} for side in ("candidate", "reference")}
+
+
+def test_socket_claim_cannot_omit_the_actual_mcp_interpreter(tmp_path):
+    identity = {"platform": "windows-x64"}
+    _archive(tmp_path, identity, "missing-real-server")
+    raw = tmp_path / "scopes" / "full" / "raw" / "reference"
+    cleanup = json.loads((raw / "cleanup.json").read_bytes())
+    stages = cleanup["stages"]
+    with pytest.raises(ValueError, match="missing an admitted parent"):
+        verify_record(stages["portCustody"], "full", stages, cleanup["peerIdentity"],
+                      cleanup["observedProcesses"], cleanup["eof"], cleanup["remaining"],
+                      json.loads((raw / "frames.json").read_bytes()))
 
 
 @pytest.mark.parametrize("defect", ["altered-lifetime", "retained-endpoint", "truncated", "missing-field",
