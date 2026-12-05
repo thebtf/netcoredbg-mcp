@@ -876,3 +876,78 @@ def test_mux_summary_preserves_its_own_raw_capture_and_eof_gap(
     assert summary["sides"][label]["passed"] is (gap is None)
     assert summary["sides"][label]["mux"] == proof
     assert summary["complete"] is False and summary["receipt"] is None
+
+
+def compound_records():
+    identity = {**STAMP, **HASHES, "journey": "compound", "jobId": 42, "referenceEntrySha256": "2" * 64}
+    scopes = {}
+    scope_names = ("full", "attach", "mux", "owner-tools", "cleanup", "startup-failure", "stop-overlap")
+    for index, scope in enumerate(scope_names):
+        scopes[scope] = {
+            label: {
+                **passed(label),
+                "identity": dict(identity),
+                "entrySha256": identity[hash_name],
+                "capture": {
+                    "peerIdentity": {"pid": 100 + 2 * index + offset, "birth": 1234.0},
+                    "eof": {"exit_code": 0, "stdout_eof": True, "residual_stdout": "", "escalated": False},
+                },
+            }
+            for offset, (label, hash_name) in enumerate(
+                (("candidate", "hostSha256"), ("reference", "referenceEntrySha256"))
+            )
+        }
+    return identity, scopes
+
+
+@pytest.mark.parametrize("gap", [
+    None, "missing-scope", "old-capture", "other-package", "other-host", "missing-eof", "replayed-eof",
+])
+def test_compound_requires_every_scope_on_the_same_install(gap):
+    identity, scopes = compound_records()
+    side = scopes["stop-overlap"]["candidate"]
+    if gap == "missing-scope":
+        del scopes["cleanup"]
+    elif gap == "old-capture":
+        side["identity"]["runId"] -= 1
+    elif gap == "other-package":
+        side["identity"]["packageSha256"] = "4" * 64
+    elif gap == "other-host":
+        side["entrySha256"] = "5" * 64
+    elif gap == "missing-eof":
+        del side["capture"]["eof"]
+    elif gap == "replayed-eof":
+        side["capture"] = scopes["full"]["candidate"]["capture"]
+    summary = driver.summarize_compound(identity, scopes)
+    assert summary["complete"] is (gap is None)
+    assert summary["scopeOrder"][-1] == "stop-overlap"
+    assert summary["scopes"]["attach"]["adapter"] == "stock"
+    assert summary["scopes"]["stop-overlap"]["adapter"] == "controlled"
+    assert summary["productStatus"] == "NOT_QUALIFIED" and summary["receipt"] is None
+
+
+def test_compound_retains_failed_attach_witness_and_its_own_eof(tmp_path):
+    identity, scopes = compound_records()
+    record = scopes["attach"]["candidate"]
+    record["outcome"].update(passed=False, exitCode=1, error="attach was refused")
+    root = tmp_path / "root"
+    archive = tmp_path / "archive"
+    witness = root / "attach-oracle" / "sample-1.json"
+    raw = archive / "raw" / "candidate"
+    eof = {"exit_code": 0, "stdout_eof": True, "residual_stdout": "", "escalated": False}
+    driver.pair.save(witness, {"sequence": 1, "pid": 401})
+    peer = {"role": "peer", "pid": 402, "birth": 1000.0, "parent": [403, 999.0]}
+    proxy = {"role": "peer", "pid": 404, "birth": 1001.0, "parent": [402, 1000.0]}
+    driver.pair.save(raw / "cleanup.json", {"eof": eof, "peerIdentity": peer, "observedProcesses": [peer, proxy]})
+
+    driver.retain_compound_capture("attach", {"root": root}, archive, record)
+    summary = driver.summarize_compound(identity, scopes)
+
+    kept = "witnesses/attach-oracle/sample-1.json"
+    assert (raw / kept).read_bytes() == witness.read_bytes()
+    assert record["evidence"][kept] == driver.pair.sha256(witness)
+    failed = summary["scopes"]["attach"]["sides"]["candidate"]
+    assert (failed["passed"], failed["error"], failed["capture"]["eof"]) == (False, "attach was refused", eof)
+    assert failed["capture"]["peerIdentity"] == {"pid": 402, "birth": 1000.0}
+    assert summary["scopes"]["stop-overlap"]["sides"]["candidate"]["passed"] is True
+    assert summary["complete"] is False and summary["receipt"] is None

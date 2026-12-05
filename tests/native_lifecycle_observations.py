@@ -99,6 +99,7 @@ def request_freshness(
     process_id: int | None = None,
     process_name: str | None = None,
     workspace: str | Path | None = None,
+    sources: list[Path] | None = None,
     modules: list[Path] | None = None,
     artifacts: list[Path] | None = None,
     require_active: bool = False,
@@ -111,6 +112,8 @@ def request_freshness(
         request["expected_process_name"] = process_name
     if workspace is not None:
         request["expected_workspace"] = str(workspace)
+    if sources is not None:
+        request["expected_sources"] = [str(path) for path in sources]
     if modules is not None:
         request["expected_modules"] = [str(path) for path in modules]
     if artifacts is not None:
@@ -602,7 +605,7 @@ def require_same_lifetime(
 
 
 def require_matching_freshness(
-    record: dict[str, Any], pid: int, program: Path
+    record: dict[str, Any], pid: int, program: Path, *, source: Path | None = None
 ) -> dict[str, Any]:
     """The session's own recorded identity, project and module are this target's."""
     require(
@@ -636,6 +639,17 @@ def require_matching_freshness(
         f"The owned artifact {program} is not among the existing artifacts "
         f"{record['artifacts']['existing']!r}",
     )
+    if source is not None:
+        loaded = record["loaded_sources"]
+        expected = loaded["expected"]
+        require(len(expected) == 1 and same_path(expected[0], source),
+                "Freshness did not retain the owned source expectation")
+        paths = loaded["paths"]
+        if paths:
+            require(any(same_path(path, source) for path in paths), "Freshness did not observe the expected owned source")
+        else:
+            require(record["status"] == "WARN" and "loaded_sources_unavailable" in record["warnings"],
+                    "Freshness claimed the expected source was checked without an inventory")
     return {
         "status": record["status"],
         "processId": record["process"]["process_id"],

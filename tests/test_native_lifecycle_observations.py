@@ -145,13 +145,30 @@ def test_the_inspection_names_only_the_program() -> None:
 def test_freshness_sends_only_the_expectations_it_judges() -> None:
     assert observations.request_freshness() == {}
     request = observations.request_freshness(
-        process_id=7, workspace=Path("/run/project"), require_active=True
+        process_id=7, workspace=Path("/run/project"), sources=[Path("/run/project/Program.cs")], require_active=True
     )
     assert request == {
         "expected_process_id": 7,
         "expected_workspace": str(Path("/run/project")),
+        "expected_sources": [str(Path("/run/project/Program.cs"))],
         "require_active_process": True,
     }
+
+
+def test_expected_source_cannot_pass_without_observed_inventory(tmp_path):
+    source = tmp_path / "Program.cs"
+    program = tmp_path / "Fixture.dll"
+    record = {
+        "status": "PASS", "mismatches": [], "mismatchRecords": [], "warnings": [],
+        "process": {"process_id": 9, "process_name": "Fixture"},
+        "workspace": {"matched": True}, "modules": {"paths": [str(program)], "count": 1},
+        "artifacts": {"existing": [str(program)]},
+        "loaded_sources": {"paths": [], "expected": [str(source)], "count": 0},
+    }
+    with pytest.raises(ValueError, match="without an inventory"):
+        observations.require_matching_freshness(record, 9, program, source=source)
+    record.update(status="WARN", warnings=["loaded_sources_unavailable"])
+    assert observations.require_matching_freshness(record, 9, program, source=source)["loadedSourceCount"] == 0
 
 
 def test_the_mismatch_label_is_not_a_process_name() -> None:

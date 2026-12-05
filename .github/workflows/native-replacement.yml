@@ -37,6 +37,7 @@ run-name: >-
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-transport' && 'Linux stock CLR transport / NCD-037' ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'restart' && 'Installed owned restart / NCD-037' ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'cleanup' && 'Installed owned cleanup / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'compound' && 'Single-install lifecycle evidence / NCD-037' ||
       inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
@@ -151,6 +152,7 @@ on:
         options:
           [
             full,
+            compound,
             observations,
             restart,
             attach,
@@ -1650,10 +1652,10 @@ jobs:
           overwrite: false
 
   lifecycle:
-    name: NCD-037 diagnostic / ${{ matrix.platform }}
+    name: ${{ inputs.lifecycle_journey == 'compound' && 'NCD-037 compound' || 'NCD-037 diagnostic' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.lifecycle_journey == 'compound' && 180 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1694,14 +1696,14 @@ jobs:
           --filter 'FullyQualifiedName~LegacyPublicProjectionTests|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchCompatibility_InspectsWithoutClaimingAShimSwap'
 
       - name: Verify that concurrent stop and shutdown share one passive detach
-        if: matrix.platform == 'windows-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed')
+        if: matrix.platform == 'windows-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed' || inputs.lifecycle_journey == 'compound')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect|FullyQualifiedName~LegacyAttach_JobDrainRetryDoesNotReplayDisconnect|FullyQualifiedName~LegacyAttach_TargetExitDuringPendingHandshakeDoesNotForceAdapter|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry|FullyQualifiedName~PassiveStockAdapterStageTests'
           --logger 'console;verbosity=normal'
 
       - name: Verify Linux admission, original CLR FIFO leases and their cleanup without a desktop
-        if: matrix.platform == 'linux-x64' && inputs.lifecycle_journey == 'attach'
+        if: matrix.platform == 'linux-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'compound')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true
           --filter 'FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LinuxClrAttachPipeLeaseTests|FullyQualifiedName~LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions|FullyQualifiedName~PassiveStockAdapterStageTests'
@@ -1713,21 +1715,40 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_Restart|FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyPublicProjectionTests|FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging'
 
       - name: Verify retained ownership after a controlled root-termination refusal
-        if: matrix.platform == 'windows-x64' && inputs.lifecycle_journey == 'cleanup'
+        if: matrix.platform == 'windows-x64' && (inputs.lifecycle_journey == 'cleanup' || inputs.lifecycle_journey == 'compound')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyCleanupProcesses_RootTerminationFailureRetainsOwnerUntilRetry'
           --logger 'console;verbosity=normal'
 
+      - name: Resolve the exact compound matrix job
+        if: always() && !cancelled() && inputs.lifecycle_journey == 'compound'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIFECYCLE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-037 compound / $env:LIFECYCLE_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong lifecycle run/job identity.' }
+          "NCD037_LIFECYCLE_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+
       - name: Run the two-sided lifecycle diagnostic
-        if: inputs.lifecycle_journey != 'attach-managed'
+        if: ${{ !cancelled() && inputs.lifecycle_journey != 'attach-managed' && (success() || inputs.lifecycle_journey == 'compound') }}
         env:
           LIFECYCLE_JOURNEY: ${{ inputs.lifecycle_journey || 'full' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m tests.native_lifecycle_driver --journey $env:LIFECYCLE_JOURNEY --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+          $jobArgs = @()
+          if ($env:LIFECYCLE_JOURNEY -eq 'compound') {
+            $jobArgs = @('--job-id', $env:NCD037_LIFECYCLE_JOB_ID)
+          }
+          python -m tests.native_lifecycle_driver --journey $env:LIFECYCLE_JOURNEY --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT @jobArgs
 
       - name: Retain the diagnostic archive, including whatever one side reached
         if: always()

@@ -14,7 +14,9 @@ What this module is for: a deliberate diagnostic that records what each installe
 does from cold idle through one owned launch, both restart modes and terminal stop,
 with negative startup controls, on Windows x64 and Linux x64. It is not card acceptance. A side that never produces an observation
 leaves its own gap archive, and the run as a whole stays ``NOT_QUALIFIED`` with no
-receipt: this module never prints or writes a ``PRODUCT_WORKS`` label.
+receipt: this module never prints or writes a ``PRODUCT_WORKS`` label. The compound
+journey collects each installed scope from the same package and wheel, one fresh
+observer per scope and peer, with the controlled stdin EOF scope last.
 
     python -m tests.native_lifecycle_driver --platform linux-x64 \\
         --source-sha <checkout sha> --run-id <id> --attempt <n>
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -62,6 +65,17 @@ SLICE = (
     "and stopped before the failed-prebuild control and natural EOF, through each installed peer"
 )
 OBSERVER = "tests.native_lifecycle_launch"
+COMPOUND = "compound"
+COMPOUND_SCOPES = (
+    ("full", "stock"),
+    ("attach", "stock"),
+    ("mux", "stock"),
+    ("owner-tools", "stock"),
+    ("cleanup", "stock"),
+    ("startup-failure", "controlled"),
+    ("stop-overlap", "controlled"),
+)
+WITNESS_DIRS = {"attach": "attach-oracle", "stop-overlap": "overlap-decoy"}
 CONTROLLED_ADAPTER = "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/ControlledDapAdapter.csproj"
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "tests/fixtures/NativePauseApp"
@@ -506,6 +520,7 @@ def observe_side(
     stdout = logs / f"{label}.stdout"
     stderr = logs / f"{label}.stderr"
     timed_out = False
+    failure = None
     code: int | None = None
     with stdout.open("wb") as out, stderr.open("wb") as diagnostics:
         try:
@@ -520,15 +535,16 @@ def observe_side(
             code = completed.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
+        except OSError as error:
+            failure = f"{type(error).__name__}: {error}"
 
     evidence = preserve(output, archive / "raw" / label)
     observation = output / "observation.json"
-    failure = None
     if timed_out:
         failure = f"the observer did not finish within {OBSERVER_TIMEOUT}s"
-    elif code != 0:
+    elif code != 0 and failure is None:
         failure = f"the observer exited with {code}"
-    elif not observation.is_file():
+    elif not observation.is_file() and failure is None:
         failure = "the observer exited without an observation"
     proven = {"launches": 0, "restarts": [], "complete": False}
     observations = {
@@ -611,6 +627,130 @@ def run_sides(plans_by_label: dict[str, dict], **kwargs) -> dict[str, dict]:
         except BaseException as error:  # noqa: BLE001 - kept in this side's own record
             records[label] = failure_record(label, plan, error, kwargs["identity"])
     return records
+
+
+def clean_eof(eof: Any) -> bool:
+    return (isinstance(eof, dict) and type(eof.get("exit_code")) is int and eof["exit_code"] == 0 and
+            eof.get("escalated") is False and eof.get("stdout_eof") is True and
+            isinstance(eof.get("residual_stdout"), str) and not eof["residual_stdout"].strip())
+
+
+def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict) -> None:
+    record["journey"] = scope
+    raw = archive / "raw" / record["label"]
+    capture: dict = {"peerIdentity": None, "eof": None}
+    record["capture"] = capture
+    try:
+        for stream in ("stdout", "stderr"):
+            path = archive / "logs" / f"{record['label']}.{stream}"
+            if path.is_file():
+                capture[f"{stream}Sha256"] = pair.sha256(path)
+        witness = WITNESS_DIRS.get(scope)
+        if witness is not None:
+            for name, digest in preserve(plan["root"] / witness, raw / "witnesses" / witness).items():
+                record["evidence"][f"witnesses/{witness}/{name}"] = digest
+
+        cleanup = json.loads((raw / "cleanup.json").read_text(encoding="utf-8"))
+        capture["eof"] = cleanup.get("eof")
+        anchor = cleanup["peerIdentity"]
+        require(anchor["role"] == "peer" and anchor in cleanup["observedProcesses"],
+                "the EOF capture does not contain the observer's original peer")
+        require(type(anchor["pid"]) is int and anchor["pid"] > 0 and
+                type(anchor["birth"]) in (int, float) and anchor["birth"] > 0,
+                "the EOF capture lacks the peer PID and birth")
+        capture["peerIdentity"] = {key: anchor[key] for key in ("pid", "birth")}
+        capture["observerIdentity"] = anchor["parent"]
+        if not record["outcome"]["passed"]:
+            return
+        hash_key = "hostSha256" if record["label"] == "candidate" else "referenceEntrySha256"
+        require(Path(anchor["image"]) == plan["entry"].resolve(strict=True) and
+                record["entrySha256"] == record["identity"][hash_key],
+                "the exiting peer did not use the shared installed entry")
+        observed = json.loads((raw / "observation.json").read_text(encoding="utf-8"))
+        frames = json.loads((raw / "frames.json").read_text(encoding="utf-8"))
+        require(isinstance(frames, list) and bool(frames), "no MCP frames were captured")
+        require(all(f"{stream}Sha256" in capture for stream in ("stdout", "stderr")),
+                "the observer streams were not captured")
+        require(observed.get("journey") == scope and observed.get("peer") == plan["peer"] and
+                observed.get("platform") == record["identity"]["platform"] and
+                observed.get("eof") == {"exit_code": 0, "remaining": 0},
+                "no completed observation for the attempted scope and peer")
+        require(cleanup["failure"] is None and cleanup["remaining"] == [] and clean_eof(capture["eof"]),
+                "no clean peer EOF without escalation or surviving owned processes")
+        if scope == "full":
+            require(all(record["ownedLifecycle"].values()) and
+                    all(restart_coverage(record["restarts"]).values()) and
+                    all(observation_coverage(record["observations"]).values()),
+                    "owned launch, observations, both restarts and stop were not all captured")
+        elif scope == "attach":
+            require(observed["attach"]["route"] == "attached" and
+                    observed["attach"]["targetExit"] == {"code": 0, "forcedByObserver": False} and
+                    all(f"witnesses/{witness}/sample-{number}.json" in record["evidence"]
+                        for number in (1, 2, 3)), "the passive attach witnesses are incomplete")
+        elif scope == "owner-tools":
+            require(observed["ownerTools"]["targetExitedBeforeEof"] is True,
+                    "owner termination did not finish before EOF")
+        elif scope == "cleanup":
+            attempts = observed["cleanup"]["attempts"]
+            require(len(attempts) == 2 and all(state_event(attempt["state"]) == "idle" and
+                    attempt["remainingCleanupScope"] == [] for attempt in attempts),
+                    "the owned cleanup and its idle repeat were not both captured")
+        elif scope == "startup-failure":
+            startup = observed["startupFailure"]
+            require(startup["peer"] == anchor and type(startup["dapRefusalSequence"]) is int and
+                    bool(startup["startupError"]) and "startup-failure-dap.jsonl" in record["evidence"],
+                    "the retained post-adapter startup refusal or its owned peer is missing")
+        elif scope == "stop-overlap":
+            overlap = observed["stopOverlap"]
+            require(overlap["writerClosedBeforeRelease"] is True and overlap["ownedTerminated"] is True and
+                    overlap["decoyExit"] == {"exitCode": 0, "forced": False} and
+                    "controlled-dap.jsonl" in record["evidence"] and
+                    all(f"witnesses/{witness}/sample-{number}.json" in record["evidence"] for number in (1, 2)),
+                    "the controlled stop, EOF and decoy witnesses are incomplete")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        if record["outcome"]["passed"]:
+            record["outcome"].update(passed=False, error=f"incomplete {scope} capture: {error}")
+
+
+def summarize_compound(identity: dict, scopes: dict[str, dict[str, dict]]) -> dict:
+    labels = {label for label, _, _ in SIDES}
+    expected = dict(COMPOUND_SCOPES)
+    entries = {"candidate": identity["hostSha256"], "reference": identity["referenceEntrySha256"]}
+    seen_peers = set()
+    result = {}
+    complete = identity["journey"] == COMPOUND and set(scopes) == set(expected)
+    for scope, role in COMPOUND_SCOPES:
+        records = scopes.get(scope, {})
+        complete = complete and set(records) == labels
+        sides = {}
+        for label, record in records.items():
+            capture = record.get("capture", {})
+            peer = capture.get("peerIdentity")
+            lifetime = (peer["pid"], peer["birth"]) if peer else None
+            outcome = dict(record["outcome"])
+            if outcome["passed"]:
+                if label not in entries or record["identity"] != identity or record.get("entrySha256") != entries[label]:
+                    outcome.update(passed=False, error="the scope does not match the common install identity")
+                elif not clean_eof(capture.get("eof")):
+                    outcome.update(passed=False, error="the scope has no clean peer EOF")
+                elif lifetime is None or lifetime in seen_peers:
+                    outcome.update(passed=False, error="the scope has no distinct peer lifetime for EOF")
+            if lifetime is not None:
+                seen_peers.add(lifetime)
+            complete = complete and outcome["passed"]
+            sides[label] = {**outcome, "capture": capture, "record": f"scopes/{scope}/sides/{label}.json"}
+        result[scope] = {"adapter": role, "sides": sides}
+    return {
+        "card": CARD,
+        "journey": COMPOUND,
+        "diagnostic": True,
+        "complete": complete,
+        "productStatus": "NOT_QUALIFIED",
+        "receipt": None,
+        "scopeOrder": list(expected),
+        "identity": identity,
+        "scopes": result,
+    }
 
 
 # ── owned fixture, built once ────────────────────────────────────────────
@@ -798,6 +938,7 @@ def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
         "runnerImage": stamp["runnerImage"],
         "runId": stamp["runId"],
         "attempt": stamp["attempt"],
+        **({"jobId": stamp["jobId"], "journey": COMPOUND} if hashes.get("journey") == COMPOUND else {}),
         "complete": False,
         "productStatus": "NOT_QUALIFIED",
         "receipt": None,
@@ -814,6 +955,59 @@ def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
 # ── run ──────────────────────────────────────────────────────────────────
 
 
+def load_adapter(role: str, checkout: Path, work: Path, platform: str, hashes: dict) -> Path:
+    if role == "controlled":
+        adapter = build_controlled_adapter(checkout, work, platform)
+        hashes.update(controlledAdapter=adapter.name, controlledAdapterSha256=pair.sha256(adapter),
+                      controlledAdapterAssemblySha256=pair.sha256(adapter.with_suffix(".dll")))
+    else:
+        adapter = pair.stock_adapter(platform, work)
+        hashes.update(stockRelease=pair.STOCK_RELEASE, stockAdapter=adapter.name,
+                      stockAdapterSha256=pair.sha256(adapter))
+    return adapter
+
+
+def run_compound(
+    entries: dict[str, Path], program: Path, checkout: Path, work: Path, archive: Path,
+    stamp: dict, hashes: dict,
+) -> dict:
+    adapters = {}
+    setup_errors = {}
+    for role in dict.fromkeys(role for _, role in COMPOUND_SCOPES):
+        try:
+            adapters[role] = load_adapter(role, checkout, work, stamp["platform"], hashes)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            setup_errors[role] = error
+    identity = {**stamp, **hashes}
+    pair.save(archive / "identity.json", identity)
+    scopes = {}
+    for index, (scope, role) in enumerate(COMPOUND_SCOPES):
+        scope_archive = archive / "scopes" / scope
+        logs = scope_archive / "logs"
+        logs.mkdir(parents=True)
+        # Keep the private TMPDIR short for the Linux CLR diagnostic socket.
+        planned = plans(entries, work.parent / str(index), scope)
+        if role in setup_errors:
+            records = {label: failure_record(label, plan, setup_errors[role], identity)
+                       for label, plan in planned.items()}
+        else:
+            records = run_sides(
+                planned, platform_key=stamp["platform"], adapter=adapters[role], program=program,
+                source_sha=stamp["sourceSha"], identity=identity, checkout=checkout, logs=logs,
+                archive=scope_archive,
+            )
+        for label, record in records.items():
+            retain_compound_capture(scope, planned[label], scope_archive, record)
+            try:
+                pair.save(scope_archive / "sides" / f"{label}.json", record)
+            except (OSError, ValueError) as error:
+                record["capture"]["recordWriteError"] = str(error)
+                if record["outcome"]["passed"]:
+                    record["outcome"].update(passed=False, error=f"could not archive {scope}/{label}: {error}")
+        scopes[scope] = records
+    return summarize_compound(identity, scopes)
+
+
 def run(args: argparse.Namespace, checkout: Path) -> dict:
     stamp = pair.admission(
         CARD,
@@ -824,6 +1018,10 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
         attempt=args.attempt,
         owned_children=len(SIDES),
     )
+    if args.journey == COMPOUND:
+        require(os.environ.get("GITHUB_JOB") == "lifecycle" and os.environ.get("GITHUB_SHA") == args.source_sha,
+                "the compound capture must run in the exact hosted lifecycle job")
+        stamp.update(jobId=args.job_id, ownedChildren=len(COMPOUND_SCOPES) * len(SIDES))
     scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
@@ -852,9 +1050,10 @@ def run_owned(
         copied.parent.mkdir()
         shutil.copy(package, copied)
         host = pair.HOSTS[args.platform]
-        executable = pair.unpack(package, work / "install", host)
+        require(pair.sha256(copied) == hashes["packageSha256"], "the archived package differs from the build")
+        executable = pair.unpack(copied, work / "install", host)
         require(
-            pair.sha256(executable) == pair.packaged_host_sha(package, host),
+            pair.sha256(executable) == pair.packaged_host_sha(copied, host),
             "the extracted host differs from the packaged bytes",
         )
         hashes.update(
@@ -878,14 +1077,6 @@ def run_owned(
             ).strip(),
         )
         require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
-        if args.journey == "stop-overlap":
-            adapter = build_controlled_adapter(checkout, work, args.platform)
-            hashes.update(controlledAdapter=adapter.name, controlledAdapterSha256=pair.sha256(adapter),
-                          controlledAdapterAssemblySha256=pair.sha256(adapter.with_suffix(".dll")))
-        else:
-            adapter = pair.stock_adapter(args.platform, work)
-            hashes.update(stockRelease=pair.STOCK_RELEASE, stockAdapter=adapter.name,
-                          stockAdapterSha256=pair.sha256(adapter))
         program, sources = build_fixture(checkout, work / "fixture")
         hashes.update(
             fixtureSources=sources,
@@ -893,9 +1084,17 @@ def run_owned(
             fixtureAssemblySha256=pair.sha256(program),
             fixtureTarget=DOTNET_TARGET,
         )
+        entries = {"candidate": executable, "reference": reference}
+        if args.journey == COMPOUND:
+            hashes["referenceEntrySha256"] = pair.sha256(reference)
+            summary = run_compound(entries, program, checkout, work, archive, stamp, hashes)
+            pair.save(archive / "summary.json", summary)
+            return summary
+        role = dict(COMPOUND_SCOPES).get(args.journey, "stock")
+        adapter = load_adapter(role, checkout, work, args.platform, hashes)
         pair.save(archive / "identity.json", {**stamp, **hashes})
         records = run_sides(
-            plans({"candidate": executable, "reference": reference}, work, args.journey),
+            plans(entries, work, args.journey),
             platform_key=args.platform,
             adapter=adapter,
             program=program,
@@ -920,14 +1119,27 @@ def run_owned(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--journey", choices=JOURNEYS, default="full")
+    parser.add_argument("--journey", choices=(*JOURNEYS, COMPOUND), default="full")
     parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
+    parser.add_argument("--job-id", type=int, help="numeric hosted lifecycle job ID (compound only)")
     args = parser.parse_args()
+    if args.journey == COMPOUND and (args.job_id is None or args.job_id <= 0):
+        parser.error("compound requires a positive --job-id")
+    if args.journey != COMPOUND and args.job_id is not None:
+        parser.error("--job-id applies only to compound")
     checkout = Path(__file__).resolve().parent.parent
     summary = run(args, checkout)
+    if args.journey == COMPOUND:
+        archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
+        print(f"Archive: {archive}")
+        missing = [f"{scope}/{label}" for scope, row in summary["scopes"].items()
+                   for label, _, _ in SIDES if not row["sides"].get(label, {}).get("passed")]
+        require(summary["complete"], f"incomplete compound lifecycle captures: {', '.join(missing)}")
+        print("NCD-037 compound collection complete; NOT_QUALIFIED")
+        return 0
     print(
         "NCD-037 LAUNCH DIAGNOSTIC "
         + json.dumps(

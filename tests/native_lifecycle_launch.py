@@ -50,6 +50,7 @@ from typing import Any, TypeVar
 import psutil
 
 from . import native_lifecycle_observations as observations
+from . import native_lifecycle_startup_failure as startup_failure
 
 T = TypeVar("T")
 
@@ -104,7 +105,7 @@ SECRET_VALUES = (PROFILE_VALUE_A, PROFILE_VALUE_C, TOOL_VALUE_B, TOOL_VALUE_C, C
 ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
-JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "stop-overlap", "mux")
+JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "startup-failure", "stop-overlap", "mux")
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
 # States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
@@ -1635,6 +1636,122 @@ async def inspect_before_start(
     )
 
 
+SHIM_NAMES = {"windows-x64": "dbgshim.dll", "linux-x64": "libdbgshim.so"}
+
+
+def windows_shim_modules(pid: int) -> list[Path]:
+    """Read the loader's module list, not data mappings or debuggee memory."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ModuleEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("th32ModuleID", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("GlblcntUsage", wintypes.DWORD),
+            ("ProccntUsage", wintypes.DWORD),
+            ("modBaseAddr", ctypes.c_void_p),
+            ("modBaseSize", wintypes.DWORD),
+            ("hModule", wintypes.HMODULE),
+            ("szModule", wintypes.WCHAR * 256),
+            ("szExePath", wintypes.WCHAR * wintypes.MAX_PATH),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    snapshot = kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    snapshot.restype = wintypes.HANDLE
+    first, next_module = kernel.Module32FirstW, kernel.Module32NextW
+    for read_module in (first, next_module):
+        read_module.argtypes = (wintypes.HANDLE, ctypes.POINTER(ModuleEntry))
+        read_module.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    require(pid > 0, "Module snapshot requires an owned adapter PID")
+    for _ in range(5):
+        handle = snapshot(0x00000008, pid)  # TH32CS_SNAPMODULE (x64 observer and adapter)
+        if handle != ctypes.c_void_p(-1).value:
+            break
+        if ctypes.get_last_error() != 24:  # ERROR_BAD_LENGTH: loader list changed
+            raise ctypes.WinError()
+    else:
+        raise ctypes.WinError()
+
+    paths: list[Path] = []
+    try:
+        row = ModuleEntry()
+        row.dwSize = ctypes.sizeof(row)
+        if not first(handle, ctypes.byref(row)):
+            raise ctypes.WinError()
+        while True:
+            require(row.th32ProcessID == pid, "Module snapshot belongs to another process")
+            if row.szModule.casefold() == SHIM_NAMES["windows-x64"]:
+                paths.append(Path(row.szExePath))
+            if not next_module(handle, ctypes.byref(row)):
+                if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                    raise ctypes.WinError()
+                return paths
+    finally:
+        close(handle)
+
+
+def loaded_shim_paths(process: psutil.Process, platform_key: str) -> list[Path]:
+    if platform_key == "windows-x64":
+        return windows_shim_modules(process.pid)
+    name = SHIM_NAMES[platform_key]
+    return list(dict.fromkeys(
+        path for mapping in process.memory_maps(grouped=False)
+        if "x" in mapping.perms and (path := Path(mapping.path)).name == name
+    ))
+
+
+def stock_shim_baseline(inputs: Inputs) -> dict[str, str]:
+    shim = inputs.debugger.with_name(SHIM_NAMES[inputs.platform])
+    return {"adapterSha256": sha256(inputs.debugger), "path": str(shim), "sha256": sha256(shim)}
+
+
+def observe_stock_shim(inputs: Inputs, owned: Owned, launch: dict[str, Any],
+                       stock: dict[str, str]) -> dict[str, Any]:
+    target_id = (launch["pid"], launch["birth"])
+    adapter_id = tuple(launch["osProcess"]["parent"])
+    adapter = owned.known.get(adapter_id[0])
+    require(adapter is not None and (adapter["pid"], adapter["birth"]) == adapter_id and
+            adapter["role"] == "adapter" and owned.ancestry(adapter_id),
+            "The launched fixture is not a child of an owned stock adapter")
+
+    def adapter_process() -> psutil.Process:
+        target = need(live(*target_id), "The launched fixture identity changed during the shim sample")
+        require(target.ppid() == adapter_id[0], "The launched fixture parent changed during the shim sample")
+        adapter_live = need(live(*adapter_id), "The adapter identity changed during the shim sample")
+        require(same_path(adapter_live.exe(), inputs.debugger),
+                "The launched fixture is not a child of the owned stock adapter image")
+        return adapter_live
+
+    paths = loaded_shim_paths(adapter_process(), inputs.platform)
+    require(len(paths) == 1, f"Expected exactly one loaded {SHIM_NAMES[inputs.platform]} in the owned adapter: {paths}")
+    module, = paths
+    require(module.is_absolute() and same_path(module, stock["path"]),
+            f"Loader selected {module}, not the stock adjacent shim {stock['path']}")
+    digest = sha256(module)
+    require(digest == stock["sha256"] and sha256(inputs.debugger) == stock["adapterSha256"],
+            "The observed adapter or shim does not match the pinned stock bytes")
+    adapter_process()
+
+    return {
+        "source": "windows-toolhelp-modules" if inputs.platform == "windows-x64" else "linux-executable-mappings",
+        "selection": "stock-adjacent",
+        "alternateSelection": "not-exercised",
+        "nativePrivateStagingPlatformApplicable": inputs.platform == "windows-x64",
+        "stock": stock,
+        "adapter": adapter,
+        "target": {"pid": target_id[0], "birth": target_id[1]},
+        "module": {"path": str(module), "sha256": digest},
+    }
+
+
 async def observe_launched(
     peer: Peer, generation: dict[str, Any], project: Path
 ) -> dict[str, Any]:
@@ -1646,10 +1763,12 @@ async def observe_launched(
         f"The staged project {project} does not own {project_file}",
     )
 
+    source = project / "Program.cs"
     matched_request = observations.request_freshness(
         process_id=pid,
         process_name=None,
         workspace=project,
+        sources=[source],
         modules=[Path(project_file)],
         artifacts=[Path(project_file)],
         require_active=True,
@@ -1658,7 +1777,7 @@ async def observe_launched(
     refusal = refusal_of(is_error, body)
     require(refusal is None, f"verify_debug_freshness was refused: {refusal}")
     matched = observations.require_matching_freshness(
-        observations.freshness(body), pid, Path(project_file)
+        observations.freshness(body), pid, Path(project_file), source=source
     )
 
     # Only the name label differs, and it is compared against this same owned target.
@@ -2508,6 +2627,11 @@ async def journey(
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "stopOverlap": stages["stopOverlap"], "stops": []}
     tools = await peer.catalog()
+    if inputs.journey == "startup-failure":
+        require({"start_debug", "get_debug_state"} <= set(tools), "The installed peer lacks startup failure tools")
+        await startup_failure.observe(inputs, peer, owned, program, cwd, stages)
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), startup_failure.STAGE: stages[startup_failure.STAGE], "stops": []}
     if inputs.journey == "cleanup":
         require("cleanup_processes" in tools, "The installed peer lacks forced cleanup")
         await observe_cleanup(peer, owned, program, cwd, stages)
@@ -2577,6 +2701,10 @@ async def journey(
         require(not any(row["role"] in ("adapter", "fixture") for row in remaining),
                 "A stock adapter or fixture survived the terminal stop")
         await failed_startup(peer, owned, program, target_cwd, cwd, nonce, stages)
+        selection = stages["shimSelection"]
+        selection["stockAfterStops"] = stock_shim_baseline(inputs)
+        require(selection["stockAfterStops"] == selection["stock"],
+                "The console journey changed the stock debugger or adjacent shim")
     elif inputs.journey == "restart":
         initial = await launch_and_observe(peer, owned, program, cwd, f"{nonce}-g2", project=cwd)
         stages["launches"].append(initial)
@@ -2610,15 +2738,19 @@ async def journey(
 
 async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path,
                                   nonce: str, stages: dict[str, Any], *, project: Path | None = None) -> dict[str, Any]:
+    stock = stock_shim_baseline(inputs) if inputs.journey == "full" else None
     stages["inspection"] = await inspect_before_start(peer, program, inputs)
     stages["artifactBeforeLaunch"] = artifact(program)
     generation = f"{nonce}-g1"
+    start_id = peer.next_id
     body = await start_session(peer, program, cwd, generation, project=project, stop_at_entry=True)
     at_entry = stages["entry"] = await entry_stop(peer, owned, program)
     stages["resume"] = await resume_to_running(peer, program, at_entry)
     collected = await collect_lifetime(peer, owned, program, generation, at_entry)
     first = await finish_launch(peer, owned, program, cwd, generation, collected, body)
     stages["launches"].append(first)
+    if stock is not None:
+        stages["shimSelection"] = {"startRequestId": start_id, **observe_stock_shim(inputs, owned, first, stock)}
     stages["observations"] = await observe_launched(peer, first, project if project is not None else cwd)
     return first
 
@@ -2637,6 +2769,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         env.update(CONTROLLED_DAP_OPTIONS="--spawn-descendant;--block-graceful-shutdown;--lifecycle-mode=all-stop",
                    CONTROLLED_DAP_TRANSCRIPT=str(inputs.output / "controlled-dap.jsonl"),
                    CONTROLLED_DAP_GRACEFUL_RELEASE=str(inputs.root / "graceful-release"))
+    elif inputs.journey == "startup-failure":
+        startup_failure.prepare(inputs, env)
     frames: list[dict[str, Any]] = []
     peer_arguments = inputs.arguments + ["--project", str(project)]
     process = await spawn(inputs.entry, peer_arguments, project, env)
@@ -2671,6 +2805,11 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         spoken = await quiet(peer)
         diagnostics = await recover(process)
         remaining = await owned.settled()
+        if inputs.journey == "startup-failure" and failure is None:
+            try:
+                startup_failure.require_teardown(stages[startup_failure.STAGE], spoken, remaining)
+            except Exception as error:
+                failure = error
         write_evidence(inputs.output, "frames.json", frames)
         if diagnostics:
             (inputs.output / "peer.stderr").write_text(diagnostics, encoding="utf-8")
@@ -2680,6 +2819,7 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
             {
                 "eof": spoken,
                 "remaining": remaining,
+                "peerIdentity": owned.known[owned.anchor[0]],
                 "observedProcesses": list(owned.known.values()),
                 "diagnostics": diagnostics,
                 "stages": stages,

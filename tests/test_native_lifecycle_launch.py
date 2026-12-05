@@ -37,6 +37,131 @@ def hosted(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
         monkeypatch.setenv(key, value)
 
 
+@pytest.mark.parametrize(("defect", "message"), [
+    (None, None),
+    ("external-parent", "owned stock adapter"),
+    ("wrong-image", "owned stock adapter"),
+    ("duplicate-module", "exactly one loaded"),
+    ("no-module", "exactly one loaded"),
+    ("wrong-module-path", "not the stock adjacent shim"),
+    ("changed-module", "pinned stock bytes"),
+    ("adapter-reuse", "adapter identity changed"),
+    ("target-reparent", "fixture parent changed"),
+])
+def test_shim_selection_requires_live_adapter_module_evidence(tmp_path, monkeypatch, defect, message):
+    from types import SimpleNamespace
+
+    adapter_file = tmp_path / "netcoredbg.exe"
+    adapter_file.write_bytes(b"original adapter")
+    shim_file = tmp_path / "dbgshim.dll"
+    shim_file.write_bytes(b"original shim")
+    inputs = cast(observer.Inputs, SimpleNamespace(debugger=adapter_file, platform="windows-x64"))
+    adapter_id, target_id = (41, 100.1), (42, 100.2)
+    adapter = {"pid": 41, "birth": 100.1, "image": str(adapter_file), "role": "adapter", "parent": (40, 100.0)}
+    target = {"pid": 42, "birth": 100.2, "role": "fixture", "parent": adapter_id}
+    launch = {"pid": 42, "birth": 100.2, "osProcess": target}
+    reads = []
+    owned = cast(observer.Owned, SimpleNamespace(known={41: adapter, 42: target},
+                                                ancestry=lambda _: defect != "external-parent"))
+
+    def live(pid, birth):
+        if (pid, birth) == adapter_id:
+            if defect == "adapter-reuse" and reads:
+                return None
+            image = tmp_path / "impostor" / adapter_file.name if defect == "wrong-image" else adapter_file
+            return SimpleNamespace(pid=pid, exe=lambda: str(image))
+        if (pid, birth) == target_id:
+            return SimpleNamespace(ppid=lambda: 40 if defect == "target-reparent" and reads else 41)
+        return None
+
+    def modules(process, platform_key):
+        reads.append((process.pid, platform_key))
+        if defect == "wrong-module-path":
+            foreign = tmp_path / "foreign" / shim_file.name
+            foreign.parent.mkdir()
+            foreign.write_bytes(shim_file.read_bytes())
+            return [foreign]
+        if defect == "changed-module":
+            shim_file.write_bytes(b"different shim")
+        if defect == "no-module":
+            return []
+        if defect == "duplicate-module":
+            return [shim_file, shim_file]
+        return [shim_file]
+
+    monkeypatch.setattr(observer, "live", live)
+    monkeypatch.setattr(observer, "loaded_shim_paths", modules, raising=False)
+    baseline = {"adapterSha256": observer.sha256(adapter_file),
+                "path": str(shim_file), "sha256": observer.sha256(shim_file)}
+    if message is not None:
+        with pytest.raises(ValueError, match=message):
+            observer.observe_stock_shim(inputs, owned, launch, baseline)
+        return
+
+    proof = observer.observe_stock_shim(inputs, owned, launch, baseline)
+    assert reads == [(41, "windows-x64")]
+    assert proof["module"] == {"path": str(shim_file), "sha256": baseline["sha256"]}
+    assert proof["adapter"] == adapter and proof["target"] == {"pid": 42, "birth": 100.2}
+    assert proof["selection"] == "stock-adjacent" and proof["alternateSelection"] == "not-exercised"
+
+
+@pytest.mark.parametrize("foreign_pid", [False, True])
+def test_windows_shim_snapshot_reads_only_owned_loader_rows(tmp_path, monkeypatch, foreign_pid):
+    import ctypes
+    from types import SimpleNamespace
+
+    pid, handle = 41, 300
+    adapter = tmp_path / "netcoredbg.exe"
+    shim = tmp_path / "dbgshim.dll"
+    rows = iter([(pid, adapter), (pid + int(foreign_pid), shim)])
+    closed = []
+
+    def snapshot(flags, process_id):
+        assert (flags, process_id) == (8, pid)
+        return handle
+
+    def row_at(snapshot_handle, pointer):
+        assert snapshot_handle == handle
+        entry = pointer._obj
+        assert entry.dwSize == ctypes.sizeof(entry)
+        row = next(rows, None)
+        if row is None:
+            return False
+        entry.th32ProcessID, path = row
+        entry.szModule = path.name.upper()
+        entry.szExePath = str(path)
+        return True
+
+    def close(snapshot_handle):
+        closed.append(snapshot_handle)
+        return True
+
+    kernel = SimpleNamespace(CreateToolhelp32Snapshot=snapshot, Module32FirstW=row_at,
+                             Module32NextW=row_at, CloseHandle=close)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: kernel, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 18, raising=False)
+    if foreign_pid:
+        with pytest.raises(ValueError, match="belongs to another process"):
+            observer.windows_shim_modules(pid)
+    else:
+        assert observer.windows_shim_modules(pid) == [shim]
+    assert closed == [handle]
+
+
+def test_linux_shim_witness_uses_only_executable_mappings():
+    from types import SimpleNamespace
+
+    process = SimpleNamespace(memory_maps=lambda **options: [
+        SimpleNamespace(path="/tmp/data/libdbgshim.so", perms="r--p"),
+        SimpleNamespace(path="/tmp/stock/libdbgshim.so", perms="r-xp"),
+        SimpleNamespace(path="/tmp/stock/libdbgshim.so", perms="r-xp"),
+        SimpleNamespace(path="/tmp/other/other.so", perms="r-xp"),
+    ] if options == {"grouped": False} else [])
+    assert observer.loaded_shim_paths(cast(observer.psutil.Process, process), "linux-x64") == [
+        Path("/tmp/stock/libdbgshim.so"),
+    ]
+
+
 def test_attachment_sample_must_follow_the_request_on_the_same_process_lifetime():
     row = {"sequence": 2, "pid": 47, "startedUnixMs": 1_700_000_000_345}
     incarnation = (47, 1_700_000_000.345)
