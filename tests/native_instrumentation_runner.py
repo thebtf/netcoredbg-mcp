@@ -157,10 +157,6 @@ class Journey:
             f"Continue did not reach a stopped outcome: {reply}",
         )
         location = reply.get("location") or {}
-        require(
-            location.get("line") in (None, expected[3]),
-            f"Unexpected stop before {expected[1]}: {location.get('file')}:{location.get('line')}",
-        )
         if known_wheel_stop is not None and location.get("line") == known_wheel_stop[3]:
             reported = location.get("file")
             if (
@@ -173,6 +169,10 @@ class Journey:
                     "location": self.stops[-1],
                 }
                 return None
+        require(
+            location.get("line") in (None, expected[3]),
+            f"Unexpected stop before {expected[1]}: {location.get('file')}:{location.get('line')}",
+        )
         rows = await self.stop_at(*expected)
         require(
             reply.get("state") == "stopped"

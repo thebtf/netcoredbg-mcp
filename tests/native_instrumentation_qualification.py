@@ -76,7 +76,7 @@ def recorded_controls(path):
         require(
             set(names) <= available, "A required exact ownership or capability case did not run"
         )
-    return CONTROLS
+    return {case: list(names) for case, names in CONTROLS.items()}
 
 
 def replay(output, inputs, side, profile):
