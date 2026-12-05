@@ -544,7 +544,8 @@ def test_qualification_rejects_an_edge_selection_without_its_final_case(profile)
 
 
 @pytest.mark.parametrize(("length", "witness_gap"), [(1, None), (3, None), (3, "valid"), (3, "missing"),
-                                                       (3, "stale"), (3, "duplicate"), (3, "other-element")])
+                                                       (3, "stale"), (3, "duplicate"), (3, "other-element"),
+                                                       (3, "before-find-sample"), (3, "after-toggle-sample")])
 def test_a_cycle_requires_its_complete_transitions_and_owned_avalonia_witness(length, witness_gap):
     from .native_provider_evidence import replay_pattern_rows
     from .native_provider_reads_consumer import released_envelope
@@ -567,7 +568,8 @@ def test_a_cycle_requires_its_complete_transitions_and_owned_avalonia_witness(le
     rows = {"edges/tool:ui_toggle": {"calls": calls, "facts": {"cases": facts}}}
     if witness_gap is not None:
         if witness_gap != "missing":
-            samples.insert(1, {"label": "owned-provider-patterns/tri-edge", "nextRequest": 9 if witness_gap == "stale" else 10,
+            slot = {"before-find-sample": 0, "after-toggle-sample": 2}.get(witness_gap, 1)
+            samples.insert(slot, {"label": "owned-provider-patterns/tri-edge", "nextRequest": 9 if witness_gap == "stale" else 10,
                                "observation": {"pid": bound["pid"], "started": bound["started"],
                                                "hwnd": bound["windows"]["main"]["hwnd"], "readerPid": 123,
                                                "tri": {"roots": 1, "rootPid": bound["pid"], "ids": 2 if witness_gap == "duplicate" else 1,

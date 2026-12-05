@@ -575,13 +575,25 @@ def require_read_only_range_probe(wire, originals, origin, journal):
     require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
 
 
-def tri_edge_witness(journal, next_request):
+def tri_edge_witness(journal, next_request, *, dispatched=False):
     from .native_pattern_actions_consumer import TRI_STATE_WITNESS
 
-    reports = [mark for mark in journal[0] if mark["label"] == TRI_STATE_WITNESS]
-    require(len(reports) == 1 and reports[0]["nextRequest"] == next_request,
+    samples = journal[0]
+    reports = [(index, mark) for index, mark in enumerate(samples) if mark["label"] == TRI_STATE_WITNESS]
+    require(len(reports) == 1 and reports[0][1]["nextRequest"] == next_request,
             "missing or misplaced three-state receiver witness")
-    return reports[0]["observation"]
+    (position, report), = reports
+    post_find, post_toggle = [], []
+    for index, mark in enumerate(samples):
+        if mark["label"] == "pattern-sample":
+            if mark["nextRequest"] == next_request:
+                post_find.append(index)
+            elif dispatched and mark["nextRequest"] == next_request + 1:
+                post_toggle.append(index)
+    require(len(post_find) == 1 and post_find[0] < position and
+            (not dispatched or (len(post_toggle) == 1 and position < post_toggle[0])),
+            "three-state receiver witness is outside the action's receiver sample bracket")
+    return report["observation"]
 
 
 def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=False):
@@ -724,7 +736,7 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
             if transitions:
                 if qualifying and framework == "avalonia" and not fallback:
                     first = row["calls"][0]["request"]["id"]
-                    require(patterns.has_owned_tri_state(tri_edge_witness(journal, first), journal[1]),
+                    require(patterns.has_owned_tri_state(tri_edge_witness(journal, first, dispatched=True), journal[1]),
                             "three-state receiver witness did not establish a unique owned TogglePattern")
                 patterns.require_tri_cycle([item["state"] for item in transitions])
                 require(transitions == reconstructed and [item["transitions"] for item in transitions] == [1, 2, 3],
