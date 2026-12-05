@@ -498,8 +498,13 @@ internal sealed class NativeUiActionCommand : IDisposable
                 var selection = parent.Patterns.Selection.TryGetPattern(out _);
                 if (NativeUiInvokeCommand.ReadRuntimeId(parent).AsSpan().SequenceEqual(_elementRuntimeId))
                 {
+                    if (selection) return NativeSelectionTargets.Ancestor.RequestedContainer;
+                    // Stock Avalonia ListBox exposes SelectionItem on its rows but no Selection on the list.
+                    var stockAvaloniaList = parent.ControlType == ControlType.List && row.ControlType == ControlType.ListItem &&
+                        parent.Properties.FrameworkId.ValueOrDefault == "Avalonia" && row.Properties.FrameworkId.ValueOrDefault == "Avalonia" &&
+                        parent.Properties.ClassName.ValueOrDefault == "ListBox" && row.Properties.ClassName.ValueOrDefault == "ListBoxItem";
                     refusal = "ancestor-missing-selection";
-                    return selection ? NativeSelectionTargets.Ancestor.RequestedContainer : NativeSelectionTargets.Ancestor.Refused;
+                    return stockAvaloniaList ? NativeSelectionTargets.Ancestor.RequestedContainer : NativeSelectionTargets.Ancestor.Refused;
                 }
                 if (selection || parent.ControlType is ControlType.List or ControlType.DataGrid or ControlType.Tree or ControlType.ComboBox or ControlType.Tab)
                 {
