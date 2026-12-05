@@ -145,6 +145,62 @@ def provider_selection_fixture():
                "markers": [{"windowRole": "main", **marker}]}
 
 
+@pytest.mark.parametrize("gap", [None, "different-wire", "receiver-did-not-change", "other-window"])
+def test_matched_invoke_must_replay_the_raw_method_and_owned_activation(gap):
+    from .native_provider_evidence import replay_pattern_rows
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = provider_selection_fixture()
+    args = {"automation_id": "PatternInvoke"}
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_invoke", "arguments": args}
+    pair["response"]["result"] = {"structuredContent": {**released_envelope("running"), "data": {
+        "found": True, "automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button",
+        "className": "Button", "rect": {"width": 30, "height": 15}, "invoked": True,
+        "method": "OtherMethod" if gap == "different-wire" else "InvokePattern",
+    }}}
+    rows = {"tool:ui_invoke": {"calls": [pair], "facts": {"observations": [
+        {"selector": args, "error": None, "method": "InvokePattern", "receiverDelta": 1},
+    ]}}}
+    before = {**fixture, "seq": 3, "patternControls": {"invokeCount": 2}}
+    after = deepcopy(before)
+    after.update(seq=4, patternControls={"invokeCount": 2 if gap == "receiver-did-not-change" else 3})
+    if gap == "other-window":
+        after["windows"][0]["handle"] = "600"
+    samples = [{"label": "pattern-sample", "nextRequest": 10 + offset, "observation": sample}
+               for offset, sample in enumerate((before, after))]
+    bound = state(before, required=("main",))
+    if gap is None:
+        replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate")
+    else:
+        with pytest.raises(ValueError):
+            replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate")
+
+
+@pytest.mark.parametrize("changed_reply", [False, True])
+def test_property_value_must_match_the_original_read_and_fixture(changed_reply):
+    from .native_provider_evidence import replay_read_rows
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"selected": [2]}}
+    marker = fixture["markers"][0]
+    args = {"action": "read", "automation_id": marker["automationId"], "property": "Name"}
+    facts = {"status": "PASS", "value": marker["name"], "selector": {"automation_id": marker["automationId"]}, "property": "Name"}
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_property", "arguments": args}
+    data = {**facts, "value": "Other receiver"} if changed_reply else facts
+    pair["response"]["result"] = {"structuredContent": {**released_envelope("running"), "data": data}}
+    rows = {"tool:ui_property": {"calls": [pair], "facts": facts}}
+    journal = [], state(fixture, required=("main",))
+    if changed_reply:
+        with pytest.raises(ValueError, match="fixture publishes"):
+            replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate")
+    else:
+        assert replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate") == set(rows)
+
+
 @pytest.mark.parametrize("gap", [None, "copied-facts", "foreign-receiver", "stale-sample", "wrong-request"])
 def test_invalid_selection_correction_needs_original_wire_and_receiver(gap):
     from .native_provider_evidence import invalid_selection_correction

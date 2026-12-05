@@ -448,6 +448,229 @@ def fallback_conflict_boundary(reference, candidate):
     return {"kind": "fallback-conflicting-selector-refused", "requestIds": locators}
 
 
+def replay_pattern_rows(rows, journal, framework, profile, side):
+    from . import native_pattern_actions_consumer as patterns
+    from .native_provider_reads_consumer import require_envelope
+
+    fallback = profile == "fallback"
+    legacy_winforms = framework == "winforms" and not fallback
+    replayed = set()
+    for stage, row in rows.items():
+        edge = stage.startswith("edges/tool:")
+        name = stage.removeprefix("edges/").removeprefix("tool:")
+        if not (edge or stage.startswith("tool:")) or name not in patterns.TOOLS:
+            continue
+        key = "cases" if edge else "observations"
+        reconstructed = []
+        for pair in row["calls"]:
+            request = pair["request"]
+            params = request["params"]
+            tool, args = params["name"], params["arguments"]
+            before, after = selection_controls(journal, request["id"], winforms_major=8 if legacy_winforms and
+                                               name in ("ui_select_items", "ui_get_selected_item") else None)
+            answer = Call(tool, args, request, pair["response"])
+            if tool == "ui_find_element" and edge:
+                # The Avalonia capability probe can suppress an unsafe action; it is not an action anchor.
+                require(framework == "avalonia" and not fallback and before == after, "wrong edge capability probe")
+                if name == "ui_toggle" and args == {"automation_id": "PatternTriState"}:
+                    samples, bound = journal
+                    reports = [mark["observation"] for mark in samples if mark["label"] == "owned-provider-patterns"]
+                    require(len(reports) == 1, "missing tri-state capability witness")
+                    patterns.require_invoke_window(reports[0], bound)
+                    tri = reports[0]["tri"]
+                    found = not answer.error and answer.body.get("automationId") == "PatternTriState" and "Toggle" in (answer.body.get("patterns") or [])
+                    require(not (tri["ids"] == 1 and (tri["receiver"] or {}).get("hasPattern") is True and found),
+                            "available tri-state operation replaced with a read")
+                    reconstructed.append({"cycleObserved": False, "provider": tri,
+                                          "read": {k: answer.body.get(k) for k in ("automationId", "patterns", "status")}})
+                else:
+                    require(name == "ui_set_value" and args == {"automation_id": "PatternReadOnlyRange"} and
+                            (answer.error or answer.body.get("controlType") != "ProgressBar" or
+                             "RangeValue" not in (answer.body.get("patterns") or [])),
+                            "available read-only range operation replaced with a read")
+                    reconstructed.append({"patternObserved": False, "providerFound": answer.body.get("found")})
+                continue
+            require(tool == name, f"{stage}: wrong action {tool}")
+            require_envelope(answer, "running", error=answer.error)
+            if tool == "ui_invoke":
+                refusal = patterns.NO_INVOKE_XPATH if fallback and "xpath" in args else None
+                require(answer.error == refusal, "unexpected invoke refusal")
+                if not refusal:
+                    patterns.require_invoke_reply(answer.body, fallback)
+                patterns.require_effect(before, after, tool, refused=refusal is not None)
+                fact = {"selector": args, "error": refusal, "method": answer.body.get("method"),
+                        "receiverDelta": after["invokeCount"] - before["invokeCount"]}
+            elif tool == "ui_toggle" and edge:
+                require(args == {"automation_id": "PatternTriState"} and not answer.error,
+                        "three-state action reached the wrong request or refused")
+                if answer.body.get("status") == "BLOCKED":
+                    require(before == after and not reconstructed and
+                            answer.body.get("reason") == "selector result did not match exact automation_id" and
+                            answer.body.get("requested", {}).get("automationId") == "PatternTriState", "wrong three-state refusal")
+                    fact = {"blocked": answer.body, "state": after["edges"]["triState"], "cycleObserved": False}
+                else:
+                    patterns.require_tri_transition(before, after, answer.body)
+                    fact = {"state": after["edges"]["triState"], "transitions": after["edges"]["triTransitions"]}
+            elif tool in ("ui_toggle", "ui_expand", "ui_collapse"):
+                if edge:
+                    require(args == {"automation_id": "PatternInvoke"} and answer.error == patterns.missing_expansion_pattern_error(fallback)
+                            and before == after, "missing expansion pattern returned the wrong outcome")
+                    fact = {"error": answer.error, "missingPattern": "ExpandCollapsePattern"}
+                else:
+                    field = "checked" if tool == "ui_toggle" else "expanded"
+                    refusal = patterns.NO_XPATH if tool == "ui_toggle" and fallback and "xpath" in args else None
+                    if tool != "ui_toggle":
+                        if fallback:
+                            refusal = patterns.UNSUPPORTED
+                        elif args.get("automation_id") == "AbsentPatternBranch":
+                            refusal = "FlaUI bridge error: Internal error: Element not found: AbsentPatternBranch"
+                    require(answer.error == refusal, "unexpected ordinary pattern refusal")
+                    patterns.require_effect(before, after, tool, refused=refusal is not None)
+                    if refusal:
+                        reply = {"error": refusal}
+                    elif tool == "ui_toggle":
+                        reply = patterns.toggle_result(answer.body, after)
+                    else:
+                        reply = answer.body
+                        require(reply.get("expanded" if tool == "ui_expand" else "collapsed") is True and
+                                reply.get("automation_id") == patterns.BRANCH and reply.get("was_already") is (before == after),
+                                "expand/collapse reply does not describe the receiver")
+                    fact = {"reply": reply, "before": before[field], "after": after[field]}
+            elif tool == "ui_set_value":
+                selector, value = args["automation_id"], args["value"]
+                if fallback or selector != patterns.RANGE:
+                    require(answer.error and before == after, "unsupported range changed a control or claimed success")
+                    if fallback:
+                        require(answer.error == "FlaUI bridge required for RangeValuePattern", "wrong optional range refusal")
+                    fact = ({"error": answer.error, "value": after["edges"]["readOnlyValue"]} if edge else
+                            {"reply": {"error": answer.error}, "observedValue": after["value" if fallback else "unsupportedValue"]})
+                else:
+                    within = 0 <= value <= 10
+                    require(not answer.error and answer.body.get("set") is within and answer.body.get("automation_id") == patterns.RANGE
+                            and answer.body.get("minimum") == 0 and answer.body.get("maximum") == 10
+                            and (answer.body.get("value") == value if within else bool(answer.body.get("reason"))), "wrong range response")
+                    patterns.require_receiver(before, after, "value", "valueChangedCount", value if within else before["value"])
+                    fact = {"reply": answer.body, "value" if edge else "observedValue": after["value"]}
+            elif tool == "ui_get_selected_item":
+                require(not answer.error and before == after, "selected-item read refused or affected its receiver")
+                fact = patterns.selected_row_observation(answer.body, before["selected"], fallback, framework, side)
+            else:
+                indices = args["indices"]
+                mode = args.get("mode", "replace")
+                require(args["automation_id"] == patterns.LIST, "selection addressed the wrong list")
+                if fallback and not indices:
+                    reply = {"selected": 0, "indices": [], "mode": mode, "method": "pattern"}
+                    require(not answer.error and answer.body == reply and before == after, "empty fallback selection changed the receiver")
+                    fact = {"reply": reply, "selected" if edge else "receiver": after["selected"]}
+                elif fallback:
+                    require(not edge, "unexpected nonempty optional edge selection")
+                    patterns.selection_refusal(True, side, answer.error, before, after)
+                    fact = {"reply": {"error": answer.error}, "receiver": after["selected"]}
+                elif edge and any(i >= 3 for i in indices):
+                    require(answer.error and "Index 99 out of range (0..2)" in answer.error, "invalid batch lacked its real refusal")
+                    if side == "candidate":
+                        require(before == after, "invalid batch changed a candidate row")
+                    else:
+                        require(after["selected"] in ([0], before["selected"]), "invalid reference batch changed an unrelated row")
+                        patterns.require_receiver(before, after, "selected", "selectionChangedCount", after["selected"])
+                    fact = {"error": answer.error, "selected": after["selected"]}
+                else:
+                    fact = patterns.primary_selection_observation(answer, before, after, indices, mode.lower(), side,
+                                                                 legacy_winforms=legacy_winforms)
+                    if not edge:
+                        fact["receiver"] = fact.pop("selected")
+            reconstructed.append(fact)
+        require(row["facts"] == {key: reconstructed}, f"{stage}: saved action facts differ from raw replies and receiver changes")
+        replayed.add(stage)
+    return replayed
+
+
+def replay_read_rows(rows, journal, fixture, framework, profile, side):
+    from . import native_provider_reads_consumer as reads
+
+    samples, bound = journal
+    marker, = [row for row in fixture["markers"] if row["windowRole"] == "main"]
+    selected, = fixture["patternControls"]["selected"]
+    replayed = set()
+    scene = {mark["label"]: mark["observation"] for mark in samples
+             if mark["label"].startswith(("selectors/", "selector-precedence/")) or mark["label"] == "after-reads"}
+    for stage, row in rows.items():
+        if stage == "AC-030-2/fixture":
+            ending = scene["after-reads"]
+            after = state(ending, required=("main",))
+            require(row["calls"] == rows["tool:ui_property"]["calls"] + rows["tool:ui_read_text"]["calls"] and
+                    all(after[key] == bound[key] for key in ("pid", "started", "windows", "input")) and
+                    ending["patternControls"] == fixture["patternControls"] and
+                    row["facts"] == {"input": after["input"], "windows": sorted(after["windows"])},
+                    "read-only fixture stage did not retain the original receiver")
+            replayed.add(stage)
+            continue
+        if stage.startswith(("selectors/", "selector-precedence/")) and "reads" in row["facts"]:
+            atoms = [part for name, part in rows.items() if name.startswith(stage + "/")]
+            by_id = {part["calls"][0]["request"]["id"]: part for part in atoms}
+            require(len(by_id) == len(atoms) == len(row["calls"]) and
+                    all(len(part["calls"]) == 1 for part in atoms), "aggregate reused a scoped read")
+            require(all(pair["request"]["id"] in by_id for pair in row["calls"]), "aggregate omitted a concrete read")
+            ordered = [by_id[pair["request"]["id"]] for pair in row["calls"]]
+            require(all(part["calls"] == [pair] for part, pair in zip(ordered, row["calls"], strict=True)) and
+                    row["facts"] == {"reads": [part["facts"] for part in ordered]}, "aggregate did not use each concrete read")
+            replayed.add(stage)
+            continue
+        if not stage.startswith(("tool:ui_property", "tool:ui_read_text", "selectors/", "selector-precedence/", "AC-030-")):
+            continue
+        require(len(row["calls"]) == 1, f"{stage}: expected one concrete read")
+        pair, = row["calls"]
+        request = pair["request"]
+        name, arguments = request["params"]["name"], request["params"]["arguments"]
+        expected = "ui_property" if stage.startswith("AC-030-") else stage.split("tool:")[1].split("/")[0]
+        require(name == expected and name in ("ui_property", "ui_read_text"), "wrong property/text request")
+        answer = Call(name, arguments, request, pair["response"])
+        reads.require_envelope(answer, "running", error=answer.error)
+        variant = stage.rsplit("/", 1)[-1]
+        if answer.error and profile == "fallback" and side == "reference" and (
+            (variant == "conflicting-name" and answer.error == "timed out") or
+            (variant == "name" and framework == "avalonia" and answer.error == "Get element info timed out after 5 seconds")
+        ):
+            actual = {"status": "TIMEOUT", "reason": answer.error}
+        elif answer.error and profile == "fallback" and variant == "xpath":
+            require(answer.error.startswith("XPath search requires FlaUI backend."), "wrong optional XPath refusal")
+            actual = {"error": answer.error}
+        elif name == "ui_read_text":
+            actual = reads.text_facts(answer)
+            if arguments.get("automation_id") == reads.ABSENT_AUTOMATION_ID:
+                require(actual["refused"] and bool(actual["reason"].strip()), "missing text target reported data")
+            else:
+                text = ("" if arguments.get("automation_id") == reads.EMPTY_READ_MARKER_ID else
+                        f"Pattern item {selected}" if variant == "xpath-first" else marker["name"])
+                reads.require_text_from_fixture(actual, text)
+        else:
+            actual = reads.property_facts(answer)
+            prop = arguments.get("property_name") or arguments.get("property")
+            if actual["status"] == "PASS":
+                if arguments.get("automation_id") == reads.ABSENT_AUTOMATION_ID or variant in ("conflicting-name", "conflicting-id-and-name"):
+                    require(actual["value"] is None and actual.get("found") is not True, "missing property receiver returned a value")
+                else:
+                    value = ({"AutomationId": reads.EMPTY_READ_MARKER_ID} if variant == "present-empty-marker" else
+                             {"Name": f"Pattern item {selected}", "Text": f"Pattern item {selected}"}
+                             if variant in ("conflict-control", "text-xpath-first") else
+                             {"AutomationId": marker["automationId"], "Name": marker["name"], "ControlType": marker["controlType"],
+                              "Text": marker["name"], "Value": marker["name"]})
+                    expected_value = value.get(prop)
+                    if not isinstance(expected_value, str):
+                        raise ValueError(f"{stage}: no fixture value for {prop!r}")
+                    reads.require_property_from_fixture(actual, prop, expected_value)
+            elif actual["status"] == "BLOCKED":
+                require(actual["requested"] == {key: value for key, value in arguments.items() if key in reads.SELECTOR_KEYS and value is not None},
+                        "blocked read did not identify the requested selector")
+        if stage.startswith(("selectors/", "selector-precedence/")):
+            witness = scene[stage.replace("/tool:", "/", 1)]
+            require(witness["patternControls"] == fixture["patternControls"] and
+                    witness.get("emptyReadMarker") == fixture.get("emptyReadMarker"), "scoped read changed its receiver")
+        require(actual == row["facts"], f"{stage}: saved read facts differ from original reply")
+        replayed.add(stage)
+    return replayed
+
+
 def collect_profile_locators(destination, tools, key, reference, candidate, *, basis):
     for left, right in zip(reference, candidate, strict=True):
         params = right["request"]["params"]
@@ -527,6 +750,10 @@ def review_capture(output, source):
                     origins = bind_stage_rows({**stages, **safety}, originals, decoy_samples,
                                               bound, fixture_journal=fixture_samples)
                     lifetime = require_single_lifetime(originals, origins)
+                    journal = fixture_samples, bound
+                    replayed = (selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side) |
+                                replay_read_rows(stages, journal, fixture, framework, profile, side))
+                    require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")
