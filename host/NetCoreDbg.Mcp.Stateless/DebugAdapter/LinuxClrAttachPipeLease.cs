@@ -9,6 +9,8 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 internal sealed class LinuxClrAttachPipeLease : IDisposable
 {
     private const int AtCurrentDirectory = -100;
+    private const int AtSymlinkNoFollow = 0x100;
+    private const int AtNoAutomount = 0x800;
     private const int AtSymlinkFollow = 0x400;
     private const int AtRemoveDirectory = 0x200;
     private const int AtEmptyPath = 0x1000;
@@ -19,6 +21,9 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     private const ulong NoSymlinks = 0x4;
     private const ulong Beneath = 0x8;
     private const uint RequiredStat = 0x10f; // Type, mode, link count, UID, inode.
+    private const uint ChangeTime = 0x80;
+    private const uint BirthTime = 0x800;
+    private const uint DirectoryStat = RequiredStat | BirthTime | ChangeTime;
     private const ushort DirectoryType = 0x4000;
     private const ushort FifoType = 0x1000;
     private const ushort OwnerOnly = 0x1c0; // 0700
@@ -36,6 +41,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     private readonly Endpoint input;
     private readonly Endpoint output;
     private SafeFileHandle? destination;
+    private StatInfo? createdDirectoryIdentity;
     private bool createdDirectory;
     private bool disposed;
 
@@ -55,7 +61,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
     internal string TemporaryDirectory { get; }
 
     internal static LinuxClrAttachPipeLease Open(string attestedClrTempDirectory, int processId, ulong kernelStartTicks,
-        Action<string>? beforeAdmissionRecheckForTest = null)
+        Action<string>? beforeAdmissionRecheckForTest = null, Action<string>? beforeDirectoryOpenForTest = null)
     {
         if (!LinuxRegularJsonFile.Supported)
             throw new PlatformNotSupportedException("The CLR FIFO lease requires Linux x64 or arm64.");
@@ -68,7 +74,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         var lease = new LinuxClrAttachPipeLease(attestedClrTempDirectory, components, prefix, uid, source, sourceIdentity);
         try
         {
-            lease.CreateLinks();
+            lease.CreateLinks(beforeDirectoryOpenForTest);
             beforeAdmissionRecheckForTest?.Invoke(lease.TemporaryDirectory);
             if (!lease.OriginalsAndLinksMatch())
                 throw new IOException("The original CLR FIFOs or their private links changed during admission.");
@@ -76,7 +82,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         }
         catch (Exception failure)
         {
-            try { lease.Dispose(); }
+            try { lease.Cleanup(beforeDirectoryOpenForTest); }
             catch (Exception cleanup)
             {
                 throw new LinuxClrAttachPipeAdmissionCleanupException(lease, cleanup, failure);
@@ -104,7 +110,9 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         }
     }
 
-    public void Dispose()
+    public void Dispose() => Cleanup();
+
+    private void Cleanup(Action<string>? beforeDirectoryOpenForTest = null)
     {
         lock (gate)
         {
@@ -112,10 +120,8 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
             List<IOException>? failures = null;
             try
             {
-                if (createdDirectory)
+                if (createdDirectory && (destination ?? RecoverDirectory(beforeDirectoryOpenForTest)) is { } directory)
                 {
-                    if (destination is not { } directory)
-                        throw new IOException("The newly created CLR FIFO lease directory could not be pinned for cleanup.");
                     RemoveLink(directory, input, ref failures);
                     RemoveLink(directory, output, ref failures);
                     if (failures is null) RemoveDirectory(directory);
@@ -137,7 +143,7 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         source.Dispose();
     }
 
-    private void CreateLinks()
+    private void CreateLinks(Action<string>? beforeDirectoryOpenForTest)
     {
         Pin(input);
         Pin(output);
@@ -147,13 +153,56 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         if (MakeDirectory(source, directoryName, OwnerOnly) != 0)
             throw NativeError("Could not create the private CLR FIFO lease directory.");
         createdDirectory = true;
-        var directory = OpenChild(source, directoryName);
-        destination = directory;
-        var identity = ReadStat(directory);
-        if (!IsPrivateDirectory(identity) || !identity.SameDevice(sourceIdentity))
-            throw new IOException("The CLR FIFO lease directory is not private on the source filesystem.");
+        var identity = ReadDirectoryEntry();
+        if (!IsPrivateDirectory(identity) || !identity.SameDevice(sourceIdentity) ||
+            (identity.Mask & (BirthTime | ChangeTime)) == 0)
+            throw new IOException("Could not identify the newly created private CLR FIFO lease directory.");
+        createdDirectoryIdentity = identity;
+        var directory = PinDirectory(identity, beforeDirectoryOpenForTest);
         Link(input, directory);
         Link(output, directory);
+    }
+
+    private StatInfo ReadDirectoryEntry() => ReadStat(source, directoryName, AtSymlinkNoFollow | AtNoAutomount,
+        DirectoryStat);
+
+    private SafeFileHandle? RecoverDirectory(Action<string>? beforeDirectoryOpenForTest)
+    {
+        if (!IsSafeSource(ReadStat(source), uid))
+            throw new IOException("The CLR FIFO source directory no longer permits safe lease cleanup.");
+        StatInfo current;
+        try { current = ReadDirectoryEntry(); }
+        catch (IOException failure) when (failure.InnerException is Win32Exception { NativeErrorCode: NoSuchEntry })
+        {
+            return null; // No links were created before the first successful pin, and the lease name is absent.
+        }
+        if (createdDirectoryIdentity is not { } expected)
+            throw new IOException("The CLR FIFO lease directory identity was not captured at creation. The entry was preserved.");
+        CheckDirectoryIdentity(expected, current);
+        return PinDirectory(expected, beforeDirectoryOpenForTest);
+    }
+
+    private SafeFileHandle PinDirectory(StatInfo expected, Action<string>? beforeDirectoryOpenForTest)
+    {
+        beforeDirectoryOpenForTest?.Invoke(TemporaryDirectory);
+        var directory = OpenChild(source, directoryName);
+        try
+        {
+            CheckDirectoryIdentity(expected, ReadStat(directory, mask: DirectoryStat));
+            destination = directory;
+            return directory;
+        }
+        catch
+        {
+            directory.Dispose();
+            throw;
+        }
+    }
+
+    private void CheckDirectoryIdentity(StatInfo expected, StatInfo current)
+    {
+        if (!IsPrivateDirectory(current) || !current.SameInode(expected) || !current.MatchesCreationStamp(expected))
+            throw new IOException("The unpinned CLR FIFO lease directory changed. The entry was preserved.");
     }
 
     private void Pin(Endpoint endpoint)
@@ -216,7 +265,8 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
             throw new IOException("The CLR FIFO source directory no longer permits safe lease cleanup.");
         var pinned = ReadStat(directory);
         using var current = OpenChild(source, directoryName);
-        if (pinned.Type != DirectoryType || pinned.Uid != uid || !ReadStat(current).SameInode(pinned))
+        var entry = ReadStat(current);
+        if (!IsPrivateDirectory(pinned) || !IsPrivateDirectory(entry) || !entry.SameInode(pinned))
             throw new IOException("The CLR FIFO lease directory was replaced. The replacement was preserved.");
         if (UnlinkAt(source, directoryName, AtRemoveDirectory) != 0)
             throw NativeError("Could not remove the owned CLR FIFO lease directory.");
@@ -290,10 +340,11 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         return new SafeFileHandle(fd, ownsHandle: true);
     }
 
-    private static StatInfo ReadStat(SafeFileHandle file)
+    private static StatInfo ReadStat(SafeFileHandle file, string path = "", int flags = AtEmptyPath,
+        uint mask = RequiredStat)
     {
-        if (Stat(file, "", AtEmptyPath, RequiredStat, out var info) != 0)
-            throw NativeError("Could not identify a pinned CLR FIFO lease inode.");
+        if (Stat(file, path, flags, mask, out var info) != 0)
+            throw NativeError("Could not identify a CLR FIFO lease inode.");
         if ((info.Mask & RequiredStat) != RequiredStat || info.Inode == 0)
             throw new IOException("The filesystem did not report the required CLR FIFO inode metadata.");
         return info;
@@ -318,6 +369,10 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         [FieldOffset(20)] internal uint Uid;
         [FieldOffset(28)] internal ushort Mode;
         [FieldOffset(32)] internal ulong Inode;
+        [FieldOffset(80)] internal long BirthSeconds;
+        [FieldOffset(88)] internal uint BirthNanoseconds;
+        [FieldOffset(96)] internal long ChangeSeconds;
+        [FieldOffset(104)] internal uint ChangeNanoseconds;
         [FieldOffset(136)] internal uint DeviceMajor;
         [FieldOffset(140)] internal uint DeviceMinor;
 
@@ -325,6 +380,12 @@ internal sealed class LinuxClrAttachPipeLease : IDisposable
         internal ushort Permissions => (ushort)(Mode & 0xfff);
         internal bool SameDevice(StatInfo other) => DeviceMajor == other.DeviceMajor && DeviceMinor == other.DeviceMinor;
         internal bool SameInode(StatInfo other) => Inode == other.Inode && SameDevice(other);
+
+        // Without birth time, a metadata change makes the unpinned inode ambiguous.
+        internal bool MatchesCreationStamp(StatInfo created) => (created.Mask & BirthTime) != 0
+            ? (Mask & BirthTime) != 0 && BirthSeconds == created.BirthSeconds && BirthNanoseconds == created.BirthNanoseconds
+            : (Mask & created.Mask & ChangeTime) != 0 && ChangeSeconds == created.ChangeSeconds &&
+              ChangeNanoseconds == created.ChangeNanoseconds;
     }
 
     [StructLayout(LayoutKind.Sequential)]

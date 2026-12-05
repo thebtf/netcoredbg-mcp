@@ -6,8 +6,14 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed partial class NetCoreDbgSession
 {
-    private sealed class AttachResourceCleanupUnconfirmedException(Exception inner)
+    internal sealed class AttachResourceCleanupUnconfirmedException(Exception inner)
         : InvalidOperationException("The passive attach resource cleanup is unconfirmed.", inner);
+
+    internal sealed class UnadoptedAttachCleanupException(Func<Task> cleanup, Exception inner)
+        : InvalidOperationException("Resources from an incomplete attach startup are still owned.", inner)
+    {
+        internal Func<Task> Retry { get; } = cleanup;
+    }
 
     private LinuxClrAttachTarget? _linuxAttachTarget;
     private LinuxClrAttachPipeLease? _linuxAttachPipes;
@@ -88,42 +94,57 @@ internal sealed partial class NetCoreDbgSession
                     session._forceCleanup.Cancel();
                     await session.EnsureCleanupAsync().ConfigureAwait(false);
                 }
-                else if (adapter is not null && !adapter.HasExited)
-                {
-                    adapter.Kill(); // The attach request was never admitted. Only the direct adapter is owned.
-                    await adapter.WaitForExitAsync().WaitAsync(stopTimeout).ConfigureAwait(false);
-                }
+                else if (adapter is not null || pipes is not null || stage is not null)
+                    await RollBackUnadoptedAttachAsync(adapter, null, pipes, stage, stopTimeout).ConfigureAwait(false);
             }
             catch (Exception cleanupFailure)
             {
-                throw new DapStartupCleanupException(startupFailure, cleanupFailure, session);
+                throw new DapStartupCleanupException(startupFailure, cleanupFailure,
+                    cleanupFailure is AttachResourceCleanupUnconfirmedException ? session : null);
             }
             throw;
         }
-        finally
-        {
-            try { adapter?.Dispose(); }
-            finally
-            {
-                try { DisposeUnusedAttachResources(pipes, stage); }
-                finally { target?.Dispose(); }
-            }
-        }
+        finally { target?.Dispose(); }
     }
 
-    private static void DisposeUnusedAttachResources(LinuxClrAttachPipeLease? pipes, PassiveStockAdapterStage? stage)
+    private static async Task RollBackUnadoptedAttachAsync(Process? adapter, WindowsProcessTreeLaunch? windows,
+        LinuxClrAttachPipeLease? pipes, PassiveStockAdapterStage? stage, TimeSpan timeout)
     {
-        Exception? failure = null;
-        try { pipes?.Dispose(); }
-        catch (Exception error) { failure = new LinuxClrAttachPipeAdmissionCleanupException(pipes!, error); }
-        try { stage?.Dispose(); }
-        catch (Exception error)
+        try { await CleanupAsync().ConfigureAwait(false); }
+        catch (Exception failure) { throw new UnadoptedAttachCleanupException(CleanupAsync, failure); }
+
+        async Task CleanupAsync()
         {
-            var unconfirmed = new PassiveStockAdapterStageCleanupException(stage!, error);
-            if (failure is not null) throw new DapStartupCleanupException(failure, unconfirmed);
-            throw unconfirmed;
+            // No attach frame was admitted. Prove exit of our own adapter before deleting
+            // anything it might still use; the external target is not part of this owner.
+            if (windows is not null)
+            {
+                windows.Ownership.Terminate();
+                await windows.Process.WaitForExitAsync().WaitAsync(timeout).ConfigureAwait(false);
+                await windows.Ownership.WaitForDrainAsync(timeout).ConfigureAwait(false);
+                var exited = windows;
+                windows = null;
+                exited.Dispose();
+            }
+            if (adapter is not null)
+            {
+                if (!adapter.HasExited)
+                {
+                    try { adapter.Kill(); }
+                    catch (InvalidOperationException) when (adapter.HasExited) { }
+                    await adapter.WaitForExitAsync().WaitAsync(timeout).ConfigureAwait(false);
+                }
+                adapter.Dispose();
+                adapter = null;
+            }
+            Exception? pipeFailure = null;
+            try { pipes?.Dispose(); pipes = null; }
+            catch (Exception error) { pipeFailure = error; }
+            try { stage?.Dispose(); stage = null; }
+            catch (Exception stageFailure) when (pipeFailure is not null)
+            { throw new AggregateException(pipeFailure, stageFailure); }
+            if (pipeFailure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pipeFailure).Throw();
         }
-        if (failure is not null) throw failure;
     }
 
     private bool LivePassiveTargetRemainsUnowned() => _linuxAttachTarget is { } linux
@@ -133,32 +154,53 @@ internal sealed partial class NetCoreDbgSession
 
     internal async Task RetirePassiveAttachAsync()
     {
-        var acknowledged = false;
-        try { acknowledged = await DisconnectAttachOnceAsync(CancellationToken.None).ConfigureAwait(false); }
-        catch (Exception) { /* The target's lifetime remains the only fallback authority. */ }
-
-        if (_passiveAdapterStage is not null && acknowledged && AttachFrameWritten && !AttachStreamUncertain && LivePassiveTargetRemainsUnowned())
+        var disconnect = DisconnectAttachOnceAsync();
+        using var exitObservation = _attachReplyLifetime is not null && AttachMayHaveDispatched ? new CancellationTokenSource() : null;
+        var targetExit = exitObservation is null ? null : WaitForAttachTargetExitAsync(exitObservation.Token);
+        try
         {
-            // The stock adapter has no reliable CLR-detach acknowledgement. Its own clean
-            // exit can settle the MCP session without claiming to know the target's CLR state.
-            try
+            if (targetExit is not null && ReferenceEquals(await Task.WhenAny(disconnect, targetExit).ConfigureAwait(false), targetExit))
             {
-                _input.Dispose();
-                // A caller may time out while this single retirement still owns both lifetimes.
-                using var observation = new PeriodicTimer(TimeSpan.FromMilliseconds(50));
-                while (!HasExited() && !AttachTargetExited)
-                    await observation.WaitForNextTickAsync().ConfigureAwait(false);
-                if (HasExited() && _process.ExitCode == 0 && LivePassiveTargetRemainsUnowned())
-                    _passiveAdapterStopped = true;
+                await targetExit.ConfigureAwait(false);
+                // Only confirmed exit of this target can abandon a committed stock attach exchange.
+                _attachReplyLifetime!.Cancel();
             }
-            catch (Exception error) when (error is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+
+            var acknowledged = false;
+            try { acknowledged = await disconnect.ConfigureAwait(false); }
+            catch (Exception) { /* The target's lifetime remains the only fallback authority. */ }
+
+            if (_passiveAdapterStage is not null && acknowledged && _attachFrameWritten && !_attachStreamUncertain && LivePassiveTargetRemainsUnowned())
             {
-                // Do not force cleanup or replay disconnect while the external target is live.
+                // The stock adapter has no reliable CLR-detach acknowledgement. Its own clean
+                // exit can settle the MCP session without claiming to know the target's CLR state.
+                try
+                {
+                    _input.Dispose();
+                    using var observation = new PeriodicTimer(TimeSpan.FromMilliseconds(50));
+                    while (!HasExited() && !AttachTargetExited)
+                        await observation.WaitForNextTickAsync().ConfigureAwait(false);
+                    if (HasExited() && _process.ExitCode == 0 && LivePassiveTargetRemainsUnowned())
+                        _passiveAdapterStopped = true;
+                }
+                catch (Exception error) when (error is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // Do not force cleanup or replay disconnect while the external target is live.
+                }
+            }
+
+            if (AttachMayHaveDispatched && !_passiveAdapterStopped)
+                await (targetExit ?? WaitForAttachTargetExitAsync()).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (exitObservation is not null)
+            {
+                exitObservation.Cancel();
+                try { await targetExit!.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (exitObservation.IsCancellationRequested) { }
             }
         }
-
-        if (AttachMayHaveDispatched && !_passiveAdapterStopped)
-            await WaitForAttachTargetExitAsync().ConfigureAwait(false);
         await StopForOwnerAsync(CancellationToken.None).ConfigureAwait(false);
     }
 }

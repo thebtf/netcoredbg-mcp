@@ -13,6 +13,7 @@ public sealed class LinuxClrAttachPipeLeaseTests
     private const string Input = "clr-debug-pipe-345678-987654321-in";
     private const string Output = "clr-debug-pipe-345678-987654321-out";
     private const uint PrivateMode = 0x1c0; // 0700
+    private const int TooManyOpenFiles = 24;
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
 
@@ -214,6 +215,78 @@ public sealed class LinuxClrAttachPipeLeaseTests
     }
 
     [Fact]
+    public void Open_DirectoryPinFailsOnce_RollsBackTheCreatedDirectory()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var pinFailure = new IOException("Directory descriptor open failed.", new Win32Exception(TooManyOpenFiles));
+        var attempts = 0;
+
+        var failure = Assert.Throws<IOException>(() => Open(fixture.Source, beforeDirectoryOpen: path =>
+        {
+            if (++attempts != 1) return;
+            Assert.Empty(Names(path));
+            throw pinFailure;
+        }));
+
+        Assert.Same(pinFailure, failure);
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+    }
+
+    [Theory]
+    [InlineData("unchanged")]
+    [InlineData("replaced")]
+    [InlineData("nonprivate")]
+    public void Dispose_DirectoryPinFailureRetained_RecoversOnlyTheOwnedPrivateDirectory(string state)
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        var pinFailure = new IOException("Directory descriptor open failed.", new Win32Exception(TooManyOpenFiles));
+        var failure = Record.Exception(() => Open(fixture.Source, beforeDirectoryOpen: path =>
+        {
+            Assert.Empty(Names(path));
+            throw pinFailure;
+        }));
+        Assert.NotNull(failure);
+        Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxClrAttachPipeAdmissionCleanupException",
+            failure.GetType().FullName);
+        Assert.Same(pinFailure, Assert.IsType<AggregateException>(failure.InnerException).InnerExceptions[0]);
+        var retained = (IDisposable)failure.GetType().GetProperty("Lease", NonPublicInstance)!.GetValue(failure)!;
+        var destination = Destination(retained);
+        Assert.Empty(Names(destination));
+
+        if (state == "replaced")
+        {
+            var moved = Path.Combine(fixture.Root, "original-lease");
+            Directory.Move(destination, moved);
+            CheckNative(MakeDirectory(destination, PrivateMode));
+
+            Assert.Throws<IOException>(retained.Dispose);
+            Assert.Empty(Names(destination));
+            Assert.Empty(Names(moved));
+            Directory.Delete(destination);
+            Directory.Delete(moved);
+        }
+        else if (state == "nonprivate")
+        {
+            var nonprivateMode = OwnerOnly | UnixFileMode.GroupRead;
+            File.SetUnixFileMode(destination, nonprivateMode);
+
+            Assert.Throws<IOException>(retained.Dispose);
+            Assert.Equal(nonprivateMode, File.GetUnixFileMode(destination));
+            Directory.Delete(destination);
+        }
+
+        retained.Dispose();
+        retained.Dispose();
+        Assert.Equal(new[] { Input, Output }, Names(fixture.Source));
+        using var reopened = Open(fixture.Source);
+        Assert.True(Matches(reopened));
+    }
+
+    [Fact]
     public void Recheck_OriginalReplacedWithAnotherFifo_RejectsTheNewInodeAndPreservesIt()
     {
         if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
@@ -313,12 +386,13 @@ public sealed class LinuxClrAttachPipeLeaseTests
     private static string[] Names(string directory) => Directory.EnumerateFileSystemEntries(directory)
         .Select(path => Path.GetFileName(path)!).Order(StringComparer.Ordinal).ToArray();
 
-    private static IDisposable Open(string path, Action<string>? beforeAdmissionRecheck = null)
+    private static IDisposable Open(string path, Action<string>? beforeAdmissionRecheck = null,
+        Action<string>? beforeDirectoryOpen = null)
     {
         try
         {
             return (IDisposable)LeaseType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [path, ProcessId, StartTicks, beforeAdmissionRecheck])!;
+                .Invoke(null, [path, ProcessId, StartTicks, beforeAdmissionRecheck, beforeDirectoryOpen])!;
         }
         catch (TargetInvocationException failure) when (failure.InnerException is not null)
         {

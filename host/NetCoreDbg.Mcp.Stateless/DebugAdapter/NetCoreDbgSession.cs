@@ -64,6 +64,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private bool _attachClosing;
     private volatile bool _attachStreamUncertain;
     private volatile bool _attachFrameWritten;
+    private CancellationTokenSource? _attachReplyLifetime;
     private Task? _attachHandshake;
     private Task<bool>? _attachDisconnect;
     private readonly TimeSpan _requestTimeout;
@@ -828,6 +829,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     ? NativeStartupDiagnostic.PhaseProcessStartup
                     : session._startupPhase;
             }
+            if (startupFailure is WindowsProcessTreeOwnership.FailedLaunchCleanupException failed)
+            {
+                if (passiveStage is not null) failed.Owner.AttachStage(passiveStage.Dispose);
+                throw;
+            }
             try
             {
                 if (session is not null)
@@ -835,7 +841,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     session._forceCleanup.Cancel();
                     await session.EnsureCleanupAsync().ConfigureAwait(false);
                 }
-                else launch?.Dispose();
+                else if (launch is not null || passiveStage is not null)
+                    await RollBackUnadoptedAttachAsync(null, launch, null, passiveStage, stopTimeout).ConfigureAwait(false);
             }
             catch (Exception cleanupFailure)
             {
@@ -844,28 +851,26 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
             throw;
         }
-        finally
-        {
-            try { DisposeUnusedAttachResources(null, passiveStage); }
-            finally { target?.Dispose(); }
-        }
+        finally { target?.Dispose(); }
     }
 
     internal bool AttachMayHaveDispatched { get { lock (_cleanupGate) return _attachMayHaveDispatched; } }
     internal bool AttachTargetExited => _linuxAttachTarget is { } linux
         ? linux.IsExited : _attachTarget is { } target && WindowsNativeSceneProcess.IsExited(target);
-    internal bool AttachFrameWritten => _attachFrameWritten;
-    internal bool AttachStreamUncertain => _attachStreamUncertain;
     internal Task? AttachOperation { get { lock (_cleanupGate) return _attachHandshake; } }
-    internal Task<bool>? AttachDisconnectOperation { get { lock (_cleanupGate) return _attachDisconnect; } }
 
-    internal async Task WaitForAttachTargetExitAsync()
+    internal void CloseAttachAdmission()
+    {
+        lock (_cleanupGate) _attachClosing = true;
+    }
+
+    private async Task WaitForAttachTargetExitAsync(CancellationToken cancellationToken = default)
     {
         if (_linuxAttachTarget is { } linux)
         {
             using var observation = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
             while (!linux.IsExited)
-                await observation.WaitForNextTickAsync().ConfigureAwait(false);
+                await observation.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
         var target = _attachTarget ?? throw new InvalidOperationException("The attach target is unavailable.");
@@ -874,7 +879,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             // The retained target handle prevents this PID from being reused while opening the wait handle.
             using var process = Process.GetProcessById(_attachProcessId);
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or Win32Exception)
         {
@@ -893,6 +898,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             if (!HasAttachTarget || _attachClosing) throw new InvalidOperationException("The provisional attach owner is unavailable.");
             if (_attachHandshake is not null) throw new InvalidOperationException("Attach was already admitted and cannot be replayed.");
+            if (_passiveAdapterStage is not null) _attachReplyLifetime = new CancellationTokenSource();
             operation = _attachHandshake = AttachPreparedCoreAsync(breakpoints, functionBreakpoints, cancellationToken);
         }
         return operation.WaitAsync(cancellationToken);
@@ -921,25 +927,26 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             _requestTimeout, CancellationToken.None, onWriteStarted: () => AdmitFrame(canAttach: !stagedLinux)).ConfigureAwait(false);
         _attachFrameWritten = true;
         _attachStreamUncertain = false;
+        var replyLifetime = _attachReplyLifetime?.Token ?? CancellationToken.None;
+        var configurationAccepted = true;
         try
         {
             if (_supportsConfigurationDone)
             {
-                if (!stagedLinux) _attachStreamUncertain = true;
-                // The qualified Linux adapter first records the PID. Only this frame can
-                // connect to the target, so admission and cancellation linearize here.
+                // Only configurationDone can connect the qualified Linux adapter to the target.
+                // On Windows attach already committed, so configuration settles that same exchange.
                 var configuration = await BeginRequestAsync("configurationDone", null, _requestTimeout,
-                    CancellationToken.None, onWriteStarted: stagedLinux ? () => AdmitFrame(canAttach: true) : null).ConfigureAwait(false);
+                    CancellationToken.None, onWriteStarted: stagedLinux ? () => AdmitFrame(canAttach: true) :
+                        () => _attachStreamUncertain = true).ConfigureAwait(false);
                 _attachStreamUncertain = false;
-                DapResponse configurationResponse;
-                try { configurationResponse = await WaitForResponseAsync(configuration, _requestTimeout, CancellationToken.None).ConfigureAwait(false); }
-                catch { _attachStreamUncertain = true; throw; }
+                try
+                {
+                    configurationAccepted = (await configuration.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false)).Success;
+                }
                 finally { RemovePending(configuration); }
-                if (!configurationResponse.Success) throw new InvalidDataException("The debugger refused configurationDone.");
             }
-            DapResponse attachResponse;
-            try { attachResponse = await WaitForResponseAsync(attach, _requestTimeout, CancellationToken.None).ConfigureAwait(false); }
-            catch { _attachStreamUncertain = true; throw; }
+            var attachResponse = await attach.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false);
+            if (!configurationAccepted) throw new InvalidDataException("The debugger refused configurationDone.");
             if (!attachResponse.Success) throw new DapLaunchRefusedException();
             if (!AttachTargetCurrent()) throw new InvalidOperationException("The requested process or its endpoints changed during attach.");
             lock (_stateGate)
@@ -965,18 +972,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    internal Task<bool> DisconnectAttachOnceAsync(CancellationToken cancellationToken)
+    private Task<bool> DisconnectAttachOnceAsync()
     {
-        Task<bool> operation;
         lock (_cleanupGate)
         {
             if (!HasAttachTarget) throw new InvalidOperationException("The provisional attach owner is unavailable.");
             if (_cleanupTask is not null) throw new InvalidOperationException("The provisional attach owner is already being disposed.");
             CloseProviderGrants();
             _attachClosing = true;
-            operation = _attachDisconnect ??= DisconnectAttachCoreAsync();
+            return _attachDisconnect ??= DisconnectAttachCoreAsync();
         }
-        return operation.WaitAsync(cancellationToken);
     }
 
     private async Task<bool> DisconnectAttachCoreAsync()
@@ -984,13 +989,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         Task? handshake;
         lock (_cleanupGate) handshake = _attachHandshake;
         if (handshake is not null) { try { await handshake.ConfigureAwait(false); } catch (Exception) { } }
-        if (!AttachMayHaveDispatched) return false;
+        var replyLifetime = _attachReplyLifetime?.Token ?? CancellationToken.None;
+        if (!AttachMayHaveDispatched || replyLifetime.IsCancellationRequested) return false;
         if (!_attachFrameWritten || _attachStreamUncertain)
             throw new InvalidOperationException("The attach stream outcome is unconfirmed; disconnect was not sent.");
-        _attachStreamUncertain = true;
-        var request = await BeginRequestAsync("disconnect", new { restart = false, terminateDebuggee = false }, _requestTimeout, CancellationToken.None).ConfigureAwait(false);
+        var request = await BeginRequestAsync("disconnect", new { restart = false, terminateDebuggee = false }, _requestTimeout, CancellationToken.None,
+            onWriteStarted: () => _attachStreamUncertain = true).ConfigureAwait(false);
         _attachStreamUncertain = false;
-        try { return (await request.Completion.Task.ConfigureAwait(false)).Success; }
+        try { return (await request.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false)).Success; }
         finally { RemovePending(request); }
     }
 
@@ -5363,6 +5369,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                             try { _processTreeOwnership?.Dispose(); }
                             finally
                             {
+                                _attachReplyLifetime?.Dispose();
                                 _attachTarget?.Dispose();
                                 _linuxAttachTarget?.Dispose();
                             }
@@ -6106,19 +6113,21 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             private bool _terminationRequested;
             private bool _cleaned;
-            private NativeShimStage? _shimStage;
+            private Action? _releaseStage;
             private readonly object _cleanupGate = new();
             private FailedLaunchResources? _failedStreams;
 
             // Called only before this owner is published to recovery.
             internal void TakeFailedHelperStreams(params IDisposable?[] resources) => _failedStreams = new(resources);
 
-            internal void AttachStage(NativeShimStage stage)
+            internal void AttachStage(NativeShimStage stage) => AttachStage(stage.Cleanup);
+
+            internal void AttachStage(Action releaseStage)
             {
                 lock (_cleanupGate)
                 {
-                    if (_cleaned || _shimStage is not null) throw new InvalidOperationException("Failed launch owner cannot accept a stage.");
-                    _shimStage = stage;
+                    if (_cleaned || _releaseStage is not null) throw new InvalidOperationException("Failed launch owner cannot accept a stage.");
+                    _releaseStage = releaseStage;
                 }
             }
 
@@ -6170,8 +6179,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         Thread.Sleep(50);
                     }
                 }
-                _shimStage?.Cleanup();
-                _shimStage = null;
+                _releaseStage?.Invoke();
+                _releaseStage = null;
                 process.Dispose();
                 job.Dispose();
             }

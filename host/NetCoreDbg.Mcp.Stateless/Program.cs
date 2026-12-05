@@ -425,18 +425,20 @@ internal static partial class Program
         private TaskCompletionSource<bool>? _startsDrained;
         private Exception? _startCleanupFailure;
         private readonly record struct CleanupAuthority(bool IsLegacy, string? MuxId);
-        private sealed class PendingStartupResource(Action release)
+        private sealed class PendingStartupResource(Func<Task> release)
         {
-            private readonly object _gate = new();
+            private readonly SemaphoreSlim _gate = new(1, 1);
             private bool _cleaned;
-            internal void Cleanup()
+            internal async Task CleanupAsync()
             {
-                lock (_gate)
+                await _gate.WaitAsync().ConfigureAwait(false);
+                try
                 {
                     if (_cleaned) return;
-                    release();
+                    await release().ConfigureAwait(false);
                     _cleaned = true;
                 }
+                finally { _gate.Release(); }
             }
         }
         private readonly List<PendingStartupResource> _failedStartupResources = [];
@@ -1888,7 +1890,7 @@ internal static partial class Program
                         attachSlot = new SessionSlot(StopTimeout, attached.StopForOwnerAsync,
                             () => DisposeSlotResourcesAsync(attached!, attachBinding!),
                             () => RemoveSlot(attachToken, attached!, attachBinding!, attachSlot!, attachOutput),
-                            () => attached!.RetirePassiveAttachAsync());
+                            attached.RetirePassiveAttachAsync, attached.CloseAttachAdmission);
                         lock (_lifetimeGate)
                         {
                             if (_shutdownRequested) throw new InvalidOperationException("The debug-session registry is shutting down.");
@@ -1923,20 +1925,10 @@ internal static partial class Program
                     catch (Exception exception)
                     {
                         if (exception is DapStartupCleanupException startupCleanup) RecordStartupCleanupException(startupCleanup, new CleanupAuthority(true, muxId));
-                        else if (exception is LinuxClrAttachPipeAdmissionCleanupException fifoCleanup)
-                            RetainStartupResource(fifoCleanup.Lease.Dispose, new CleanupAuthority(true, muxId));
-                        else if (exception is PassiveStockAdapterStageCleanupException stageCleanup)
-                            RetainStartupResource(stageCleanup.Stage.Dispose, new CleanupAuthority(true, muxId));
-                        else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException failedLaunch)
-                            RecordFailedLaunchCleanup(failedLaunch, new CleanupAuthority(true, muxId));
+                        else _ = TryRetainAttachStartupResource(exception, new CleanupAuthority(true, muxId));
                     }
                     finally
                     {
-                        if (!attachSucceeded && attachRegistered)
-                        {
-                            try { _ = attached!.DisconnectAttachOnceAsync(CancellationToken.None); }
-                            catch (Exception) { }
-                        }
                         attachLease?.Dispose();
                         if (!attachSucceeded)
                         {
@@ -2643,7 +2635,7 @@ internal static partial class Program
                         {
                             try
                             {
-                                await Task.Run(owner.Cleanup).ConfigureAwait(false);
+                                await owner.CleanupAsync().ConfigureAwait(false);
                                 lock (_lifetimeGate) { _failedStartupResources.Remove(owner); _failedStartupResourceAuthorities.Remove(owner); }
                             }
                             catch (Exception) { }
@@ -8441,7 +8433,7 @@ internal static partial class Program
             {
                 try
                 {
-                    await Task.Run(owner.Cleanup).ConfigureAwait(false);
+                    await owner.CleanupAsync().ConfigureAwait(false);
                     lock (_lifetimeGate) { _failedStartupResources.Remove(owner); _failedStartupResourceAuthorities.Remove(owner); }
                 }
                 catch (Exception retryFailure) { (retryFailures ??= []).Add(retryFailure); }
@@ -8617,6 +8609,8 @@ internal static partial class Program
             {
                 var state = session.State;
                 if (state.Event is "exited" or "terminated") output.RetirementState = state;
+                if (slot.IsAttached && _ownedSlots.TryGetValue(token, out var owner) && ReferenceEquals(owner.Slot, slot))
+                    _ownedSlots.Remove(token);
                 _slots.TryRemove(new KeyValuePair<string, SessionSlot>(token, slot));
                 _sessions.TryRemove(new KeyValuePair<string, NetCoreDbgSession>(token, session));
                 _nativeSceneBindings.TryRemove(new KeyValuePair<string, NativeSceneSessionBinding>(token, binding));
@@ -8719,11 +8713,10 @@ internal static partial class Program
             }
 
             var unconfirmed = session is not null &&
-                (disposeFailure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException ||
-                 (stopFailure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException && disposeFailure is not null));
+                (IsRetryableOwnerCleanup(disposeFailure) || (disposeFailure is not null && IsRetryableOwnerCleanup(stopFailure)));
             if (unconfirmed) RetainFailedStartOwner(session!, cleanupAuthority);
             var genuine = new[] { stopFailure, bindingFailure, disposeFailure }
-                .Where(static failure => failure is not null and not NetCoreDbgSession.WindowsJobCleanupUnconfirmedException)
+                .Where(static failure => failure is not null && !IsRetryableOwnerCleanup(failure))
                 .Cast<Exception>().ToArray();
             if (genuine.Length != 0) RecordStartCleanupFailure(genuine.Length == 1 ? genuine[0] : new AggregateException(genuine));
             if (unconfirmed)
@@ -8732,13 +8725,19 @@ internal static partial class Program
             if (genuine.Length > 1) throw new AggregateException(genuine);
         }
 
+        private static bool IsRetryableOwnerCleanup(Exception? failure) =>
+            failure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException or NetCoreDbgSession.AttachResourceCleanupUnconfirmedException;
+
         private void RetainShimStage(NativeShimStage stage, CleanupAuthority authority)
         {
             RetainStartupResource(stage.Cleanup, authority);
             ReportProvisioningDiagnostic($"Debugger shim stage cleanup is unconfirmed at {JsonSerializer.Serialize(stage.RootPath)}; retry owner cleanup before removing it.");
         }
 
-        private void RetainStartupResource(Action release, CleanupAuthority authority)
+        private void RetainStartupResource(Action release, CleanupAuthority authority) =>
+            RetainStartupResource(() => Task.Run(release), authority);
+
+        private void RetainStartupResource(Func<Task> release, CleanupAuthority authority)
         {
             var owner = new PendingStartupResource(release);
             lock (_lifetimeGate)
@@ -8750,18 +8749,32 @@ internal static partial class Program
 
         private void RecordStartupCleanupException(DapStartupCleanupException exception, CleanupAuthority authority)
         {
+            _ = TryRetainAttachStartupResource(exception.StartupFailure, authority);
             if (exception.RetainedSession is { } session)
-            {
                 RetainFailedStartOwner(session, authority);
-                return;
-            }
-            foreach (var failure in exception.Flatten().InnerExceptions)
-                if (failure is LinuxClrAttachPipeAdmissionCleanupException fifo)
-                    RetainStartupResource(fifo.Lease.Dispose, authority);
-                else if (failure is PassiveStockAdapterStageCleanupException stage)
-                    RetainStartupResource(stage.Stage.Dispose, authority);
-            if (exception.CleanupFailure is not (LinuxClrAttachPipeAdmissionCleanupException or PassiveStockAdapterStageCleanupException))
+            else if (!TryRetainAttachStartupResource(exception.CleanupFailure, authority))
                 RecordStartCleanupFailure(exception);
+        }
+
+        private bool TryRetainAttachStartupResource(Exception failure, CleanupAuthority authority)
+        {
+            switch (failure)
+            {
+                case LinuxClrAttachPipeAdmissionCleanupException fifo:
+                    RetainStartupResource(fifo.Lease.Dispose, authority);
+                    return true;
+                case PassiveStockAdapterStageCleanupException stage:
+                    RetainStartupResource(stage.Stage.Dispose, authority);
+                    return true;
+                case NetCoreDbgSession.UnadoptedAttachCleanupException unadopted:
+                    RetainStartupResource(unadopted.Retry, authority);
+                    return true;
+                case NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException launch:
+                    RecordFailedLaunchCleanup(launch, authority);
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         private void RecordFailedLaunchCleanup(NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException exception, CleanupAuthority authority)
@@ -8806,6 +8819,7 @@ internal static partial class Program
             private readonly Func<ValueTask> _dispose;
             private readonly Action _remove;
             private readonly Func<Task>? _attachDrain;
+            private readonly Action? _closeAttachAdmission;
             private readonly CancellationTokenSource _abort = new();
             private CancellationTokenRegistration? _cancellationRegistration;
             private CancellationToken _externalCloseCancellation;
@@ -8821,13 +8835,14 @@ internal static partial class Program
                 TimeSpan drainTimeout,
                 Func<CancellationToken, Task> stop,
                 Func<ValueTask> dispose,
-                Action remove, Func<Task>? attachDrain = null)
+                Action remove, Func<Task>? attachDrain = null, Action? closeAttachAdmission = null)
             {
                 _drainTimeout = drainTimeout;
                 _stop = stop;
                 _dispose = dispose;
                 _remove = remove;
                 _attachDrain = attachDrain;
+                _closeAttachAdmission = closeAttachAdmission;
             }
 
             internal bool IsClosing { get { lock (_gate) return _closed; } }
@@ -8868,6 +8883,7 @@ internal static partial class Program
                         return _closeTask;
                     }
 
+                    _closeAttachAdmission?.Invoke();
                     _closed = true;
                     drained = _leases == 0
                         ? Task.CompletedTask
