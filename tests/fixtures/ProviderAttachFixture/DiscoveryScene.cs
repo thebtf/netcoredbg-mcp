@@ -477,6 +477,16 @@ internal sealed class DiscoveryScene
                 if (_virtualGrid is null) return Refuse("virtual grid scene not enabled");
                 _virtualGrid.Replace(command.Sequence);
                 return true;
+            case DiscoveryContract.ReplaceVirtualGridLaterRow:
+                return _virtualGrid?.ReplaceLaterRow(command.Sequence) == true
+                    || Refuse("no original later virtual grid row");
+            case DiscoveryContract.RestoreVirtualGridLaterRow:
+                return _virtualGrid?.RestoreLaterRow() == true || Refuse("no replaced later virtual grid row");
+            case DiscoveryContract.WrapVirtualGrid:
+                return _virtualGrid?.Wrap() == true || Refuse("no unwrapped virtual grid");
+            case DiscoveryContract.ReplaceVirtualGridScope:
+                return _virtualGrid?.ReplaceScope(command.Sequence) == true
+                    || Refuse("no original virtual grid scope");
             case DiscoveryContract.SnapshotSample:
                 return _snapshotScene is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:
@@ -774,6 +784,10 @@ internal sealed class DiscoveryScene
             observation["virtualGrid"] = _virtualGrid.Observe();
             if (_virtualGrid.Replacement is { } replacement)
                 observation["virtualGridReplacement"] = replacement.DeepClone();
+            if (_virtualGrid.LaterRowReplacement is { } laterRow)
+                observation["virtualGridLaterRowReplacement"] = laterRow.DeepClone();
+            if (_virtualGrid.ScopeReplacement is { } scope)
+                observation["virtualGridScopeReplacement"] = scope.DeepClone();
         }
         if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
         if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;

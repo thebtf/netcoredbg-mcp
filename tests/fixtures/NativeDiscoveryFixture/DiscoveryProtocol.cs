@@ -75,6 +75,10 @@ public static class DiscoveryContract
     public const string VirtualGridVariable = "NATIVE_DISCOVERY_VIRTUAL_GRID";
     public const string VirtualGridSample = "virtual-grid-sample";
     public const string ReplaceVirtualGrid = "replace-virtual-grid";
+    public const string ReplaceVirtualGridLaterRow = "replace-virtual-grid-later-row";
+    public const string RestoreVirtualGridLaterRow = "restore-virtual-grid-later-row";
+    public const string WrapVirtualGrid = "wrap-virtual-grid";
+    public const string ReplaceVirtualGridScope = "replace-virtual-grid-scope";
     public const string Exit = "exit";
 
     /// <summary>
@@ -602,6 +606,10 @@ public static class DiscoveryCommands
         DiscoveryContract.SnapshotRestore,
         DiscoveryContract.VirtualGridSample,
         DiscoveryContract.ReplaceVirtualGrid,
+        DiscoveryContract.ReplaceVirtualGridLaterRow,
+        DiscoveryContract.RestoreVirtualGridLaterRow,
+        DiscoveryContract.WrapVirtualGrid,
+        DiscoveryContract.ReplaceVirtualGridScope,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
         DiscoveryContract.FocusControlA,

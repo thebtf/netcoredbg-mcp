@@ -22,11 +22,13 @@ internal static partial class Program
             var action = args["action"].GetString()!;
             var start = GridIndex(args, "start_index");
             var end = GridIndex(args, "end_index");
-            if (NativeUiGridContract.Refusal(action, arguments, start, end) is { } refusal)
+            var rowIndex = GridIndex(args, "row_index");
+            if (NativeUiGridContract.Refusal(action, arguments, start, end, rowIndex) is { } refusal)
                 return LegacyResponse(refusal, state);
             if (arguments["identity"] is JsonObject identity)
                 arguments["identity"] = NormalizeGridIdentity(identity);
-            observation = NativeUiGridContract.Observation(action, arguments, start, end);
+            observation = NativeUiGridContract.Observation(action, arguments, start, end, rowIndex,
+                GridIndex(args, "max_scrolls"), GridIndex(args, "scroll_settle_ms"));
             return null;
         }
 
@@ -60,11 +62,11 @@ internal static partial class Program
             if (!current() || (scope.Window ?? scope.InitialStateWindow?.Window) is not { } selected)
                 return LegacyError("The selected window is no longer observable.", state);
 
-            if (NativeUiGridContract.IsRangeCommand(observation))
+            if (NativeUiGridContract.TryGetWriteKind(observation, out var kind))
             {
-                var command = new UiActionRequest(UiActionKind.GridRange, null, null, null, null, null, GridRange: observation);
-                var reply = await binding.ActAsync(UiActionKind.GridRange, command, current, token, selected).ConfigureAwait(false);
-                if (LegacyActionCompletionIssue(UiActionKind.GridRange, reply, current(), state) is { } issue) return issue;
+                var command = new UiActionRequest(kind, null, null, null, null, null, GridRequest: observation);
+                var reply = await binding.ActAsync(kind, command, current, token, selected).ConfigureAwait(false);
+                if (LegacyActionCompletionIssue(kind, reply, current(), state) is { } issue) return issue;
                 var status = NativeUiActionContract.ReadStatus(reply);
                 if ((status is "succeeded" or "blocked") && reply["result"] is JsonObject selection)
                 {

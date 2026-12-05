@@ -100,8 +100,6 @@ public sealed class NativeUiGridContractTests
     }
 
     [Theory]
-    [InlineData("ensure_visible")]
-    [InlineData("select_row")]
     [InlineData("click_row")]
     [InlineData("right_click_row")]
     [InlineData("double_click_row")]
@@ -113,6 +111,22 @@ public sealed class NativeUiGridContractTests
         Assert.Equal("BLOCKED", (string?)result!["status"]);
         Assert.Equal(action, (string?)result["canonical_action"]);
         Assert.False(BridgeAccepts(new JsonObject { ["action"] = action, ["automation_id"] = "Grid" }));
+    }
+
+    [Theory]
+    [InlineData("select_range")]
+    [InlineData("select_row")]
+    [InlineData("ensure_visible")]
+    public void AGridWriteNeverDropsXPathAndMutatesTheFirstGrid(string action)
+    {
+        var args = Parse($$"""{"action":"{{action}}","xpath":"//*[@AutomationId='OtherGrid']","row_index":0,"start_index":0,"end_index":0}""");
+        var (refused, request) = Admit(args);
+        Assert.Null(request);
+        Assert.Equal("BLOCKED", (string?)refused!["status"]);
+        args["automation_id"] = JsonSerializer.SerializeToElement("Orders");
+        var (mixed, mixedRequest) = Admit(args);
+        Assert.Null(mixedRequest);
+        Assert.Equal("BLOCKED", (string?)mixed!["status"]);
     }
 
     [Fact]

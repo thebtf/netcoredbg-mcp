@@ -48,7 +48,7 @@ internal static class NativeUiGridContract
     private static bool IsReadAction(string action) => action is
         "visible_rows" or "snapshot" or "selected_rows" or "get_state" or "assert_range" or "viewport";
 
-    internal static JsonObject? Refusal(string action, JsonObject args, long? start, long? end)
+    internal static JsonObject? Refusal(string action, JsonObject args, long? start, long? end, long? rowIndex)
     {
         if (string.IsNullOrEmpty(Text(args, "automation_id")) && string.IsNullOrEmpty(Text(args, "name")) &&
             string.IsNullOrEmpty(Text(args, "control_type")) && string.IsNullOrEmpty(Text(args, "root_id")) &&
@@ -67,6 +67,12 @@ internal static class NativeUiGridContract
             };
 
         var canonical = CanonicalAction(action);
+        if (IsWriteAction(canonical) && !HasEffectiveWriteSelector(args))
+            return WithActions(new JsonObject
+            {
+                ["status"] = "BLOCKED",
+                ["reason"] = "grid writes need an effective grid selector and do not support XPath",
+            }, action);
         if (canonical == "viewport" && args["expect"] is JsonObject expect)
         {
             var unsupported = expect.Select(static pair => pair.Key).Where(static key => key != ViewportExpectation)
@@ -90,8 +96,16 @@ internal static class NativeUiGridContract
                 }, action);
         }
 
+        if (canonical is "ensure_visible" or "select_row" or "click_row" or "right_click_row" or "double_click_row")
+        {
+            var key = Text(args, "row_key");
+            if (rowIndex is null && string.IsNullOrEmpty(key))
+                return RowRefusal(action, rowIndex, key, missing: true);
+            if (rowIndex is < 0 or > int.MaxValue)
+                return RowRefusal(action, rowIndex, key, missing: false);
+        }
         if (canonical is not ("assert_range" or "select_range"))
-            return IsReadAction(canonical) ? null : WithActions(new JsonObject
+            return IsReadAction(canonical) || IsWriteAction(canonical) ? null : WithActions(new JsonObject
             {
                 ["status"] = "BLOCKED",
                 ["reason"] = "grid action is not available through the owned provider",
@@ -113,16 +127,27 @@ internal static class NativeUiGridContract
         };
     }
 
-    internal static JsonObject Observation(string action, JsonObject args, long? start, long? end)
+    private static JsonObject RowRefusal(string action, long? index, string? key, bool missing) => WithActions(new JsonObject
+    {
+        ["status"] = "BLOCKED",
+        ["reason"] = missing ? "grid row request missing" : "grid row is not visible",
+        ["requested"] = new JsonObject { ["row_index"] = index, ["row_key"] = key },
+        ["accepted"] = new JsonObject { ["row"] = missing ? "visible row_index or row_key" : "currently visible row index or unique row key" },
+        ["next_step"] = missing ? "Provide row_index for a visible logical row or row_key for a unique visible row identity."
+            : "Scroll the grid or choose a currently visible row before acting.",
+    }, action);
+
+    internal static JsonObject Observation(string action, JsonObject args, long? start, long? end, long? rowIndex,
+        long? maxScrolls, long? scrollSettle)
     {
         var canonical = CanonicalAction(action);
         var observation = new JsonObject { ["action"] = canonical };
         foreach (var key in new[] { "automation_id", "name", "control_type", "root_id" })
             if (Text(args, key) is { Length: > 0 } text) observation[key] = text;
         // ResolveGrid never applies XPath. It counts for the public selector check but does not narrow the grid search.
-        if ((canonical is "snapshot" or "selected_rows" or "get_state" or "select_range") && args["columns"] is { } columns)
+        if ((canonical is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && args["columns"] is { } columns)
             observation["columns"] = columns.DeepClone();
-        if ((canonical is "get_state" or "viewport") && args["identity"] is { } identity)
+        if ((canonical is "get_state" or "viewport" or "ensure_visible" or "select_row") && args["identity"] is { } identity)
             observation["identity"] = identity.DeepClone();
         if (canonical == "viewport")
         {
@@ -131,6 +156,15 @@ internal static class NativeUiGridContract
             if (args["expect"] is JsonObject expect && expect[ViewportExpectation] is JsonValue flag &&
                 flag.TryGetValue<bool>(out var required) && required)
                 observation["expect"] = new JsonObject { [ViewportExpectation] = true };
+        }
+        if (canonical is "ensure_visible" or "select_row")
+        {
+            if (rowIndex is long index) observation["row_index"] = (int)index;
+            if (Text(args, "row_key") is { } key) observation["row_key"] = key;
+            if (maxScrolls is long max) observation["max_scrolls"] = (int)Math.Clamp(max, 0, 250);
+            if (scrollSettle is long settle) observation["scroll_settle_ms"] = (int)Math.Clamp(settle, 0, 2_000);
+            if (canonical == "select_row" && args["ensure_visible"] is JsonValue flag && flag.TryGetValue<bool>(out var reveal) && reveal)
+                observation["ensure_visible"] = true;
         }
         if (canonical is "assert_range" or "select_range")
         {
@@ -143,21 +177,44 @@ internal static class NativeUiGridContract
     internal static bool IsReadObservation(JsonObject arguments) =>
         Text(arguments, "action") is { } action && IsReadAction(action) && ValidProviderArguments(arguments, action);
 
-    internal static bool IsRangeCommand(JsonObject arguments) =>
-        Text(arguments, "action") == "select_range" && ValidProviderArguments(arguments, "select_range");
+    private static bool IsWriteAction(string action) => action is "select_range" or "ensure_visible" or "select_row";
+
+    private static bool HasEffectiveWriteSelector(JsonObject args) => string.IsNullOrEmpty(Text(args, "xpath")) &&
+        (!string.IsNullOrWhiteSpace(Text(args, "automation_id")) || !string.IsNullOrWhiteSpace(Text(args, "name")) ||
+         !string.IsNullOrWhiteSpace(Text(args, "control_type")) || !string.IsNullOrWhiteSpace(Text(args, "root_id")));
+
+    internal static bool TryGetWriteKind(JsonObject arguments, out UiActionKind kind)
+    {
+        kind = Text(arguments, "action") switch
+        {
+            "select_range" => UiActionKind.GridRange,
+            "ensure_visible" => UiActionKind.GridVisibility,
+            "select_row" => UiActionKind.GridSingle,
+            _ => default,
+        };
+        return NativeUiActionContract.IsGridAction(kind) && HasEffectiveWriteSelector(arguments) &&
+            ValidProviderArguments(arguments, Text(arguments, "action")!);
+    }
 
     private static bool ValidProviderArguments(JsonObject arguments, string action)
     {
         if (action is ("assert_range" or "select_range") && (!TryIndex(arguments["start_index"], out var start) ||
             !TryIndex(arguments["end_index"], out var end) || start < 0 || end < start)) return false;
+        var byRow = action is "ensure_visible" or "select_row";
+        if (byRow && arguments["row_index"] is null && string.IsNullOrEmpty(Text(arguments, "row_key"))) return false;
         return arguments.All(pair => pair.Key switch
         {
             "action" => true,
             "automation_id" or "name" or "control_type" or "root_id" =>
                 pair.Value is JsonValue value && value.TryGetValue<string>(out var text) && text.Length != 0,
-            "columns" => (action is "snapshot" or "selected_rows" or "get_state" or "select_range") && pair.Value is JsonArray columns &&
+            "columns" => (action is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && pair.Value is JsonArray columns &&
                 columns.All(static column => column is JsonValue item && item.TryGetValue<string>(out _)),
-            "identity" => action is "get_state" or "viewport" && pair.Value is JsonObject,
+            "identity" => (byRow || action is "get_state" or "viewport") && pair.Value is JsonObject,
+            "row_index" => byRow && TryIndex(pair.Value, out var row) && row >= 0,
+            "row_key" => byRow && pair.Value is JsonValue key && key.TryGetValue<string>(out _),
+            "max_scrolls" => byRow && TryIndex(pair.Value, out var maximum) && maximum is >= 0 and <= 250,
+            "scroll_settle_ms" => byRow && TryIndex(pair.Value, out var settle) && settle is >= 0 and <= 2_000,
+            "ensure_visible" => action == "select_row" && pair.Value is JsonValue reveal && reveal.TryGetValue<bool>(out var revealRow) && revealRow,
             "phase" or "probe_name" => action == "viewport" && pair.Value is JsonValue textValue && textValue.TryGetValue<string>(out _),
             "expect" => action == "viewport" && pair.Value is JsonObject { Count: 1 } expected &&
                 expected[ViewportExpectation] is JsonValue requested && requested.TryGetValue<bool>(out var preserve) && preserve,

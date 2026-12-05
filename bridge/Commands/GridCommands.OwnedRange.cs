@@ -58,6 +58,8 @@ public static partial class GridCommands
         try
         {
             var columns = ReadColumns(request);
+            if (!gridCurrent() || !CurrentOwnedRange(grid, newScope(), range, out _) || !gridCurrent())
+                return Changed();
             for (var offset = 0; offset < range.Rows.Length; offset++)
             {
                 var scope = newScope();

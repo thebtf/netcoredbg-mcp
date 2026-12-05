@@ -162,7 +162,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, incl
     if include_viewport:
         await viewport_proof(wire, recorder)
     if side == "candidate":
-        for action in ("ensure_visible", "select_row", "click_row", "right_click_row", "double_click_row"):
+        for action in ("click_row", "right_click_row", "double_click_row"):
             refusal = await call(wire, TOOL, {"action": action, "automation_id": GRID, "row_index": 120,
                                 "start_index": 0, "end_index": 0, "ensure_visible": True})
             action_body(refusal, action, action, "BLOCKED")

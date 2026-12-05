@@ -52,19 +52,23 @@ public static partial class GridCommands
 
         var scan = ScanForRowWithBoundedScroll(
             grid,
-            automation,
-            columns,
-            headers,
             rowIndex,
             rowKey,
             maxScrolls,
-            settleMs);
+            (phase, step) => SearchCurrentRows(grid, automation, columns, headers, rowIndex, rowKey, phase, step),
+            (pattern, amount) => amount is { } scroll
+                ? ScrollOneViewport(pattern, scroll, settleMs)
+                : TryScrollToVerticalStart(pattern, settleMs));
         if (scan.Blocked is not null)
             return scan.Blocked;
         if (scan.Match is not null)
             return CompleteEnsureVisible(grid, scan.Match, alreadyVisible: false, scan.Attempts);
 
-        return new JsonObject
+        return EnsureVisibleScanMiss(rowIndex, rowKey, maxScrolls, scan.Attempts);
+    }
+
+    private static JsonObject EnsureVisibleScanMiss(int? rowIndex, string? rowKey, int maxScrolls, JsonArray attempts) =>
+        new()
         {
             ["status"] = "BLOCKED",
             ["reason"] = "grid row identity is not present after bounded scroll scan",
@@ -74,10 +78,9 @@ public static partial class GridCommands
                 ["row"] = "unique DataGrid row identity discoverable through bounded scroll scan",
                 ["max_scrolls"] = maxScrolls
             },
-            ["attempts"] = scan.Attempts,
+            ["attempts"] = attempts,
             ["next_step"] = "Use a DataGrid that exposes the requested row through UIA row evidence, increase max_scrolls, or provide a visible setup step."
         };
-    }
 
     private sealed record RowMatch(AutomationElement Element, JsonObject Row);
 
@@ -122,13 +125,11 @@ public static partial class GridCommands
 
     private static RowSearchResult ScanForRowWithBoundedScroll(
         AutomationElement grid,
-        UIA3Automation automation,
-        List<string> columns,
-        List<string> headers,
         int? rowIndex,
         string? rowKey,
         int maxScrolls,
-        int settleMs)
+        Func<string, int, RowSearchResult> search,
+        Func<IScrollPattern, ScrollAmount?, bool> move)
     {
         var attempts = new JsonArray();
         if (!grid.Patterns.Scroll.TryGetPattern(out var scrollPattern))
@@ -168,23 +169,12 @@ public static partial class GridCommands
                 attempts);
         }
 
-        var currentScan = ScanDownward(
-            grid,
-            automation,
-            scrollPattern,
-            columns,
-            headers,
-            rowIndex,
-            rowKey,
-            attempts,
-            "current_downward",
-            maxScrolls,
-            settleMs,
+        var currentScan = ScanDownward(scrollPattern, attempts, "current_downward", maxScrolls, search, move,
             out var currentDownwardScrolls);
         if (currentScan.Blocked is not null || currentScan.Match is not null)
             return currentScan;
 
-        var rewound = TryScrollToVerticalStart(scrollPattern, settleMs);
+        var rewound = move(scrollPattern, null);
         attempts.Add(new JsonObject
         {
             ["phase"] = "rewind_to_start",
@@ -195,7 +185,7 @@ public static partial class GridCommands
         var rewindLimit = maxScrolls + currentDownwardScrolls;
         for (var rewindStep = 0; !rewound && rewindStep < rewindLimit; rewindStep++)
         {
-            if (!ScrollOneViewport(scrollPattern, ScrollAmount.LargeDecrement, settleMs))
+            if (!move(scrollPattern, ScrollAmount.LargeDecrement))
                 break;
             var percent = SafeVerticalScrollPercent(scrollPattern);
             rewound = percent is not null && percent.Value <= ScrollPercentEpsilon;
@@ -213,47 +203,22 @@ public static partial class GridCommands
                 attempts);
         }
 
-        return ScanDownward(
-            grid,
-            automation,
-            scrollPattern,
-            columns,
-            headers,
-            rowIndex,
-            rowKey,
-            attempts,
-            "rewound_downward",
-            maxScrolls,
-            settleMs,
-            out _);
+        return ScanDownward(scrollPattern, attempts, "rewound_downward", maxScrolls, search, move, out _);
     }
 
     private static RowSearchResult ScanDownward(
-        AutomationElement grid,
-        UIA3Automation automation,
         IScrollPattern scrollPattern,
-        List<string> columns,
-        List<string> headers,
-        int? rowIndex,
-        string? rowKey,
         JsonArray attempts,
         string phase,
         int maxScrolls,
-        int settleMs,
+        Func<string, int, RowSearchResult> search,
+        Func<IScrollPattern, ScrollAmount?, bool> move,
         out int scrollsMoved)
     {
         scrollsMoved = 0;
         for (var step = 0; step <= maxScrolls; step++)
         {
-            var result = SearchCurrentRows(
-                grid,
-                automation,
-                columns,
-                headers,
-                rowIndex,
-                rowKey,
-                phase,
-                step);
+            var result = search(phase, step);
             AppendAttempts(attempts, result.Attempts);
             if (result.Blocked is not null)
                 return new RowSearchResult(null, result.Blocked, attempts);
@@ -261,7 +226,7 @@ public static partial class GridCommands
                 return new RowSearchResult(result.Match, null, attempts);
             if (step >= maxScrolls)
                 break;
-            if (!ScrollOneViewport(scrollPattern, ScrollAmount.LargeIncrement, settleMs))
+            if (!move(scrollPattern, ScrollAmount.LargeIncrement))
                 break;
             scrollsMoved++;
         }
@@ -340,23 +305,21 @@ public static partial class GridCommands
         List<string> headers,
         string phase,
         int scrollStep,
-        List<RowMatch> matches)
-    {
-        return new JsonObject
+        List<RowMatch> matches) => ScanAttempt(grid, phase, scrollStep, rows.Length,
+            rows.Length > 0 ? BuildRow(rows[0], 0, columns, headers) : null,
+            rows.Length > 0 ? BuildRow(rows[^1], rows.Length - 1, columns, headers) : null, matches);
+
+    private static JsonObject ScanAttempt(AutomationElement grid, string phase, int scrollStep, int rowCount,
+        JsonObject? first, JsonObject? last, List<RowMatch> matches) => new()
         {
             ["phase"] = phase,
             ["scroll_step"] = scrollStep,
-            ["visible_count"] = rows.Length,
-            ["first_row"] = rows.Length > 0
-                ? CompactRow(BuildRow(rows[0], 0, columns, headers))
-                : null,
-            ["last_row"] = rows.Length > 0
-                ? CompactRow(BuildRow(rows[^1], rows.Length - 1, columns, headers))
-                : null,
+            ["visible_count"] = rowCount,
+            ["first_row"] = first is null ? null : CompactRow(first),
+            ["last_row"] = last is null ? null : CompactRow(last),
             ["matches"] = CompactRows(matches),
             ["vertical_scroll_percent"] = ScrollPercent(grid)
         };
-    }
 
     private static double? ScrollPercent(AutomationElement grid)
     {
@@ -415,7 +378,11 @@ public static partial class GridCommands
                 "Use a DataGrid row that supports UIA ScrollItemPattern or a provider that exposes visible row bounds.");
         }
 
-        return new JsonObject
+        return EnsureVisibleSuccess(match, alreadyVisible, usedScrollItem, attempts);
+    }
+
+    private static JsonObject EnsureVisibleSuccess(RowMatch match, bool alreadyVisible, bool usedScrollItem, JsonArray attempts) =>
+        new()
         {
             ["status"] = "PASS",
             ["already_visible"] = alreadyVisible,
@@ -425,7 +392,6 @@ public static partial class GridCommands
             ["row"] = match.Row.DeepClone(),
             ["attempts"] = attempts
         };
-    }
 
     private static bool RowIntersectsGridBounds(AutomationElement grid, AutomationElement row)
     {

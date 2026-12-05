@@ -9,7 +9,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private static ToolOutcome ObserveGrid(int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
     {
         var grid = ResolveOwnedGrid(pid, windows, scope, arguments, out var current, out var readScope,
-            out var refusal, out var error);
+            out _, out var refusal, out var error);
         if (refusal is not null) return ToolOutcome.Refused(refusal);
         if (grid is null) return ToolOutcome.Failed(error!);
         if (!current!()) return ToolOutcome.Refused(RefusedTargetChanged);
@@ -22,10 +22,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
     internal static AutomationElement? ResolveOwnedGrid(int pid, List<AutomationElement> windows, WindowScope scope,
         JsonObject arguments, out Func<bool>? current, out GridCommands.GridReadScope? readScope,
-        out string? refusal, out string? error)
+        out int[]? searchRootId, out string? refusal, out string? error, bool forMutation = false)
     {
         current = null;
         readScope = null;
+        searchRootId = null;
         refusal = ResolveSearchRoot(scope, GridSelectorText(arguments, "root_id"), pid, windows, out var root, out error,
             releasedFocusError: true);
         if (refusal is not null || error is not null) return null;
@@ -39,7 +40,17 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var automationId = GridSelectorText(arguments, "automation_id");
         var name = GridSelectorText(arguments, "name");
         var boundary = new NativeRootBoundary(windows, scope.Root);
-        var grid = FirstBoundMatch(root, automationId, name, controlType, pid, boundary, DiscoveryWalk.For(windows.Count));
+        AutomationElement? grid;
+        try
+        {
+            grid = FirstBoundMatch(root, automationId, name, controlType, pid, boundary, DiscoveryWalk.For(windows.Count),
+                requireUnique: forMutation, requireReadable: forMutation);
+        }
+        catch (System.Reflection.AmbiguousMatchException)
+        {
+            refusal = NativeUiActionContract.RefusedAmbiguous;
+            return null;
+        }
         if (grid is null)
         {
             error = GridTargetNotFound;
@@ -47,8 +58,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
         readScope = new GridCommands.GridReadScope(pid, boundary, windows.Count);
         var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(grid);
+        var originalScope = NativeUiInvokeCommand.ReadRuntimeId(root);
+        searchRootId = originalScope;
         bool OtherRoot(AutomationElement element) => !boundary.IsContentOfRoot(element);
-        current = () => ScopedDiscoveryXPath.WithinRoot(root, scope.Root, pid, OtherRoot) &&
+        current = () => NativeUiInvokeCommand.ReadRuntimeId(root).AsSpan().SequenceEqual(originalScope) &&
+            ScopedDiscoveryXPath.WithinRoot(root, scope.Root, pid, OtherRoot) &&
             ScopedDiscoveryXPath.WithinRoot(grid, root, pid, OtherRoot) &&
             NativeUiInvokeCommand.ReadRuntimeId(grid).AsSpan().SequenceEqual(runtimeId) &&
             MatchesBoundSelector(grid, automationId, name, controlType);

@@ -1,0 +1,123 @@
+import asyncio
+
+import pytest
+
+from .native_grid_stale_consumer import (
+    GRID, REFUSAL, SCOPE, commit_with_immediate_sample, scope_tree_ids, verify_commit, verify_later_row_identity,
+    verify_no_mutation, verify_scope_identity,
+)
+
+
+def test_first_row_selection_fails_before_a_settled_sample_can_hide_it():
+    before = {"automationId": GRID, "gridInstance": 1, "rowCount": 160, "selectionChanges": 0,
+              "selectedRowNames": [], "detachedSelection": None,
+              "anchor": {"rowIndex": 0, "name": "Virtual row 0", "containerMatchesItem": True, "containerId": 11},
+              "target": {"rowIndex": 120, "name": "Virtual row 120", "containerMatchesItem": False, "containerId": None}}
+    steps = []
+
+    async def exchange(stage, _request):
+        steps.append(stage)
+        return {"status": "unknown"}
+
+    async def sample(label):
+        steps.append(label)
+        return {"virtualGrid": {**before, "selectionChanges": 1, "selectedRowNames": ["Virtual row 1"]}}
+
+    with pytest.raises(ValueError, match="selection-change counter"):
+        asyncio.run(commit_with_immediate_sample(exchange, [42, 43], sample, before))
+    assert steps == ["commit", "afterCommit"]
+
+
+@pytest.mark.parametrize(("grid_id", "row_count", "first_container", "visible", "later_name", "message"), [
+    ([42, 43], 160, 8, True, "Virtual row 2 replacement", None),
+    ([42, 44], 160, 8, True, "Virtual row 2 replacement", "grid identity or row count"),
+    ([42, 43], 159, 8, True, "Virtual row 2 replacement", "grid identity or row count"),
+    ([42, 43], 160, 9, True, "Virtual row 2 replacement", "unchanged and visible"),
+    ([42, 43], 160, 8, False, "Virtual row 2 replacement", "unchanged and visible"),
+    ([42, 43], 160, 8, True, "Virtual row 2", "not replaced by a visible row"),
+])
+def test_later_row_control_requires_same_grid_and_unchanged_visible_first_row(
+    grid_id, row_count, first_container, visible, later_name, message,
+):
+    first = {"name": "Virtual row 1", "containerId": 8, "visibleInViewport": True}
+    later = {"name": "Virtual row 2", "automationId": "VirtualRow2", "visibleInViewport": True}
+    before = {"gridInstance": 1, "rowCount": 160, "rangeRows": [first, later]}
+    after = {**before, "rowCount": row_count, "rangeRows": [
+        {**first, "containerId": first_container, "visibleInViewport": visible},
+        {**later, "name": later_name, "automationId": "VirtualRow2Replacement"},
+    ]}
+    if message is None:
+        verify_later_row_identity(before, after, [42, 43], grid_id)
+    else:
+        with pytest.raises(ValueError, match=message):
+            verify_later_row_identity(before, after, [42, 43], grid_id)
+
+
+def test_scope_observation_rejects_grid_outside_the_named_scope():
+    process = {"processId": 7, "processIdentity": "process_7_start_28"}
+    expected = {"hwnd": "2", "rootRuntimeId": [42, 1]}
+    tree = {
+        "kind": "ui_window_tree", "process": process, "window": {"hwnd": "2", "runtimeId": [42, 1]},
+        "nodes": [
+            {"nodeId": 0, "parentId": None, "automationId": "Window", "runtimeId": [42, 1]},
+            {"nodeId": 1, "parentId": 0, "automationId": SCOPE, "runtimeId": [42, 2]},
+            {"nodeId": 2, "parentId": 0, "automationId": GRID, "runtimeId": [42, 3]},
+        ],
+    }
+    with pytest.raises(ValueError, match="not under the observed public root_id"):
+        scope_tree_ids(tree, process, expected)
+
+
+@pytest.mark.parametrize(("reply", "changes", "selected", "message"), [
+    (REFUSAL, 4, [], None),
+    ({"status": "succeeded", "result": {"status": "BLOCKED", "selection_mutated": False}}, 4, [], None),
+    ({"status": "unknown"}, 4, [], "no-mutation rejection"),
+    ({"status": "succeeded", "result": {"status": "OK", "selection_mutated": False}}, 4, [], "no-mutation rejection"),
+    ({"status": "succeeded", "result": {"status": "BLOCKED", "selection_mutated": 0}}, 4, [], "no-mutation rejection"),
+    (REFUSAL, 5, [], "selection-change counter"),
+    (REFUSAL, 4, ["Virtual row 1"], "selected rows"),
+])
+def test_later_row_commit_requires_immediate_denial_and_zero_effect(reply, changes, selected, message):
+    before = {"selectionChanges": 4, "selectedRowNames": [], "detachedSelection": None}
+    after = {**before, "selectionChanges": changes, "selectedRowNames": selected}
+    if message is None:
+        verify_no_mutation(reply, before, after)
+    else:
+        with pytest.raises(ValueError, match=message):
+            verify_no_mutation(reply, before, after)
+
+
+@pytest.mark.parametrize(("new_scope", "new_grid", "message"), [
+    ([42, 2], [42, 3], None),
+    ([42, 1], [42, 3], "different UIA scope"),
+    ([42, 2], [42, 4], "same Grid UIA"),
+])
+def test_scope_control_does_not_qualify_a_changed_grid_or_reused_scope(new_scope, new_grid, message):
+    before = ([42, 1], [42, 3])
+    after = (new_scope, new_grid)
+    if message is None:
+        verify_scope_identity(before, after, [42, 3], new_grid)
+    else:
+        with pytest.raises(ValueError, match=message):
+            verify_scope_identity(before, after, [42, 3], new_grid)
+
+
+@pytest.mark.parametrize(("replacement_id", "echo", "reply", "settled", "message"), [
+    ([42, 102], [42, 101], {"status": "refused", "code": "UI_ACTION_TARGET_CHANGED"}, {}, None),
+    ([42, 101], [42, 101], {"status": "refused", "code": "UI_ACTION_TARGET_CHANGED"}, {}, "different grid runtime identity"),
+    ([42, 102], [42, 102], {"status": "refused", "code": "UI_ACTION_TARGET_CHANGED"}, {}, "exact old identity"),
+    ([42, 102], [42, 101], {"status": "unknown"}, {}, "authenticated stale-target refusal"),
+    ([42, 102], [42, 101], {"status": "refused", "code": "INVALID_TOOL_ARGUMENTS"}, {}, "authenticated stale-target refusal"),
+    ([42, 102], [42, 101], {"status": "refused", "code": "UI_ACTION_TARGET_CHANGED"}, {"selectionChanges": 2}, "receiver changed"),
+    ([42, 102], [42, 101], {"status": "refused", "code": "UI_ACTION_TARGET_CHANGED"}, {"detachedSelection": ["Virtual row 1"]}, "receiver changed"),
+    ([42, 102], [42, 101], {"status": "refused", "code": "UI_ACTION_TARGET_CHANGED"}, {"gridInstance": 3}, "receiver changed"),
+])
+def test_stale_commit_rejects_inconclusive_or_effectful_receipts(replacement_id, echo, reply, settled, message):
+    replacement = {"gridInstance": 2, "selectionChanges": 0, "selectedRowNames": [], "detachedSelection": []}
+    args = ([42, 101], replacement_id, {"operation": "action", "elementRuntimeId": echo}, reply,
+            replacement, replacement.copy(), {**replacement, **settled})
+    if message is None:
+        verify_commit(*args)
+    else:
+        with pytest.raises(ValueError, match=message):
+            verify_commit(*args)

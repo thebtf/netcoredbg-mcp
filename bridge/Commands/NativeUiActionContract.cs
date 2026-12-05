@@ -15,6 +15,8 @@ internal enum UiActionKind
     Realize,
     FileDialog,
     GridRange,
+    GridVisibility,
+    GridSingle,
 }
 
 /// <summary>
@@ -273,7 +275,7 @@ internal static class NativeUiActionContract
         UiActionKind.SelectItems => ToolSelectItems,
         UiActionKind.Realize => ToolRealize,
         UiActionKind.FileDialog => ToolFileDialog,
-        UiActionKind.GridRange => NativeUiGridContract.ToolGrid,
+        UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle => NativeUiGridContract.ToolGrid,
         _ => ToolCollapse,
     };
 
@@ -287,6 +289,8 @@ internal static class NativeUiActionContract
         UiActionKind.Realize => "realize_virtualized_item",
         UiActionKind.FileDialog => "file_dialog",
         UiActionKind.GridRange => "grid_select_range",
+        UiActionKind.GridVisibility => "grid_ensure_visible",
+        UiActionKind.GridSingle => "grid_select_row",
         _ => "collapse",
     };
 
@@ -303,6 +307,8 @@ internal static class NativeUiActionContract
             case "realize_virtualized_item": kind = UiActionKind.Realize; return true;
             case "file_dialog": kind = UiActionKind.FileDialog; return true;
             case "grid_select_range": kind = UiActionKind.GridRange; return true;
+            case "grid_ensure_visible": kind = UiActionKind.GridVisibility; return true;
+            case "grid_select_row": kind = UiActionKind.GridSingle; return true;
             default: kind = default; return false;
         }
     }
@@ -330,15 +336,17 @@ internal static class NativeUiActionContract
     /// mode for <c>ui_select_items</c>, and a non-empty string for the automation-id-only
     /// actions.
     /// </summary>
+    internal static bool IsGridAction(UiActionKind kind) => kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
+
     internal static bool TryReadSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
     {
         if (kind == UiActionKind.Realize)
             return TryReadRealization(selector, "property", out request) && RealizationInputError(request) is null;
-        if (kind == UiActionKind.GridRange)
+        if (IsGridAction(kind))
         {
             request = default;
-            if (!NativeUiGridContract.IsRangeCommand(selector)) return false;
-            request = new UiActionRequest(kind, null, null, null, null, null, GridRange: selector);
+            if (!NativeUiGridContract.TryGetWriteKind(selector, out var expected) || kind != expected) return false;
+            request = new UiActionRequest(kind, null, null, null, null, null, GridRequest: selector);
             return true;
         }
         if (!TryReadPublicSelector(kind, selector, out request)) return false;
@@ -850,7 +858,7 @@ internal static class NativeUiActionContract
                 ["property"] = request.ItemProperty,
                 ["value"] = request.ItemValue,
             };
-        if (request.Kind == UiActionKind.GridRange) return request.GridRange!;
+        if (IsGridAction(request.Kind)) return request.GridRequest!;
         if (request.Kind == UiActionKind.FileDialog)
             return new JsonObject { ["path"] = request.DialogPath, ["accept_button"] = request.AcceptButton };
         var selector = new JsonObject();
@@ -903,7 +911,7 @@ internal readonly record struct UiActionRequest(
     string? ItemValue = null,
     string? DialogPath = null,
     string? AcceptButton = null,
-    JsonObject? GridRange = null);
+    JsonObject? GridRequest = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>
 internal readonly record struct UiActionIdentity(string? AutomationId, string? Name, string? ControlType);
