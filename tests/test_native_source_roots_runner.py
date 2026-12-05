@@ -3,10 +3,24 @@ import pytest
 from .native_source_roots_runner import (
     expect_rows,
     locations,
+    require_source_refusal,
     stage,
     verify_diagnostics,
     verify_root,
 )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": "ordinary refusal", "data": {"lines": ["private marker"]}},
+        {"error": "ordinary refusal: private marker"},
+        {"data": {"lines": []}},
+    ],
+)
+def test_source_refusal_cannot_hide_unauthorized_fixture_contents(reply):
+    with pytest.raises(ValueError, match="expected refusal"):
+        require_source_refusal(reply, "private marker", "fixture boundary")
 
 
 def test_lookalike_source_root_cannot_satisfy_received_call(tmp_path):

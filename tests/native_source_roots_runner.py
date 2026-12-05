@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
+from stat import S_IMODE
 from typing import cast
 
 from .installed_reference_consumer import CLIENT, PROTOCOL, Wire
@@ -220,7 +223,93 @@ async def exercise_diagnostics(wire, project, output):
     )
 
 
-async def observe(side, entry, env, directory, output, fixtures, *, diagnostics=False):
+@contextmanager
+def hold_fixture_read(path: Path):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_file = kernel.CreateFileW
+        open_file.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        open_file.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        handle = open_file(str(path), 0x80000000, 0, None, 3, 0x80, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            if not close(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        previous = S_IMODE(path.stat().st_mode)
+        path.chmod(0)
+        try:
+            yield
+        finally:
+            path.chmod(previous)
+
+
+def require_source_refusal(reply, marker, reason):
+    require(
+        isinstance(reply.get("error"), str)
+        and reply["error"].strip()
+        and not reply.get("data")
+        and marker not in json.dumps(reply, ensure_ascii=False),
+        f"{reason}: expected refusal with no source content",
+    )
+
+
+async def exercise_boundary(wire, fixtures):
+    (root, files), (peer, sibling) = fixtures
+    permitted, foreign = root / "Alpha.cs", peer / "Alpha.cs"
+    request = {"line": 3, "radius": 0}
+
+    async def read_accessible(workspace, path, text):
+        body = await source_call(wire, workspace, "get_source_context", file=str(path), **request)
+        record = body.get("data", {})
+        verify_root(body, record, workspace)
+        require(
+            record.get("lines") == [{"line": 3, "text": text}], "Accessible source was not returned"
+        )
+
+    await read_accessible(root, permitted, files["Alpha.cs"][2])
+    refusal = await source_call(wire, root, "get_source_context", file=str(foreign), **request)
+    require_source_refusal(refusal, sibling["Alpha.cs"][2], "Outside the declared project")
+    require(
+        "outside project root" in refusal["error"].lower(), "Wrong ordinary project-scope refusal"
+    )
+    await read_accessible(peer, foreign, sibling["Alpha.cs"][2])
+    with hold_fixture_read(permitted):
+        try:
+            permitted.read_bytes()
+        except OSError as exc:
+            if not (getattr(exc, "winerror", None) == 32 or isinstance(exc, PermissionError)):
+                raise
+        else:
+            raise ValueError(
+                "The isolated runner could still read the supposedly unavailable fixture"
+            )
+        refusal = await source_call(
+            wire, root, "get_source_context", file=str(permitted), **request
+        )
+        require_source_refusal(refusal, files["Alpha.cs"][2], "File denied to a regular read")
+    await read_accessible(root, permitted, files["Alpha.cs"][2])
+
+
+async def observe(side, entry, env, directory, output, fixtures, *, profile):
+    diagnostics = profile == "diagnostics"
     output.mkdir()
     family = Family()
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
@@ -256,6 +345,8 @@ async def observe(side, entry, env, directory, output, fixtures, *, diagnostics=
             async with family.monitor_shutdown():
                 if isinstance(wire, InspectionWire) and project is not None:
                     await exercise_diagnostics(wire, project, output)
+                elif profile == "boundary":
+                    await exercise_boundary(wire, fixtures)
                 else:
                     await exercise(wire, fixtures)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
@@ -311,12 +402,12 @@ async def observe(side, entry, env, directory, output, fixtures, *, diagnostics=
         )
 
 
-async def capture(platform, *, diagnostics=False):
+async def capture(platform, *, profile):
     root, inputs = prepare(platform, fixture=None)
     output = root / "evidence"
     sdk = Path(inputs["buildSdk"])
     fixtures = []
-    if not diagnostics:
+    if profile != "diagnostics":
         fixtures = [
             (root / f"root-{tag}", stage(root / f"root-{tag}", tag)) for tag in ("alpha", "beta")
         ]
@@ -348,18 +439,14 @@ async def capture(platform, *, diagnostics=False):
         if side == "reference":
             env["NETCOREDBG_PATH"] = str(stock)
         try:
-            await observe(
-                side, entry, env, directory, output / side, fixtures, diagnostics=diagnostics
-            )
+            await observe(side, entry, env, directory, output / side, fixtures, profile=profile)
         except (ValueError, OSError) as exc:
             failures.append(str(exc))
     save(
         output / "summary.json",
         {
             "card": "NCD-041",
-            "diagnostic": "failed-build-diagnostics"
-            if diagnostics
-            else "two-source-roots-no-target",
+            "diagnostic": profile,
             "failures": failures,
         },
     )
@@ -369,8 +456,6 @@ async def capture(platform, *, diagnostics=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument(
-        "--diagnostics", action="store_true", help="compare one failed prebuild without a target"
-    )
+    parser.add_argument("--profile", choices=("roots", "diagnostics", "boundary"), default="roots")
     options = parser.parse_args()
-    asyncio.run(capture(options.platform, diagnostics=options.diagnostics))
+    asyncio.run(capture(options.platform, profile=options.profile))
