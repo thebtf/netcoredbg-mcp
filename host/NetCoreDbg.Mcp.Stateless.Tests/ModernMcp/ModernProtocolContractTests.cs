@@ -118,6 +118,46 @@ public sealed class ModernProtocolContractTests
         }
     }
 
+    [Fact]
+    public async Task LegacyCompat_Attach_ContinueProtocolFailureReturnsBeforeTargetExits()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-wrong-command")));
+        using var target = driver.StartOwnedTarget();
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "attached-continue-owner" };
+        var other = new JsonObject { ["muxSessionId"] = "attached-continue-other" };
+        try
+        {
+            var attached = await LegacyConsoleCallAsync(driver, "attach_debug", new JsonObject { ["process_id"] = target.Id }, owner);
+            Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+
+            var continued = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject(), owner, TimeSpan.FromSeconds(5));
+            Assert.Equal("DAP_CONTINUE_PROTOCOL_ERROR", continued["error"]?.GetValue<string>());
+            Assert.Equal("unknown", continued["state"]?.GetValue<string>());
+            Assert.False(target.HasExited);
+            var foreign = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), other);
+            Assert.Contains("owned by another agent", foreign["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            await driver.WaitForFixtureRecordAsync("disconnect-response", observation.Token);
+            var actions = (await driver.ReadNativeActionsAsync()).Where(static item => item.Kind == "request").ToArray();
+            Assert.Single(actions, static item => item.Command == "continue");
+            Assert.DoesNotContain(actions, static item => item.Command == "terminate");
+            var disconnect = Assert.Single(actions, static item => item.Command == "disconnect");
+            Assert.False(JsonNode.Parse(disconnect.Detail!)?["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
+            Assert.False(target.HasExited);
+        }
+        finally
+        {
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1629,6 +1669,75 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep()
+    {
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var token = observation.Token;
+        await using var driver = await ModernMcpProcessDriver.StartFirstWireAsync(token, options: new ModernMcpStartOptions(
+            HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: "hold")));
+        var initialized = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("initialize", new JsonObject
+        {
+            ["protocolVersion"] = "2025-11-25",
+            ["clientInfo"] = new JsonObject { ["name"] = "inspection-cancellation", ["version"] = "1" },
+            ["capabilities"] = new JsonObject(),
+        }, new RequestId("init"), token));
+        Assert.Equal("2025-11-25", initialized.Result?["protocolVersion"]?.GetValue<string>());
+        await driver.SendNotificationAsync("notifications/initialized", token);
+
+        var owner = new JsonObject { ["muxSessionId"] = "inspection-cancel-owner" };
+        Task<JsonRpcMessage> Call(string name, JsonObject arguments, RequestId id) =>
+            driver.SendFirstRequestAsync("tools/call", new JsonObject
+            {
+                ["name"] = name,
+                ["arguments"] = arguments,
+                ["_meta"] = owner.DeepClone(),
+            }, id, token, timeout: TimeSpan.FromSeconds(10));
+        static JsonObject Payload(JsonRpcMessage message) => Assert.IsType<JsonObject>(
+            ModernMcpProcessDriver.LegacyPayload(ModernMcpProcessDriver.RequireResult(Assert.IsType<JsonRpcResponse>(message))));
+
+        var started = Payload(await Call("start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, new RequestId("start")));
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        await driver.WaitForFixtureStopAsync(token);
+        using var adapter = await driver.CaptureSingleAdapterAsync();
+        JsonRpcMessage stepReply;
+        JsonObject stale;
+        try
+        {
+            _ = Payload(await Call("get_threads", new JsonObject(), new RequestId("threads")));
+            var before = Payload(await Call("get_call_stack", new JsonObject(), new RequestId("stack")));
+            Assert.Equal("stopped", before["state"]?.GetValue<string>());
+            var oldFrame = Assert.IsType<JsonArray>(before["data"]?["frames"])[0]!["id"]!.GetValue<int>();
+            const string request = "inspection-held-step";
+            var pending = Call("step_over", new JsonObject(), new RequestId(request));
+            await driver.WaitForHeldNextAsync(token);
+            Assert.False(pending.IsCompleted);
+            await driver.SendNotificationAsync(NotificationMethods.CancelledNotification, token, new JsonObject { ["requestId"] = request });
+            stepReply = await pending;
+            stale = Payload(await Call("get_scopes", new JsonObject { ["frame_id"] = oldFrame }, new RequestId("stale")));
+        }
+        finally
+        {
+            driver.ReleaseNextResponse();
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            await driver.StopSingleLegacySessionAsync(owner, adapter, cleanup.Token);
+        }
+
+        var cancelled = Assert.IsType<JsonRpcError>(stepReply);
+        Assert.Equal(0, cancelled.Error.Code);
+        Assert.Equal("Request cancelled", cancelled.Error.Message);
+        Assert.NotNull(stale["error"]);
+        var actions = await driver.ReadNativeActionsAsync();
+        Assert.Single(actions, action => action.Kind == "request" && action.Command == "next");
+        Assert.DoesNotContain(actions, action => action.Kind == "request" && action.Command == "scopes");
+    }
+
+    [Fact]
     public async Task LegacyCompat_OwnerCanStopDuringPendingStep()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -1670,7 +1779,9 @@ public sealed class ModernProtocolContractTests
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
-            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "breakpoint", NextResponseMode: "continue-breakpoint-terminal")),
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "breakpoint", NextResponseMode: "continue-breakpoint-terminal",
+                StackTraceResponseMode: "legacy-breakpoint-frame", SupportsDelayedStackTraceLoading: true),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = "C:/markers/Continue.cs" }),
             startupTimeout: TimeSpan.FromSeconds(10));
         var meta = new JsonObject();
         var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
@@ -1688,8 +1799,156 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("breakpoint", continued["reason"]?.GetValue<string>());
         Assert.Equal(2, continued["thread_id"]?.GetValue<int>());
         Assert.False(continued["timed_out"]?.GetValue<bool>() ?? true);
+        Assert.True(JsonNode.DeepEquals(new JsonObject
+        {
+            ["file"] = "C:/markers/Continue.cs",
+            ["line"] = 2,
+            ["function"] = "frame",
+            ["source_context"] = null
+        },
+            continued["location"]));
+        var stack = Assert.Single(await driver.ReadNativeActionsAsync(), static action => action.Command == "stackTrace");
+        var requested = JsonNode.Parse(stack.Detail!)?["arguments"];
+        Assert.Equal(2, requested?["threadId"]?.GetValue<int>());
+        Assert.Equal(1, requested?["levels"]?.GetValue<int>());
         var stop = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), meta);
         Assert.True(stop["data"]?["success"]?.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData("step_over", "hold-location", "next", true)]
+    [InlineData("step_into", "hold-location", "stepIn", true)]
+    [InlineData("step_out", "hold-location", "stepOut", true)]
+    [InlineData("step_over", "success", "next", true)]
+    [InlineData("step_over", "hold-location-then-restop", "next", false)]
+    [InlineData("step_over", "refused", "next", false)]
+    public async Task LegacyCompat_ExecutionLocation_DescribesOnlyTheObservedStop(string tool, string stackMode, string command, bool hasLocation)
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", SupportsDelayedStackTraceLoading: true,
+                StackTraceResponseMode: stackMode)), startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "execution-location" };
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var pending = LegacyConsoleCallAsync(driver, tool, new JsonObject(), owner, TimeSpan.FromSeconds(10));
+            if (stackMode.StartsWith("hold-location", StringComparison.Ordinal))
+            {
+                try
+                {
+                    await driver.WaitForFixtureRecordAsync(stackMode == "hold-location-then-restop"
+                        ? "restopped-event" : "stack-trace-response-gated", observation.Token);
+                    Assert.False(pending.IsCompleted);
+                }
+                finally { driver.ReleaseStackTraceResponse(); }
+            }
+            var stepped = await pending;
+            Assert.Equal("stopped", stepped["state"]?.GetValue<string>());
+            Assert.Equal("step", stepped["reason"]?.GetValue<string>());
+            Assert.Equal(1, stepped["thread_id"]?.GetValue<int>());
+            if (hasLocation)
+                Assert.True(JsonNode.DeepEquals(new JsonObject
+                {
+                    ["file"] = stackMode == "success" ? null : "C:/markers/Inspected.cs",
+                    ["line"] = stackMode == "success" ? 0 : 42,
+                    ["function"] = stackMode == "success" ? "frame" : "Inspection.StepMarker",
+                    ["source_context"] = null,
+                }, stepped["location"]));
+            else
+                Assert.False(stepped.ContainsKey("location"));
+            var actions = await driver.ReadNativeActionsAsync();
+            Assert.Single(actions, action => action.Command == command);
+            Assert.Single(actions, static action => action.Command == "stackTrace");
+        }
+        finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
+    }
+
+    [Theory]
+    [InlineData(".cs", true)]
+    [InlineData(".txt", false)]
+    public Task LegacyCompat_FrameSource_UsesTheLaunchedWorkspace(string extension, bool admitted) =>
+        CheckLegacyFrameSourceAsync(extension, admitted, alternateWindowsCasing: false);
+
+    [Fact]
+    public async Task LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        await CheckLegacyFrameSourceAsync(".cs", admitted: true, alternateWindowsCasing: true);
+    }
+
+    private static async Task CheckLegacyFrameSourceAsync(string extension, bool admitted, bool alternateWindowsCasing)
+    {
+        var root = Path.Combine(RepositoryLayout.Root, ".work", $"frame-source-{Guid.NewGuid():N}");
+        var nested = Directory.CreateDirectory(Path.Combine(root, "nested"));
+        try
+        {
+            var file = Path.Combine(nested.FullName, "Marker" + extension);
+            string[] lines = ["// header", "  // current", "// next", "// four", "// five", "// six", "// seven", "// excluded"];
+            await File.WriteAllTextAsync(file, string.Join("\r\n", lines));
+            var reported = alternateWindowsCasing
+                ? Path.Combine(Path.GetDirectoryName(root)!, Path.GetFileName(root).ToUpperInvariant(), "NESTED", "MARKER" + extension.ToUpperInvariant())
+                : file;
+            Assert.True(File.Exists(reported));
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+                FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
+                AdditionalEnvironment: new Dictionary<string, string?>
+                {
+                    ["NETCOREDBG_PROJECT_ROOT"] = root,
+                    ["MCP_PROJECT_ROOT"] = null,
+                    ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = reported,
+                }), startupTimeout: TimeSpan.FromSeconds(10));
+            var owner = new JsonObject { ["muxSessionId"] = "frame-source" };
+            var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true,
+            }, owner);
+            Assert.True(started["data"]?["success"]?.GetValue<bool>());
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+                _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+                var stack = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
+                var step = await LegacyConsoleCallAsync(driver, "step_over", new JsonObject(), owner);
+                var data = Assert.IsType<JsonObject>(stack["data"]);
+                var location = Assert.IsType<JsonObject>(step["location"]);
+                Assert.Equal(reported, location["file"]?.GetValue<string>());
+                Assert.Equal(2, location["line"]?.GetValue<int>());
+                if (admitted)
+                {
+                    var expected = new JsonArray(lines.Take(7).Select((text, offset) => (JsonNode)new JsonObject
+                    {
+                        ["line"] = offset + 1,
+                        ["text"] = text,
+                        ["current"] = offset == 1,
+                    }).ToArray());
+                    Assert.True(JsonNode.DeepEquals(expected, data["source_context"]));
+                    Assert.True(JsonNode.DeepEquals(expected, location["source_context"]));
+                }
+                else
+                {
+                    Assert.False(data.ContainsKey("source_context"));
+                    Assert.True(location.ContainsKey("source_context"));
+                    Assert.Null(location["source_context"]);
+                }
+            }
+            finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(root); }
     }
 
     [Fact]
@@ -2208,7 +2467,7 @@ public sealed class ModernProtocolContractTests
         {
             ["launch"] = new JsonArray(
                 new JsonObject { ["category"] = "stdout", ["output"] = "ready [1]\nready [2]\n" },
-                new JsonObject { ["category"] = "stderr", ["output"] = "warning: slow\nfatal [x]\n" }),
+                new JsonObject { ["category"] = "stderr", ["output"] = "warning: slow\nfatal [x]\nΣ.*💡\n" }),
         };
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
@@ -2232,12 +2491,12 @@ public sealed class ModernProtocolContractTests
             var passed = await LegacyConsoleCallAsync(driver, "output_assert_since", new JsonObject
             {
                 ["checkpoint"] = "before",
-                ["required"] = new JsonArray("ready [", "warning: slow"),
-                ["forbidden"] = new JsonArray("fatal [absent]"),
+                ["required"] = new JsonArray("ready [", "warning: slow", "Σ.*💡"),
+                ["forbidden"] = new JsonArray("fatal [absent]", "σ.*💡", "Σ.+💡"),
                 ["regex"] = false,
                 ["max_matches"] = 1,
             }, owner);
-            Assert.Equal("PASS", passed["data"]?["status"]?.GetValue<string>());
+            Assert.True(passed["data"]?["status"]?.GetValue<string>() == "PASS", passed.ToJsonString());
             Assert.Empty(Assert.IsType<JsonArray>(passed["data"]?["missing_required"]));
             Assert.Empty(Assert.IsType<JsonArray>(passed["data"]?["forbidden_matches"]));
             var match = Assert.Single(Assert.IsType<JsonArray>(passed["data"]?["matches"]));
@@ -2268,6 +2527,55 @@ public sealed class ModernProtocolContractTests
             Assert.Equal("PASS", (await LegacyConsoleCallAsync(driver, "output_checkpoint", new JsonObject { ["name"] = "before" }, owner))["data"]?["status"]?.GetValue<string>());
         }
         finally { if (active) await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner)); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_OutputEvidence_AnchorsBothSidesOfOneCheckpoint()
+    {
+        const string marker = "ready [β]";
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject { ["category"] = "stdout", ["output"] = marker + "\n" }),
+            ["threads"] = new JsonArray(new JsonObject
+            {
+                ["entries"] = new JsonArray(
+                    new JsonObject { ["category"] = "stderr", ["output"] = "after [β]\n" },
+                    new JsonObject { ["category"] = "console", ["output"] = marker + "\n" }),
+            }),
+        };
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(SuppressLifecycleEvents: true),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = script.ToJsonString() }));
+        var owner = new JsonObject { ["muxSessionId"] = "output-boundary-owner" };
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            var before = await LegacyConsoleCallAsync(driver, "get_output_tail", new JsonObject { ["category"] = "stdout" }, owner);
+            Assert.Equal(marker, before["data"]?["output"]?.GetValue<string>());
+            var checkpoint = await LegacyConsoleCallAsync(driver, "output_checkpoint", new JsonObject { ["name"] = "boundary" }, owner);
+            Assert.Equal("PASS", checkpoint["data"]?["status"]?.GetValue<string>());
+            var assertion = new JsonObject
+            {
+                ["checkpoint"] = "boundary",
+                ["forbidden"] = new JsonArray(marker),
+                ["regex"] = false,
+            };
+            var empty = await LegacyConsoleCallAsync(driver, "output_assert_since", assertion, owner);
+            Assert.True(empty["data"]?["status"]?.GetValue<string>() == "PASS", empty.ToJsonString());
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var failure = await LegacyConsoleCallAsync(driver, "output_assert_since", assertion, owner);
+            Assert.True(failure["data"]?["status"]?.GetValue<string>() == "FAIL", failure.ToJsonString());
+            var match = Assert.Single(Assert.IsType<JsonArray>(failure["data"]?["forbidden_matches"]));
+            Assert.Equal(marker, match?["text"]?.GetValue<string>());
+            Assert.Equal(2, match?["line"]?.GetValue<int>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
     [Fact]
@@ -2421,7 +2729,9 @@ public sealed class ModernProtocolContractTests
         {
             ["launch"] = new JsonArray(
                 new JsonObject { ["category"] = "stdout", ["output"] = "before\nREADY 1\nafter\n" },
-                new JsonObject { ["category"] = "stderr", ["output"] = "ready 2\n" }),
+                new JsonObject { ["category"] = "telemetry", ["output"] = "ready 3 diagnostic\n" },
+                new JsonObject { ["category"] = "stderr", ["output"] = "ready 2\n" },
+                new JsonObject { ["category"] = "telemetry", ["output"] = "\n", ["prefixLength"] = 50_000 }),
         };
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
@@ -2440,14 +2750,31 @@ public sealed class ModernProtocolContractTests
             _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
             var all = await LegacyConsoleCallAsync(driver, "search_output", new JsonObject { ["pattern"] = "ready [0-9]", ["context_lines"] = 1 }, foreign);
             Assert.Equal("ready [0-9]", all["data"]?["pattern"]?.GetValue<string>());
-            Assert.Equal(2, all["data"]?["match_count"]?.GetValue<int>());
-            Assert.Equal(2, Assert.IsType<JsonArray>(all["data"]?["matches"]).Count);
+            Assert.Equal(3, all["data"]?["match_count"]?.GetValue<int>());
+            Assert.Equal(new[] { "READY 1", "ready 3 diagnostic", "ready 2" },
+                Assert.IsType<JsonArray>(all["data"]?["matches"]).Select(item => item?["match"]?.GetValue<string>()));
             var filtered = await LegacyConsoleCallAsync(driver, "search_output", new JsonObject { ["pattern"] = "ready [0-9]", ["context_lines"] = 1, ["category"] = "stdout" }, foreign);
             Assert.Equal(1, filtered["data"]?["match_count"]?.GetValue<int>());
             var match = Assert.Single(Assert.IsType<JsonArray>(filtered["data"]?["matches"]));
             Assert.Equal(2, match?["line_number"]?.GetValue<int>());
             Assert.Equal("READY 1", match?["match"]?.GetValue<string>());
             Assert.Equal(new[] { "before", "READY 1", "after" }, Assert.IsType<JsonArray>(match?["context"]).Select(item => item!.GetValue<string>()));
+            var timedOut = await LegacyConsoleCallAsync(driver, "search_output", new JsonObject
+            {
+                ["pattern"] = "^(x+)+y$",
+                ["category"] = "telemetry",
+                ["context_lines"] = 0,
+            }, foreign);
+            Assert.Equal("OUTPUT_SEARCH_TIMEOUT", timedOut["error"]?.GetValue<string>());
+            Assert.Null(timedOut["data"]);
+            var diagnostic = await LegacyConsoleCallAsync(driver, "search_output", new JsonObject
+            {
+                ["pattern"] = "ready [0-9]",
+                ["category"] = "telemetry",
+                ["context_lines"] = 0,
+            }, foreign);
+            var row = Assert.Single(Assert.IsType<JsonArray>(diagnostic["data"]?["matches"]));
+            Assert.Equal("ready 3 diagnostic", row?["match"]?.GetValue<string>());
         }
         finally { if (active) await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner)); }
     }
@@ -4436,13 +4763,8 @@ public sealed class ModernProtocolContractTests
             }
             Assert.DoesNotContain(await driver.ReadNativeActionsAsync(), static action => action.Command == "continue");
             var resumed = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject { ["thread_id"] = 1 }, owner);
-            Assert.Equal("stopped", resumed["state"]?.GetValue<string>());
-            Assert.Equal("breakpoint", resumed["reason"]?.GetValue<string>());
-            while ((await driver.ReadNativeActionsAsync()).Count(static action => action.Command == "continue") < 2)
-                await Task.Delay(25, deadline.Token);
+            Assert.Equal("terminated", resumed["state"]?.GetValue<string>());
             Assert.Equal(2, (await driver.ReadNativeActionsAsync()).Count(static action => action.Command == "continue"));
-            while ((await LegacyConsoleCallAsync(driver, "get_debug_state", new JsonObject(), owner))["state"]?.GetValue<string>() != "terminated")
-                await Task.Delay(25, deadline.Token);
         }
         finally
         {
@@ -4725,6 +5047,195 @@ public sealed class ModernProtocolContractTests
         finally
         {
             if (active) await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 3, 2)]
+    [InlineData(true, 2, 1)]
+    public async Task LegacyCompat_Continue_ReportsUserStopAfterInternalTrace(bool coincident, int visibleLine, int writes)
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+        var owner = new JsonObject { ["muxSessionId"] = "trace-continue-owner" };
+        var point = new JsonObject { ["file"] = source, ["line"] = 2 };
+        if (coincident)
+            Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_breakpoint", point, owner))["data"]);
+        var traceArgs = point.DeepClone().AsObject();
+        traceArgs["expression"] = "6 * 7";
+        Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", traceArgs, owner))["data"]?["id"]);
+        if (!coincident)
+            Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_breakpoint",
+                new JsonObject { ["file"] = source, ["line"] = 3 }, owner))["data"]);
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var continued = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject(), owner, TimeSpan.FromSeconds(12));
+            Assert.Equal("stopped", continued["state"]?.GetValue<string>());
+            Assert.Equal(visibleLine, continued["location"]?["line"]?.GetValue<int>());
+            var actions = await driver.ReadNativeActionsAsync();
+            Assert.Equal(writes, actions.Count(action => action.Command == "continue"));
+            var actual = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
+            Assert.Equal(visibleLine, actual["data"]?["frames"]?[0]?["line"]?.GetValue<int>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume()
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame-hold-first-hit"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+        var owner = new JsonObject { ["muxSessionId"] = "trace-hit-owner" };
+        Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
+        {
+            ["file"] = source,
+            ["line"] = 2,
+            ["expression"] = "6 * 7",
+        }, owner))["data"]?["id"]);
+        var group = await LegacyConsoleCallAsync(driver, "instrumentation_group_create", new JsonObject
+        {
+            ["name"] = "watched",
+            ["breakpoints"] = new JsonArray(new JsonObject { ["file"] = source, ["line"] = 3 }),
+        }, owner);
+        Assert.Equal("PASS", group["data"]?["status"]?.GetValue<string>());
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        try
+        {
+            await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var pending = LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject(), owner, TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureRecordAsync("hit-stack-held", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_output", new JsonObject(), owner);
+            Assert.Single(await driver.ReadNativeActionsAsync(), action => action.Command == "continue");
+            driver.ReleaseStackTraceResponse();
+            var resumed = await pending;
+            Assert.Equal(3, resumed["location"]?["line"]?.GetValue<int>());
+            var observed = await LegacyConsoleCallAsync(driver, "instrumentation_group_inspect",
+                new JsonObject { ["name"] = "watched" }, owner);
+            Assert.True(observed["data"]?["status"]?.GetValue<string>() == "PASS", observed.ToJsonString());
+            Assert.Equal(1, observed["data"]?["summary"]?["hit_count"]?.GetValue<int>());
+        }
+        finally
+        {
+            driver.ReleaseStackTraceResponse();
+            await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+        }
+    }
+
+    [Fact]
+    public Task LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.Cancelled);
+
+    [Fact]
+    public Task LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.Expired);
+
+    [Fact]
+    public Task LegacyCompat_Continue_ExplicitTraceDeadlineRemainsAuthoritative() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.ExplicitDeadline);
+
+    [Fact]
+    public Task LegacyCompat_Continue_ColdTraceReplyCanArriveAfterWarmDeadline() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.DelayedReply);
+
+    private enum TraceEvaluationGate { Cancelled, Expired, ExplicitDeadline, DelayedReply }
+
+    private static async Task ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate test)
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
+            AdditionalEnvironment: new Dictionary<string, string?>
+            {
+                ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source,
+                ["NETCOREDBG_EVALUATE_TIMEOUT"] = test == TraceEvaluationGate.ExplicitDeadline ? "0.5" : null,
+            }, InheritEnvironmentVariables: false));
+        var owner = new JsonObject { ["muxSessionId"] = "trace-continue-gate-owner" };
+        Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
+        {
+            ["file"] = source,
+            ["line"] = 2,
+            ["expression"] = "fixture:hold",
+        }, owner))["data"]?["id"]);
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            await driver.WaitForFixtureEventAsync("stopped", deadline.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var pending = driver.CallToolRawAsync("continue_execution", new JsonObject(), owner,
+                new RequestId("continue-at-trace-gate"), cancellation.Token, timeout: TimeSpan.FromSeconds(12));
+            var gated = driver.WaitForFixtureRecordAsync("evaluate-response-gated", deadline.Token);
+            if (await Task.WhenAny(gated, pending) == pending)
+            {
+                var early = ModernMcpProcessDriver.RequireResult(await pending);
+                Assert.Fail($"Continue returned before sending the trace evaluation: {ModernMcpProcessDriver.LegacyPayload(early)?.ToJsonString()}");
+            }
+            await gated;
+            if (test is TraceEvaluationGate.DelayedReply or TraceEvaluationGate.ExplicitDeadline)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(650), deadline.Token);
+                driver.ReleaseStackTraceResponse();
+            }
+            if (test == TraceEvaluationGate.Cancelled)
+            {
+                Assert.False(pending.IsCompleted);
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pending);
+            }
+            else
+            {
+                var result = ModernMcpProcessDriver.RequireResult(await pending);
+                var body = Assert.IsType<JsonObject>(ModernMcpProcessDriver.LegacyPayload(result));
+                if (test == TraceEvaluationGate.DelayedReply)
+                {
+                    Assert.Equal("stopped", body["state"]?.GetValue<string>());
+                    Assert.Equal(3, body["location"]?["line"]?.GetValue<int>());
+                    var actionsAfterReply = await driver.ReadNativeActionsAsync();
+                    Assert.Single(actionsAfterReply, action => action.Command == "evaluate");
+                    Assert.Equal(2, actionsAfterReply.Count(action => action.Command == "continue"));
+                    return;
+                }
+                Assert.Equal("DAP_CONTINUE_PROTOCOL_ERROR", body["error"]?.GetValue<string>());
+                Assert.Equal("unknown", body["state"]?.GetValue<string>());
+            }
+            await driver.WaitForFixtureRecordAsync("disconnect-response", deadline.Token);
+            var actions = await driver.ReadNativeActionsAsync();
+            Assert.Single(actions, action => action.Command == "continue");
+            Assert.Single(actions, action => action.Command == "evaluate");
+        }
+        finally
+        {
+            driver.ReleaseStackTraceResponse();
+            await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
         }
     }
 
@@ -5821,14 +6332,6 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("Locals", locals["name"]?.GetValue<string>());
         var reference = locals["variablesReference"]!.GetValue<int>();
         Assert.Equal(1001, reference);
-        var beforeFilter = await driver.ReadNativeActionsAsync();
-        var filtered = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
-        {
-            ["variables_reference"] = reference,
-            ["filter"] = "indexed",
-        }, owner);
-        Assert.NotNull(filtered["error"]);
-        Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(beforeFilter.Count), action => action.Command == "variables");
         var variables = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
         {
             ["variables_reference"] = JsonNode.Parse($"{reference}.0"),
@@ -6353,6 +6856,103 @@ public sealed class ModernProtocolContractTests
         }
         Assert.Equal("PASS", read["data"]?["status"]?.GetValue<string>());
         Assert.True(stopped["data"]?["success"]?.GetValue<bool>());
+    }
+
+    [Fact]
+    public Task LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "get_call_stack", "get_stop_context", "get_exception_context", "get_exception_info", "configure_exceptions",
+        "get_step_in_targets", "step_over", "step_into", "step_out", "pause_execution", "continue_execution");
+
+    [Fact]
+    public Task LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "get_scopes", "get_variables", "set_variable", "evaluate_expression", "quick_evaluate", "summarize_object",
+        "analyze_collection", "create_snapshot", "list_snapshots", "diff_snapshots", "read_memory", "write_memory", "disassemble");
+
+    [Fact]
+    public Task LegacyCompat_InstrumentationCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "add_breakpoint", "remove_breakpoint", "clear_breakpoints", "list_breakpoints", "add_function_breakpoint",
+        "remove_function_breakpoint", "add_tracepoint", "remove_tracepoint", "instrumentation_group_create",
+        "instrumentation_group_inspect", "instrumentation_group_clear", "mark_trace_cursor", "get_trace_delta",
+        "get_trace_log", "clear_trace_log");
+
+    [Fact]
+    public Task LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
+
+    private static async Task AssertLegacyCatalogDefaultsAsync(params string[] names)
+    {
+        var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
+        var released = Assert.IsType<JsonObject>(JsonNode.Parse(await File.ReadAllTextAsync(baseline))?["catalog"]?["tools"]);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("inspection-catalog")));
+        var native = Assert.IsType<JsonArray>(catalog["tools"]).Select(static item => Assert.IsType<JsonObject>(item))
+            .ToDictionary(static item => item["name"]!.GetValue<string>(), StringComparer.Ordinal);
+        var differences = new List<string>();
+        foreach (var name in names)
+        {
+            var actual = Assert.IsType<JsonObject>(native[name]["inputSchema"]?["properties"]);
+            foreach (var (field, property) in Assert.IsType<JsonObject>(released[name]?["inputSchema"]?["properties"]))
+            {
+                if (property is not JsonObject expected || !expected.ContainsKey("default")) continue;
+                if (actual[field] is not JsonObject schema || !schema.ContainsKey("default")
+                    || !JsonNode.DeepEquals(expected["default"], schema["default"]))
+                    differences.Add($"{name}.{field}");
+            }
+        }
+        Assert.Empty(differences);
+    }
+
+    [Fact]
+    public async Task LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", VariablesResponseMode: "paging")),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "variables-owner" };
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            _ = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
+            var scopes = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject(), owner);
+            var locals = Assert.Single(Assert.IsType<JsonArray>(scopes["data"]), item => item?["name"]?.GetValue<string>() == "Locals");
+            var reference = Assert.IsAssignableFrom<JsonValue>(locals?["variablesReference"]).GetValue<int>();
+            foreach (var (filter, expected) in new[] { ("indexed", "[1]"), ("named", "Count"), (null, "Count") })
+            {
+                var result = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
+                {
+                    ["variables_reference"] = reference,
+                    ["filter"] = filter,
+                    ["start"] = 1,
+                    ["count"] = 1,
+                }, owner);
+                Assert.Null(result["error"]);
+                Assert.Equal(expected, Assert.Single(Assert.IsType<JsonArray>(result["data"]))?["name"]?.GetValue<string>());
+            }
+            var rejected = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
+            {
+                ["variables_reference"] = reference,
+                ["filter"] = "anything-else",
+            }, owner);
+            Assert.NotNull(rejected["error"]);
+            var requests = (await driver.ReadNativeActionsAsync()).Where(action => action.Command == "variables")
+                .Select(action => JsonNode.Parse(action.Detail!)!["arguments"]!.AsObject()).ToArray();
+            Assert.Equal(new[] { "indexed", "named", null }, requests.Select(args => args["filter"]?.GetValue<string>()));
+            Assert.False(requests[2].ContainsKey("filter"));
+            Assert.All(requests, args => Assert.Equal((reference, 1, 1),
+                (args["variablesReference"]!.GetValue<int>(), args["start"]!.GetValue<int>(), args["count"]!.GetValue<int>())));
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
     [Fact]

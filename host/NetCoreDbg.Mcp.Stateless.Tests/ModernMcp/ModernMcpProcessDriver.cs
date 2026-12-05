@@ -620,7 +620,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
         return stdioCompletion;
     }
 
-    private static void ValidateWitness(Process process, FixtureTranscriptEntry entry)
+    internal static void ValidateWitness(Process process, FixtureTranscriptEntry entry)
     {
         var handle = process.SafeHandle;
         if (handle.IsInvalid || entry.ProcessId != process.Id || entry.ProcessStartTimeUtcTicks is not { } expectedStart
