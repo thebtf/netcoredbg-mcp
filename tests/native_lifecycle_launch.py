@@ -1639,7 +1639,7 @@ async def inspect_before_start(
 SHIM_NAMES = {"windows-x64": "dbgshim.dll", "linux-x64": "libdbgshim.so"}
 
 
-def windows_shim_modules(pid: int) -> list[Path]:
+def windows_shim_modules(pid: int, module_name: str = SHIM_NAMES["windows-x64"]) -> list[Path]:
     """Read the loader's module list, not data mappings or debuggee memory."""
     import ctypes
     from ctypes import wintypes
@@ -1670,7 +1670,8 @@ def windows_shim_modules(pid: int) -> list[Path]:
     close.argtypes = (wintypes.HANDLE,)
     close.restype = wintypes.BOOL
 
-    require(pid > 0, "Module snapshot requires an owned adapter PID")
+    require(pid > 0, "Module snapshot requires an owned process PID")
+    module_name = module_name.casefold()
     for _ in range(5):
         handle = snapshot(0x00000008, pid)  # TH32CS_SNAPMODULE (x64 observer and adapter)
         if handle != ctypes.c_void_p(-1).value:
@@ -1688,7 +1689,7 @@ def windows_shim_modules(pid: int) -> list[Path]:
             raise ctypes.WinError()
         while True:
             require(row.th32ProcessID == pid, "Module snapshot belongs to another process")
-            if row.szModule.casefold() == SHIM_NAMES["windows-x64"]:
+            if row.szModule.casefold() == module_name:
                 paths.append(Path(row.szExePath))
             if not next_module(handle, ctypes.byref(row)):
                 if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
@@ -2437,7 +2438,19 @@ async def observe_cleanup(peer: Peer, owned: Owned, program: Path, cwd: Path, st
                 "Successful cleanup did not retire the original debug session")
 
 
-async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any]) -> None:
+def owner_termination_kind(result: tuple[bool, dict], exited: bool, *, released: bool) -> str:
+    require(exited, "Terminate did not prove exit of the exact owned target before peer EOF")
+    is_error, body = result
+    if refusal_of(*result) is None and data_of(body).get("state") in ("idle", "terminated"):
+        return "terminal-reply"
+    if released and not is_error and body.get("state") == "running" and body.get("error") == (
+        "netcoredbg process died — pending request cancelled"
+    ) and "data" not in body:
+        return "released-stale-error-after-exit"
+    raise ValueError(f"Unexpected terminate reply after the exact owned target exited: {body}")
+
+
+async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any], *, released: bool) -> None:
     report: dict[str, Any] = stages.setdefault("ownerTools", {})
 
     async def read(tool, arguments):
@@ -2487,8 +2500,7 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
     report["targetExitedBeforeEof"] = exited
     if exited:
         report["terminatedIdentity"] = {key: first[key] for key in ("pid", "birth")}
-    require(refusal_of(*result) is None and data_of(result[1]).get("state") in ("idle", "terminated") and
-            exited, "Terminate must report a terminal state and prove exit of the exact owned target before peer EOF")
+    report["terminationDisposition"] = owner_termination_kind(result, exited, released=released)
 
 
 def mux_reply(
@@ -2648,7 +2660,7 @@ async def journey(
                 "protocol": initialized.get("protocolVersion"), "mux": stages["mux"],
                 "launches": stages["launches"], "stops": []}
     if inputs.journey == "owner-tools":
-        await observe_owner_tools(peer, owned, program, cwd, stages)
+        await observe_owner_tools(peer, owned, program, cwd, stages, released=inputs.peer == "python")
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "ownerTools": stages["ownerTools"], "stops": []}
     if inputs.journey == "attach":

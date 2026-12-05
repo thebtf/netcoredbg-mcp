@@ -162,6 +162,18 @@ def test_linux_shim_witness_uses_only_executable_mappings():
     ]
 
 
+def test_only_the_released_stale_terminate_error_is_a_complete_failed_owner_observation():
+    stale = (False, {"error": "netcoredbg process died — pending request cancelled", "state": "running"})
+    assert observer.owner_termination_kind(stale, True, released=True) == "released-stale-error-after-exit"
+    for result, exited, released in (
+        (stale, False, True),
+        (stale, True, False),
+        ((False, {"error": "Debugger is unavailable.", "state": "running"}), True, True),
+    ):
+        with pytest.raises(ValueError):
+            observer.owner_termination_kind(result, exited, released=released)
+
+
 def test_attachment_sample_must_follow_the_request_on_the_same_process_lifetime():
     row = {"sequence": 2, "pid": 47, "startedUnixMs": 1_700_000_000_345}
     incarnation = (47, 1_700_000_000.345)

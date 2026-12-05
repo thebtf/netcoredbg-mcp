@@ -688,8 +688,11 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
                     all(f"witnesses/{witness}/sample-{number}.json" in record["evidence"]
                         for number in (1, 2, 3)), "the passive attach witnesses are incomplete")
         elif scope == "owner-tools":
-            require(observed["ownerTools"]["targetExitedBeforeEof"] is True,
-                    "owner termination did not finish before EOF")
+            owner_tools = observed["ownerTools"]
+            require(owner_tools["targetExitedBeforeEof"] is True and
+                    (owner_tools["terminationDisposition"] == "terminal-reply" or
+                     (record["label"] == "reference" and owner_tools["terminationDisposition"] == "released-stale-error-after-exit")),
+                    "owner termination outcome was not independently captured before EOF")
         elif scope == "cleanup":
             attempts = observed["cleanup"]["attempts"]
             require(len(attempts) == 2 and all(state_event(attempt["state"]) == "idle" and
