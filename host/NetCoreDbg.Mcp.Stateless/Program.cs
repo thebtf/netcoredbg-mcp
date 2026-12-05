@@ -552,7 +552,7 @@ internal static partial class Program
         private bool _legacyAttachClosing;
         private Dictionary<string, JsonElement>? _legacyLaunchConfig;
         private LegacyResolvedLaunch? _legacyResolvedLaunch;
-        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile);
+        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile, string? Warning);
         private string? _legacyOwner;
         private long _legacyOwnerActivity;
         private string? _legacyInspectionSessionId;
@@ -863,6 +863,8 @@ internal static partial class Program
             } : lifecycle.State;
             var frame = !idle && _legacyInspectionSessionId == _legacySessionId && _legacyInspectionContextId is { } context
                 && session!.CaptureInspectionState(context) is not null ? _legacyCurrentFrameId : null;
+            var debuggeePid = idle ? null : state.ProcessId;
+            var debuggeeAlive = LegacyAliveness(lifecycle.State, debuggeePid);
             var payload = new
             {
                 state = lifecycle.State,
@@ -876,8 +878,8 @@ internal static partial class Program
                 exceptionInfo = idle ? null : state.ExceptionInfo,
                 processId = idle ? null : state.ProcessId,
                 processName = idle ? null : state.ProcessName,
-                debuggeePid = idle ? null : state.ProcessId,
-                debuggeeAlive = idle ? (bool?)false : null,
+                debuggeePid,
+                debuggeeAlive,
                 lastResumeAt = idle ? null : state.LastResumeAt,
                 lastStopAt = idle ? null : state.LastStopAt,
                 modules,
@@ -2105,7 +2107,17 @@ internal static partial class Program
                     _legacyLaunchConfig = launchConfig;
                     _legacyResolvedLaunch = resolvedLaunch;
                     ScheduleLegacyTrace(traceGeneration);
-                    return LegacyResponse(new { success = true, program = resolvedLaunch!.Program });
+                    var appType = LegacyLaunchSummary.DetectAppType(resolvedLaunch!.Program);
+                    var launchState = LegacySnapshot().State;
+                    if (restarting)
+                        return LegacyResponseWithMessage(
+                            LegacyLaunchSummary.BuildRestartData(resolvedLaunch.Program, appType, resolvedLaunch.Warning),
+                            launchState, LegacyLaunchSummary.RestartMessage(appType));
+                    return LegacyResponseWithMessage(
+                        LegacyLaunchSummary.BuildLaunchData(resolvedLaunch.Program, appType, resolvedLaunch.Warning,
+                            resolvedLaunch.Profile.Metadata),
+                        launchState,
+                        LegacyLaunchSummary.StartMessage(appType) ?? LegacyStateMessage(launchState));
                 }
                 if (name == GetBuildDiagnostics)
                 {
@@ -3305,7 +3317,26 @@ internal static partial class Program
                     return LegacyExecution("terminated", null, null, false,
                         content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null);
                 if (name == ContinueExecution && kind == "continue_timed_out")
-                    return LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null);
+                {
+                    var observed = LegacySnapshot(sessionId);
+                    var timedOut = ProjectLegacyTimedOutExecution(
+                        observed.State, observed.Reason, observed.ThreadId, observed.ExitCode);
+                    if (timedOut.State == "running")
+                        return new CallToolResult
+                        {
+                            IsError = false,
+                            ResultType = context.JsonRpcRequest.Context?.ProtocolVersion == "2026-07-28" ? "complete" : null,
+                            Content = [new TextContentBlock { Text = JsonSerializer.Serialize(new
+                            {
+                                state = timedOut.State, reason = timedOut.Reason, thread_id = timedOut.ThreadId,
+                                timed_out = true, message = timedOut.Message,
+                                next_actions = new[] { "get_output", "pause_execution", "get_debug_state", "stop_debug" },
+                                description = "", text = "",
+                            }) }],
+                        };
+                    return LegacyExecution(timedOut.State, timedOut.Reason, timedOut.ThreadId, true,
+                        timedOut.ExitCode, message: timedOut.Message);
+                }
                 return LegacyError($"Native operation outcome: {kind ?? "unknown"}.", observedState);
             }
             finally
@@ -5134,6 +5165,46 @@ internal static partial class Program
             return ("unknown", null, null, null);
         }
 
+        /// <summary>
+        /// Whether the public state may claim the debuggee is alive, from this session's own
+        /// retained state only - never from a fresh process inspection.
+        ///
+        /// The released wheel (src/netcoredbg_mcp/session/state.py, SessionState.to_dict)
+        /// reports alive whenever it holds a debuggee PID and the session is neither idle nor
+        /// terminated, and null only while the execution outcome is itself unknown. An idle
+        /// or terminated session is dead. Projecting null for a live PID is a defect, not a
+        /// variant: a caller cannot tell a running console from an unknown one.
+        /// </summary>
+        internal static bool? LegacyAliveness(string state, int? debuggeePid) => state switch
+        {
+            "unknown" => null,
+            "idle" or "terminated" => false,
+            _ => debuggeePid is not null,
+        };
+
+        /// <summary>
+        /// The public reply for a resume whose bounded wait ended without a stop.
+        ///
+        /// The wait's own addressee thread is stale once execution resumed, so it is not
+        /// echoed back. What the caller may rely on is the state this session actually
+        /// reached, read from the same retained snapshot every other reply uses. A running
+        /// program is reported running; an unknown state is reported only when the session
+        /// itself could not say, and never optimistically as running.
+        /// </summary>
+        internal static (string State, string? Reason, int? ThreadId, int? ExitCode, string Message)
+            ProjectLegacyTimedOutExecution(string observedState, string? observedReason, int? observedThreadId, int? observedExitCode) =>
+            observedState switch
+            {
+                "running" => ("running", null, null, null,
+                    "Program is still running after timeout. Breakpoint may not have been reached."),
+                "stopped" => ("stopped", observedReason, observedThreadId, observedExitCode,
+                    "Program stopped after timeout."),
+                "terminated" => ("terminated", null, null, observedExitCode,
+                    "Program terminated after timeout."),
+                _ => ("unknown", null, null, null,
+                    "The execution wait timed out; current state is unknown."),
+            };
+
         private static (string State, int? ThreadId, string? Reason, int? ExitCode) ProjectLegacyState(DapSessionState state)
         {
             if (state.Event == "stopped" && state.CurrentThreadId is null)
@@ -5420,9 +5491,9 @@ internal static partial class Program
         }
 
         private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode,
-            LegacyExecutionLocation? location = null) =>
+            LegacyExecutionLocation? location = null, string? message = null) =>
             Result(new LegacyExecutionContent(state, reason, threadId, timedOut, exitCode,
-                timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
+                message ?? (timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed."),
                 LegacyActions(state), location), false);
 
         private LegacyExecutionLocation? CurrentLegacyLocation(string sessionId, LegacyExecutionObservation observation) =>
@@ -5469,6 +5540,7 @@ internal static partial class Program
                 catch (Exception exception) when (exception is IOException or InvalidDataException or TimeoutException) { }
             }
         }
+
         private ProjectRootResolver? _projectRootResolver;
         internal ProjectRootResolver ProjectRootResolver
         {
@@ -5943,6 +6015,9 @@ internal static partial class Program
                         return Error("debugger_package_invalid", "DEBUGGER_PACKAGE_INVALID");
                     }
                 }
+                var launchWarning = captureResolvedLaunch is null || !OperatingSystem.IsWindows() ? null : LegacyLaunchSummary.DescribeShimMismatch(
+                    LegacyLaunchCompatibility.TargetRuntimeMajor(program!),
+                    LegacyLaunchCompatibility.ShimMajorForDirectory(Path.GetDirectoryName(launchDebuggerPath)));
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
                 adapterStartAttempted?.Invoke();
@@ -6000,7 +6075,7 @@ internal static partial class Program
                 {
                     OnRetirementRequested(token, session);
                 }
-                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile));
+                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile, launchWarning));
 
                 var metadata = profile.Metadata;
                 return Result(new StartDebugSuccessContent(

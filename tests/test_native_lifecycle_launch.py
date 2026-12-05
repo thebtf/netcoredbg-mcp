@@ -1,0 +1,1235 @@
+"""Data-only checks for the NCD-037 lifecycle observer.
+
+No peer, adapter or fixture process is created here: every case either feeds recorded
+reply shapes and facts to the pure helpers or asserts that admission refuses before any
+subprocess exists. That is what lets this module run on a developer workstation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from tests import native_lifecycle_launch as observer
+
+HOSTED = {
+    "GITHUB_ACTIONS": "true",
+    "RUNNER_ENVIRONMENT": "github-hosted",
+    "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp",
+    "RUNNER_OS": "Linux",
+    "RUNNER_ARCH": "X64",
+    "GITHUB_SHA": "cafe",
+}
+
+
+def hosted(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
+    for key in list(HOSTED):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(observer.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(observer.platform, "system", lambda: "Linux")
+    for key, value in {**HOSTED, **overrides}.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_attachment_sample_must_follow_the_request_on_the_same_process_lifetime():
+    row = {"sequence": 2, "pid": 47, "startedUnixMs": 1_700_000_000_345}
+    incarnation = (47, 1_700_000_000.345)
+    observer.validate_attach_sample(row, 2, incarnation)
+    for wrong in ({"sequence": 1}, {"pid": 48}, {"startedUnixMs": 1_700_000_007_000}, {"startedUnixMs": True}):
+        with pytest.raises(ValueError):
+            observer.validate_attach_sample({**row, **wrong}, 2, incarnation)
+
+
+@pytest.mark.parametrize("observed, expected", [
+    ((False, True, False), "observed-detached"),
+    ((False, True, True), "still-attached"),
+    ((False, False, False), "attach-not-observed"),
+])
+def test_continued_liveness_is_not_managed_detach_evidence(observed, expected):
+    incarnation = (47, 1_700_000_000.345)
+    samples = [{"sequence": index, "pid": incarnation[0], "startedUnixMs": 1_700_000_000_345,
+                "debuggerAttached": state} for index, state in enumerate(observed, start=1)]
+    assert observer.managed_attachment_transition(*samples, incarnation) == expected
+
+
+def test_managed_detach_requires_three_fresh_samples_from_the_original_fixture():
+    incarnation = (47, 1_700_000_000.345)
+    facts = {"pid": incarnation[0], "startedUnixMs": 1_700_000_000_345}
+    before = {**facts, "sequence": 1, "debuggerAttached": False}
+    attached = {**facts, "sequence": 2, "debuggerAttached": True}
+    after = {**facts, "sequence": 3, "debuggerAttached": False}
+    for replacement in ({"sequence": 2}, {"pid": 48}, {"debuggerAttached": 0}, {"debuggerAttached": None}):
+        with pytest.raises(ValueError):
+            observer.managed_attachment_transition(before, attached, {**after, **replacement}, incarnation)
+    with pytest.raises(ValueError, match="already being debugged"):
+        observer.managed_attachment_transition({**before, "debuggerAttached": True}, attached, after, incarnation)
+
+
+def test_linux_attach_refusal_attests_the_original_fixture_is_still_responding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    process = SimpleNamespace(pid=47, ppid=os.getpid, cmdline=list)
+    birth = (process.pid, 1_700_000_000.345)
+    checks = []
+
+    async def spawn(*_args):
+        async def wait():
+            return 0
+        return SimpleNamespace(pid=process.pid, wait=wait)
+
+    async def sample(directory, sequence, lifetime):
+        assert directory == tmp_path / "attach-oracle"
+        assert lifetime == birth
+        checks.append(sequence)
+        return {"sequence": sequence, "pid": lifetime[0]}
+
+    async def call(name, arguments):
+        assert (name, arguments) == ("attach_debug", {"process_id": process.pid})
+        return False, {"error": "Safe process-bound attach is supported only on Windows."}
+
+    monkeypatch.setattr(observer.shutil, "which", lambda _name: str(tmp_path))
+    monkeypatch.setattr(observer, "child_environment", lambda *_args: {})
+    monkeypatch.setattr(observer, "spawn", spawn)
+    monkeypatch.setattr(observer, "live_pid_any", lambda _pid: process)
+    monkeypatch.setattr(observer, "identity", lambda _process: birth)
+    monkeypatch.setattr(observer, "live", lambda *_identity: process)
+    monkeypatch.setattr(observer, "sample_sibling", sample)
+    inputs = cast(observer.Inputs, SimpleNamespace(root=tmp_path, debugger=tmp_path, platform="linux-x64", peer="native"))
+    owned = cast(observer.Owned, SimpleNamespace(names_program=lambda *_args: True))
+    peer = cast(observer.Peer, SimpleNamespace(call=call))
+    stages = {}
+    asyncio.run(observer.attach_sibling(inputs, peer, owned, tmp_path, tmp_path, stages))
+    attach = stages["attach"]
+    assert (attach["route"], attach["afterRefusal"], checks) == ("refused", {"sequence": 2, "pid": process.pid}, [1, 2])
+
+
+@pytest.mark.parametrize("error", [
+    "CLR detach is unconfirmed; the attach owner is retained until safe cleanup.",
+    "CLR detach is unconfirmed; adapter cleanup completed without proving detach.",
+])
+def test_attached_stop_may_retain_an_owner_but_never_confirm_clr_detach(error):
+    result = {"error": error, "state": "unknown"}
+    observer.require_unconfirmed_attach_stop((False, result))
+    for wrong in ({"data": {"success": True}}, {"state": "idle"}, {"error": "CLR detach confirmed"}):
+        with pytest.raises(ValueError):
+            observer.require_unconfirmed_attach_stop((False, {**result, **wrong}))
+
+
+def stop_frame(**fields):
+    return {"jsonrpc": "2.0", "id": 9, **fields}
+
+
+def stop_result(**body):
+    return stop_frame(result={"isError": False, "content": [{"type": "text", "text": json.dumps(body)}]})
+
+
+@pytest.mark.parametrize(("frames", "expected"), [
+    ([], "eof-without-reply"),
+    ([stop_frame(error={"code": 0, "message": "Request cancelled"})], "cancelled"),
+    ([stop_frame(error={"code": -32000, "message": "Adapter died"})], "rpc-error"),
+    ([stop_result(error="Cleanup unconfirmed", state="unknown")], "tool-refusal"),
+    ([stop_result(success=True, state="idle")], "success"),
+])
+def test_stop_terminal_reply_does_not_infer_completion_from_eof_or_failure(frames, expected):
+    assert observer.stop_overlap_reply(frames, 9)["kind"] == expected
+
+
+@pytest.mark.parametrize("frames", [
+    [stop_frame(id=8, error={"code": -32800, "message": "Request cancelled"})],
+    [stop_result(success=True, state="running")],
+    [stop_result(success=True, error="Cleanup unconfirmed", state="idle")],
+    [stop_result(success=True, state="idle"), stop_result(success=True, state="idle")],
+])
+def test_stop_terminal_reply_refuses_wrong_or_contradictory_evidence(frames):
+    with pytest.raises(ValueError):
+        observer.stop_overlap_reply(frames, 9)
+
+
+# ------------------------------------------------------------------ admission
+
+
+def test_admission_requires_a_disposable_hosted_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
+    with pytest.raises(ValueError, match="disposable GitHub-hosted runner"):
+        observer.admit("linux-x64", "cafe")
+
+
+def test_admission_refuses_self_hosted_before_anything_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hosted(monkeypatch, RUNNER_ENVIRONMENT="self-hosted")
+    with pytest.raises(ValueError, match="disposable GitHub-hosted runner"):
+        observer.admit("linux-x64", "cafe")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"GITHUB_REPOSITORY": "other/netcoredbg-mcp"}, "does not belong"),
+        ({"RUNNER_OS": "Windows"}, "are not linux-x64"),
+        ({"RUNNER_ARCH": "ARM64"}, "are not linux-x64"),
+        ({"GITHUB_SHA": "beef"}, "does not match the requested SHA"),
+    ],
+)
+def test_admission_refuses_a_mismatched_job(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, str], message: str
+) -> None:
+    hosted(monkeypatch, **overrides)
+    with pytest.raises(ValueError, match=message):
+        observer.admit("linux-x64", "cafe")
+
+
+def test_admission_refuses_an_unsupported_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    hosted(monkeypatch)
+    with pytest.raises(ValueError, match="Only windows-x64 and linux-x64"):
+        observer.admit("macos-arm64", "cafe")
+
+
+def test_admission_accepts_the_matching_hosted_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    hosted(monkeypatch)
+    observer.admit("linux-x64", "cafe")
+
+
+# ------------------------------------------------------------- facts contract
+
+
+def facts(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "generation": "gen-1",
+        "pid": 4242,
+        "startedUnixMs": 1_700_000_000_000,
+        "cwd": os.path.abspath(os.sep),
+        "argv": ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS],
+        "env": environment(),
+    }
+    base.update(overrides)
+    return base
+
+
+def line(payload: dict[str, object]) -> str:
+    return observer.FACTS_PREFIX + json.dumps(payload)
+
+
+def environment(**overrides: str | None) -> dict[str, str | None]:
+    values: dict[str, str | None] = {
+        name: f"value-{name}" for name in observer.FACT_ENVIRONMENT
+    }
+    values.update(overrides)
+    return values
+
+
+def test_parse_facts_selects_only_the_requested_generation() -> None:
+    text = "\n".join(
+        [
+            "NATIVE_PAUSE_READY",
+            line(facts(generation="gen-1")),
+            "NATIVE_PAUSE_HEARTBEAT iteration=20",
+            line(facts(generation="gen-2")),
+        ]
+    )
+    found = observer.parse_facts(text, "gen-2")
+    assert [item["generation"] for item in found] == ["gen-2"]
+
+
+def test_parse_facts_ignores_ordinary_output() -> None:
+    assert observer.parse_facts("NATIVE_PAUSE_READY\nNCD037_FACTS\n", "gen-1") == []
+
+
+def test_parse_facts_rejects_a_malformed_line() -> None:
+    with pytest.raises(ValueError, match="Malformed facts line"):
+        observer.parse_facts(observer.FACTS_PREFIX + "{not json", "gen-1")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"pid": 0}, "no positive PID"),
+        ({"pid": "4242"}, "no positive PID"),
+        ({"startedUnixMs": None}, "no process start time"),
+        ({"cwd": "relative/dir"}, "no absolute current directory"),
+        ({"argv": []}, "no argv"),
+        ({"env": {"NCD037_ENV_A": "a"}}, "outside the fixed contract"),
+        ({"env": {**{n: "v" for n in observer.FACT_ENVIRONMENT}, "PATH": "/usr/bin"}}, "outside"),
+        ({"env": {name: 7 for name in observer.FACT_ENVIRONMENT}}, "neither a string nor null"),
+        ({"generation": ""}, "Empty generation"),
+    ],
+)
+def test_validate_facts_rejects_a_broken_contract(
+    overrides: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        observer.validate_facts(facts(**overrides))
+
+
+def test_validate_facts_rejects_extra_fields() -> None:
+    with pytest.raises(ValueError, match="Unexpected facts fields"):
+        observer.validate_facts(facts(surprise=1))
+
+
+# ------------------------------------------------------------- observation
+
+
+def test_compare_observation_accepts_the_requested_launch(tmp_path: Path) -> None:
+    program = tmp_path / "NativePauseApp.dll"
+    problems = observer.compare_observation(
+        facts(cwd=str(tmp_path)),
+        {
+            "cwd": str(tmp_path),
+            "program": program,
+            "env": {
+                "NCD037_ENV_A": "value-NCD037_ENV_A",
+                "NCD037_ENV_B": "value-NCD037_ENV_B",
+                "NCD037_ENV_C": "value-NCD037_ENV_C",
+            },
+        },
+    )
+    assert problems == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"cwd": "/somewhere/else"}, "is not the requested"),
+        (
+            {"argv": ["dotnet", "Other.dll", *observer.ARGUMENTS]},
+            "does not start the owned fixture",
+        ),
+        ({"argv": ["dotnet", "NativePauseApp.dll", "wrong"]}, "argv tail"),
+        (
+            {"env": {"NCD037_ENV_A": "x", "NCD037_ENV_B": "y", "NCD037_ENV_C": "z"}},
+            "NCD037_ENV_A is",
+        ),
+    ],
+)
+def test_compare_observation_names_each_mismatch(
+    tmp_path: Path, overrides: dict[str, object], message: str
+) -> None:
+    expected = {
+        "cwd": str(tmp_path),
+        "program": tmp_path / "NativePauseApp.dll",
+        "env": {name: f"value-{name}" for name in observer.FACT_ENVIRONMENT},
+    }
+    program = expected["program"]
+    argv = ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS]
+    payload = facts(**{"cwd": str(tmp_path), "argv": argv, **overrides})
+    problems = observer.compare_observation(payload, {**expected, "program": program})
+    assert any(message in problem for problem in problems)
+
+
+def test_same_program_treats_the_apphost_and_assembly_as_one_target() -> None:
+    assert observer.same_program("/app/NativePauseApp.exe", "/app/NativePauseApp.dll")
+    assert not observer.same_program("/app/NativePauseApp.dll", "/app/Other.dll")
+
+
+# ----------------------------------------------------------------- redaction
+
+
+def test_redaction_accepts_names_and_counts_without_values() -> None:
+    metadata = {
+        "source": "project-launch-profile",
+        "profile": observer.PROFILE_NAME,
+        "variableNames": sorted(observer.ARMED_ENVIRONMENT),
+        "appliedCount": len(observer.ARMED_ENVIRONMENT),
+    }
+    reply = {"success": True, "launchEnvironment": metadata}
+    assert observer.redaction_problems(reply, metadata, facts()["env"]) == []
+
+
+def test_redaction_reports_an_absent_value_in_the_reply() -> None:
+    reply = {"success": True, "warning": f"applied {observer.TOOL_VALUE_B}"}
+    problems = observer.redaction_problems(reply, None, facts()["env"])
+    assert any("quotes the environment value" in problem for problem in problems)
+
+
+def test_redaction_reports_a_leaked_ambient_canary() -> None:
+    observed = dict(facts()["env"])
+    problems = observer.redaction_problems(
+        {"success": True}, None, {**observed, "NCD037_ENV_C": observer.CANARY_VALUE}
+    )
+    assert any("outside the fixed three-name contract" in problem for problem in problems)
+
+
+def test_redaction_reports_wrong_metadata_names_and_counts() -> None:
+    metadata = {"variableNames": ["NCD037_ENV_A"], "appliedCount": 1}
+    problems = observer.redaction_problems({"success": True}, metadata, facts()["env"])
+    assert any("names" in problem for problem in problems)
+    assert any("counts" in problem for problem in problems)
+
+
+def test_missing_metadata_is_a_per_peer_difference_not_a_leak() -> None:
+    # The native legacy route returns no launch metadata; that is recorded, not invented.
+    assert observer.launch_metadata({"success": True, "program": "x"}) is None
+    assert observer.launch_metadata({"data": {"success": True}}) is None
+
+
+def test_metadata_is_read_from_either_peers_field_spelling() -> None:
+    legacy = {"data": {"success": True, "launch_environment": {"variable_names": ["A"]}}}
+    modern = {
+        "kind": "start_debug_success",
+        "launchEnvironment": {"variableNames": ["A"], "appliedCount": 1},
+    }
+    for body in (legacy, modern):
+        metadata = observer.launch_metadata(body)
+        assert metadata is not None
+        assert observer.metadata_names(metadata) == ["A"]
+
+
+# ------------------------------------------------------------- reply shapes
+
+
+def test_payload_unwraps_a_legacy_reply() -> None:
+    body = {"state": "running", "data": {"success": True, "program": "x"}}
+    reply = {
+        "isError": False,
+        "structuredContent": body,
+        "content": [{"type": "text", "text": json.dumps(body)}],
+    }
+    is_error, parsed = observer.payload(reply)
+    assert is_error is False
+    assert observer.data_of(parsed) == {"success": True, "program": "x"}
+
+
+def test_payload_envelopes_disagreeing_mirrors_are_rejected() -> None:
+    with pytest.raises(ValueError, match="disagree"):
+        observer.payload(
+            {
+                "isError": False,
+                "structuredContent": {"state": "idle"},
+                "content": [{"type": "text", "text": json.dumps({"state": "running"})}],
+            }
+        )
+
+
+def test_refusal_is_recognized_in_both_envelopes() -> None:
+    assert observer.refusal_of(True, {"kind": "start_debug_launch_profile_invalid"})
+    assert observer.refusal_of(False, {"error": "Launch profile 'x' not found", "state": "idle"})
+    assert observer.refusal_of(False, {"success": False, "error": "nope"}) == "nope"
+    assert observer.refusal_of(False, {"success": True, "program": "x"}) is None
+
+
+def test_state_event_reads_a_string_or_a_lifecycle_object() -> None:
+    assert observer.state_event({"state": "idle"}) == "idle"
+    assert observer.state_event({"state": {"event": "running"}}) == "running"
+    assert observer.state_event({}) is None
+
+
+def test_launch_request_uses_the_released_snake_case_surface(tmp_path: Path) -> None:
+    request = observer.launch_request(tmp_path / "p.dll", tmp_path, "gen")
+    assert set(request) == {
+        "program",
+        "cwd",
+        "args",
+        "env",
+        "launch_profile",
+        "pre_build",
+        "stop_at_entry",
+    }
+    assert request["pre_build"] is False
+    assert request["env"][observer.GENERATION_VARIABLE] == "gen"
+
+
+def test_launch_request_saves_the_staged_project_without_building_it(tmp_path: Path) -> None:
+    request = observer.launch_request(tmp_path / "p.dll", tmp_path, "gen", project=tmp_path)
+    assert request["pre_build"] is False
+    assert request["build_project"] == str(tmp_path / observer.PROJECT_FILE)
+    assert request["build_configuration"] == observer.BUILD_CONFIGURATION
+    assert observer.restart_request(False) == {"rebuild": False}
+    assert observer.restart_request(True) == {"rebuild": True}
+
+
+# -------------------------------------------------------------------- staging
+
+
+def fixture(tmp_path: Path) -> Path:
+    directory = tmp_path / "fixture"
+    directory.mkdir()
+    (directory / observer.PROJECT_FILE).write_text(
+        '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n'
+        "    <TargetFramework>net8.0</TargetFramework>\n"
+        "  </PropertyGroup>\n</Project>\n",
+        encoding="utf-8",
+    )
+    (directory / observer.PROJECT_SOURCE).write_text("// owned fixture\n", encoding="utf-8")
+    return directory
+
+
+def built(tmp_path: Path) -> Path:
+    source = tmp_path / "build"
+    source.mkdir()
+    (source / "NativePauseApp.dll").write_bytes(b"assembly")
+    (source / "NativePauseApp.runtimeconfig.json").write_text("{}", encoding="utf-8")
+    return source / "NativePauseApp.dll"
+
+
+def test_stage_project_places_the_buildable_fixture_inside_the_peer_project(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    staged, project_file = observer.stage_project(built(tmp_path), project, fixture(tmp_path))
+    assert project_file == project / observer.PROJECT_FILE
+    assert project_file.is_file()
+    assert (project / observer.PROJECT_SOURCE).is_file()
+    assert staged == observer.build_output(project)
+    assert staged.is_file()
+    assert (staged.parent / "NativePauseApp.runtimeconfig.json").is_file()
+
+
+def test_stage_project_refuses_a_missing_runtime_config(tmp_path: Path) -> None:
+    program = tmp_path / "NativePauseApp.dll"
+    program.write_bytes(b"assembly")
+    project = tmp_path / "project"
+    project.mkdir()
+    with pytest.raises(ValueError, match="Missing owned prerequisite"):
+        observer.stage_project(program, project, fixture(tmp_path))
+
+
+def test_stage_project_refuses_a_fixture_without_its_project_or_source(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="Missing owned prerequisite"):
+        observer.stage_project(built(tmp_path), project, empty)
+
+
+def test_mark_project_revision_changes_the_staged_version_only(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    source = fixture(tmp_path)
+    observer.stage_project(built(tmp_path), project, source)
+    original = (source / observer.PROJECT_FILE).read_text(encoding="utf-8")
+    staged = observer.mark_project_revision(project, "1.0.4242")
+    text = staged.read_text(encoding="utf-8")
+    assert "<Version>1.0.4242</Version>" in text
+    assert "<Version>" not in original
+    observer.mark_project_revision(project, "1.0.4343")
+    assert (project / observer.PROJECT_FILE).read_text(encoding="utf-8").count("<Version>") == 1
+
+
+def test_artifact_reports_the_bytes_the_launch_runs(tmp_path: Path) -> None:
+    path = tmp_path / "NativePauseApp.dll"
+    path.write_bytes(b"assembly")
+    first = observer.artifact(path)
+    assert first["sha256"] == observer.sha256(path)
+    assert first["size"] == len(b"assembly")
+    path.write_bytes(b"assembly-v2")
+    assert observer.artifact(path)["sha256"] != first["sha256"]
+
+
+def test_artifact_refuses_a_missing_assembly(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="staged assembly is missing"):
+        observer.artifact(tmp_path / "absent.dll")
+
+
+# ------------------------------------------------------ private child environment
+
+
+def environment_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    root = tmp_path / "root"
+    root.mkdir()
+    entry = tmp_path / "peer"
+    debugger = tmp_path / "netcoredbg"
+    dotnet = tmp_path / "dotnet-home" / "dotnet"
+    dotnet.parent.mkdir()
+    for name in (
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOME",
+        "NUGET_PACKAGES",
+        "ProgramW6432",
+        "ProgramFiles",
+    ):
+        monkeypatch.setenv(name, str(tmp_path / "operator" / name))
+    monkeypatch.setenv("TEMP", str(tmp_path / "operator" / "temp"))
+    return observer.child_environment(root, entry, debugger, dotnet)
+
+
+def test_child_environment_redirects_every_user_state_path_inside_the_owned_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    root = (tmp_path / "root").resolve()
+    operator = (tmp_path / "operator").resolve()
+    for name in (
+        "HOME",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "DOTNET_CLI_HOME",
+        "NUGET_PACKAGES",
+        "NUGET_HTTP_CACHE_PATH",
+        "NUGET_PLUGINS_CACHE_PATH",
+    ):
+        assert Path(env[name]).resolve().is_relative_to(root), name
+        assert not str(env[name]).startswith(str(operator)), name
+
+
+def test_child_environment_keeps_only_the_sdk_location_a_restore_requires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    # Exactly the one machine location measured to be load-bearing for a Windows restore.
+    assert observer.SDK_VARIABLES == ("ProgramW6432",)
+    assert env["ProgramW6432"] == str(tmp_path / "operator" / "ProgramW6432")
+    # None of the other operator location variables leak in.
+    for name in ("ProgramFiles", "ProgramData", "ALLUSERSPROFILE", "PUBLIC"):
+        assert name not in env
+
+
+def test_child_environment_creates_the_private_directories_it_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    for name in ("APPDATA", "LOCALAPPDATA", "NUGET_PACKAGES", "NUGET_HTTP_CACHE_PATH"):
+        assert Path(env[name]).is_dir(), name
+
+
+def test_child_environment_never_forwards_a_credential_or_a_nuget_feed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("GITHUB_TOKEN", "NUGET_API_KEY", "VSS_NUGET_EXTERNAL_FEED_ENDPOINTS"):
+        monkeypatch.setenv(name, "must-not-leak")
+    env = environment_for(tmp_path, monkeypatch)
+    for name in ("GITHUB_TOKEN", "NUGET_API_KEY", "VSS_NUGET_EXTERNAL_FEED_ENDPOINTS"):
+        assert name not in env
+
+
+def test_child_environment_disables_shared_build_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment_for(tmp_path, monkeypatch)
+    assert env["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] == "1"
+    assert env["MSBUILDDISABLENODEREUSE"] == "1"
+    assert env["UseSharedCompilation"] == "false"
+
+
+# ------------------------------------------------------------------ preparing
+
+
+def namespace(tmp_path: Path, **overrides: object) -> argparse.Namespace:
+    entry = tmp_path / "peer"
+    entry.write_text("", encoding="utf-8")
+    debugger = tmp_path / "netcoredbg"
+    debugger.write_text("", encoding="utf-8")
+    program = tmp_path / "NativePauseApp.dll"
+    program.write_bytes(b"assembly")
+    root = tmp_path / "root"
+    root.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    values: dict[str, object] = {
+        "peer": "native",
+        "platform": "linux-x64",
+        "entry": entry,
+        "debugger": debugger,
+        "program": program,
+        "sha": "cafe",
+        "journey": "full",
+        "root": root,
+        "output": output,
+        "peer_arguments": ["--legacy-compat"],
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def test_prepare_refuses_before_any_subprocess_on_a_workstation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    with pytest.raises(ValueError, match="disposable GitHub-hosted runner"):
+        observer.prepare(namespace(tmp_path))
+
+
+def test_prepare_requires_the_native_implicit_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosted(monkeypatch)
+    with pytest.raises(ValueError, match="legacy-compat"):
+        observer.prepare(namespace(tmp_path, peer_arguments=[]))
+
+
+def test_prepare_refuses_a_reused_project_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosted(monkeypatch)
+    arguments = namespace(tmp_path)
+    (arguments.root / "leftover.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be fresh"):
+        observer.prepare(arguments)
+
+
+def test_prepare_refuses_a_reused_output_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosted(monkeypatch)
+    arguments = namespace(tmp_path)
+    (arguments.output / "observation.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be fresh"):
+        observer.prepare(arguments)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--legacy-compat", "--project", "/somewhere"],
+        ["--legacy-compat", "--project-from-cwd"],
+    ],
+)
+def test_prepare_refuses_a_caller_supplied_project_pin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extra: list[str]
+) -> None:
+    hosted(monkeypatch)
+    with pytest.raises(ValueError, match="pins --project itself"):
+        observer.prepare(namespace(tmp_path, peer_arguments=extra))
+
+
+def test_prepare_accepts_the_python_peers_bare_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hosted(monkeypatch)
+    inputs = observer.prepare(namespace(tmp_path, peer="python", peer_arguments=[]))
+    assert inputs.arguments == []
+    assert inputs.program.name == "NativePauseApp.dll"
+
+
+# ------------------------------------------------- inherited identity bounds
+
+
+def test_same_program_rejects_any_other_extension(tmp_path: Path) -> None:
+    assembly = tmp_path / "NativePauseApp.dll"
+    assert observer.same_program(assembly, tmp_path / "NativePauseApp.exe")
+    assert not observer.same_program(assembly, tmp_path / "NativePauseApp.pdb")
+    assert not observer.same_program(assembly, tmp_path / "NativePauseApp.runtimeconfig.json")
+    assert not observer.same_program(assembly, tmp_path / "NativePauseApp.dll.bak")
+    assert not observer.same_program(assembly, tmp_path / "Other.dll")
+
+
+class FakeProcess:
+    """A psutil stand-in: pid, creation time, parent, children and process metadata."""
+
+    def __init__(
+        self,
+        table: FakeTable,
+        pid: int,
+        birth: float,
+        parent: int,
+        exe: str = "",
+        arguments: list[str] | None = None,
+        working: str | None = None,
+    ) -> None:
+        self.table = table
+        self.pid = pid
+        self.birth = birth
+        self.parent = parent
+        self.exe_name = exe
+        self.argv = list(arguments or [])
+        self.working = working
+        self.alive = True
+
+    def create_time(self) -> float:
+        return self.birth
+
+    def status(self) -> str:
+        return observer.psutil.STATUS_ZOMBIE if not self.alive else observer.psutil.STATUS_RUNNING
+
+    def is_running(self) -> bool:
+        return self.alive
+
+    def ppid(self) -> int:
+        return self.parent
+
+    def exe(self) -> str:
+        if not self.alive:
+            raise observer.psutil.NoSuchProcess(self.pid)
+        return self.exe_name
+
+    def cmdline(self) -> list[str]:
+        if not self.alive:
+            raise observer.psutil.NoSuchProcess(self.pid)
+        return list(self.argv)
+
+    def cwd(self) -> str:
+        if self.working is None:
+            raise observer.psutil.AccessDenied(self.pid)
+        return self.working
+
+    def children(self) -> list[FakeProcess]:
+        return [row for row in self.table.rows.values() if row.parent == self.pid and row.alive]
+
+
+class FakeTable:
+    def __init__(self) -> None:
+        self.rows: dict[int, FakeProcess] = {}
+
+    def add(self, process: FakeProcess) -> FakeProcess:
+        self.rows[process.pid] = process
+        return process
+
+    def lookup(self, pid: int) -> FakeProcess:
+        row = self.rows.get(pid)
+        if row is None or not row.alive:
+            raise observer.psutil.NoSuchProcess(pid)
+        return row
+
+
+def build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[FakeTable, Any]:
+    """Observer PID 1, spawned peer 10, adapter 20, fixture 30, foreign sibling 90."""
+    table = FakeTable()
+    table.add(FakeProcess(table, 1, 1.0, 0, exe=str(tmp_path / "python")))
+    table.add(FakeProcess(table, 10, 10.0, 1, exe=str(tmp_path / "peer")))
+    table.add(FakeProcess(table, 20, 20.0, 10, exe=str(tmp_path / "netcoredbg")))
+    fixture = tmp_path / "project" / "NativePauseApp.dll"
+    table.add(
+        FakeProcess(
+            table,
+            30,
+            30.0,
+            20,
+            exe=str(tmp_path / "dotnet"),
+            arguments=["dotnet", str(fixture), *observer.ARGUMENTS],
+        )
+    )
+    table.add(FakeProcess(table, 90, 90.0, 1, exe=str(tmp_path / "unrelated")))
+    monkeypatch.setattr(observer.psutil, "Process", table.lookup)
+    monkeypatch.setattr(observer.os, "getpid", lambda: 1)
+    owned = observer.Owned.anchor_at(10, tmp_path / "peer", tmp_path / "netcoredbg", fixture)
+    return table, owned
+
+
+def test_anchor_records_the_spawned_peer_role_and_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, owned = build(tmp_path, monkeypatch)
+    assert owned.anchor == (10, 10.0)
+    assert owned.known[10]["role"] == "peer"
+    assert owned.known[10]["parent"] == (1, 1.0)
+
+
+def test_anchor_refuses_a_peer_that_is_not_this_observers_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = FakeTable()
+    table.add(FakeProcess(table, 1, 1.0, 0, exe=str(tmp_path / "python")))
+    table.add(FakeProcess(table, 10, 10.0, 77, exe=str(tmp_path / "peer")))
+    monkeypatch.setattr(observer.psutil, "Process", table.lookup)
+    with pytest.raises(ValueError, match="not this observer"):
+        observer.Owned.anchor_at(
+            10, tmp_path / "peer", tmp_path / "netcoredbg", tmp_path / "p.dll"
+        )
+
+
+def test_sample_admits_only_the_anchors_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, owned = build(tmp_path, monkeypatch)
+    roles = {row["pid"]: row["role"] for row in owned.sample()}
+    assert roles == {20: "adapter", 30: "fixture"}
+    assert 90 not in owned.known
+
+
+def test_sample_rejects_a_descendant_whose_parent_link_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table, owned = build(tmp_path, monkeypatch)
+    owned.sample()
+    table.rows[30].parent = 90
+    owned.known.pop(30)
+    owned.sample()
+    assert 30 not in owned.known
+
+
+def test_ancestry_stops_at_the_anchor_and_rejects_a_detached_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table, owned = build(tmp_path, monkeypatch)
+    owned.sample()
+    assert owned.ancestry((30, 30.0))
+    table.rows[20].alive = False
+    assert not owned.ancestry((30, 30.0))
+
+
+def test_retain_refuses_a_process_with_the_same_name_but_no_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, owned = build(tmp_path, monkeypatch)
+    owned.sample()
+    forged = {
+        "generation": "g",
+        "pid": 90,
+        "startedUnixMs": 90_000,
+        "cwd": str(tmp_path),
+        "argv": ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS],
+        "env": {name: "v" for name in observer.FACT_ENVIRONMENT},
+    }
+    with pytest.raises(ValueError, match="never admitted"):
+        owned.retain(forged, "g")
+
+
+def test_retain_binds_one_generation_to_one_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, owned = build(tmp_path, monkeypatch)
+    owned.sample()
+    facts = {
+        "generation": "g1",
+        "pid": 30,
+        "startedUnixMs": 30_000,
+        "cwd": str(tmp_path),
+        "argv": ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS],
+        "env": {name: "v" for name in observer.FACT_ENVIRONMENT},
+    }
+    assert owned.retain(facts, "g1")["pid"] == 30
+    with pytest.raises(ValueError, match="reuses an already retained"):
+        owned.retain({**facts, "generation": "g2"}, "g2")
+
+
+def test_retain_rejects_a_start_time_from_another_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, owned = build(tmp_path, monkeypatch)
+    owned.sample()
+    facts = {
+        "generation": "g1",
+        "pid": 30,
+        "startedUnixMs": 1_000,
+        "cwd": str(tmp_path),
+        "argv": ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS],
+        "env": {name: "v" for name in observer.FACT_ENVIRONMENT},
+    }
+    with pytest.raises(ValueError, match="start time"):
+        owned.retain(facts, "g1")
+
+
+def test_relative_assembly_only_counts_from_its_own_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = FakeTable()
+    table.add(FakeProcess(table, 1, 1.0, 0, exe=str(tmp_path / "python")))
+    table.add(FakeProcess(table, 10, 10.0, 1, exe=str(tmp_path / "peer")))
+    program = tmp_path / "project" / "NativePauseApp.dll"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    table.add(
+        FakeProcess(
+            table,
+            20,
+            20.0,
+            10,
+            exe=str(tmp_path / "dotnet"),
+            arguments=["dotnet", "NativePauseApp.dll"],
+            working=str(elsewhere),
+        )
+    )
+    monkeypatch.setattr(observer.psutil, "Process", table.lookup)
+    monkeypatch.setattr(observer.os, "getpid", lambda: 1)
+    owned = observer.Owned.anchor_at(10, tmp_path / "peer", tmp_path / "netcoredbg", program)
+    roles = {row["pid"]: row["role"] for row in owned.sample()}
+    assert roles == {20: "descendant"}
+
+
+class StubPeer:
+    def __init__(self, states: list[str | None]) -> None:
+        self.states = states
+        self.index = 0
+
+    async def call(
+        self, name: str, arguments: dict[str, Any], timeout: float | None = None
+    ) -> tuple[bool, dict[str, Any]]:
+        state = self.states[min(self.index, len(self.states) - 1)]
+        self.index += 1
+        return False, ({} if state is None else {"state": state})
+
+
+@pytest.mark.parametrize("state", [None, "unknown", "idle", "terminated"])
+def test_live_state_requires_an_explicit_running_state(state: str | None) -> None:
+    with pytest.raises(ValueError):
+        asyncio.run(observer.await_running(StubPeer([state]), "g1", timeout=0.05))
+
+
+def test_live_state_accepts_an_explicit_running_state() -> None:
+    peer = StubPeer(["unknown", "running"])
+    assert asyncio.run(observer.await_running(peer, "g1", timeout=0.5)) == "running"
+
+
+# ------------------------------------------------------------ restart contract
+
+
+def build_body(**data: Any) -> dict[str, Any]:
+    return {"state": "running", "message": "Build: 0 errors, 0 warnings", "data": data}
+
+
+def test_build_report_reads_the_python_peers_success(tmp_path: Path) -> None:
+    project = tmp_path / "NativePauseApp.csproj"
+    report = observer.build_report(
+        build_body(
+            success=True,
+            state="ready",
+            command="build",
+            projectPath=str(project),
+            configuration="Debug",
+            errorCount=0,
+            warningCount=0,
+            durationMs=812.5,
+            exitCode=0,
+        )
+    )
+    assert report["available"] is True
+    assert report["success"] is True
+    assert report["command"] == "build"
+    assert report["configuration"] == "Debug"
+    assert report["exitCode"] == 0
+    assert report["durationMs"] == 812.5
+    assert observer.names_project(report, project)
+
+
+def test_build_report_reads_the_native_hosts_success(tmp_path: Path) -> None:
+    project = tmp_path / "NativePauseApp.csproj"
+    report = observer.build_report(
+        build_body(
+            success=True,
+            state="ready",
+            command="build",
+            projectPath=str(project),
+            configuration="Debug",
+            durationMs=1904.0,
+            exitCode=0,
+            errorCount=0,
+            warningCount=0,
+        )
+    )
+    assert report["available"] is True
+    assert observer.names_project(report, project)
+
+
+def test_build_report_of_no_build_is_an_explicit_gap_not_a_success() -> None:
+    report = observer.build_report(
+        {"state": "running", "data": {"message": "No build has been performed yet."}}
+    )
+    assert report == {"available": False, "message": "No build has been performed yet."}
+    assert report.get("success") is not True
+
+
+def test_build_report_refuses_to_name_another_project(tmp_path: Path) -> None:
+    report = observer.build_report(
+        build_body(success=True, projectPath=str(tmp_path / "Other.csproj"))
+    )
+    assert not observer.names_project(report, tmp_path / "NativePauseApp.csproj")
+
+
+def test_build_report_keeps_the_failure_s_own_output_verbatim(tmp_path: Path) -> None:
+    """The recorded cause is the peer's captured output, not a paraphrase of its kind."""
+    report = observer.build_report(
+        build_body(
+            success=False,
+            state="failed",
+            command="restore",
+            projectPath=str(tmp_path / "NativePauseApp.csproj"),
+            configuration="Debug",
+            durationMs=120.5,
+            exitCode=1,
+            errorCount=1,
+            warningCount=0,
+            stdout="error : Value cannot be null. (Parameter 'path1')\n",
+            stderr="the SDK sent output here\n",
+            commandLine=["dotnet", "restore", "NativePauseApp.csproj"],
+            workingDirectory=str(tmp_path),
+        )
+    )
+    assert report["success"] is False
+    assert report["state"] == "failed"
+    assert report["command"] == "restore"
+    assert report["stdout"] == "error : Value cannot be null. (Parameter 'path1')\n"
+    assert report["stderr"] == "the SDK sent output here\n"
+    assert report["commandLine"] == ["dotnet", "restore", "NativePauseApp.csproj"]
+    assert report["workingDirectory"] == str(tmp_path)
+    assert report["exitCode"] == 1
+
+
+def test_restart_of_a_different_project_cannot_count_as_this_build(tmp_path: Path) -> None:
+    report = observer.build_report(
+        build_body(success=True, projectPath=str(tmp_path / "NativePauseApp.csproj"))
+    )
+    assert observer.names_project(report, tmp_path / "NativePauseApp.csproj")
+    assert not observer.names_project(report, tmp_path / "other" / "NativePauseApp.csproj")
+
+
+def test_restart_request_names_only_the_rebuild_flag() -> None:
+    assert observer.restart_request(False) == {"rebuild": False}
+    assert observer.restart_request(True) == {"rebuild": True}
+
+
+class FactsPeer:
+    """A peer whose ``get_output`` serves a fixed text, to test facts selection."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def call(
+        self, name: str, arguments: dict[str, Any], timeout: float | None = None
+    ) -> tuple[bool, dict[str, Any]]:
+        return False, {"state": "running", "data": {"output": self.text}}
+
+
+def test_restart_facts_exclude_the_replaced_lifetime() -> None:
+    # A restart replays the saved environment, so both lifetimes share one generation.
+    text = "\n".join(
+        [
+            line(facts(pid=4242, startedUnixMs=1_700_000_000_000)),
+            line(facts(pid=5252, startedUnixMs=1_700_000_060_000)),
+        ]
+    )
+    found, _ = asyncio.run(
+        observer.await_facts(
+            FactsPeer(text),
+            "gen-1",
+            timeout=1.0,
+            replaced=(4242, 1_700_000_000_000),
+        )
+    )
+    assert (found["pid"], found["startedUnixMs"]) == (5252, 1_700_000_060_000)
+    assert found["generation"] == "gen-1"
+
+
+def test_restart_facts_accept_a_recycled_pid_from_a_new_lifetime() -> None:
+    text = "\n".join(
+        [
+            line(facts(pid=4242, startedUnixMs=1_700_000_000_000)),
+            line(facts(pid=4242, startedUnixMs=1_700_000_060_000)),
+        ]
+    )
+    found, _ = asyncio.run(
+        observer.await_facts(
+            FactsPeer(text),
+            "gen-1",
+            timeout=1.0,
+            replaced=(4242, 1_700_000_000_000),
+        )
+    )
+    assert found["startedUnixMs"] == 1_700_000_060_000
+
+
+def test_restart_facts_wait_for_a_second_lifetime_instead_of_reusing_the_first() -> None:
+    text = line(facts(pid=4242, startedUnixMs=1_700_000_000_000))
+    with pytest.raises(ValueError, match="never reported its facts"):
+        asyncio.run(
+            observer.await_facts(
+                FactsPeer(text),
+                "gen-1",
+                timeout=0.05,
+                replaced=(4242, 1_700_000_000_000),
+            )
+        )
+
+
+def test_fresh_launch_still_requires_exactly_one_facts_line() -> None:
+    text = "\n".join([line(facts(pid=4242)), line(facts(pid=5252))])
+    with pytest.raises(ValueError, match="reported 2 facts lines"):
+        asyncio.run(observer.await_facts(FactsPeer(text), "gen-1", timeout=1.0))
+
+
+def test_facts_line_returns_the_wire_bytes_of_that_lifetime() -> None:
+    older = facts(pid=4242, startedUnixMs=1_700_000_000_000)
+    newer = facts(pid=5252, startedUnixMs=1_700_000_060_000)
+    text = "\n".join(["NATIVE_PAUSE_READY", line(older), line(newer)])
+    assert observer.facts_line(text, newer) == line(newer)
+    assert observer.facts_line(text, older) == line(older)
+
+
+def test_facts_line_refuses_a_lifetime_the_wire_never_carried() -> None:
+    with pytest.raises(ValueError, match="No facts line on the wire"):
+        observer.facts_line(
+            line(facts(pid=4242)), facts(pid=4242, startedUnixMs=1_700_000_999_000)
+        )
+
+
+class RefusingPeer:
+    """Answers restart_debug with a refusal and get_build_diagnostics with a failure."""
+
+    def __init__(self, refusal: str, diagnostics: dict[str, Any] | None) -> None:
+        self.refusal = refusal
+        self.diagnostics = diagnostics
+        self.calls: list[str] = []
+
+    async def call(
+        self, name: str, arguments: dict[str, Any], timeout: float | None = None
+    ) -> tuple[bool, dict[str, Any]]:
+        self.calls.append(name)
+        if name == "restart_debug":
+            return False, {"error": self.refusal, "state": "idle"}
+        if name == "get_build_diagnostics":
+            return False, self.diagnostics or {}
+        raise AssertionError(f"unexpected call {name}")
+
+
+def stage_artifact(tmp_path: Path) -> Path:
+    assembly = tmp_path / "NativePauseApp.dll"
+    assembly.write_bytes(b"assembly")
+    return assembly
+
+
+def test_a_refused_restart_records_both_parts_of_the_cause(tmp_path: Path) -> None:
+    assembly = stage_artifact(tmp_path)
+    peer = RefusingPeer(
+        "Restore failed: 0 errors",
+        {
+            "state": "idle",
+            "message": "Build: 1 errors, 0 warnings",
+            "data": {
+                "success": False,
+                "state": "failed",
+                "command": "restore",
+                "projectPath": str(tmp_path / "NativePauseApp.csproj"),
+                "configuration": "Debug",
+                "exitCode": 1,
+                "stdout": "error : Value cannot be null. (Parameter 'path1')\n",
+            },
+        },
+    )
+    stages: dict[str, Any] = {"launches": [], "restarts": [], "refusals": [], "stops": []}
+    previous = {
+        "label": "g2",
+        "generation": "g2",
+        "pid": 4242,
+        "birth": 4242.0,
+        "startedUnixMs": 1_700_000_000_000,
+        "program": str(assembly),
+        "cwd": str(tmp_path),
+        "argv": ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS],
+        "environment": {name: "v" for name in observer.FACT_ENVIRONMENT},
+    }
+    with pytest.raises(ValueError, match="was refused: Restore failed: 0 errors"):
+        asyncio.run(
+            observer.restart_and_observe(
+                peer,
+                _no_owner(),
+                previous,
+                tmp_path / "NativePauseApp.csproj",
+                rebuild=True,
+                label="g2-built",
+                stages=stages,
+            )
+        )
+    recorded = stages["refusals"][0]
+    assert recorded["refusal"] == "Restore failed: 0 errors"
+    assert recorded["rebuild"] is True
+    assert recorded["build"]["success"] is False
+    assert recorded["build"]["stdout"].startswith("error : Value cannot be null")
+    assert peer.calls == ["get_build_diagnostics", "restart_debug", "get_build_diagnostics"]
+
+
+def _no_owner() -> Any:
+    """A stand-in for Owned: a refusal happens before any descendant is sampled."""
+    return object()

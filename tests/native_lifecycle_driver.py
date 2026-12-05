@@ -1,0 +1,863 @@
+"""Drive the NCD-037 launch/stop observer as a two-platform hosted diagnostic.
+
+This is the only entry point that runs :mod:`tests.native_lifecycle_launch` against
+both installed peers on one hosted runner. It admits the run, builds the candidate
+self-contained and packages it, extracts that package into a private install, fetches
+the hash-pinned stock adapter, installs the frozen reference wheel through
+:mod:`tests.installed_python_reference`, and builds the repository ``NativePauseApp``
+fixture exactly once. Then it gives each peer its own fresh project root and evidence
+directory and calls the observer module CLI: the native stateless host after
+``-- --legacy-compat``, the released Python CLI without native host flags. No modern
+protocol slice is observed here.
+
+What this module is for: a deliberate diagnostic that records what each installed peer
+does with one owned launch, a refusal, a stop and a second generation, on Windows x64
+and Linux x64. It is not card acceptance. A side that never produces an observation
+leaves its own gap archive, and the run as a whole stays ``NOT_QUALIFIED`` with no
+receipt: this module never prints or writes a ``PRODUCT_WORKS`` label.
+
+    python -m tests.native_lifecycle_driver --platform linux-x64 \\
+        --source-sha <checkout sha> --run-id <id> --attempt <n>
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import native_installed_pair as pair
+from . import native_lifecycle_observations as observations_module
+from .native_lifecycle_launch import JOURNEYS
+from .installed_python_reference import (
+    DIGEST,
+    RELEASE,
+    WHEEL,
+    fetch_wheel,
+    install_reference,
+    release_dependencies,
+)
+from .installed_reference_consumer import require
+
+CARD = "NCD-037"
+LABEL = "037-lifecycle"
+SLICE = (
+    "owned fixture launch, refusal, stop and second generation, plus restart with and "
+    "without rebuild on the same owned console, and the ordinary public reads on that "
+    "same first launch: launch compatibility, an entry stop resumed through "
+    "continue_execution, freshness, a bounded debuggee-activity window, and the same two "
+    "again after its existing stop, through each installed peer"
+)
+OBSERVER = "tests.native_lifecycle_launch"
+CONTROLLED_ADAPTER = "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/ControlledDapAdapter.csproj"
+PLATFORMS = ("windows-x64", "linux-x64")
+FIXTURE = "tests/fixtures/NativePauseApp"
+FIXTURE_SOURCES = ("Program.cs", "NativePauseApp.csproj")
+ASSEMBLY = "NativePauseApp.dll"
+DOTNET_TARGET = "Debug/net8.0"
+
+# label -> (observer peer name, peer arguments after the double dash)
+SIDES = (
+    ("candidate", "native", ["--legacy-compat"]),
+    ("reference", "python", []),
+)
+# The observer's own journey budget is below this, so a hung side is the observer's
+# timeout and not this runner's.
+OBSERVER_TIMEOUT = 2700
+BUILD_TIMEOUT = 1800
+
+LIMITS = (
+    "This is a diagnostic over one owned console fixture, not card acceptance. It records "
+    "what each installed peer did with one launch, an invalid launch profile, a corrupt "
+    "profile, a stop, a second generation, and a restart with and without rebuild; it does "
+    "not qualify the product and issues no receipt.",
+    "A side that fails keeps its own raw frames, streams and identity and does not borrow "
+    "the other side's outcome. A run with one missing consumer reports the gap and ends "
+    "NOT_QUALIFIED instead of a passing outcome.",
+    "Both peers are driven over the implicit snake_case route the observer is written "
+    "against. The native host is additionally started with --legacy-compat; no modern "
+    "protocol slice is exercised here.",
+    "The debuggee is the repository NativePauseApp fixture, built once in this run's "
+    "scratch. It proves launch and restart observation against one owned ordinary console "
+    "program, not against a GUI, an attached target or a foreign process.",
+    "The stock adapter is the pinned 3.2.0-1092 release, verified by archive digest before "
+    "extraction. Each peer receives it through NETCOREDBG_PATH in a private environment it "
+    "does not share with the other side.",
+    "Restart coverage is bounded to the two restart routes: the process identity, cwd, argv "
+    "and saved environment are proven per side, and a rebuild is proven by a public build "
+    "result from that restart plus changed assembly bytes. A peer that reports neither is "
+    "recorded as a gap for that side, never filled in from the other side.",
+    "The restart provenance is the side's own observation.json: its starts travel with it "
+    "even when a later stage fails, so a partial run keeps the launches it proved instead "
+    "of only the error text.",
+    "The launch-compatibility verdict is read on an idle session before that side starts "
+    "anything, so it describes the assembly the launch will run and reports no mutation. "
+    "Freshness and the bounded activity window run on the first launch the run already "
+    "made, not on an extra start, and the same two tools run again after that session's "
+    "existing stop. The only deliberate mismatch compares a harmless label with that same "
+    "owned target; no other process is addressed.",
+    "Activity is judged by new fixture output in the window, not by a nonzero counter: the "
+    "output buffer is read before and after, and at least one new heartbeat line must have "
+    "arrived. The window's start state and debuggee PID must both be this run's own.",
+    "The staged rebuild runs the peer's own build inside the pinned project with a private "
+    "environment: an owned home, APPDATA/LOCALAPPDATA inside it, and a private NuGet "
+    "package store and cache. ProgramW6432 is the one machine location an ordinary Windows "
+    "SDK restore needs besides that redirected APPDATA; both were measured by removing them "
+    "from a working environment until restore failed. No operator profile or store is read.",
+)
+
+
+# ── the two installed peers ──────────────────────────────────────────────
+
+
+def plans(entries: dict[str, Path], work: Path, journey: str = "full") -> dict[str, dict]:
+    """One plan per installed peer, each with its own fresh root and output directory."""
+    require(
+        set(entries) == {label for label, _, _ in SIDES},
+        f"both installed peers are required, not {sorted(entries)}",
+    )
+    return {
+        label: {
+            "peer": peer,
+            "arguments": list(arguments),
+            "journey": journey,
+            "entry": entries[label],
+            "root": work / "run" / label / "root",
+            "output": work / "run" / label / "output",
+        }
+        for label, peer, arguments in SIDES
+    }
+
+
+def observer_command(
+    plan: dict, platform_key: str, adapter: Path, program: Path, source_sha: str
+) -> list[str]:
+    argv = [
+        sys.executable,
+        "-m",
+        OBSERVER,
+        "--peer",
+        plan["peer"],
+        "--platform",
+        platform_key,
+        "--entry",
+        str(plan["entry"]),
+        "--debugger",
+        str(adapter),
+        "--program",
+        str(program),
+        "--sha",
+        source_sha,
+        "--root",
+        str(plan["root"]),
+        "--output",
+        str(plan["output"]),
+        "--journey",
+        plan["journey"],
+    ]
+    if plan["arguments"]:
+        argv += ["--", *plan["arguments"]]
+    return argv
+
+
+def preserve(source: Path, target: Path) -> dict[str, str]:
+    """Copy whatever a side left behind into the archive and hash it there."""
+    target.mkdir(parents=True, exist_ok=True)
+    kept = {}
+    for path in sorted(source.rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.relative_to(source).as_posix()
+        copied = target / name
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, copied)
+        kept[name] = pair.sha256(copied)
+    return kept
+
+
+def failure_record(label: str, plan: dict, error: BaseException, identity: dict) -> dict:
+    """A side that never started keeps the identity that would have been judged."""
+    return {
+        "label": label,
+        "peer": plan["peer"],
+        "entry": str(plan["entry"]),
+        "arguments": list(plan["arguments"]),
+        "identity": identity,
+        "outcome": {
+            "passed": False,
+            "exitCode": None,
+            "timedOut": False,
+            "error": f"{type(error).__name__}: {error}",
+        },
+        "restarts": {"launches": 0, "restarts": [], "complete": False},
+        "evidence": {},
+        "observations": {
+            "inspection": None,
+            "entry": None,
+            "resume": None,
+            "running": None,
+            "stopped": None,
+        },
+        "streams": {},
+    }
+
+
+def restart_evidence(observation: dict) -> dict:
+    """The restarts a side actually proved, read from its own observation only."""
+    stages = observation.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+    refusals = observation.get("refusals")
+    if not isinstance(refusals, list):
+        refusals = stages.get("refusals")
+    restarts = observation.get("restarts")
+    if not isinstance(restarts, list):
+        restarts = stages.get("restarts")
+    launches = observation.get("launches")
+    if not isinstance(launches, list):
+        launches = stages.get("launches")
+    kept: list[dict] = []
+    for restart in restarts if isinstance(restarts, list) else []:
+        if not isinstance(restart, dict):
+            continue
+        build = restart.get("build")
+        after = build.get("after") if isinstance(build, dict) else None
+        artifact = restart.get("artifact")
+        artifact = artifact if isinstance(artifact, dict) else {}
+        before_bytes = artifact.get("before")
+        after_bytes = artifact.get("after")
+        kept.append(
+            {
+                "label": restart.get("label"),
+                "rebuild": restart.get("rebuild"),
+                "replacedPid": restart.get("replacedPid"),
+                "pid": restart.get("pid"),
+                "birth": restart.get("birth"),
+                "startedUnixMs": restart.get("startedUnixMs"),
+                "buildReported": after.get("available") if isinstance(after, dict) else None,
+                "buildProject": after.get("projectPath") if isinstance(after, dict) else None,
+                "assemblyChanged": isinstance(before_bytes, dict)
+                and isinstance(after_bytes, dict)
+                and before_bytes.get("sha256") != after_bytes.get("sha256"),
+                "metadata": restart.get("metadata"),
+            }
+        )
+    refused: list[dict] = []
+    for refusal in refusals if isinstance(refusals, list) else []:
+        if not isinstance(refusal, dict) or refusal.get("tool") != "restart_debug":
+            continue
+        refused.append(
+            {
+                "case": refusal.get("case"),
+                "rebuild": refusal.get("rebuild"),
+                "refusal": refusal.get("refusal"),
+                "build": refusal.get("build"),
+            }
+        )
+    return {
+        "launches": len(launches) if isinstance(launches, list) else 0,
+        "restarts": kept,
+        "refusedRestarts": refused,
+        "complete": bool(observation.get("complete", True)),
+    }
+
+
+def restart_coverage(evidence: dict | None) -> dict:
+    """Which restart route one side proved, from that side's own recorded restart list."""
+    restarts = (evidence or {}).get("restarts") or []
+    routes = {"rebuild=false": False, "rebuild=true": False}
+    for restart in restarts:
+        if not isinstance(restart, dict):
+            continue
+        rebuild = restart.get("rebuild")
+        if type(rebuild) is not bool or restart.get("pid") is None:
+            continue
+        if restart.get("pid") == restart.get("replacedPid"):
+            continue
+        if rebuild:
+            proven = (
+                restart.get("buildReported") is True
+                and restart.get("assemblyChanged") is True
+            )
+        else:
+            proven = restart.get("buildReported") is False
+        routes[f"rebuild={'true' if rebuild else 'false'}"] = bool(proven)
+    return routes
+
+
+def observation_evidence(observation: dict) -> dict:
+    """The three read-only observations a side made on its own already-launched fixture."""
+    stages = observation.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+
+    def stage(name: str) -> Any:
+        value = observation.get(name)
+        if value is None:
+            value = stages.get(name)
+        return value
+
+    inspection = stage("inspection")
+    entry = stage("entry")
+    resume = stage("resume")
+    running = stage("observations")
+    stopped = stage("stopped")
+    return {
+        "inspection": (
+            {
+                "verdict": inspection.get("verdict"),
+                "program": inspection.get("program"),
+                "compatible": inspection.get("compatible"),
+                "mutationPerformed": inspection.get("mutationPerformed"),
+                "targetRuntime": inspection.get("targetRuntime"),
+                "activeDbgshim": inspection.get("activeDbgshim"),
+                "cachedCandidate": inspection.get("cachedCandidate"),
+                "warning": inspection.get("warning"),
+            }
+            if isinstance(inspection, dict)
+            else None
+        ),
+        "entry": entry if isinstance(entry, dict) else None,
+        "resume": resume if isinstance(resume, dict) else None,
+        "running": (
+            {
+                "pid": running.get("pid"),
+                "freshness": running.get("freshness"),
+                "mismatchedFreshness": running.get("mismatchedFreshness"),
+                "heartbeat": running.get("heartbeat"),
+                "activity": (
+                    {
+                        key: (running.get("activity") or {}).get(key)
+                        for key in (
+                            "windowMs",
+                            "elapsedMs",
+                            "observedActivity",
+                            "activitySignals",
+                            "deltas",
+                        )
+                    }
+                    if isinstance(running.get("activity"), dict)
+                    else None
+                ),
+            }
+            if isinstance(running, dict)
+            else None
+        ),
+        "stopped": stopped if isinstance(stopped, dict) else None,
+    }
+
+
+def observation_coverage(evidence: dict | None) -> dict:
+    """Which of the three observations one side actually proved, from its own record."""
+    evidence = evidence or {}
+    inspection = evidence.get("inspection") or {}
+    entry = evidence.get("entry") or {}
+    resume = evidence.get("resume") or {}
+    entry_state = entry.get("state") or {}
+    resume_state = resume.get("state") or {}
+    resume_call = resume.get("call") or {}
+    running = evidence.get("running") or {}
+    stopped = evidence.get("stopped") or {}
+    activity = running.get("activity") or {}
+    freshness = running.get("freshness") or {}
+    mismatch = running.get("mismatchedFreshness") or {}
+    heartbeat = running.get("heartbeat") or {}
+    stopped_freshness = stopped.get("freshness") or {}
+    stopped_activity = stopped.get("activity") or {}
+    stopped_state = stopped.get("state") or {}
+    return {
+        "inspection": bool(
+            inspection.get("verdict")
+            and inspection.get("mutationPerformed") is False
+            and inspection.get("program")
+        ),
+        "entry": bool(
+            entry_state.get("state") == "stopped"
+            and entry_state.get("stopReason") == "entry"
+            and entry_state.get("execState") == "stopped-at-breakpoint"
+            and entry.get("pid")
+            and entry_state.get("debuggeePid") == entry.get("pid")
+            # Run 47140543404-1: the old native projection answered null here. A session
+            # holding a live PID must report it alive; null is only for an unknown outcome.
+            and entry_state.get("debuggeeAlive") is True
+        ),
+        "resumed": bool(
+            resume_state.get("state") == "running"
+            and resume_state.get("debuggeePid") == resume.get("pid")
+            and resume_state.get("debuggeeAlive") is True
+            and resume.get("pid") == entry.get("pid")
+            # The resume's own reply must name the running program and carry no stale
+            # thread from the stop it left; an unknown or stale answer is not coverage.
+            and resume_call.get("state") == "running"
+            and resume_call.get("timedOut") is True
+        ),
+        "freshness": bool(
+            freshness.get("status") in {"PASS", "WARN"}
+            and freshness.get("processId")
+            and freshness.get("moduleNamed") is True
+            and freshness.get("artifactPresent") is True
+        ),
+        "mismatch": bool(
+            mismatch.get("status") == "FAIL"
+            and mismatch.get("mismatches") == ["process_name_mismatch"]
+        ),
+        "activity": bool(
+            activity.get("observedActivity") is True
+            and activity.get("windowMs")
+            and "outputEvents" in (activity.get("activitySignals") or [])
+            and (heartbeat.get("new") or 0) > 0
+        ),
+        "stopped": bool(
+            stopped_state.get("debuggeePid") is None
+            and stopped_state.get("debuggeeAlive") is False
+            and stopped_freshness.get("processId") is None
+            and stopped_freshness.get("warnings") == ["process_id_unavailable"]
+            and "RUNNING" in str(stopped_activity.get("refusal") or "").upper()
+            and stopped_activity.get("state") == "idle"
+        ),
+    }
+
+
+def observe_side(
+    label: str,
+    plan: dict,
+    *,
+    platform_key: str,
+    adapter: Path,
+    program: Path,
+    source_sha: str,
+    identity: dict,
+    checkout: Path,
+    logs: Path,
+    archive: Path,
+) -> dict:
+    """Run the observer CLI once for one installed peer and keep what it left."""
+    root, output = plan["root"], plan["output"]
+    for directory in (root, output):
+        require(not directory.exists(), f"the {label} directory already exists: {directory}")
+        directory.mkdir(parents=True)
+        require(not any(directory.iterdir()), f"the {label} directory is not fresh: {directory}")
+
+    argv = observer_command(plan, platform_key, adapter, program, source_sha)
+    stdout = logs / f"{label}.stdout"
+    stderr = logs / f"{label}.stderr"
+    timed_out = False
+    code: int | None = None
+    with stdout.open("wb") as out, stderr.open("wb") as diagnostics:
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=checkout,
+                stdout=out,
+                stderr=diagnostics,
+                timeout=OBSERVER_TIMEOUT,
+                check=False,
+            )
+            code = completed.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+
+    evidence = preserve(output, archive / "raw" / label)
+    observation = output / "observation.json"
+    failure = None
+    if timed_out:
+        failure = f"the observer did not finish within {OBSERVER_TIMEOUT}s"
+    elif code != 0:
+        failure = f"the observer exited with {code}"
+    elif not observation.is_file():
+        failure = "the observer exited without an observation"
+    proven = {"launches": 0, "restarts": [], "complete": False}
+    observations = {
+        "inspection": None,
+        "running": None,
+        "stopped": None,
+    }
+    attached = None
+    overlap = None
+    if observation.is_file():
+        try:
+            parsed = json.loads(observation.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            # A side whose observation is unreadable keeps its gap, never a borrowed pass.
+            parsed = None
+        if parsed is not None:
+            proven = restart_evidence(parsed)
+            observations = observation_evidence(parsed)
+            stages = parsed.get("stages") or {}
+            attached = parsed.get("attach", stages.get("attach"))
+            overlap = parsed.get("stopOverlap", stages.get("stopOverlap"))
+    return {
+        "label": label,
+        "peer": plan["peer"],
+        "entry": str(plan["entry"]),
+        "entrySha256": pair.sha256(plan["entry"]) if plan["entry"].is_file() else None,
+        "install": str(plan["entry"].parent),
+        "arguments": list(plan["arguments"]),
+        "command": argv,
+        "identity": identity,
+        "outcome": {
+            "passed": failure is None,
+            "exitCode": code,
+            "timedOut": timed_out,
+            "error": failure,
+        },
+        "restarts": proven,
+        "observations": observations,
+        "attach": attached,
+        "stopOverlap": overlap,
+        "evidence": evidence,
+        "streams": {
+            "stdout": pair.tail_text(stdout),
+            "stderr": pair.tail_text(stderr),
+        },
+    }
+
+
+def run_sides(plans_by_label: dict[str, dict], **kwargs) -> dict[str, dict]:
+    """Observe every installed peer; one side failing never skips the other."""
+    records = {}
+    for label, plan in plans_by_label.items():
+        try:
+            records[label] = observe_side(label, plan, **kwargs)
+        except BaseException as error:  # noqa: BLE001 - kept in this side's own record
+            records[label] = failure_record(label, plan, error, kwargs["identity"])
+    return records
+
+
+# ── owned fixture, built once ────────────────────────────────────────────
+
+
+def build_fixture(checkout: Path, work: Path) -> tuple[Path, dict[str, str]]:
+    """Copy the repository fixture into this run's scratch and build it once."""
+    fixture = checkout / FIXTURE
+    work.mkdir(parents=True)
+    sources = {}
+    for name in FIXTURE_SOURCES:
+        data = (fixture / name).read_bytes()
+        (work / name).write_bytes(data)
+        sources[name] = hashlib.sha256(data).hexdigest()
+    pair.command(
+        [
+            "dotnet",
+            "build",
+            str(work / "NativePauseApp.csproj"),
+            "-c",
+            "Debug",
+            "--disable-build-servers",
+            "-nologo",
+        ],
+        work,
+        BUILD_TIMEOUT,
+    )
+    program = work / "bin" / "Debug" / "net8.0" / ASSEMBLY
+    require(program.is_file(), f"the owned fixture produced no {ASSEMBLY}")
+    require(
+        program.with_suffix(".runtimeconfig.json").is_file(),
+        f"the owned fixture produced no {ASSEMBLY} runtime configuration",
+    )
+    return program, sources
+
+
+def build_controlled_adapter(checkout: Path, work: Path, platform: str) -> Path:
+    output = work / "controlled-adapter"
+    pair.command(["dotnet", "publish", str(checkout / CONTROLLED_ADAPTER), "-c", "Release",
+                  "--self-contained", "false", "--output", str(output),
+                  "--artifacts-path", str(work / "controlled-build"), "--disable-build-servers", "-nologo"],
+                 work, BUILD_TIMEOUT)
+    executable = output / ("ControlledDapAdapter.exe" if platform == "windows-x64" else "ControlledDapAdapter")
+    require(executable.is_file(), f"The controlled adapter produced no apphost: {executable}")
+    return executable
+
+
+# ── summaries: a diagnostic with no receipt ──────────────────────────────
+
+
+def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == "stop-overlap":
+        return "controlled owned stop, explicit cancellation and writer EOF before disconnect release"
+    if hashes.get("journey") == "owner-tools":
+        return "idle scoped debugger hygiene, process observations and owned termination"
+    if hashes.get("journey") == "attach":
+        return "separately owned running console, public attach and passive stop"
+    if hashes.get("journey") == "observations":
+        return "one owned lifetime: compatibility, freshness, activity and stop"
+    if hashes.get("journey") == "restart":
+        return "one owned launch, two saved-project restart modes, and final stop"
+    return SLICE
+
+
+def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
+    complete = len(records) == len(SIDES) and all(
+        record["outcome"]["passed"] for record in records.values()
+    )
+    return {
+        "card": CARD,
+        "slice": slice_description(hashes),
+        "diagnostic": True,
+        "platform": stamp["platform"],
+        "sourceSha": stamp["sourceSha"],
+        "runnerImage": stamp["runnerImage"],
+        "runId": stamp["runId"],
+        "attempt": stamp["attempt"],
+        "ownedChildren": stamp["ownedChildren"],
+        "complete": complete,
+        "productStatus": "NOT_QUALIFIED",
+        "receipt": None,
+        "receiptNote": (
+            "This two-sided launch diagnostic archives what each installed peer did and "
+            "issues no product-works receipt or label for NCD-037. A missing consumer or a "
+            "failed side is a gap, never a pass."
+        ),
+        "sides": {
+            label: {
+                "peer": record["peer"],
+                "passed": record["outcome"]["passed"],
+                "exitCode": record["outcome"]["exitCode"],
+                "timedOut": record["outcome"]["timedOut"],
+                "error": record["outcome"]["error"],
+                "launches": (record.get("restarts") or {}).get("launches", 0),
+                "restartCovered": restart_coverage(record.get("restarts")),
+                "restarts": (record.get("restarts") or {}).get("restarts", []),
+                "refusedRestarts": (record.get("restarts") or {}).get("refusedRestarts", []),
+                "observations": observation_coverage(record.get("observations")),
+                "attach": record.get("attach"),
+                **({"stopOverlap": record.get("stopOverlap")} if hashes.get("journey") == "stop-overlap" else {}),
+            }
+            for label, record in records.items()
+        },
+        "observations": {
+            "tools": [
+                observations_module.INSPECT,
+                observations_module.STATE,
+                observations_module.CONTINUE,
+                observations_module.FRESHNESS,
+                observations_module.ACTIVITY,
+            ],
+            "covered": {
+                label: observation_coverage(record.get("observations"))
+                for label, record in records.items()
+            },
+            "evidence": {
+                label: record.get("observations") for label, record in records.items()
+            },
+            "note": (
+                "The inspection verdict is read before that side starts anything. The one "
+                "launch then stops at entry, which is the first real public stop this "
+                "fixture can produce: the fixture prints nothing before its entry point, so "
+                "the stopped PID is bound to this run's own process by an OS read of the "
+                "descendants it spawned. That same lifetime is resumed through the ordinary "
+                "continue tool, proves its facts nonce/argv/env and heartbeat, and is stopped "
+                "once. Freshness and the bounded activity window run on it before that stop, "
+                "and the same two tools run again after it. The only deliberate mismatch "
+                "compares a harmless label with that same owned target. A side that did not "
+                "reach a stage reports it as a gap for that side."
+            ),
+        },
+        "restart": {
+            "routes": ["rebuild=false", "rebuild=true"],
+            "covered": {
+                label: restart_coverage(record.get("restarts"))
+                for label, record in records.items()
+            },
+            "refused": {
+                label: (record.get("restarts") or {}).get("refusedRestarts", [])
+                for label, record in records.items()
+            },
+            "note": (
+                "A restart route counts as covered only where that side proved the replaced "
+                "identity gone, a new identity, the saved launch and either the public build "
+                "result or its absence for that restart. A refused restart is reported with "
+                "the peer's own refusal text and the public build diagnostics read from that "
+                "same attempt, never merged with the other side's."
+            ),
+        },
+        "hashes": hashes,
+        "protocol": "implicit route (2025-11-25); native host started with --legacy-compat",
+        "limits": (["Attach and passive stop observations only. Linux outcomes remain separate by peer. No CLR detach confirmation or product receipt."]
+                   if hashes.get("journey") == "attach" else
+                   ["Only scoped idle hygiene, read-only process status and termination of one owned console; no product receipt."]
+                   if hashes.get("journey") == "owner-tools" else
+                   ["Uses the controlled adapter and its real descendant, not Samsung. Stop reply and observed custody are graded separately. No product receipt."]
+                   if hashes.get("journey") == "stop-overlap" else
+                   ["Only the saved owned console session is started, restarted without and with rebuilding, and stopped. No attach, broader launch, or product receipt."]
+                   if hashes.get("journey") == "restart" else list(LIMITS)),
+    }
+
+
+def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
+    """A run that stopped before observing still records what it reached and why."""
+    return {
+        "card": CARD,
+        "slice": slice_description(hashes),
+        "diagnostic": True,
+        "platform": stamp["platform"],
+        "sourceSha": stamp["sourceSha"],
+        "runnerImage": stamp["runnerImage"],
+        "runId": stamp["runId"],
+        "attempt": stamp["attempt"],
+        "complete": False,
+        "productStatus": "NOT_QUALIFIED",
+        "receipt": None,
+        "receiptNote": (
+            "The diagnostic stopped before either peer was observed; this archive records "
+            "the gap and issues no receipt or label for NCD-037."
+        ),
+        "gap": {"error": f"{type(error).__name__}: {error}"},
+        "hashes": hashes,
+        "limits": list(LIMITS),
+    }
+
+
+# ── run ──────────────────────────────────────────────────────────────────
+
+
+def run(args: argparse.Namespace, checkout: Path) -> dict:
+    stamp = pair.admission(
+        CARD,
+        args.platform,
+        checkout,
+        args.source_sha,
+        run_id=args.run_id,
+        attempt=args.attempt,
+        owned_children=len(SIDES),
+    )
+    scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
+    archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
+    require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
+    require(not archive.exists(), f"this run's archive already exists: {archive}")
+    scratch.mkdir()
+    try:
+        return run_owned(args, checkout, stamp, scratch, archive)
+    finally:
+        shutil.rmtree(scratch)
+
+
+def run_owned(
+    args: argparse.Namespace, checkout: Path, stamp: dict, scratch: Path, archive: Path
+) -> dict:
+    work = scratch / "work"
+    work.mkdir()
+    archive.mkdir()
+    logs = archive / "logs"
+    logs.mkdir()
+    hashes: dict = {"sourceSha": args.source_sha, "journey": args.journey}
+    try:
+        package = pair.build(args.platform, checkout, work)
+        hashes["package"] = package.name
+        hashes["packageSha256"] = pair.sha256(package)
+        copied = archive / "packages" / package.name
+        copied.parent.mkdir()
+        shutil.copy(package, copied)
+        host = pair.HOSTS[args.platform]
+        executable = pair.unpack(package, work / "install", host)
+        require(
+            pair.sha256(executable) == pair.packaged_host_sha(package, host),
+            "the extracted host differs from the packaged bytes",
+        )
+        hashes.update(
+            hostName=host,
+            hostSha256=pair.sha256(executable),
+            rid=pair.RIDS[args.platform],
+        )
+        wheel = fetch_wheel(work)
+        requirements = release_dependencies(work)
+        python, reference = install_reference(work / "reference", wheel, requirements)
+        require(python.is_file(), "the reference environment has no interpreter")
+        require(reference.is_file(), "the reference install produced no released server")
+        hashes.update(
+            wheelName=WHEEL,
+            wheelSha256=pair.sha256(wheel),
+            releaseCommit=RELEASE,
+            referenceInterpreter=subprocess.check_output(
+                [str(python), "-I", "-c", "import platform; print(platform.python_version())"],
+                text=True,
+                timeout=20,
+            ).strip(),
+        )
+        require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
+        if args.journey == "stop-overlap":
+            adapter = build_controlled_adapter(checkout, work, args.platform)
+            hashes.update(controlledAdapter=adapter.name, controlledAdapterSha256=pair.sha256(adapter),
+                          controlledAdapterAssemblySha256=pair.sha256(adapter.with_suffix(".dll")))
+        else:
+            adapter = pair.stock_adapter(args.platform, work)
+            hashes.update(stockRelease=pair.STOCK_RELEASE, stockAdapter=adapter.name,
+                          stockAdapterSha256=pair.sha256(adapter))
+        program, sources = build_fixture(checkout, work / "fixture")
+        hashes.update(
+            fixtureSources=sources,
+            fixtureAssembly=ASSEMBLY,
+            fixtureAssemblySha256=pair.sha256(program),
+            fixtureTarget=DOTNET_TARGET,
+        )
+        pair.save(archive / "identity.json", {**stamp, **hashes})
+        records = run_sides(
+            plans({"candidate": executable, "reference": reference}, work, args.journey),
+            platform_key=args.platform,
+            adapter=adapter,
+            program=program,
+            source_sha=args.source_sha,
+            identity=hashes,
+            checkout=checkout,
+            logs=logs,
+            archive=archive,
+        )
+        for label, record in records.items():
+            pair.save(archive / "sides" / f"{label}.json", record)
+        summary = summarize(stamp, hashes, records)
+        pair.save(archive / "summary.json", summary)
+        return summary
+    except Exception as error:
+        try:
+            pair.save(archive / "summary.json", gap_summary(stamp, hashes, error))
+        except (FileExistsError, ValueError):
+            pass
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--journey", choices=JOURNEYS, default="full")
+    parser.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--run-id", type=int, required=True)
+    parser.add_argument("--attempt", type=int, required=True)
+    args = parser.parse_args()
+    checkout = Path(__file__).resolve().parent.parent
+    summary = run(args, checkout)
+    print(
+        "NCD-037 LAUNCH DIAGNOSTIC "
+        + json.dumps(
+            {
+                "platform": summary["platform"],
+                "sourceSha": summary["sourceSha"],
+                "runnerImage": summary["runnerImage"],
+                "packageSha256": summary["hashes"]["packageSha256"],
+                "hostSha256": summary["hashes"]["hostSha256"],
+                "wheelSha256": summary["hashes"]["wheelSha256"],
+                **{key: summary["hashes"][key] for key in ("stockAdapterSha256", "controlledAdapterSha256",
+                                                             "controlledAdapterAssemblySha256") if key in summary["hashes"]},
+                "complete": summary["complete"],
+                "productStatus": summary["productStatus"],
+                "receipt": summary["receipt"],
+                "sides": summary["sides"],
+            },
+            separators=(",", ":"),
+        )
+    )
+    print(f"Archive: {pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)}")
+    missing = sorted(label for label, side in summary["sides"].items() if not side["passed"])
+    require(
+        summary["complete"] and not missing,
+        f"this diagnostic has no complete two-sided outcome; failed sides: {missing}",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

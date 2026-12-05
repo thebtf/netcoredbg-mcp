@@ -20,38 +20,17 @@ internal static class LegacyLaunchCompatibility
 
         var target = InspectTarget(targetPath);
         var active = InspectActive(debuggerPath);
-        var candidate = IntelNet8Debugger.IsPackaged
+        var intelPackaged = IntelNet8Debugger.IsPackaged;
+        var candidate = intelPackaged
             ? InspectIntelCandidate(targetPath, debuggerPath)
             : target.Major is { } major ? InspectCandidate(major) : new CandidateEvidence(null, null, null, null, "not_attempted", "not_attempted");
-        string verdict;
-        bool? compatible;
-        string? warning;
-        if (target.Status != "known")
+        var (verdict, compatible, warning) = Decide(target.Status, target.Major, active.Status, active.Major,
+            candidate.Status, candidate.Path is not null);
+        if (intelPackaged && target.Status == "known")
         {
-            verdict = "unknown";
-            compatible = null;
-            warning = "Target runtime version is unavailable; compatibility cannot be determined.";
-        }
-        else if (active.Status != "known")
-        {
-            verdict = "unknown";
-            compatible = null;
-            warning = "Active dbgshim version is unavailable; native launch may select a cached candidate for a verified managed Windows installation. The loaded shim and runtime compatibility are not verified.";
-        }
-        else if (target.Major == active.Major)
-        {
-            verdict = "compatible";
-            compatible = true;
-            warning = "Matching major versions are a heuristic; the debugger's loaded shim and runtime compatibility are not verified.";
-        }
-        else
-        {
-            verdict = "unknown";
-            compatible = null;
-            warning = "Target and adjacent dbgshim major versions differ; native launch may select a cached candidate for a verified managed Windows installation. The loaded shim and runtime compatibility are not verified.";
-        }
-        if (IntelNet8Debugger.IsPackaged && target.Status == "known")
-        {
+            var adjacentMatches = active.Status == "known" && target.Major == active.Major;
+            verdict = adjacentMatches ? "compatible" : "unknown";
+            compatible = adjacentMatches ? true : null;
             warning = candidate.Status switch
             {
                 "available" => "The packaged Intel .NET 8 debugger is eligible for the current inputs. Build output and launch profile environment may change selection; the loaded shim is not verified.",
@@ -72,10 +51,51 @@ internal static class LegacyLaunchCompatibility
             activeDbgshim = new { version = active.Version, major = active.Major, path = active.Path, source = active.Source, status = active.Status },
             cachedCandidate = new { version = candidate.Version, major = candidate.Major, path = candidate.Path, provenance = candidate.Provenance, selection = candidate.Selection, status = candidate.Status },
             compatible,
+            // Native launch stages a session-private copy (NativeShimStage) and never replaces
+            // the shared debugger directory, so this is false in every branch. The released
+            // Python decision tree sets it to "selected": the same evidence, a different action.
             willMutateSharedDebugger = false,
             mutationPerformed = false,
             warning,
         };
+    }
+
+    /// <summary>
+    /// The released Python verdict tree (src/netcoredbg_mcp/setup/dbgshim.py,
+    /// build_debug_launch_compatibility), applied to the same read-only evidence. Kept pure so
+    /// every branch is testable without a debugger install: the verdict and its compatibility
+    /// must agree across both peers for identical evidence. Only the shared-mutation claim
+    /// differs, because the native launch stages a private copy instead of replacing the
+    /// shared one; the warning says so when a candidate would be staged.
+    /// </summary>
+    internal static (string Verdict, bool? Compatible, string? Warning) Decide(
+        string targetStatus, int? targetMajor, string activeStatus, int? activeMajor,
+        string candidateStatus, bool selected)
+    {
+        if (targetStatus != "known")
+            return ("unknown", null, "Target runtime version is unavailable; compatibility cannot be determined.");
+        if (selected && candidateStatus != "known")
+            return ("unknown", null, "The selected cached dbgshim version is malformed; compatibility cannot be determined.");
+        if (activeStatus != "known")
+            return (
+                "unknown",
+                null,
+                selected
+                    ? "Active dbgshim version is unavailable; a cached candidate exists but this peer does not replace the shared debugger copy."
+                    : "Active dbgshim version is unavailable; compatibility cannot be determined.");
+        if (targetMajor == activeMajor)
+            return selected
+                ? ("compatible", true, "A cached dbgshim of the same major is available; the debugger's loaded shim and runtime compatibility are not verified.")
+                // Matching majors alone are a heuristic; the loaded shim is not verified.
+                : ("compatible", true, "Matching major versions are a heuristic; the debugger's loaded shim and runtime compatibility are not verified.");
+        // The released Python client would replace the shared debugger copy here and so
+        // reports compatible_after_swap. This peer never replaces it, and whether it stages
+        // a private copy depends on its own install receipt, so the verdict stays unknown.
+        if (selected)
+            return ("unknown", null, "The cached dbgshim matches the target major, but the adjacent dbgshim does not. This server does not replace the shared debugger copy; use of a session-private copy has not been verified.");
+        if (candidateStatus == "unreadable")
+            return ("unknown", null, "The dbgshim cache could not be read; compatibility cannot be determined.");
+        return ("blocked_no_matching_shim", false, "No cached dbgshim matches the target runtime; start_debug remains fail-open.");
     }
 
     internal static string ResolveProgram(string baseDirectory, string program, out bool linksResolved)
@@ -151,6 +171,26 @@ internal static class LegacyLaunchCompatibility
             Push(link);
         }
         return Path.GetFullPath(resolved);
+    }
+
+    internal static int? TargetRuntimeMajor(string program)
+    {
+        try { return InspectTarget(program).Major; }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+
+    internal static int? ShimMajorForDirectory(string? shimDirectory)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(shimDirectory)) return null;
+        try
+        {
+            var path = Path.Combine(shimDirectory, "dbgshim.dll");
+            if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) return null;
+            var version = FileVersionInfo.GetVersionInfo(path);
+            return string.IsNullOrEmpty(version.FileVersion) || version.FileMajorPart == 0 ? null : version.FileMajorPart;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException or NotSupportedException) { return null; }
     }
 
     private static TargetEvidence InspectTarget(string program)

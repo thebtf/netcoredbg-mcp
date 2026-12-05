@@ -274,9 +274,26 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(targetMajor, data["targetRuntime"]?["major"]?.GetValue<int>());
         Assert.Equal("known", data["activeDbgshim"]?["status"]?.GetValue<string>());
         Assert.Equal(activeMajor, data["activeDbgshim"]?["major"]?.GetValue<int>());
-        Assert.Equal("unknown", data["verdict"]?.GetValue<string>());
-        Assert.Null(data["compatible"]);
-        Assert.Contains("may select a cached candidate", data["warning"]?.GetValue<string>());
+        // A major mismatch with no cached candidate for the target is a proven block, not a
+        // shrug: no peer runs .NET N on an (N+1).x shim. The verdict must follow the reported
+        // evidence rather than a fixed string, because the cache belongs to the real home.
+        var candidateStatus = data["cachedCandidate"]?["status"]?.GetValue<string>();
+        var candidateSelected = data["cachedCandidate"]?["path"]?.GetValue<string>() is not null;
+        var verdict = data["verdict"]?.GetValue<string>();
+        if (candidateStatus is "missing" or "no_match" && !candidateSelected)
+        {
+            Assert.Equal("blocked_no_matching_shim", verdict);
+            Assert.False(data["compatible"]?.GetValue<bool>());
+            Assert.Contains("No cached dbgshim matches", data["warning"]?.GetValue<string>());
+        }
+        else
+        {
+            // A selected candidate cannot be promised as a swap by this peer: it never
+            // replaces the shared debugger copy, so the verdict stays unknown and warns.
+            Assert.Equal("unknown", verdict);
+            Assert.Null(data["compatible"]);
+            Assert.Contains("does not replace the shared debugger copy", data["warning"]?.GetValue<string>());
+        }
         Assert.False(data["willMutateSharedDebugger"]?.GetValue<bool>());
         Assert.False(data["mutationPerformed"]?.GetValue<bool>());
         Assert.NotEqual("compatible_after_swap", data["verdict"]?.GetValue<string>());
