@@ -318,6 +318,34 @@ def test_replayed_original_receipt_is_rejected_even_with_matching_results_index(
         prove_stealth(tmp_path, identity)
 
 
+@pytest.mark.parametrize("mode", ["initial-reacquire", "foreign", "late-reacquire", "pointer"])
+def test_positive_launch_restoration_tracks_the_entire_owned_startup(tmp_path, mode):
+    identity = archive(tmp_path)
+    path = tmp_path / "stealth/candidate-positive-foreground.json"
+    rows = read(path)
+    index = next(i for i, row in enumerate(rows) if row["stage"] == "after-restore-window")
+    restored = rows[index - 1]
+    target = next(row["window"] for row in rows[:index] if row["window"] != restored["window"])
+    replacement = read(path.with_name("candidate-foreign-proof.json"))["foreign"] if mode == "foreign" else target
+    delay = 100 if mode == "late-reacquire" else 3
+    retake = {**restored, "window": replacement, "monotonicNs": restored["monotonicNs"] + delay * 10**6,
+              "utcTicks": restored["utcTicks"] + delay * 10**4}
+    if mode == "pointer":
+        retake["cursor"] = [9, 8]
+    final = {**restored, "monotonicNs": retake["monotonicNs"] + 10**6, "utcTicks": retake["utcTicks"] + 10**4}
+    rows[index:index] = [retake, final]
+    save(path, rows)
+    if mode == "initial-reacquire":
+        proof = prove_stealth(tmp_path, identity)["actual"]["positive"]
+        assert [entry["window"]["hwnd"] for entry in proof["path"]] == [
+            restored["window"]["hwnd"], target["hwnd"], restored["window"]["hwnd"],
+            target["hwnd"], restored["window"]["hwnd"]]
+    else:
+        with pytest.raises(ValueError, match={"foreign": "unrelated foreground", "late-reacquire": "after startup",
+                                             "pointer": "pointer moved"}[mode]):
+            prove_stealth(tmp_path, identity)
+
+
 def test_foreign_window_must_remain_foreground_until_target_release(tmp_path):
     identity = archive(tmp_path)
     directory = tmp_path / "stealth"

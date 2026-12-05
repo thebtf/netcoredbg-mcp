@@ -21,6 +21,8 @@ TRACE = "NATIVE_STEALTH_RESTORE "
 MARKER = (36, 59, 225)
 FRAME = (245, 245, 220)
 FILETIME_EPOCH_TICKS = 504911232000000000
+# Fixture UTC and the Python sampler round different Windows clocks.
+CLOCK_TICK = 160_000
 TOOLS = {
     "start_debug",
     "get_debug_state",
@@ -247,6 +249,30 @@ def require_path(rows, start, windows):
         if len(proved) == len(windows):
             return proved
     raise ValueError("No independent original → target → exact original foreground transition")
+
+
+def require_settled_restore(rows, start, original, target, released_ticks):
+    path = [rows[start]]
+    last_transition = start
+    cursor = rows[start]["cursor"]
+    for index in range(start + 1, len(rows)):
+        row = rows[index]
+        require(row["cursor"] == cursor, "pointer moved during stealth startup")
+        if not row["stable"] or not row["window"]["hwnd"]:
+            continue
+        window = row["window"]
+        require(window in (original, target), "an unrelated foreground owner interrupted stealth startup")
+        if window == path[-1]["window"]:
+            continue
+        if window == target and len(path) > 1:
+            require(row["utcTicks"] <= released_ticks + CLOCK_TICK,
+                    "the launch target regained foreground after startup")
+        path.append(row)
+        last_transition = index
+    require(len(path) >= 3 and path[-1]["window"] == original,
+            "the original did not retain foreground after restoration")
+    require_quiet(rows, last_transition, original)
+    return path
 
 
 def require_restore(row, request, reason, destination, foreground, target):
@@ -650,11 +676,7 @@ async def launch(
     require(state_pid(state) == target["pid"], "public DAP state names a different debuggee")
     samples.take("after-restore-window")
     if case == "positive":
-        path = require_path(samples.rows, start, [original, target, original])
-        require(
-            matches(samples.rows[-1], original),
-            "the original did not retain foreground after restoration",
-        )
+        path = require_settled_restore(samples.rows, start, original, target, shown["utcTicks"])[:3]
         if candidate:
             require_restore(restore, request, "restored", original, target, target)
         else:

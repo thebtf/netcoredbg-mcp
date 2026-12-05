@@ -11,6 +11,7 @@ from PIL import Image
 
 from .installed_python_reference import DIGEST
 from .native_stealth_launch_consumer import (
+    CLOCK_TICK,
     FRAME,
     MARKER,
     hover_refusal,
@@ -19,6 +20,7 @@ from .native_stealth_launch_consumer import (
     require_path,
     require_quiet,
     require_restore,
+    require_settled_restore,
     state_pid,
     trace_rows,
     wheel_restore_rows,
@@ -32,8 +34,6 @@ IDENTITY = ("sourceSha", "hostSha256", "wheelSha256", "referenceEntrySha256", "r
 HISTORICAL = ("1631189281f46e5d08c70f897735df0e48e9ea7d", 47575296081, 1, 145847133473)
 OLD_FAILURE = "ObservationError: invalid PNG result"
 UNIX_EPOCH_TICKS = 621355968000000000
-# Fixture UTC and the Python sampler round different Windows clocks.
-CLOCK_TICK = 160_000
 HOVER = {"automation_id": "HostedStealthAbsentHoverControl"}
 FIND = {"automation_id": "HostedStealthWitness"}
 SCREENSHOT = {"format": "png", "max_width": 1568}
@@ -350,7 +350,6 @@ def prove_cell(directory, label, case, proof, historical, identity):
 
     controls = {}
     if case == "positive":
-        expected_windows = [original, target, original]
         require(matches(rows[release], original) and matches(rows[settled], original),
                 "Original did not own the foreground around the timed restoration")
         reason, restore_foreground = "restored", target
@@ -386,7 +385,9 @@ def prove_cell(directory, label, case, proof, historical, identity):
         expected_windows = [original, target]
         reason, restore_foreground = "destination_changed", target
 
-    path = require_path(rows[:settled + 1], before, expected_windows)
+    launch_rows = rows[:settled + 1]
+    path = (require_settled_restore(launch_rows, before, original, target, target_released["utcTicks"])
+            if case == "positive" else require_path(launch_rows, before, expected_windows))
     first_target = rows.index(path[1 if case != "foreign" else 2])
     require(first_target > release, "Target took foreground before its gated release")
     if case != "positive":
@@ -399,8 +400,7 @@ def prove_cell(directory, label, case, proof, historical, identity):
                     "Independent fixture did not confirm the settled negative control")
         receipt_path = [path[0], path[-1], rows[settled]]
     else:
-        require_quiet(rows[rows.index(path[-1]):settled + 1], 0, original)
-        receipt_path = path
+        receipt_path = path[:3]
     require(historical or proof["path"] == receipt_path, "Case receipt does not match the independent foreground chronology")
 
     stderr = directory / f"{label}-peer.stderr"
