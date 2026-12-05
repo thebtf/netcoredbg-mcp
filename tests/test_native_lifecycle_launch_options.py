@@ -1,0 +1,108 @@
+"""Offline checks of the evidence judges, without a peer or debuggee."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tests import native_lifecycle_launch_options as options
+from tests import native_lifecycle_observations as observations
+
+
+def freshness_reply() -> dict:
+    return {
+        "status": "PASS",
+        "process": {"process_id": 42, "expected_process_id": None, "expected_process_name": None},
+        "workspace": {"expected": None, "matched": None},
+        "loaded_sources": {"expected": []},
+        "modules": {"expected": []},
+        "artifacts": {"existing": [], "missing": []},
+        "warnings": [],
+        "mismatches": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("process", "expected_process_id", 42),
+        ("workspace", "matched", False),
+        ("loaded_sources", "expected", ["previous/Program.cs"]),
+        ("modules", "expected", ["previous/App.dll"]),
+        ("artifacts", "existing", ["previous/App.dll"]),
+    ],
+)
+def test_nullable_freshness_rejects_stale_effect_even_on_pass(section, key, value):
+    body = freshness_reply()
+    options.require_nullable_freshness(body, 42)
+    body[section][key] = value
+    with pytest.raises(ValueError, match="retained a stale expectation"):
+        options.require_nullable_freshness(body, 42)
+
+
+def test_nullable_freshness_requires_null_evidence_instead_of_an_absent_key():
+    body = freshness_reply()
+    del body["process"]["expected_process_id"]
+    with pytest.raises(ValueError, match="retained a stale expectation"):
+        options.require_nullable_freshness(body, 42)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": "debuggee_activity requires state RUNNING", "state": "running"},
+        {"error": "window_ms must be an integer from 1 to 30000", "state": "idle"},
+        {"state": "running", "data": {"windowMs": 0}},
+    ],
+)
+def test_window_refusal_requires_argument_failure_without_a_window(body):
+    with pytest.raises(ValueError, match="window_ms bounds refusal"):
+        options.require_window_refusal(False, body)
+
+
+def activity_window(window_ms: int) -> dict:
+    return observations.activity(
+        {
+            "windowMs": window_ms,
+            "startedAt": 30.0,
+            "endedAt": 30.0 + window_ms / 1000,
+            "elapsedMs": window_ms,
+            "start": {"state": "running", "debuggeePid": 42},
+            "end": {"state": "running", "debuggeePid": 42},
+            "deltas": {"outputEvents": 0, "moduleEvents": {}},
+            "observedActivity": False,
+        }
+    )
+
+
+def test_one_millisecond_window_does_not_need_a_heartbeat_but_needs_the_same_pid():
+    record = activity_window(1)
+    options.require_running_window(record, 42, 1)
+    record["end"]["debuggeePid"] = 43
+    with pytest.raises(ValueError, match="retained running PID 42"):
+        options.require_running_window(record, 42, 1)
+
+
+@pytest.mark.parametrize(("reported", "requested"), [(2, 1), (999, 1000), (29999, 30000)])
+def test_activity_refuses_a_nearby_window_even_if_its_timing_is_consistent(reported, requested):
+    with pytest.raises(ValueError, match=f"Expected exactly {requested} ms"):
+        options.require_running_window(activity_window(reported), 42, requested)
+
+
+def test_maximum_activity_window_rejects_fabricated_short_timing():
+    record = activity_window(30000)
+    options.require_running_window(record, 42, 30000)
+    record.update(endedAt=31.0, elapsedMs=1000)
+    with pytest.raises(ValueError, match="do not establish a 30000 ms window"):
+        options.require_running_window(record, 42, 30000)
+
+
+def test_retained_fixture_rejects_a_reused_pid(monkeypatch):
+    program = Path("NativePauseApp.dll")
+    owned = options.launch.Owned((40, 0.8), (39, 0.7), Path("peer"), Path("adapter"), program)
+    owned.generations["generation"] = (42, 1.0)
+    monkeypatch.setattr(owned, "ancestry", lambda _: True)
+    monkeypatch.setattr(options.launch, "live", lambda *_: None)
+    with pytest.raises(ValueError, match="Retained fixture PID 42 is not live"):
+        options.retained_process(owned, "generation", 42, 1.0)

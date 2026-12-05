@@ -172,6 +172,7 @@ async def capture_cell(
                         case=case,
                         env=lambda d, r: fixture_env(env, d, r),
                         stderr=stderr,
+                        hd=output / f"{label}-hd.png",
                     )
             finally:
                 watch.cancel()
@@ -210,8 +211,17 @@ async def capture_cell(
 
 
 async def capture_pair(
-    *, sha, job_id, scratch, output, candidate, reference, fixture, debugger,
-    reference_bridge, runtime,
+    *,
+    sha,
+    job_id,
+    scratch,
+    output,
+    candidate,
+    reference,
+    fixture,
+    debugger,
+    reference_bridge,
+    runtime,
 ):
     """Witness already installed peers and retain original evidence even on failure."""
     scratch = hosted_scratch(sha, scratch)
@@ -285,6 +295,3 @@ async def capture_pair(
     )
     require(not failures, f"Hosted WPF stealth witness did not qualify: {failures}")
     return results
-
-
-

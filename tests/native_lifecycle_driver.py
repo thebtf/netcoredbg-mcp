@@ -50,6 +50,7 @@ from .installed_python_reference import (
 from .installed_reference_consumer import require
 from .native_lifecycle_launch import (
     JOURNEYS,
+    LAUNCH_OPTIONS,
     MUX_OTHER,
     MUX_OWNER,
     SHIM_ALTERNATE,
@@ -74,6 +75,7 @@ STEALTH = "stealth"
 WPF_FIXTURE = "tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj"
 COMPOUND_SCOPES = (
     ("full", "stock"),
+    (LAUNCH_OPTIONS, "stock"),
     ("attach", "stock"),
     ("mux", "stock"),
     ("owner-tools", "stock"),
@@ -82,7 +84,7 @@ COMPOUND_SCOPES = (
     (SHIM_ALTERNATE, "stock"),
     ("stop-overlap", "controlled"),
 )
-WITNESS_DIRS = {"attach": "attach-oracle", "stop-overlap": "overlap-decoy"}
+WITNESS_DIRS = {"attach": "attach-oracle", "stop-overlap": "overlap-decoy", "owner-tools": "hygiene-oracle"}
 CONTROLLED_ADAPTER = "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/ControlledDapAdapter.csproj"
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "tests/fixtures/NativePauseApp"
@@ -693,7 +695,11 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
                 "no completed observation for the attempted scope and peer")
         require(cleanup["failure"] is None and cleanup["remaining"] == [] and clean_eof(capture["eof"]),
                 "no clean peer EOF without escalation or surviving owned processes")
-        if scope == SHIM_ALTERNATE:
+        if scope == LAUNCH_OPTIONS:
+            options = observed["launchOptions"]
+            require(options == cleanup["stages"]["launchOptions"] and bool(options["stop"]),
+                    "The owned Release-profile observation is incomplete")
+        elif scope == SHIM_ALTERNATE:
             selection = observed["shimSelection"]
             identity = record["identity"]
             require(selection == cleanup["stages"]["shimSelection"] and
@@ -835,6 +841,8 @@ def build_controlled_adapter(checkout: Path, work: Path, platform: str) -> Path:
 
 
 def slice_description(hashes: dict) -> str:
+    if hashes.get("journey") == LAUNCH_OPTIONS:
+        return "one built and launched Release console, nullable defaults and bounded activity"
     if hashes.get("journey") == SHIM_ALTERNATE:
         return "one owned .NET 8 launch per peer with its alternate DbgShim loaded, then stop and EOF"
     if hashes.get("journey") == "mux":

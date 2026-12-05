@@ -115,6 +115,46 @@ def test_png_must_contain_target_marker_bound_to_original_bytes_and_hwnd():
         png_result(png(MARKER, ORIGINAL), TARGET, candidate=True, expected_size=(390, 250))
 
 
+def test_released_webp_preview_and_hd_png_are_distinct_original_artifacts(tmp_path):
+    workspace = tmp_path / "released"
+    workspace.mkdir()
+    foreign = tmp_path / "other"
+    foreign.mkdir()
+    hd = workspace / "screenshot_a81bb110.png"
+    captured = tmp_path / "captured.png"
+    screenshot = png(MARKER, TARGET)
+    original = base64.b64decode(screenshot["content"][0]["data"])
+    hd.write_bytes(original)
+    wire = io.BytesIO()
+    with Image.open(io.BytesIO(original)) as image:
+        image.save(wire, format="WEBP")
+    screenshot["content"][0] = {
+        "type": "image",
+        "mimeType": "image/webp",
+        "data": base64.b64encode(wire.getvalue()).decode(),
+    }
+    screenshot["content"][1]["text"] = json.dumps({"format": "png", "hd_path": str(hd)})
+    with pytest.raises(ValueError, match="outside this peer"):
+        png_result(
+            screenshot,
+            TARGET,
+            candidate=False,
+            expected_size=(390, 250),
+            workspace=foreign,
+            retained=captured,
+        )
+    proof = png_result(
+        screenshot,
+        TARGET,
+        candidate=False,
+        expected_size=(390, 250),
+        workspace=workspace,
+        retained=captured,
+    )
+    assert captured.read_bytes() == original
+    assert proof["sha256"] != proof["previewSha256"] and proof["previewMime"] == "image/webp"
+
+
 def test_png_refusal_is_not_misreported_as_capture():
     unavailable = {
         "structuredContent": {

@@ -116,13 +116,42 @@ internal static class Program
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static void RunHygieneEpisode(string directory, int sequence)
+    {
+        try
+        {
+            throw new InvalidOperationException($"NCD037_HYGIENE_CAUGHT_{sequence}"); // NCD037_HYGIENE_THROW
+        }
+        catch (InvalidOperationException)
+        {
+            var path = Path.Combine(directory, $"sample-{sequence}.json");
+            File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(new
+            {
+                sequence,
+                pid = Environment.ProcessId,
+                startedUnixMs = StartUnixMs(),
+                generation = Environment.GetEnvironmentVariable(FactsVariable),
+            }));
+            File.Move(path + ".tmp", path);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     private static void RunLoop()
     {
         WriteLifecycleFacts();
+        var hygieneDirectory = Environment.GetEnvironmentVariable("NCD037_HYGIENE_ORACLE_DIR");
+        int hygieneSequence = 1;
         long iteration = 0;
         while (true)
         {
             Thread.Sleep(50);
+            if (!string.IsNullOrEmpty(hygieneDirectory) && hygieneSequence <= 2 &&
+                File.Exists(Path.Combine(hygieneDirectory, $"sample-{hygieneSequence}.request")))
+            {
+                RunHygieneEpisode(hygieneDirectory, hygieneSequence);
+                hygieneSequence++; // NCD037_HYGIENE_AFTER_CATCH
+            }
             iteration = unchecked(iteration + 1);
             if (iteration % 20 == 0)
             {

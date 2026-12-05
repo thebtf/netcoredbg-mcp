@@ -9,6 +9,7 @@ import json
 import re
 import time
 from ctypes import wintypes
+from pathlib import Path
 
 import psutil
 from PIL import Image
@@ -288,7 +289,7 @@ def hover_refusal(result):
     return "stealth mode" in message.lower() and "ui_bring_to_front" in message
 
 
-def png_result(result, target, *, candidate, expected_size):
+def png_result(result, target, *, candidate, expected_size, workspace=None, retained=None):
     require(not result.get("isError"), "screenshot returned an MCP error")
     blocks = result.get("content", [])
     images = [block for block in blocks if block.get("type") == "image"]
@@ -305,13 +306,47 @@ def png_result(result, target, *, candidate, expected_size):
             f"PNG was missing without a bounded capture refusal: {detail}",
         )
         return {"status": "unusable-nonactivating-capture"}
+    mime = "image/png" if candidate else "image/webp"
     require(
-        len(images) == len(texts) == 1 and images[0].get("mimeType") == "image/png",
-        "invalid PNG result",
+        len(images) == len(texts) == 1 and images[0].get("mimeType") == mime,
+        f"invalid image payload; expected {mime}",
     )
     pixels = base64.b64decode(images[0]["data"], validate=True)
-    digest = hashlib.sha256(pixels).hexdigest()
     metadata = texts[0]
+    preview_digest = None
+    if not candidate:
+        require(
+            workspace is not None
+            and retained is not None
+            and metadata.get("format") == "png"
+            and isinstance(metadata.get("hd_path"), str),
+            "missing released HD PNG provenance",
+        )
+        path = Path(metadata["hd_path"])
+        require(
+            path.is_absolute() and re.fullmatch(r"screenshot_[0-9a-f]{8}\.png", path.name),
+            "invalid released HD PNG path",
+        )
+        path = path.resolve(strict=True)
+        require(
+            path.is_relative_to(workspace.resolve(strict=True)) and path.is_file(),
+            "released HD PNG is outside this peer's private workspace",
+        )
+        with Image.open(io.BytesIO(pixels)) as preview:
+            require(
+                preview.format == "WEBP" and preview.size == expected_size,
+                "released WebP preview has the wrong decoded format or dimensions",
+            )
+            center = preview.convert("RGB").getpixel((preview.width // 2, preview.height // 2))
+            require(
+                max(abs(actual - expected) for actual, expected in zip(center, MARKER)) <= 20,
+                "released WebP preview does not show the original marker",
+            )
+        preview_digest = hashlib.sha256(pixels).hexdigest()
+        with path.open("rb") as stream:
+            pixels = stream.read(16 * 1024 * 1024 + 1)
+        require(len(pixels) <= 16 * 1024 * 1024, "released HD PNG exceeded the expected byte limit")
+    digest = hashlib.sha256(pixels).hexdigest()
     if candidate:
         require(
             metadata.get("process_id") == target["pid"]
@@ -336,7 +371,13 @@ def png_result(result, target, *, candidate, expected_size):
             and histogram.get(FRAME, 0) > width * height // 8,
             "PNG did not contain the live WPF debuggee marker and its frame",
         )
-    return {"status": "marker-decoded", "sha256": digest}
+    proof = {"status": "marker-decoded", "sha256": digest}
+    if preview_digest is not None:
+        assert retained is not None
+        with retained.open("xb") as stream:
+            stream.write(pixels)
+        proof.update(previewMime=mime, previewSha256=preview_digest, hdArtifact=retained.name)
+    return proof
 
 
 def state_pid(state):
@@ -370,7 +411,7 @@ def require_no_input(rows):
     )
 
 
-async def positive_tools(wire, samples, original_dir, original, target, candidate):
+async def positive_tools(wire, samples, original_dir, original, target, candidate, workspace, hd):
     selector = {"automation_id": "HostedStealthWitness"}
     pointer = {"automation_id": "HostedStealthAbsentHoverControl"}
     start = len(samples.rows)
@@ -397,7 +438,9 @@ async def positive_tools(wire, samples, original_dir, original, target, candidat
         window_observation(target["hwnd"], original["hwnd"]) == (size, True),
         "debuggee geometry or covering fixture changed during capture",
     )
-    png = png_result(result, target, candidate=candidate, expected_size=size)
+    png = png_result(
+        result, target, candidate=candidate, expected_size=size, workspace=workspace, retained=hd
+    )
     png_bracket = require_quiet(samples.rows, start, original)
     facts = {
         "hoverRequest": hover.request["id"],
@@ -490,6 +533,7 @@ async def launch(
     case,
     env,
     stderr,
+    hd,
 ):
     target_dir = directories["target"]
     start = len(samples.rows)
@@ -619,7 +663,14 @@ async def launch(
                 "frozen wheel did not report restoring the witnessed original HWND",
             )
         evidence = await positive_tools(
-            wire, samples, directories["original"], original, target, candidate
+            wire,
+            samples,
+            directories["original"],
+            original,
+            target,
+            candidate,
+            target_dir.parent,
+            hd,
         )
     else:
         ending = samples.rows[release_index:]
@@ -646,8 +697,10 @@ async def launch(
                 require_restore(restore, request, "destination_changed", original, target, target)
             original_log = fixture_rows(directories["original"])
             require(
-                not any(r["stage"] == "activated" and r["hwnd"] == replacement["hwnd"]
-                        for r in original_log),
+                not any(
+                    r["stage"] == "activated" and r["hwnd"] == replacement["hwnd"]
+                    for r in original_log
+                ),
                 "replacement window received a WPF activation event",
             )
             evidence = {"retirement": retired, "replacement": replacement}

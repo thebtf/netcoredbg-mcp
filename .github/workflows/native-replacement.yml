@@ -154,6 +154,7 @@ on:
             full,
             compound,
             observations,
+            launch-options,
             restart,
             attach,
             attach-managed,

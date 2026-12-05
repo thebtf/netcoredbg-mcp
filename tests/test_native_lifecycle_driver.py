@@ -881,7 +881,8 @@ def test_mux_summary_preserves_its_own_raw_capture_and_eof_gap(
 def compound_records():
     identity = {**STAMP, **HASHES, "journey": "compound", "jobId": 42, "referenceEntrySha256": "2" * 64}
     scopes = {}
-    scope_names = ("full", "attach", "mux", "owner-tools", "cleanup", "startup-failure", "stop-overlap")
+    scope_names = ("full", "launch-options", "attach", "mux", "owner-tools", "cleanup",
+                   "startup-failure", "stop-overlap")
     for index, scope in enumerate(scope_names):
         scopes[scope] = {
             label: {

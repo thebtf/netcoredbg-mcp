@@ -107,8 +107,9 @@ ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
 SHIM_ALTERNATE = "shim-alternate"
+LAUNCH_OPTIONS = "launch-options"
 JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "startup-failure",
-            "stop-overlap", "mux", SHIM_ALTERNATE)
+            "stop-overlap", "mux", SHIM_ALTERNATE, LAUNCH_OPTIONS)
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
 # States a launched session may report while the debuggee is alive. ``unknown``, ``idle``
@@ -340,22 +341,25 @@ def metadata_count(metadata: dict[str, Any] | None) -> int | None:
 
 
 def redaction_problems(
-    reply: dict[str, Any], metadata: dict[str, Any] | None, observed: dict[str, Any]
+    reply: dict[str, Any], metadata: dict[str, Any] | None, observed: dict[str, Any], *,
+    fixture_environment: dict[str, str] | None = None,
 ) -> list[str]:
     """Environment values must never be quoted by the start reply or the fixture facts."""
     problems: list[str] = []
     serialized = json.dumps(reply, ensure_ascii=False)
-    for value in SECRET_VALUES:
-        if value in serialized:
+    extra = fixture_environment or {}
+    for value in (*SECRET_VALUES, *extra.values()):
+        if json.dumps(value, ensure_ascii=False)[1:-1] in serialized:
             problems.append(f"The start reply quotes the environment value {value!r}")
     if CANARY_VALUE in json.dumps(observed, ensure_ascii=False):
         problems.append("The fixture reported a variable outside the fixed three-name contract")
     if metadata is None:
         return problems
     names = metadata_names(metadata)
-    if names != sorted(ARMED_ENVIRONMENT):
-        problems.append(f"Launch metadata names {names!r}, expected {sorted(ARMED_ENVIRONMENT)!r}")
-    if metadata_count(metadata) != len(ARMED_ENVIRONMENT):
+    expected = sorted(set(ARMED_ENVIRONMENT).union(extra))
+    if names != expected:
+        problems.append(f"Launch metadata names {names!r}, expected {expected!r}")
+    if metadata_count(metadata) != len(expected):
         problems.append(f"Launch metadata counts {metadata_count(metadata)!r} applied variables")
     return problems
 
@@ -437,6 +441,7 @@ def launch_request(
     generation: str,
     project: Path | None = None,
     stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
+    fixture_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """The snake_case launch both released peers accept on the implicit route.
 
@@ -455,6 +460,7 @@ def launch_request(
             GENERATION_VARIABLE: generation,
             "NCD037_ENV_B": TOOL_VALUE_B,
             "NCD037_ENV_C": TOOL_VALUE_C,
+            **(fixture_environment or {}),
         },
         "launch_profile": PROFILE_NAME,
         "pre_build": False,
@@ -759,7 +765,8 @@ class Owned:
             if row["role"] == "fixture" and live(row["pid"], row["birth"]) is not None
         ]
 
-    def retain(self, facts: dict[str, Any], generation: str) -> dict[str, Any]:
+    def retain(self, facts: dict[str, Any], generation: str, *,
+               arguments: tuple[str, ...] = ARGUMENTS) -> dict[str, Any]:
         """Bind one launched generation to exactly one retained, proven fixture identity."""
         row = need(
             self.known.get(facts["pid"]),
@@ -774,7 +781,8 @@ class Owned:
             f"PID {row['pid']} is not linked to the spawned peer {self.anchor[0]}",
         )
         require(
-            [str(item) for item in row["arguments"][-len(ARGUMENTS) :]] == list(ARGUMENTS),
+            (row["arguments"][-len(arguments):] == list(arguments) if arguments else
+             bool(row["arguments"]) and same_program(row["arguments"][-1], self.program)),
             f"PID {row['pid']} was not started with the requested arguments",
         )
         require(
@@ -1170,10 +1178,12 @@ async def await_running(peer: Peer, generation: str, timeout: float = STATE_TIME
 async def start_session(
     peer: Peer, program: Path, cwd: Path, generation: str, project: Path | None = None,
     stop_at_entry: bool = False, *, stealth_mode: bool | None = None,
+    fixture_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Issue one launch and admit the processes it creates while they are alive."""
     is_error, body = await peer.call(
-        "start_debug", launch_request(program, cwd, generation, project, stop_at_entry, stealth_mode=stealth_mode)
+        "start_debug", launch_request(program, cwd, generation, project, stop_at_entry,
+                                      stealth_mode=stealth_mode, fixture_environment=fixture_environment)
     )
     refusal = refusal_of(is_error, body)
     require(refusal is None, f"Launch {generation} was refused: {refusal}")
@@ -1289,6 +1299,7 @@ async def finish_launch(
     generation: str,
     collected: dict[str, Any],
     body: dict[str, Any],
+    *, fixture_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Retain the proven lifetime and record the launch both routes return."""
     facts, text = collected["facts"], collected["text"]
@@ -1318,7 +1329,7 @@ async def finish_launch(
     require(not problems, "; ".join(problems))
 
     metadata = launch_metadata(body)
-    problems = redaction_problems(body, metadata, facts["env"])
+    problems = redaction_problems(body, metadata, facts["env"], fixture_environment=fixture_environment)
     require(not problems, "; ".join(problems))
 
     state = await await_running(peer, generation)
@@ -1358,16 +1369,17 @@ async def launch_and_observe(
     program: Path,
     cwd: Path,
     generation: str,
-    project: Path | None = None,
+    project: Path | None = None, *, fixture_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """The plain fresh launch: start, wait for the facts, then prove the lifetime."""
-    body = await start_session(peer, program, cwd, generation, project)
+    body = await start_session(peer, program, cwd, generation, project, fixture_environment=fixture_environment)
     # Admit the adapter and the fixture while both are alive: a later read cannot prove it.
     owned.sample()
     facts, text = await await_facts(peer, generation)
     owned.sample()
     return await finish_launch(
-        peer, owned, program, cwd, generation, {"facts": facts, "text": text}, body
+        peer, owned, program, cwd, generation, {"facts": facts, "text": text}, body,
+        fixture_environment=fixture_environment,
     )
 
 
@@ -2463,7 +2475,10 @@ def owner_termination_kind(result: tuple[bool, dict], exited: bool, *, released:
     raise ValueError(f"Unexpected terminate reply after the exact owned target exited: {body}")
 
 
-async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any], *, released: bool) -> None:
+async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any], *,
+                              released: bool, oracle: Path) -> None:
+    from .native_lifecycle_hygiene import observe_explicit_hygiene
+
     report: dict[str, Any] = stages.setdefault("ownerTools", {})
 
     async def read(tool, arguments):
@@ -2499,7 +2514,10 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
     require(not any(row["role"] in ("adapter", "fixture") for row in owned.known.values()),
             "The idle hygiene path unexpectedly spawned an adapter or a debuggee")
 
-    first = await launch_and_observe(peer, owned, program, cwd, f"{secrets.token_hex(6)}-terminate")
+    oracle.mkdir()
+    shutil.copyfile(target, oracle / PROJECT_SOURCE)
+    first = await launch_and_observe(peer, owned, program, cwd, f"{secrets.token_hex(6)}-terminate",
+                                     fixture_environment={"NCD037_HYGIENE_ORACLE_DIR": str(oracle)})
     stages["launches"].append(first)
     status = await read("cleanup_processes", {"force": False})
     report["nonmutatingCleanup"] = status
@@ -2507,6 +2525,7 @@ async def observe_owner_tools(peer: Peer, owned: Owned, program: Path, cwd: Path
     require(status.get("action") == "status" and status.get("terminated", 0) == 0 and
             state_event(state) == "running" and data_of(state).get("debuggeePid") == first["pid"] and
             live(first["pid"], first["birth"]) is not None, "Read-only cleanup affected the owned fixture")
+    await observe_explicit_hygiene(peer, program, cwd, first, report.setdefault("hygieneExplicit", {}), oracle=oracle)
     result = await peer.call("terminate_debug", {})
     report["terminateReply"] = result[1]
     exited = await owned.gone(first["label"])
@@ -2653,6 +2672,16 @@ async def journey(
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "stopOverlap": stages["stopOverlap"], "stops": []}
     tools = await peer.catalog()
+    if inputs.journey == LAUNCH_OPTIONS:
+        from . import native_lifecycle_launch_options as launch_options
+
+        required = {"start_debug", "get_build_diagnostics", "get_debug_state", "get_output",
+                    "verify_debug_freshness", "debuggee_activity", "stop_debug"}
+        require(required <= set(tools), f"The installed peer lacks launch options: {sorted(required - set(tools))}")
+        await launch_options.observe(peer, owned, profile, program, cwd, stages)
+        return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
+                "protocol": initialized.get("protocolVersion"), "launchOptions": stages["launchOptions"],
+                "stops": stages["stops"]}
     if shim is not None:
         require({"start_debug", "get_debug_state", "stop_debug"} <= set(tools),
                 "The installed peer lacks alternate shim lifecycle tools")
@@ -2684,7 +2713,8 @@ async def journey(
                 "protocol": initialized.get("protocolVersion"), "mux": stages["mux"],
                 "launches": stages["launches"], "stops": []}
     if inputs.journey == "owner-tools":
-        await observe_owner_tools(peer, owned, program, cwd, stages, released=inputs.peer == "python")
+        await observe_owner_tools(peer, owned, program, cwd, stages, released=inputs.peer == "python",
+                                  oracle=inputs.root / "hygiene-oracle")
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "ownerTools": stages["ownerTools"], "stops": []}
     if inputs.journey == "attach":
@@ -2799,6 +2829,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     project.mkdir()
     profile = write_profile(project)
     program, project_file = stage_project(inputs.program, project, FIXTURE_DIRECTORY)
+    if inputs.journey == LAUNCH_OPTIONS:
+        program = project / "bin" / "Release" / BUILD_TARGET / program.name
     require(project_file.is_file(), f"The staged project file is missing: {project_file}")
     dotnet = shutil.which("dotnet")
     env = child_environment(
