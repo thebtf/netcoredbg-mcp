@@ -160,6 +160,23 @@ def bind_stage_rows(rows, originals, decoy_journal, bound, *, fixture_journal=()
     return origins
 
 
+def selection_controls(journal, request_id):
+    samples, bound = journal
+    controls, sequences = [], []
+    for next_id in (request_id, request_id + 1):
+        matched = [sample["observation"] for sample in samples
+                   if sample["label"] == "pattern-sample" and sample["nextRequest"] == next_id]
+        require(len(matched) == 1, "missing or ambiguous selection receiver sample")
+        snapshot = matched[0]
+        observed = state(snapshot, required=("main",))
+        require(all(observed[key] == bound[key] for key in ("pid", "started", "windows", "input")),
+                "selection receiver is not the bound fixture")
+        controls.append(snapshot["patternControls"])
+        sequences.append(snapshot["seq"])
+    require(sequences[0] < sequences[1], "selection receiver samples did not advance")
+    return controls
+
+
 def invalid_selection_correction(reference, candidate, journals):
     from .native_pattern_actions_consumer import LIST, require_receiver
     from .native_provider_reads_consumer import require_envelope
@@ -179,20 +196,8 @@ def invalid_selection_correction(reference, candidate, journals):
         require_envelope(answer, "running", error=error)
         require("data" not in answer.envelope, "invalid selection returned data")
         ident = pair["request"]["id"]
-        samples, bound = journals[side]
-        controls, sequences = [], []
-        for next_id in (ident, ident + 1):
-            matched = [sample["observation"] for sample in samples
-                       if sample["label"] == "pattern-sample" and sample["nextRequest"] == next_id]
-            require(len(matched) == 1, "missing or ambiguous invalid selection receiver sample")
-            snapshot = matched[0]
-            observed = state(snapshot, required=("main",))
-            require(all(observed[key] == bound[key] for key in ("pid", "started", "windows", "input")),
-                    "invalid selection receiver is not the bound fixture")
-            controls.append(snapshot["patternControls"])
-            sequences.append(snapshot["seq"])
-        before, after = controls
-        require(sequences[0] < sequences[1] and before["selected"] == [0, 1, 2],
+        before, after = selection_controls(journals[side], ident)
+        require(before["selected"] == [0, 1, 2],
                 "invalid selection did not reach the original preselected receiver")
         require_receiver(before, after, "selected", "selectionChangedCount", selected)
         retained.append(ident)
@@ -200,6 +205,41 @@ def invalid_selection_correction(reference, candidate, journals):
             "the valid selection cases must also match")
     return {"kind": "released-invalid-selection-changed-rows", "referenceRequestId": retained[0],
             "candidateRequestId": retained[1]}
+
+
+def fallback_selection_boundary(reference, candidate, journals):
+    from .native_pattern_actions_consumer import FALLBACK_SELECTION_ERROR, LIST, NATIVE_SELECTION_ERROR
+    from .native_provider_reads_consumer import require_envelope
+
+    batches = (([], "replace"), ([], "add"), ([0], None), ([2], "add"), ([1], "replace"))
+    locators = {}
+    for side, row, refusal in (("reference", reference, FALLBACK_SELECTION_ERROR),
+                               ("candidate", candidate, NATIVE_SELECTION_ERROR)):
+        observed = row["facts"]["observations"]
+        require(len(observed) == len(row["calls"]) == len(batches), "incomplete optional selection trials")
+        ids = []
+        for ((indices, mode), pair, facts) in zip(batches, row["calls"], observed, strict=True):
+            args = {"automation_id": LIST, "indices": indices}
+            if mode is not None:
+                args["mode"] = mode
+            name = "ui_select_items"
+            require(pair["request"]["params"] == {"name": name, "arguments": args}, "wrong optional selection request")
+            answer = Call(name, args, pair["request"], pair["response"])
+            if indices:
+                require_envelope(answer, "running", error=refusal)
+                require("data" not in answer.envelope, "a refused selection returned data")
+                expected = {"error": refusal}
+            else:
+                require_envelope(answer, "running")
+                expected = {"indices": [], "mode": mode, "method": "pattern", "selected": 0}
+                require(answer.body == expected, "wrong empty selection reply")
+            ident = pair["request"]["id"]
+            before, after = selection_controls(journals[side], ident)
+            require(before == after and after["selected"] == [2]
+                    and facts == {"receiver": [2], "reply": expected}, "optional list or sibling changed")
+            ids.append(ident)
+        locators[side] = ids
+    return {"kind": "optional-nonempty-selection-refused-without-effect", "requestIds": locators}
 
 
 def review_capture(output, source):
@@ -277,6 +317,7 @@ def review_capture(output, source):
 
             differences = {}
             corrections = {}
+            boundaries = {}
             matched = {}
             if set(observations) == set(SIDES):
                 left, right = (observations[side] for side in SIDES)
@@ -300,6 +341,13 @@ def review_capture(output, source):
                                 pass
                             else:
                                 del differences[key]
+                        elif profile == "fallback" and key == "tool:ui_select_items":
+                            try:
+                                boundaries[key] = fallback_selection_boundary(left[key], right[key], journals)
+                            except ValueError:
+                                pass
+                            else:
+                                del differences[key]
                         continue
                     for reference, native in zip(left[key]["calls"], right[key]["calls"], strict=True):
                         params = native["request"]["params"]
@@ -313,7 +361,7 @@ def review_capture(output, source):
                                 if params["arguments"].get(field) is not None:
                                     matched.setdefault(anchor + "/" + field, locator)
             result[name] = {"sides": sides, "differences": differences, "verifiedCorrections": corrections,
-                            "missingInputAnchors": input_coverage[name]["missingAnchors"],
+                            "verifiedBoundaries": boundaries, "missingInputAnchors": input_coverage[name]["missingAnchors"],
                             "missingMatchedAnchors": sorted(expected - matched.keys()), "matchedLocators": matched}
     return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "cells": result}
 

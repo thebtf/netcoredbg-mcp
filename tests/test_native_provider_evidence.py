@@ -132,22 +132,28 @@ def test_only_one_bound_launch_and_stop_can_supply_a_provider_observation(gap):
             require_single_lifetime(originals, origins)
 
 
-@pytest.mark.parametrize("gap", [None, "copied-facts", "foreign-receiver", "stale-sample", "wrong-request"])
-def test_invalid_selection_correction_needs_original_wire_and_receiver(gap):
-    from .native_provider_evidence import invalid_selection_correction
-    from .native_provider_reads_consumer import released_envelope
-    from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, state
+def provider_selection_fixture():
+    from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES
 
-    error = ("FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. "
-             "(Parameter 'Index 99 out of range (0..2)')")
     marker = {"automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}
-    fixture = {"schemaVersion": 1, "exitRequested": False, "phase": "main", "pid": 47,
+    return {"schemaVersion": 1, "exitRequested": False, "phase": "main", "pid": 47,
                "processStartTicks": "200", "rootAutomationId": ROOT_ID, "markerAutomationId": MARKER_ID,
                "markerNames": MARKERS, "input": {"mainPointer": 0},
                "windows": [{"role": "main", "title": TITLES["main"], "visible": True, "handle": "500",
                             "identityKind": "hwnd", "automationId": "DiscoveryMainWindow",
                             "root": {"automationId": ROOT_ID}, "marker": marker}],
                "markers": [{"windowRole": "main", **marker}]}
+
+
+@pytest.mark.parametrize("gap", [None, "copied-facts", "foreign-receiver", "stale-sample", "wrong-request"])
+def test_invalid_selection_correction_needs_original_wire_and_receiver(gap):
+    from .native_provider_evidence import invalid_selection_correction
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = provider_selection_fixture()
+    error = ("FlaUI bridge error: Internal error: Specified argument was out of the range of valid values. "
+             "(Parameter 'Index 99 out of range (0..2)')")
     journals, rows = {}, []
     for side, ident, selected in (("reference", 10, [0]), ("candidate", 20, [0, 1, 2])):
         pair = exchange(ident)
@@ -176,6 +182,51 @@ def test_invalid_selection_correction_needs_original_wire_and_receiver(gap):
     else:
         with pytest.raises(ValueError):
             invalid_selection_correction(reference, candidate, journals)
+
+
+@pytest.mark.parametrize("gap", [None, "changed-row", "false-success", "different-error"])
+def test_unavailable_fallback_write_requires_a_real_refusal_and_no_effect(gap):
+    from .native_provider_evidence import fallback_selection_boundary
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = provider_selection_fixture()
+    rows, journals = {}, {}
+    for side, refusal in (("reference", "'PywinautoBackend' object has no attribute '_element_cache'"),
+                          ("candidate", "List selection requires the FlaUI bridge. No items were changed.")):
+        calls, observations, samples = [], [], []
+        batches = [([], "replace"), ([], "add"), ([0], None), ([2], "add"), ([1], "replace")]
+        for index, (indices, mode) in enumerate(batches):
+            ident = 10 + index * 2
+            args = {"automation_id": "PatternList", "indices": indices}
+            if mode is not None:
+                args["mode"] = mode
+            pair = exchange(ident)
+            pair["request"]["params"] = {"name": "ui_select_items", "arguments": args}
+            payload = released_envelope("running", error=refusal if indices else None)
+            result = {"error": refusal} if indices else {"indices": [], "mode": mode, "method": "pattern", "selected": 0}
+            if not indices:
+                payload["data"] = result
+            pair["response"]["result"] = {"structuredContent": payload}
+            calls.append(pair)
+            observations.append({"receiver": [2], "reply": result})
+            for offset in range(2):
+                snapshot = {**fixture, "seq": ident + offset,
+                            "patternControls": {"selected": [2], "selectionChangedCount": 0}}
+                samples.append({"label": "pattern-sample", "nextRequest": ident + offset, "observation": snapshot})
+        rows[side] = {"calls": calls, "facts": {"observations": observations}}
+        journals[side] = samples, state(samples[0]["observation"], required=("main",))
+    if gap == "changed-row":
+        journals["candidate"][0][-1]["observation"]["patternControls"]["selected"] = [1]
+    elif gap in ("false-success", "different-error"):
+        rows["candidate"]["calls"][-1]["response"]["result"]["structuredContent"] = released_envelope(
+            "running", error="Unknown selection error." if gap == "different-error" else None)
+    if gap is None:
+        assert fallback_selection_boundary(rows["reference"], rows["candidate"], journals)["requestIds"] == {
+            "reference": [10, 12, 14, 16, 18], "candidate": [10, 12, 14, 16, 18]}
+    else:
+        with pytest.raises(ValueError):
+            fallback_selection_boundary(rows["reference"], rows["candidate"], journals)
 
 
 def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
