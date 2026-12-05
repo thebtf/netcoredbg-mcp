@@ -46,6 +46,20 @@ def diagnostic_profiles(selection):
     raise ValueError(f"unknown installed backend: {selection!r}")
 
 
+def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
+    require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
+                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel"),
+            "unknown candidate-only slice")
+    if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
+        expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
+        require(card == "NCD-030" and profiles == ("primary",) and frameworks == expected and tuple(tools) == ("ui_invoke",),
+                f"{candidate_slice} requires only native primary invoke on {', '.join(expected)}")
+    if reference_frameworks is None:
+        reference_frameworks = () if candidate_slice else frameworks
+    require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
+    return reference_frameworks
+
+
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
         reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None,
         after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False):
@@ -86,14 +100,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     projects = {"wpf": "ProviderAttachFixture", "winforms": "SmokeTestApp", "avalonia": "AvaloniaSmokeApp"}
     require(frameworks and set(frameworks) <= projects.keys() and len(set(frameworks)) == len(frameworks), "invalid fixture set")
     fixtures = {f: inside(scratch / projects[f] / (projects[f] + ".dll")) for f in frameworks}
-    require(candidate_slice in (None, "invoke-pins", "named-no-id", "named-scope", "selected-read", "duplicate-ids", "invoke-reply-loss", "invoke-cancel"),
-            "unknown candidate-only slice")
-    if candidate_slice in ("invoke-reply-loss", "invoke-cancel"):
-        require(card == "NCD-030" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_invoke",),
-                "reply loss requires one native primary WPF invoke")
-    if reference_frameworks is None:
-        reference_frameworks = () if candidate_slice else frameworks
-    require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
+    reference_frameworks = candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks)
     require(not provider_idle or (card == "NCD-030" and profiles == ("primary", "fallback")
             and frameworks == reference_frameworks == ("wpf", "winforms", "avalonia") and not candidate_slice),
             "assembled provider run requires both peers in all six framework and backend cells")
@@ -112,7 +119,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     if frameworks == ("wpf",):
         stamp["fixtureSha256"] = stamp["fixtureDigests"]["wpf"]
     stamp["journey"] = ("assembled-provider-matrix" if provider_idle else candidate_slice
-                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel") else
+                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named") else
                         "action-repair" if card == "NCD-030" and env.get("PROVIDER_SLICE") == "action-repair"
                         else env.get("PARITY_STATE_CASE"))
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
