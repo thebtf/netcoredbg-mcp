@@ -41,8 +41,9 @@ def assembled_report(output, stamp):
     for cell, entry in report["cells"].items():
         require(not entry["differences"], f"{cell}: unresolved paired differences {entry['differences']}")
         for side, facts in entry["sides"].items():
+            problem = facts.get("replayError") or facts.get("runnerError") or "incomplete or unclean receiver trace"
             require(facts["status"] == "REPLAYED" and facts["cleanup"] and facts["runnerError"] is None,
-                    f"{cell}/{side}: incomplete or unclean receiver trace")
+                    f"{cell}/{side}: {problem}")
             if cell.startswith("wpf/"):
                 require(facts.get("retiredReads") == RETIRED, f"{cell}/{side}: missing retired target observation")
         keys = {"candidate-safety/foreign-invoke", "candidate-safety/wrong-root-invoke"}

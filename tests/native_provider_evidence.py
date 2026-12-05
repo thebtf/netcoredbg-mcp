@@ -743,6 +743,18 @@ def collect_profile_locators(destination, tools, key, reference, candidate, *, b
                 destination.setdefault(anchor + "/" + field, location)
 
 
+def require_qualification_stages(stages, tools, profile):
+    required = {f"tool:{name}" for name in tools} | {
+        "AC-030-1", "AC-030-2", "AC-030-2/fixture",
+        "selected-selectors/xpath", "selectors/tool:ui_property", "selectors/tool:ui_read_text",
+    }
+    required.update(f"edges/tool:{name}" for name in ("ui_expand", "ui_collapse", "ui_toggle", "ui_set_value", "ui_select_items"))
+    if profile == "primary":
+        required.update(("selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"))
+    missing = required - stages.keys()
+    require(not missing, f"missing mandatory provider stages: {sorted(missing)}")
+
+
 def review_capture(output, source):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
     from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
@@ -795,6 +807,8 @@ def review_capture(output, source):
                 fixture = next(sample["observation"] for sample in fixture_samples
                                if sample["label"] == "selected-selectors/xpath:before")
                 try:
+                    if stamp.get("scope") == "qualification":
+                        require_qualification_stages(stages, tools, profile)
                     selected = replay_selected_xpath(wire, fixture_samples, framework, side, profile)
                     for key, row in selected.items():
                         released_provider_call(row["calls"][0])

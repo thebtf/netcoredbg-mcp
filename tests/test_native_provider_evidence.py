@@ -506,6 +506,31 @@ def test_wpf_diagnostic_cannot_stand_in_for_the_full_matrix(tmp_path, frameworks
     assert all(not cell["matchedLocators"] for cell in report["cells"].values())
 
 
+@pytest.mark.parametrize(("profile", "missing"), [
+    ("primary", None), ("fallback", None),
+    ("primary", "AC-030-2/fixture"), ("fallback", "AC-030-2/fixture"),
+    ("primary", "edges/tool:ui_toggle"), ("primary", "selector-precedence/tool:ui_read_text"),
+])
+def test_paired_stages_do_not_count_as_a_complete_qualification_when_a_required_witness_is_omitted(profile, missing):
+    from .native_provider_coverage import definitions
+    from .native_provider_evidence import require_qualification_stages
+
+    tools = definitions()
+    names = [f"tool:{name}" for name in tools] + [
+        "AC-030-1", "AC-030-2", "AC-030-2/fixture", "selected-selectors/xpath",
+        "selectors/tool:ui_property", "selectors/tool:ui_read_text", "edges/tool:ui_expand",
+        "edges/tool:ui_collapse", "edges/tool:ui_toggle", "edges/tool:ui_set_value", "edges/tool:ui_select_items",
+    ]
+    if profile == "primary":
+        names += ["selected-selectors/xpath-backstop", "selector-precedence/tool:ui_property", "selector-precedence/tool:ui_read_text"]
+    if missing:
+        names.remove(missing)
+        with pytest.raises(ValueError, match=f"missing mandatory provider stages.*{missing}"):
+            require_qualification_stages(dict.fromkeys(names), tools, profile)
+    else:
+        require_qualification_stages(dict.fromkeys(names), tools, profile)
+
+
 @pytest.mark.parametrize("gap", ["wpf-only", "no-fallback", "no-winforms10", "diagnostic"])
 def test_partial_provider_scope_cannot_produce_an_official_receipt(tmp_path, gap):
     from .native_provider_qualification_matrix import assembled_report
