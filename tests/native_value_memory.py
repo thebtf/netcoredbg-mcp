@@ -83,7 +83,7 @@ class ValueMemory(ControlledInspection):
                                        "--stop-reason=entry;--next-response=hold;--variables-response=paging;"
                                        "--pause-response=ack-before-stopped-held"),
             "CONTROLLED_DAP_OUTPUT_SCRIPT": json.dumps({"acknowledgeLaunchBeforeConfiguration": True,
-                "initialStopRelease": str(self.initial_stop_release), "syntheticValueBuffer": True, "continue": {}}),
+                "initialStopRelease": str(self.initial_stop_release), "syntheticValueBuffer": True, "continue": {"entries": []}}),
         }
 
     async def capture(self, wire, family, program):
@@ -184,9 +184,8 @@ class ValueMemory(ControlledInspection):
         self.observed["explicit-frame-evaluation"] = reply
 
 
-async def capture(platform):
-    root, inputs = prepare(platform, FIXTURE)
-    evidence = root / "evidence"
+async def capture_buffer(root, inputs, evidence):
+    platform = inputs["platform"]
     native, wheel, project, sdk = (Path(inputs[key]) for key in ("host", "reference", "project", "buildSdk"))
     program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
     adapter = publish_adapter(root, inputs)
@@ -205,6 +204,11 @@ async def capture(platform):
             failures.append(str(exc))
     save(evidence / "summary.json", {"card": "NCD-040", "diagnostic": "synthetic-values-buffer", "failures": failures, "receipt": None})
     require(not failures, "; ".join(failures))
+
+
+async def capture(platform):
+    root, inputs = prepare(platform, FIXTURE)
+    await capture_buffer(root, inputs, root / "evidence")
 
 
 if __name__ == "__main__":

@@ -265,9 +265,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
     return evaluation
 
 
-async def capture(platform):
-    root, inputs = prepare(platform, FIXTURE)
-    evidence = root / "evidence"
+async def capture_stock(root, inputs, evidence):
+    platform = inputs["platform"]
     native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
     source = project.with_name("Program.cs")
     program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
@@ -300,7 +299,25 @@ async def capture(platform):
     require(not failures, "; ".join(failures))
 
 
+async def capture(platform, *, include_buffer):
+    root, inputs = prepare(platform, FIXTURE)
+    evidence = root / "evidence"
+    if not include_buffer:
+        await capture_stock(root, inputs, evidence)
+        return
+
+    from .native_value_memory import capture_buffer
+
+    for name, observe in (("stock", capture_stock), ("buffer", capture_buffer)):
+        custody, output = root / name, evidence / name
+        custody.mkdir()
+        output.mkdir()
+        await observe(custody, inputs, output)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    asyncio.run(capture(parser.parse_args().platform))
+    parser.add_argument("--include-buffer", action="store_true", help="Use the same installed bytes for the stock and artificial trials")
+    args = parser.parse_args()
+    asyncio.run(capture(args.platform, include_buffer=args.include_buffer))
