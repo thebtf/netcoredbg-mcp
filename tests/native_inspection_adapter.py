@@ -15,7 +15,7 @@ ADAPTER_PROJECT = (Path(__file__).parent.parent / "host/NetCoreDbg.Mcp.Stateless
 def publish_adapter(root, inputs):
     published = root / "controlled-adapter"
     run(Path(inputs["buildSdk"]), "publish", ADAPTER_PROJECT, "-c", "Release", "-r", inputs["rid"],
-        "--self-contained", "true", "-o", published, cwd=ADAPTER_PROJECT.parent)
+        "--self-contained", "true", "--disable-build-servers", "-o", published, cwd=ADAPTER_PROJECT.parent)
     adapter = published / ("ControlledDapAdapter.exe" if inputs["rid"].startswith("win-") else "ControlledDapAdapter")
     require(adapter.is_file(), "The controlled adapter was not published")
     return adapter
@@ -155,4 +155,5 @@ class ControlledInspection:
         self.observed["controlled-cancel-step"] = await self.held_movement(
             wire, family, "controlled-cancel-step", "step_over", 3, cancel=True, thread_id=1)
         self.observed["controlled-stale-frame"] = await wire.tool("controlled-stale-frame", "get_scopes", frame_id=frame)
-        self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")
+        async with family.monitor_shutdown():
+            self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")

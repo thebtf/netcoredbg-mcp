@@ -157,7 +157,8 @@ class ValueMemory(ControlledInspection):
         current = data(await sample("read-current-buffer", read, "fixture-data-1", offset=-2, count=8), state="stopped")
         require(current["data"] == encoded(AFTER_PARTIAL), "The current reference did not retain the owned buffer")
         await self.evaluate_explicit_frame(wire, family)
-        self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")
+        async with family.monitor_shutdown():
+            self.observed["controlled-stop"] = await wire.tool("controlled-stop", "stop_debug")
         records = self.records()
         require_current_after_step(records)
         self.observed["write-effect-sequences"] = [row["sequence"] for row in exact_effects(records)]
@@ -175,6 +176,12 @@ class ValueMemory(ControlledInspection):
                 break
         else:
             raise ValueError("The controlled fixture did not enter the running state")
+        # The admitted continue has already completed at the adapter. Retire only the
+        # client's outstanding wait so it cannot consume or clear the evaluation pause.
+        await wire.send(method="notifications/cancelled", params={"requestId": continuation})
+        cancelled = await wire.take(continuation)
+        require(cancelled.get("protocolError", {}).get("code") == 0, "The prior continue wait was not retired explicitly")
+        self.observed["run-explicit-frame"] = cancelled
         before = len(self.records())
         release = self.transcript.with_name(self.transcript.name + ".pause-stop.release")
         pending = await wire.request_tool("explicit-frame-evaluation", "quick_evaluate", frame_id=frame, expression="6 * 7")
@@ -188,7 +195,6 @@ class ValueMemory(ControlledInspection):
         require(data(reply, state="running")["result"] == "42", "Explicit frame did not evaluate and resume the controlled fixture")
         await self.until(family, lambda rows: any(row.get("kind") == "output-continue-acknowledged" for row in rows[before:]))
         require_explicit_evaluation(self.records()[before:], frame)
-        await wire.take(continuation)
         self.observed["explicit-frame-evaluation"] = reply
 
 

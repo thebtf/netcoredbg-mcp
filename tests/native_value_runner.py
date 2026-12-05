@@ -202,7 +202,8 @@ async def inspect_values(wire, witness, source, marker, *, side):
     final = await witness.until(lambda rows: not witness.live() and any(r["phase"] == "caller-after" for r in rows), "Original value target did not exit naturally")
     require(only(final, "phase", "final")["value"] == 86 and only(final, "phase", "caller-after")["value"] == 909,
             "Fixture observed an unrelated write or lost its nested values")
-    closed = await wire.tool("close-session", "stop_debug")
+    async with witness.family.monitor_shutdown():
+        closed = await wire.tool("close-session", "stop_debug")
     require(data(closed, state="idle")["success"] is True, "Session was not retired after target exit")
     return evaluation
 
@@ -232,21 +233,22 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             failure = f"{type(exc).__name__}: {exc}"
         finally:
             assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.close()
-            try:
-                async with asyncio.timeout(10):
-                    tail = await proc.stdout.read()
-                    if tail:
-                        (out / "unclaimed-stdout.log").write_bytes(tail)
-                    require(not tail, "Unclaimed MCP reply after stdin EOF")
-                    await proc.wait()
-                    eof = True
-            except (TimeoutError, ValueError) as exc:
-                failure = failure or f"{type(exc).__name__}: {exc}"
-                if proc.returncode is None:
-                    forced = True
-                    proc.kill()
-                    await proc.wait()
+            async with family.monitor_shutdown():
+                proc.stdin.close()
+                try:
+                    async with asyncio.timeout(10):
+                        tail = await proc.stdout.read()
+                        if tail:
+                            (out / "unclaimed-stdout.log").write_bytes(tail)
+                        require(not tail, "Unclaimed MCP reply after stdin EOF")
+                        await proc.wait()
+                        eof = True
+                except (TimeoutError, ValueError) as exc:
+                    failure = failure or f"{type(exc).__name__}: {exc}"
+                    if proc.returncode is None:
+                        forced = True
+                        proc.kill()
+                        await proc.wait()
             cleanup = await family.closed()
             save(out / "frames.json", wire.frames)
             if witness.path.is_file():

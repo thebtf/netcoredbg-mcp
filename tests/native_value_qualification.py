@@ -170,6 +170,9 @@ def buffer_witness(root, inputs, side):
     top, chosen = data(calls["explicit-frame-stack"])["frames"][:2]
     selected = chosen["id"]
     explicit = calls["explicit-frame-evaluation"]
+    retired = calls["run-explicit-frame"]
+    require(retired.cancelled is not None and retired.cancelled < retired.received < explicit.sent
+            and retired.body.get("protocolError", {}).get("code") == 0, "The prior continue wait overlapped explicit evaluation")
     require(selected != top["id"], "Explicit evaluation selected the default frame")
     require_explicit_evaluation(rows[started + 1:], selected)
     require(args(explicit) == {"frame_id": selected, "expression": "6 * 7"} and data(explicit, "running")["result"] == "42"
@@ -234,7 +237,8 @@ def assemble(output, *, store, run, attempt, job):
     retain("profiles.json", {**header, "rows": profiles})
     names = ("read_memory", "write_memory", "disassemble")
     cases = [emit("AC-040-1", (*(label for key, group in ANCHORS.items() if key not in names for label in group),
-                               "frames", "continue-to-running", "changed-output", "running-evaluation", "explicit-frame-stack", "close-session"), case=True),
+                               "frames", "continue-to-running", "changed-output", "running-evaluation", "explicit-frame-stack",
+                               "run-explicit-frame", "close-session"), case=True),
              emit("AC-040-2", (*(label for key in names for label in ANCHORS[key]), "move-to-new-buffer-epoch", "controlled-stop"), case=True)]
     receipt = {**header, "coverage": {"tools": list(ANCHORS), "prompts": [], "resources": []}, "ownedCleanup": True,
                "runId": run, "attempt": attempt, "jobId": job, "hostSha256": inputs["hostSha256"],

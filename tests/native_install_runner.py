@@ -111,10 +111,10 @@ def prepare(label, fixture: str = 'NativePauseApp'):
     require(sdk is not None, 'a .NET SDK is required on the build worker')
     if windows:
         run(sdk, 'msbuild', 'tools/native-bundle/NativeBundle.proj', '-restore', '-target:Publish', '-p:Configuration=Release',
-            f'-p:NativeBundleOutput={published}', '-nr:false')
+            f'-p:NativeBundleOutput={published}', '-nr:false', '-p:UseSharedCompilation=false')
     else:
         run(sdk, 'publish', 'host/NetCoreDbg.Mcp.Stateless/NetCoreDbg.Mcp.Stateless.csproj', '-c', 'Release',
-            '-r', rid, '--self-contained', 'true', '-p:NativeBundleRuntime=true', '-o', published)
+            '-r', rid, '--self-contained', 'true', '--disable-build-servers', '-p:NativeBundleRuntime=true', '-o', published)
     archive = Path(shutil.make_archive(str(root / 'candidate'), 'zip' if windows else 'gztar', published))
     installed = root / 'installed'
     installed.mkdir()
@@ -146,7 +146,7 @@ def prepare(label, fixture: str = 'NativePauseApp'):
     project_dir = root / 'project'
     shutil.copytree(sample, project_dir, ignore=shutil.ignore_patterns('bin', 'obj'))
     project = project_dir / f'{fixture}.csproj'
-    run(sdk, 'build', project, '-c', 'Debug', cwd=project_dir)
+    run(sdk, 'build', project, '-c', 'Debug', '--disable-build-servers', cwd=project_dir)
     settings = release_settings(wheel)
     (evidence / 'released-settings.json').write_text(json.dumps(settings, indent=2), encoding='utf-8')
     receipt = {'sourceSha': os.environ['GITHUB_SHA'], 'platform': label, 'rid': rid, 'buildSdk': sdk,
