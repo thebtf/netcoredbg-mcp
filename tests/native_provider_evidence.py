@@ -389,7 +389,7 @@ def replay_winforms10_replacement(output):
             args = {"automation_id": LIST, "indices": indices, **({"mode": mode} if mode else {})}
             params = {"name": "ui_select_items", "arguments": args}
             require(pair["request"]["params"] == params, "wrong WinForms ten selection request")
-            answer = Call(params["name"], args, pair["request"], pair["response"])
+            answer = released_provider_call(pair)
             before, after = selection_controls((samples, bound), pair["request"]["id"], winforms_major=10)
             require(before["selected"] == path[i] and after["selected"] == path[i+1],
                     "WinForms ten selector did not produce its actual expected row transition")
@@ -448,6 +448,19 @@ def fallback_conflict_boundary(reference, candidate):
     return {"kind": "fallback-conflicting-selector-refused", "requestIds": locators}
 
 
+def released_provider_call(pair):
+    request, response = pair["request"], pair["response"]
+    name, args = request["params"]["name"], request["params"]["arguments"]
+    result = response.get("result")
+    require(isinstance(result, dict) and set(result) == {"content", "isError"} and result["isError"] is False,
+            f"{name} request {request['id']}: expected released text-only result")
+    blocks = result["content"]
+    require(isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict) and
+            blocks[0].get("type") == "text" and isinstance(blocks[0].get("text"), str),
+            f"{name} request {request['id']}: expected one released text block")
+    return Call(name, args, request, response)
+
+
 def replay_pattern_rows(rows, journal, framework, profile, side):
     from . import native_pattern_actions_consumer as patterns
     from .native_provider_reads_consumer import require_envelope
@@ -468,7 +481,7 @@ def replay_pattern_rows(rows, journal, framework, profile, side):
             tool, args = params["name"], params["arguments"]
             before, after = selection_controls(journal, request["id"], winforms_major=8 if legacy_winforms and
                                                name in ("ui_select_items", "ui_get_selected_item") else None)
-            answer = Call(tool, args, request, pair["response"])
+            answer = released_provider_call(pair)
             if tool == "ui_find_element" and edge:
                 # The Avalonia capability probe can suppress an unsafe action; it is not an action anchor.
                 require(framework == "avalonia" and not fallback and before == after, "wrong edge capability probe")
@@ -580,9 +593,31 @@ def replay_pattern_rows(rows, journal, framework, profile, side):
                     if not edge:
                         fact["receiver"] = fact.pop("selected")
             reconstructed.append(fact)
+        if edge and name == "ui_toggle":
+            transitions = [item for item in reconstructed if "transitions" in item]
+            if transitions:
+                patterns.require_tri_cycle([item["state"] for item in transitions])
+                require(transitions == reconstructed and [item["transitions"] for item in transitions] == [1, 2, 3],
+                        "incomplete or reordered three-state receiver history")
+            else:
+                require(len(reconstructed) == 1 and reconstructed[0].get("cycleObserved") is False,
+                        "the unavailable three-state action lacks its exact observation")
         require(row["facts"] == {key: reconstructed}, f"{stage}: saved action facts differ from raw replies and receiver changes")
         replayed.add(stage)
     return replayed
+
+
+def require_unchanged_read_receiver(samples, bound, fixture, scene, next_request, facts):
+    fresh = [mark["observation"] for mark in samples
+             if mark["label"] == "pattern-sample" and mark["nextRequest"] == next_request]
+    require(len(fresh) == 1 and fresh[0]["seq"] > max(mark["seq"] for mark in scene.values()),
+            "missing fresh receiver sample after ordinary reads")
+    after = state(fresh[0], required=("main",))
+    require(all(after[key] == bound[key] for key in ("pid", "started", "windows", "input")) and
+            fresh[0]["patternControls"] == fixture["patternControls"] and
+            fresh[0].get("emptyReadMarker") == fixture.get("emptyReadMarker") and
+            facts == {"input": after["input"], "windows": sorted(after["windows"])},
+            "ordinary reads changed their bound receiver")
 
 
 def replay_read_rows(rows, journal, fixture, framework, profile, side):
@@ -592,17 +627,31 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
     marker, = [row for row in fixture["markers"] if row["windowRole"] == "main"]
     selected, = fixture["patternControls"]["selected"]
     replayed = set()
+    by_marker = {"action": "read", "property": "Name", "automation_id": reads.TEXT_AUTOMATION_ID}
+    by_missing = {"action": "read", "property": "Name", "automation_id": reads.ABSENT_AUTOMATION_ID}
+    ordinary_reads = {
+        "AC-030-1": {**by_marker, "property": "AutomationId", "root_id": reads.ROOT_ID},
+        "AC-030-2": by_missing,
+        "tool:ui_property": by_marker,
+        "tool:ui_property/action": {**by_marker, "action": "write"},
+        "tool:ui_property/property": {"action": "read", "automation_id": reads.TEXT_AUTOMATION_ID},
+        "tool:ui_property/selector": {"action": "read", "property": "Name"},
+        **{"tool:ui_property/" + alias.lower(): {"action": "read", "property_name": alias, "automation_id": reads.TEXT_AUTOMATION_ID}
+           for alias in ("Text", "Value")},
+        "tool:ui_read_text": {"automation_id": reads.TEXT_AUTOMATION_ID},
+        "tool:ui_read_text/miss": {"automation_id": reads.ABSENT_AUTOMATION_ID},
+        "tool:ui_read_text/root_id": {"automation_id": reads.TEXT_AUTOMATION_ID, "name": marker["name"], "root_id": reads.ROOT_ID},
+    }
     scene = {mark["label"]: mark["observation"] for mark in samples
              if mark["label"].startswith(("selectors/", "selector-precedence/")) or mark["label"] == "after-reads"}
     for stage, row in rows.items():
         if stage == "AC-030-2/fixture":
-            ending = scene["after-reads"]
-            after = state(ending, required=("main",))
-            require(row["calls"] == rows["tool:ui_property"]["calls"] + rows["tool:ui_read_text"]["calls"] and
-                    all(after[key] == bound[key] for key in ("pid", "started", "windows", "input")) and
-                    ending["patternControls"] == fixture["patternControls"] and
-                    row["facts"] == {"input": after["input"], "windows": sorted(after["windows"])},
-                    "read-only fixture stage did not retain the original receiver")
+            end_id = 1 + max(read["request"]["id"] for key in ordinary_reads for read in rows[key]["calls"])
+            require(rows["tool:ui_invoke"]["calls"][0]["request"]["id"] == end_id,
+                    "the provider sample does not follow the last ordinary read")
+            require_unchanged_read_receiver(samples, bound, fixture, scene, end_id, row["facts"])
+            require(row["calls"] == rows["tool:ui_property"]["calls"] + rows["tool:ui_read_text"]["calls"],
+                    "read-only fixture stage substituted a different request")
             replayed.add(stage)
             continue
         if stage.startswith(("selectors/", "selector-precedence/")) and "reads" in row["facts"]:
@@ -624,7 +673,9 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
         name, arguments = request["params"]["name"], request["params"]["arguments"]
         expected = "ui_property" if stage.startswith("AC-030-") else stage.split("tool:")[1].split("/")[0]
         require(name == expected and name in ("ui_property", "ui_read_text"), "wrong property/text request")
-        answer = Call(name, arguments, request, pair["response"])
+        if stage in ordinary_reads:
+            require(arguments == ordinary_reads[stage], f"{stage}: not the expected ordinary read request")
+        answer = released_provider_call(pair)
         reads.require_envelope(answer, "running", error=answer.error)
         variant = stage.rsplit("/", 1)[-1]
         if answer.error and profile == "fallback" and side == "reference" and (
@@ -666,6 +717,12 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side):
             witness = scene[stage.replace("/tool:", "/", 1)]
             require(witness["patternControls"] == fixture["patternControls"] and
                     witness.get("emptyReadMarker") == fixture.get("emptyReadMarker"), "scoped read changed its receiver")
+        if stage == "AC-030-1":
+            require(actual["status"] == "PASS" and actual["selector"] == {"automation_id": reads.TEXT_AUTOMATION_ID, "root_id": reads.ROOT_ID},
+                    "scoped read did not reach its requested receiver")
+        if stage == "AC-030-2":
+            require(actual["status"] in ("BLOCKED", "PASS") and actual.get("value") is None and actual.get("found") is not True,
+                    "missing selector did not return a bounded miss")
         require(actual == row["facts"], f"{stage}: saved read facts differ from original reply")
         replayed.add(stage)
     return replayed
@@ -740,6 +797,7 @@ def review_capture(output, source):
                 try:
                     selected = replay_selected_xpath(wire, fixture_samples, framework, side, profile)
                     for key, row in selected.items():
+                        released_provider_call(row["calls"][0])
                         require({"facts": row["facts"], "calls": row["calls"]} == stages.get(key),
                                 "saved selected row differs from original witness")
                     originals = original_tool_pairs(wire)

@@ -145,7 +145,11 @@ def provider_selection_fixture():
                "markers": [{"windowRole": "main", **marker}]}
 
 
-@pytest.mark.parametrize("gap", [None, "different-wire", "receiver-did-not-change", "other-window"])
+def released_tool_result(payload):
+    return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
+
+
+@pytest.mark.parametrize("gap", [None, "different-wire", "receiver-did-not-change", "other-window", "structured-result"])
 def test_matched_invoke_must_replay_the_raw_method_and_owned_activation(gap):
     from .native_provider_evidence import replay_pattern_rows
     from .native_provider_reads_consumer import released_envelope
@@ -155,11 +159,12 @@ def test_matched_invoke_must_replay_the_raw_method_and_owned_activation(gap):
     args = {"automation_id": "PatternInvoke"}
     pair = exchange(10)
     pair["request"]["params"] = {"name": "ui_invoke", "arguments": args}
-    pair["response"]["result"] = {"structuredContent": {**released_envelope("running"), "data": {
+    payload = {**released_envelope("running"), "data": {
         "found": True, "automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button",
         "className": "Button", "rect": {"width": 30, "height": 15}, "invoked": True,
         "method": "OtherMethod" if gap == "different-wire" else "InvokePattern",
-    }}}
+    }}
+    pair["response"]["result"] = {"structuredContent": payload} if gap == "structured-result" else released_tool_result(payload)
     rows = {"tool:ui_invoke": {"calls": [pair], "facts": {"observations": [
         {"selector": args, "error": None, "method": "InvokePattern", "receiverDelta": 1},
     ]}}}
@@ -191,7 +196,7 @@ def test_property_value_must_match_the_original_read_and_fixture(changed_reply):
     pair = exchange(10)
     pair["request"]["params"] = {"name": "ui_property", "arguments": args}
     data = {**facts, "value": "Other receiver"} if changed_reply else facts
-    pair["response"]["result"] = {"structuredContent": {**released_envelope("running"), "data": data}}
+    pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": data})
     rows = {"tool:ui_property": {"calls": [pair], "facts": facts}}
     journal = [], state(fixture, required=("main",))
     if changed_reply:
@@ -199,6 +204,80 @@ def test_property_value_must_match_the_original_read_and_fixture(changed_reply):
             replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate")
     else:
         assert replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate") == set(rows)
+
+
+@pytest.mark.parametrize("gap", [None, "substituted-miss", "matched-miss"])
+def test_scoped_read_criterion_cannot_borrow_a_missing_marker_read(gap):
+    from .native_provider_evidence import replay_read_rows
+    from .native_provider_reads_consumer import ABSENT_AUTOMATION_ID, released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"selected": [2]}}
+    selector = {"automation_id": fixture["markerAutomationId"], "root_id": fixture["rootAutomationId"]}
+    args = {"action": "read", "property": "AutomationId", **selector}
+    facts = {"status": "PASS", "property": "AutomationId", "value": fixture["markerAutomationId"], "selector": selector}
+    if gap == "substituted-miss":
+        args = {"action": "read", "property": "Name", "automation_id": ABSENT_AUTOMATION_ID}
+        facts = {"status": "PASS", "property": "Name", "value": None, "selector": {"automation_id": ABSENT_AUTOMATION_ID}}
+    elif gap == "matched-miss":
+        facts["value"] = None
+    pair = exchange(10)
+    pair["request"]["params"] = {"name": "ui_property", "arguments": args}
+    pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": facts})
+    rows = {"AC-030-1": {"calls": [pair], "facts": facts}}
+    journal = [], state(fixture, required=("main",))
+    if gap is None:
+        assert replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate") == set(rows)
+    else:
+        with pytest.raises(ValueError):
+            replay_read_rows(rows, journal, fixture, "wpf", "primary", "candidate")
+
+
+@pytest.mark.parametrize("gap", [None, "stale", "later-effect"])
+def test_ordinary_reads_require_fresh_unchanged_receiver_after_the_last_reply(gap):
+    from .native_provider_evidence import require_unchanged_read_receiver
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3, "patternControls": {"invokeCount": 0}}
+    before = {**fixture, "seq": 4}
+    fresh = {**fixture, "seq": 4 if gap == "stale" else 5,
+             "patternControls": {"invokeCount": 1 if gap == "later-effect" else 0}}
+    samples = [{"label": "pattern-sample", "nextRequest": 11, "observation": fresh}]
+    bound = state(fixture, required=("main",))
+    arguments = (samples, bound, fixture, {"after-reads": before}, 11, {"windows": ["main"], "input": fixture["input"]})
+    if gap is None:
+        require_unchanged_read_receiver(*arguments)
+    else:
+        with pytest.raises(ValueError):
+            require_unchanged_read_receiver(*arguments)
+
+
+@pytest.mark.parametrize("length", [1, 3])
+def test_a_matched_prefix_cannot_claim_the_full_tri_state_cycle(length):
+    from .native_provider_evidence import replay_pattern_rows
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 3}
+    bound = state(fixture, required=("main",))
+    samples, calls, facts = [], [], []
+    args = {"automation_id": "PatternTriState"}
+    for index, choice in enumerate(("On", "Indeterminate", "Off", "On")[:length + 1]):
+        snapshot = {**fixture, "seq": 3 + index, "patternControls": {"edges": {"triState": choice, "triTransitions": index}}}
+        samples.append({"label": "pattern-sample", "nextRequest": 10 + index, "observation": snapshot})
+        if index:
+            pair = exchange(9 + index)
+            pair["request"]["params"] = {"name": "ui_toggle", "arguments": args}
+            data = {"newState": choice, "toggled": True, "automationId": "PatternTriState", "controlType": "CheckBox"}
+            pair["response"]["result"] = released_tool_result({**released_envelope("running"), "data": data})
+            calls.append(pair)
+            facts.append({"state": choice, "transitions": index})
+    rows = {"edges/tool:ui_toggle": {"calls": calls, "facts": {"cases": facts}}}
+    if length == 3:
+        assert replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate") == set(rows)
+    else:
+        with pytest.raises(ValueError, match="three-state cycle"):
+            replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate")
 
 
 @pytest.mark.parametrize("gap", [None, "copied-facts", "foreign-receiver", "stale-sample", "wrong-request"])

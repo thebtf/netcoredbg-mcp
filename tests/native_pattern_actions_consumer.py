@@ -104,6 +104,11 @@ def require_tri_transition(before, after, reply):
             f"tri-state response does not match exactly one isolated transition: {actual}")
 
 
+def require_tri_cycle(states):
+    require(len(states) == 3 and set(states) == {"On", "Off", "Indeterminate"} and states[-1] == "On",
+            "provider did not complete a three-state cycle")
+
+
 async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallback, *, repair=False, owned_patterns=None):
     assembled = owned_patterns is not None
     oracle = PatternOracle(directory, recorder.framework, edges=True)
@@ -158,7 +163,7 @@ async def observe_pattern_edges(wire, recorder, directory, bound, decoy, fallbac
         note("ui_toggle", reply, {"state": states[-1], "transitions": after["edges"]["triTransitions"]})
         before = after
     if states:
-        require(set(states) == {"On", "Off", "Indeterminate"} and states[-1] == "On", "provider did not complete a three-state cycle")
+        require_tri_cycle(states)
 
     if fallback:
         for mode in ("ADD", "RePlAcE", ""):
