@@ -2267,6 +2267,10 @@ internal sealed class ControlledDapAdapter
 
         switch (_options.NextResponseMode)
         {
+            case "continue-trace-then-user-stop":
+                await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
+                await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken, reason: "breakpoint");
+                return false;
             case "continue-ack-only":
                 await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
                 await RecordAsync(new { kind = "continue-acknowledged", sequence }, cancellationToken);
@@ -3098,11 +3102,21 @@ internal sealed class ControlledDapAdapter
     {
         switch (_options.StackTraceResponseMode)
         {
+            case "legacy-breakpoint-frame-hold-first-hit":
             case "legacy-breakpoint-frame":
                 var breakpointSource = Environment.GetEnvironmentVariable("CONTROLLED_DAP_BREAKPOINT_SOURCE")
                     ?? throw new InvalidOperationException("CONTROLLED_DAP_BREAKPOINT_SOURCE is required.");
                 var breakpointFrames = StackFrames(1, "frame", breakpointSource);
-                breakpointFrames[0]["line"] = 2;
+                breakpointFrames[0]["line"] = _options.NextResponseMode == "continue-trace-then-user-stop"
+                    && _continueRequests > 1 ? 3 : 2;
+                if (_options.StackTraceResponseMode == "legacy-breakpoint-frame-hold-first-hit"
+                    && _continueRequests == 1 && ++_legacyBreakpointFrameRequests == 1)
+                {
+                    await RecordAsync(new { kind = "hit-stack-held", sequence }, cancellationToken);
+                    _heldInspectionResponse = CompleteHeldInspectionResponseAsync(sequence, "stackTrace",
+                        new { stackFrames = breakpointFrames }, _lifecycleEventsCancellation.Token);
+                    return false;
+                }
                 await WriteResponseAsync(sequence, "stackTrace", new { stackFrames = breakpointFrames }, cancellationToken);
                 if (_options.LifecycleMode == "all-stop-threads-release-breakpoint-restop")
                 {

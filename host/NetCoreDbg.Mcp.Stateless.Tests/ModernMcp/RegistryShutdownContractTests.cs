@@ -609,11 +609,18 @@ public sealed class RegistryShutdownContractTests
             {
                 using var cancelled = new CancellationTokenSource();
                 var pendingObservation = staleObserver(Probe(), cancelled.Token);
+                var pendingSearch = harness.CallLegacyWithMetaAsync("search_output",
+                    new JsonObject { ["pattern"] = "fatal" }, "output-cancelled-search", owner, cancelled.Token);
                 Assert.False(pendingObservation.IsCompleted);
+                Assert.False(pendingSearch.IsCompleted);
                 cancelled.Cancel();
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pendingObservation);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pendingObservation.WaitAsync(TimeSpan.FromSeconds(5)));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pendingSearch.WaitAsync(TimeSpan.FromSeconds(5)));
             }
             finally { harness.LegacyGate.Release(); }
+            var retainedOutput = Content(await harness.CallLegacyWithMetaAsync("search_output",
+                new JsonObject { ["pattern"] = "fatal", ["context_lines"] = 0 }, "output-search-after-cancellation", owner));
+            Assert.Equal("fatal [x]", Assert.Single(Assert.IsType<JsonArray>(retainedOutput["data"]?["matches"]))?["match"]?.GetValue<string>());
             _ = await harness.CallLegacyWithMetaAsync("get_output", new JsonObject { ["clear"] = true }, "output-clear", owner);
             var trimmed = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
                 new JsonObject { ["plan"] = Plan(Probe()) }, "output-trimmed", owner));
@@ -5742,9 +5749,10 @@ public sealed class RegistryShutdownContractTests
             CallCoreAsync(registry.GetType().GetMethod("CallLegacyAsync", BindingFlags.Instance | BindingFlags.NonPublic)!,
                 tool, arguments, id, callerCancellation);
 
-        public Task<CallToolResult> CallLegacyWithMetaAsync(string tool, JsonObject arguments, string id, string muxId) =>
+        public Task<CallToolResult> CallLegacyWithMetaAsync(string tool, JsonObject arguments, string id, string muxId,
+            CancellationToken callerCancellation = default) =>
             CallCoreAsync(registry.GetType().GetMethod("CallLegacyAsync", BindingFlags.Instance | BindingFlags.NonPublic)!,
-                tool, arguments, id, default, muxId);
+                tool, arguments, id, callerCancellation, muxId);
 
         private Task<CallToolResult> CallCoreAsync(MethodInfo method, string tool, JsonObject arguments, string id, CancellationToken callerCancellation, string? muxId = null)
         {
