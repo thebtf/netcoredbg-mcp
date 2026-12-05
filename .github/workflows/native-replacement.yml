@@ -1696,7 +1696,7 @@ jobs:
         if: matrix.platform == 'windows-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect|FullyQualifiedName~LegacyAttach_TargetExitDuringPendingHandshakeDoesNotForceAdapter|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry|FullyQualifiedName~PassiveStockAdapterStageTests'
+          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect|FullyQualifiedName~LegacyAttach_JobDrainRetryDoesNotReplayDisconnect|FullyQualifiedName~LegacyAttach_TargetExitDuringPendingHandshakeDoesNotForceAdapter|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry|FullyQualifiedName~PassiveStockAdapterStageTests'
           --logger 'console;verbosity=normal'
 
       - name: Verify Linux admission, original CLR FIFO leases and their cleanup without a desktop

@@ -3438,8 +3438,10 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
-    [Fact]
-    public async Task LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect(bool targetExitsBeforeReply)
     {
         if (!OperatingSystem.IsWindows()) return;
         object? session = null;
@@ -3450,6 +3452,9 @@ public sealed class RegistryShutdownContractTests
                 session = value;
                 value.GetType().GetField("_requestTimeout", BindingFlags.Instance | BindingFlags.NonPublic)!
                     .SetValue(value, TimeSpan.FromSeconds(2));
+                if (targetExitsBeforeReply)
+                    value.GetType().GetField("_stopTimeout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(value, TimeSpan.FromMilliseconds(750));
             });
         harness.EnableLegacyCompat();
         using var target = harness.Fixture.StartOwnedTarget();
@@ -3466,6 +3471,18 @@ public sealed class RegistryShutdownContractTests
             Assert.True(result is null or OperationCanceledException, result?.ToString());
             Assert.NotSame(handshake, await Task.WhenAny(handshake, Task.Delay(TimeSpan.FromSeconds(3), observation.Token)));
             Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            if (targetExitsBeforeReply)
+            {
+                var slot = harness.OwnedSlot(harness.LegacySessionId);
+                Assert.NotNull(slot);
+                using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));
+                await FixtureProcess.StopOwnedTargetAsync(target);
+                await harness.StopAsync(CancellationToken.None).WaitAsync(observation.Token);
+                Assert.Null(harness.OwnedSlot(harness.LegacySessionId));
+                await adapter.WaitForExitAsync(observation.Token);
+                Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command is "disconnect" or "terminate");
+                return;
+            }
             harness.Fixture.ReleaseThreadsResponse();
             await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
             Assert.False(target.HasExited);
@@ -3480,6 +3497,45 @@ public sealed class RegistryShutdownContractTests
             await FixtureProcess.StopOwnedTargetAsync(target);
             await Record.ExceptionAsync(() => attach.WaitAsync(TimeSpan.FromSeconds(10)));
         }
+    }
+
+    [Fact]
+    public async Task LegacyAttach_JobDrainRetryDoesNotReplayDisconnect()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var observations = new List<object>();
+        void Observe(object job)
+        {
+            observations.Add(job);
+            if (observations.Count == 1) throw new IOException("Controlled attach job drain refusal.");
+        }
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            SupportsTerminate: true, SuppressLifecycleEvents: true), jobObservationForTest: Observe);
+        harness.EnableLegacyCompat();
+        using var target = harness.Fixture.StartOwnedTarget();
+        var attached = Content(await harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id },
+            "attach-job-retry").WaitAsync(ObservationTimeout));
+        Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+        var token = harness.LegacySessionId;
+        var slot = harness.OwnedSlot(token);
+        Assert.NotNull(slot);
+        await FixtureProcess.StopOwnedTargetAsync(target);
+        var first = await Record.ExceptionAsync(() => harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout));
+        Assert.NotNull(first);
+        Assert.IsNotType<TimeoutException>(first);
+        harness.AcceptObservedShutdownFailure(first);
+        Assert.Same(slot, harness.OwnedSlot(token));
+        var job = Assert.Single(observations);
+        Assert.False(JobHandle(job).IsClosed);
+
+        await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
+        Assert.Null(harness.OwnedSlot(token));
+        Assert.Equal(2, observations.Count);
+        Assert.Same(job, observations[1]);
+        Assert.True(JobHandle(job).IsClosed);
+        var transcript = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+        Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
     }
 
     [Theory]
