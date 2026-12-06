@@ -4,8 +4,24 @@ using System.Text.Json.Nodes;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
+internal sealed record LegacyRuntimeSmokeTracepointScope(
+    Func<JsonObject, bool, bool, CancellationToken, Task<JsonObject>> Observe,
+    Func<Task<LegacyRuntimeSmokeTracepointCleanup>> Cleanup);
+
+internal readonly record struct LegacyRuntimeSmokeTracepointCleanup(int Removed, string? Failure);
+
 internal sealed class LegacyRuntimeSmokeEffect
 {
+    internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
+    internal int TracepointsRemoved { get; private set; }
+    internal string? TracepointCleanupFailure { get; private set; }
+
+    internal void RecordTracepointCleanup(LegacyRuntimeSmokeTracepointCleanup cleanup)
+    {
+        TracepointsRemoved += cleanup.Removed;
+        TracepointCleanupFailure ??= cleanup.Failure;
+    }
+
     private int _evaluationDispatched;
     private int _evaluationResolved;
 
@@ -155,7 +171,8 @@ internal sealed class LegacyRuntimeSmokeRuns
             {
                 // Only an evaluation present in code with no observed outcome is genuinely unknown.
                 // A PASS confirmed before the cancellation arrived is not an unknown effect.
-                if ((result is null && effect?.EvaluationUnresolved == true) ||
+                if (effect?.TracepointCleanupFailure is not null ||
+                    (result is null && effect?.EvaluationUnresolved == true) ||
                     (result is not null && NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) ||
                     (cancellationToken.IsCancellationRequested && effect?.EvaluationUnresolved == true))
                     _directCleanupUnconfirmed = true;
@@ -422,6 +439,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             var failures = new JsonArray();
             if (unknownEffect) failures.Add("evaluation outcome is unconfirmed");
             if (retainedWorker is not null) failures.Add(retainedWorker);
+            if (run.Effect?.TracepointCleanupFailure is { } tracepointFailure) failures.Add(tracepointFailure);
             var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
             var cleanup = new JsonObject
             {
@@ -429,7 +447,7 @@ internal sealed class LegacyRuntimeSmokeRuns
                 ["attempted"] = new JsonArray(),
                 ["failures"] = failures,
                 ["failed_case_cleanups"] = new JsonArray(),
-                ["tracepoints_removed"] = 0,
+                ["tracepoints_removed"] = run.Effect?.TracepointsRemoved ?? 0,
                 ["isolated_profiles_torn_down"] = 0,
                 ["debug_stop"] = null,
                 ["process_registry_after"] = null,

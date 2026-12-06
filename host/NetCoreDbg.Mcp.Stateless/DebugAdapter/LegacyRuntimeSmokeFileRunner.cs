@@ -16,9 +16,10 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     private const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported probes per case. file.json supports before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; no cleanup steps. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported probes per case. file.json and debug.tracepoint support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
-    private sealed record SmokeCase(JsonObject Data, JsonObject Transition, List<JsonObject> Before, List<JsonObject> After, int? WaitMs, int SettleMs);
+    private sealed record SmokeCase(JsonObject Data, JsonObject Transition, List<JsonObject> Before, List<JsonObject> After,
+        int? WaitMs, int SettleMs, HashSet<JsonObject>? GuardedTracepoints);
 
     internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _);
 
@@ -27,7 +28,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         executable = [];
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
-        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate");
+        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint");
         result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
@@ -56,7 +57,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (root["generate"] is JsonObject generate && !Only(generate, "template", "matrix", "id_pattern")) return "unsupported generate field";
         foreach (var (item, rendered) in Cases(root, generated))
         {
-            if (!(rendered ? Only(item, "id", "transitions", "rendered_from") : Only(item, "id", "transitions"))) return "unsupported case field";
+            if (!(rendered ? Only(item, "id", "transitions", "rendered_from", "cleanup") : Only(item, "id", "transitions", "cleanup"))) return "unsupported case field";
             if (item["id"] is not null && Text(item["id"]) is null) return "case id must be a string";
             if (item["transitions"] is not JsonArray { Count: 1 } transitions || transitions[0] is not JsonObject transition) return "exactly one transition per case is supported";
             if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
@@ -98,7 +99,28 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
                 if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
             }
-            executable.Add(new SmokeCase(item, transition, before, after, waitMs, settleMs));
+            HashSet<JsonObject>? guardedTracepoints = null;
+            if (item.TryGetPropertyValue("cleanup", out var cleanup))
+            {
+                if (cleanup is not JsonArray steps) return "cleanup must be a list";
+                foreach (var step in steps)
+                {
+                    if (step is not JsonObject request || !Only(request, "kind", "file", "line", "id")
+                        || Text(request["kind"]) != "debug.tracepoint.remove" || !TryTracepointLocation(request, out var guardFile, out var guardLine))
+                        return "only cleanup of a tracepoint requested by this case is supported";
+                    var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                    bool matched = false;
+                    foreach (var probe in probes.OfType<JsonObject>())
+                    {
+                        if (Text(probe["kind"]) != "debug.tracepoint" || !TryTracepointLocation(probe, out var probeFile, out var probeLine)
+                            || probeLine != guardLine || !pathComparer.Equals(probeFile, guardFile)) continue;
+                        (guardedTracepoints ??= new HashSet<JsonObject>()).Add(probe);
+                        matched = true;
+                    }
+                    if (!matched) return "tracepoint cleanup does not match a probe in this case";
+                }
+            }
+            executable.Add(new SmokeCase(item, transition, before, after, waitMs, settleMs, guardedTracepoints));
         }
         return null;
     }
@@ -126,9 +148,19 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static string? UnsupportedProbe(JsonObject probe)
     {
-        if (Text(probe["kind"]) != "file.json" && Text(probe["phase"]) != "after")
-            return "only file.json supports before-phase observation";
         if (probe["name"] is not null && Text(probe["name"]) is null) return "probe name must be a string";
+        if (Text(probe["kind"]) == "debug.tracepoint")
+        {
+            if (!Only(probe, "kind", "phase", "phases", "name", "file", "line", "expression", "expected_hit_count", "expected_route", "expected", "expect"))
+                return "unsupported debug.tracepoint field";
+            if (!TryTracepointLocation(probe, out _, out _) || Text(probe["expression"]) is not { Length: > 0 and <= 4096 })
+                return "debug.tracepoint requires a local source, a positive line and a bounded expression";
+            if (probe["expected_route"] is not null && Text(probe["expected_route"]) is not { Length: <= 4096 })
+                return "debug.tracepoint expected_route must be a bounded string";
+            return null;
+        }
+        if (Text(probe["kind"]) != "file.json" && Text(probe["phase"]) != "after")
+            return "only file.json and debug.tracepoint support before-phase observation";
         if (Text(probe["kind"]) == "output.since")
         {
             if (!Only(probe, "kind", "phase", "name", "checkpoint", "required", "forbidden", "regex", "max_matches")) return "unsupported output.since field";
@@ -151,7 +183,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (Text(probe["expression"]) is not string evaluationExpression || evaluationExpression.Length > 4096) return "expression must be a bounded string";
             return null;
         }
-        if (Text(probe["kind"]) != "file.json") return "only file.json, output.since, output.field, and debug.evaluate probes are supported";
+        if (Text(probe["kind"]) != "file.json") return "unsupported native smoke probe kind";
         if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native file observation requires Windows or 64-bit Linux";
         if (!Only(probe, "kind", "phase", "phases", "name", "path", "jsonpath", "expected", "expect")) return "unsupported probe field";
         string? path = Text(probe["path"]);
@@ -161,6 +193,16 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (string.Equals(Path.GetFileName(path), "diagnostic-latest.json", StringComparison.Ordinal)) return "diagnostic-latest.json alias is not supported";
         if (Text(probe["jsonpath"]) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength }) return "jsonpath must be a nonempty bounded expression";
         return null;
+    }
+
+    private static bool TryTracepointLocation(JsonObject value, out string file, out long line)
+    {
+        file = "";
+        line = 0;
+        if (Text(value["file"]) is not { Length: > 0 and <= 4096 } path ||
+            !JsonIntegerInput.TryRead(value["line"], out line) || line is < 1 or > int.MaxValue) return false;
+        try { file = Path.GetFullPath(path); return true; }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return false; }
     }
 
     private static bool LocalFilePath(string path)
@@ -191,6 +233,7 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
+    internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
 
     private static bool Patterns(JsonNode? node) => node is null ||
         (node is JsonArray { Count: <= 256 } items && items.All(item => Text(item) is string text && text.Length <= 4096));
@@ -265,9 +308,12 @@ internal static class LegacyRuntimeSmokeFileRunner
                 bool settled = false;
                 bool timedOut = false;
                 bool unknownEffect = false;
+                string? unknownReason = null;
                 LegacyJsonPathException? evaluationFailure = null;
                 LinuxFileObservationSession? fileObservation = null;
-                async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results)
+                var tracepoints = effect?.Tracepoints;
+                LegacyRuntimeSmokeTracepointCleanup traceCleanup = default;
+                async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results, bool afterPhase)
                 {
                     foreach (var probe in probes)
                     {
@@ -279,18 +325,22 @@ internal static class LegacyRuntimeSmokeFileRunner
                             if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
                             observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
                         }
+                        else if (kind == "debug.tracepoint" && tracepoints is not null)
+                            observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
+                                afterPhase, executionToken).ConfigureAwait(false);
                         else
                         {
-                            observation = probeObserver is null
+                            observation = probeObserver is null || kind == "debug.tracepoint"
                                 ? new JsonObject { ["name"] = Text(probe["name"]) ?? kind, ["kind"] = kind, ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
                                 : await probeObserver(probe, executionToken).ConfigureAwait(false);
                         }
                         if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
                             effect?.MarkEvaluationResolved();
-                        cancellationToken.ThrowIfCancellationRequested();
                         observation["path"] = ProbeKey(probe);
                         results.Add(observation);
                         unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
+                        if (unknownEffect) unknownReason = Text(observation["reason"]);
+                        cancellationToken.ThrowIfCancellationRequested();
                         if (unknownEffect || fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null) return false;
                         CheckDeadline();
                     }
@@ -299,7 +349,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 try
                 {
                     CheckDeadline();
-                    beforeComplete = await ObservePhaseAsync(item.Before, before).ConfigureAwait(false);
+                    beforeComplete = await ObservePhaseAsync(item.Before, before, afterPhase: false).ConfigureAwait(false);
                     if (beforeComplete)
                     {
                         metricClock.Start();
@@ -316,7 +366,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         CheckDeadline();
                         settled = true;
                         metricClock.Stop();
-                        await ObservePhaseAsync(item.After, after).ConfigureAwait(false);
+                        await ObservePhaseAsync(item.After, after, afterPhase: true).ConfigureAwait(false);
                     }
                 }
                 catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
@@ -332,14 +382,27 @@ internal static class LegacyRuntimeSmokeFileRunner
                 finally
                 {
                     metricClock.Stop();
-                    if (fileObservation is not null) await fileObservation.DisposeAsync().ConfigureAwait(false);
+                    try
+                    {
+                        if (fileObservation is not null) await fileObservation.DisposeAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (tracepoints is not null)
+                        {
+                            traceCleanup = await tracepoints.Cleanup().ConfigureAwait(false);
+                            effect!.RecordTracepointCleanup(traceCleanup);
+                        }
+                    }
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
                 string? workerReason = fileObservation?.CleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
-                if (evaluationFailure is not null && workerReason is null)
+                if (evaluationFailure is not null)
                 {
-                    var failure = LegacyRuntimeSmokeRuns.SelectionFailure(evaluationFailure, admission, started.ElapsedMilliseconds, Cleanup());
+                    if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
+                    ApplyTracepointCleanup(cleanup, traceCleanup);
+                    var failure = LegacyRuntimeSmokeRuns.SelectionFailure(evaluationFailure, admission, started.ElapsedMilliseconds, (JsonObject)cleanup.DeepClone());
                     result["exception"] = failure["exception"]!.DeepClone();
                     (status, reason) = ("FAIL", Text(failure["reason"])!);
                     UpdateSummary();
@@ -349,6 +412,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 bool unconfirmedEffect = effect?.EvaluationUnresolved == true && (timedOut || unknownEffect);
                 if (unconfirmedEffect) MarkUnconfirmed(cleanup);
                 if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
+                ApplyTracepointCleanup(cleanup, traceCleanup);
                 actionCount += actions.Count;
                 long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
                 var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut);
@@ -356,7 +420,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 while (true)
                 {
                     var (caseResult, caseStatus, caseReason) = ProjectCase(item, actions, before, after, refs,
-                        latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, unconfirmedEffect, workerReason);
+                        latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, unconfirmedEffect, workerReason, traceCleanup);
                     cases.Add(caseResult);
                     status = caseStatus;
                     reason = status == "PASS" ? "runtime smoke v2 scenario passed" : caseReason;
@@ -374,8 +438,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                         continue;
                     }
                     result["case_evidence_omitted"] = true;
-                    if (unknownEffect) reason = "Evaluation outcome is unknown. Do not retry automatically.";
-                    else if (!timedOut && workerReason is null)
+                    if (unknownEffect) reason = unknownReason ?? "Probe outcome is unknown. Do not retry automatically.";
+                    else if (!timedOut && workerReason is null && traceCleanup.Failure is null)
                         (status, reason) = ("BLOCKED", "The complete case evidence exceeds the native response budget.");
                     break;
                 }
@@ -439,7 +503,7 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static (JsonObject Result, string Status, string Reason) ProjectCase(SmokeCase item, JsonArray actions,
         JsonArray before, JsonArray after, JsonArray refs, long latency, bool settled, string? timeout, bool unknownEffect,
-        bool unconfirmedEffect, string? workerReason)
+        bool unconfirmedEffect, string? workerReason, LegacyRuntimeSmokeTracepointCleanup traceCleanup)
     {
         JsonObject? selectedFailure = null;
         int failureRank = 0;
@@ -452,11 +516,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                 selectedFailure = row;
             }
         }
-        string status = unknownEffect ? "IMPASSE" : workerReason is not null ? "FAIL"
+        string status = unknownEffect ? "IMPASSE" : workerReason is not null || traceCleanup.Failure is not null ? "FAIL"
             : timeout is not null ? "IMPASSE"
             : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
-        string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Evaluation outcome is unknown. Do not retry automatically."
-            : workerReason ?? timeout
+        string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Probe outcome is unknown. Do not retry automatically."
+            : workerReason ?? traceCleanup.Failure ?? timeout
             ?? (status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed");
         var beforeValues = ProjectPhase(before, "before");
         var afterValues = ProjectPhase(after, "after");
@@ -500,6 +564,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         var caseCleanup = Cleanup();
         if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
         if (workerReason is not null) MarkWorkerCleanupUnconfirmed(caseCleanup, workerReason);
+        ApplyTracepointCleanup(caseCleanup, traceCleanup);
         caseCleanup["case_id"] = Text(item.Data["id"]) ?? "";
         string caseReason = status == "PASS" ? "case passed" : reason;
         var result = new JsonObject
@@ -826,6 +891,15 @@ internal static class LegacyRuntimeSmokeFileRunner
         else cleanup["failures"] = new JsonArray(reason);
     }
 
+
+    private static void ApplyTracepointCleanup(JsonObject cleanup, LegacyRuntimeSmokeTracepointCleanup traceCleanup)
+    {
+        if (traceCleanup.Removed != 0)
+            cleanup["tracepoints_removed"] = cleanup["tracepoints_removed"]!.GetValue<int>() + traceCleanup.Removed;
+        if (traceCleanup.Failure is not { } failure) return;
+        cleanup["status"] = "FAIL";
+        cleanup["failures"]!.AsArray().Add(failure);
+    }
 
     private static JsonObject Metrics(long latency) => new()
     {
