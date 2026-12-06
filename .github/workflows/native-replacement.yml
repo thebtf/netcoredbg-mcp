@@ -1046,7 +1046,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal|FullyQualifiedName~LegacyRuntimeSmoke_V1StopBeforeFirstStep|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Exercise only the fixture file handle boundary
@@ -1080,23 +1080,23 @@ jobs:
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && !(inputs.scope == 'smoke-fixture-restore' && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         with:
           python-version: "3.12"
       - name: Install isolated comparison dependencies
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && !(inputs.scope == 'smoke-fixture-restore' && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Check the diagnostic failure controls
-        if: inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore-v2' || (inputs.scope == 'smoke-fixture-restore' && inputs.mode != 'preflight')
+        if: inputs.scope == 'smoke-plan-files' || ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
         run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_plan_files.py
       - name: Validate and run plan files through the two installed MCP peers
-        if: inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore-v2' || (inputs.scope == 'smoke-fixture-restore' && inputs.mode != 'preflight')
+        if: inputs.scope == 'smoke-plan-files' || ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
         run: >-
           python -m tests.native_smoke_plan_files --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
           ${{ inputs.scope == 'smoke-fixture-restore-v2' && '--fixture-restore-v2' || inputs.scope == 'smoke-fixture-restore' && '--fixture-restore' || '' }}
       - name: Retain original plan sources, MCP frames and cleanup observations
-        if: always() && (inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore-v2' || (inputs.scope == 'smoke-fixture-restore' && inputs.mode != 'preflight'))
+        if: always() && (inputs.scope == 'smoke-plan-files' || ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight'))
         uses: actions/upload-artifact@v7
         with:
           name: installed-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

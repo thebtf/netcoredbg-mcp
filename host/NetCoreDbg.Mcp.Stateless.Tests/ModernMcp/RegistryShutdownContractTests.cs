@@ -4549,7 +4549,7 @@ public sealed class RegistryShutdownContractTests
             {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"held","transitions":[{"action":{"kind":"noop"}}]}],
              "cleanup":{"steps":[{"kind":"debug.stop"},{"kind":"process.registry.assert_empty"}]}}
             """)!.AsObject();
-        effect = harness.CaptureSmokeEffect(plan, owner);
+        effect = harness.CaptureSmokeEffect(plan, owner, "pending-cleanup-start");
         execute = type.Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner", throwOnError: true)!
             .GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Single(method => method.Name == "RunAsync" && method.GetParameters().Length == 4);
         var start = Assert.IsType<JsonObject>(type.GetMethod("StartWithRunner", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -4574,6 +4574,95 @@ public sealed class RegistryShutdownContractTests
         var again = await Call("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "pending-cleanup-next-run");
         Assert.Equal("PASS", (string?)again["data"]?["status"]);
         Assert.Single(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1StopBeforeFirstStepRestoresDeclaredFixtureExactlyOnce()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "v1-stopped-restore-owner";
+        const string startId = "v1-stopped-restore-start";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var baseline = Path.Combine(root, "restore-baseline.txt");
+        var destination = Path.Combine(root, "restore-target.txt");
+        var stepTarget = Path.Combine(root, "first-step-target.txt");
+        var originalBytes = "mutated fixture before stop"u8.ToArray();
+        var expectedBytes = "restored fixture"u8.ToArray();
+        var stepBytes = "first step did not run"u8.ToArray();
+        await File.WriteAllBytesAsync(baseline, expectedBytes);
+        await File.WriteAllBytesAsync(destination, originalBytes);
+        await File.WriteAllBytesAsync(stepTarget, stepBytes);
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["op"] = "fixture.restore",
+                ["path"] = stepTarget,
+                ["baseline_text"] = "first step ran",
+            }),
+            ["cleanup"] = new JsonObject
+            {
+                ["restore_files"] = new JsonArray(new JsonObject { ["path"] = destination, ["baseline_file"] = baseline }),
+                ["reset_runtime_smoke"] = false,
+            },
+        };
+        var validation = await Call("runtime_smoke_validate_plan", new JsonObject { ["plan"] = plan }, "v1-stopped-restore-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Equal("idle", (string?)validation["state"]);
+        var effect = harness.CaptureSmokeEffect(plan, owner, startId, root);
+        var execute = effect.GetType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner", throwOnError: true)!
+            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Single(method => method.Name == "RunAsync" && method.GetParameters().Length == 4);
+        var (runs, type) = ControlledSmokeRuns(Run);
+        harness.ReplaceSmokeRuns(runs);
+        Task<JsonObject> stopping;
+        string runId;
+        try
+        {
+            var started = Assert.IsType<JsonObject>(type.GetMethod("StartWithRunner", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(runs, [plan, owner, (Func<JsonObject, CancellationToken, Task<JsonObject>>)Run, effect]));
+            Assert.Equal("RUNNING", (string?)started["status"]);
+            runId = Assert.IsType<string>((string?)started["run_id"]);
+            await entered.Task.WaitAsync(ObservationTimeout);
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(destination));
+            stopping = Call("runtime_smoke_stop", new JsonObject { ["run_id"] = runId }, "v1-stopped-restore-stop");
+            await cancelled.Task.WaitAsync(ObservationTimeout);
+        }
+        finally { release.TrySetResult(); }
+        var stopped = await stopping;
+        Assert.Equal("idle", (string?)stopped["state"]);
+        var final = Assert.IsType<JsonObject>(stopped["data"]);
+        Assert.Equal(runId, (string?)final["run_id"]);
+        Assert.True((bool?)final["final"], stopped.ToJsonString());
+        Assert.Equal("STOPPED", (string?)final["lifecycle_status"]);
+        Assert.Equal("IMPASSE", (string?)final["status"]);
+        Assert.Equal(0, (int?)final["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(final["completed_steps"]));
+        var cleanup = Assert.IsType<JsonObject>(final["cleanup"]);
+        Assert.Equal(new[] { $"restore_file:{destination}" }, cleanup["attempted"]?.Deserialize<string[]>());
+        Assert.Equal("PASS", (string?)cleanup["status"]);
+        var restored = Assert.Single(Assert.IsType<JsonArray>(cleanup["restored_files"]));
+        Assert.Equal(destination, (string?)restored?["path"]);
+        Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(destination));
+        Assert.Equal(stepBytes, await File.ReadAllBytesAsync(stepTarget));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        async Task<JsonObject> Run(JsonObject admitted, CancellationToken token)
+        {
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task;
+            return await Assert.IsAssignableFrom<Task<JsonObject>>(execute.Invoke(null, [admitted, token, null, effect]));
+        }
+
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
     }
 
     [Fact]
@@ -8509,12 +8598,16 @@ public sealed class RegistryShutdownContractTests
                 .Invoke(registry, [resourceServer, uri, true, cancellationToken])!;
         public string LegacySessionId => Assert.IsType<string>(registry.GetType()
             .GetField("_legacySessionId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
-        public object CaptureSmokeEffect(JsonObject plan, string owner)
+        public object CaptureSmokeEffect(JsonObject plan, string owner, string requestId, string? projectRoot = null)
         {
             var type = registry.GetType();
             var generation = Assert.IsType<long>(type.GetField("_legacySessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
-            return type.GetMethod("CreateLegacySmokeEffect", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(registry, [plan, generation, LegacySessionId, owner])!;
+            var sessionId = (string?)type.GetField("_legacySessionId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry);
+            var bindings = Assert.IsAssignableFrom<System.Runtime.CompilerServices.ITuple>(type.GetMethod("CreateLegacySmokeBindings", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(registry, [plan, generation, sessionId, owner, projectRoot, new RequestId(requestId)]));
+            var effect = bindings[0];
+            Assert.NotNull(effect);
+            return effect;
         }
         public Func<JsonObject, CancellationToken, Task<JsonObject>> CaptureSmokeOutputObserver(JsonObject plan, string owner)
         {
