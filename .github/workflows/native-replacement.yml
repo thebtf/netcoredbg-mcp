@@ -899,16 +899,12 @@ jobs:
   smoke-plan-files:
     name: ${{ inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-state-matrix')
-    runs-on: ${{ matrix.image }}
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-x64
-            image: windows-latest
-          - platform: linux-x64
-            image: ubuntu-24.04
+        platform: ${{ fromJSON(inputs.install_platform == 'linux-x64' && '["linux-x64"]' || inputs.install_platform == 'windows-x64' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:

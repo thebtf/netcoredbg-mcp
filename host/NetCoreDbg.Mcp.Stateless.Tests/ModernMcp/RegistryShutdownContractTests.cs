@@ -1852,9 +1852,12 @@ public sealed class RegistryShutdownContractTests
         {
             // The client deadline runs outside the process doing the file observation.
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            var reply = Content(await driver.CallToolAsync("run_runtime_smoke", new JsonObject { ["plan"] = FileJsonSmokePlan(pipe, "ready") },
-                cancellationToken: deadline.Token));
-            var probe = reply["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            var reply = await driver.CallToolAsync("run_runtime_smoke", new JsonObject { ["plan"] = FileJsonSmokePlan(pipe, "ready") },
+                cancellationToken: deadline.Token);
+            Assert.False(reply.IsError);
+            Assert.Null(reply.StructuredContent);
+            var body = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text);
+            var probe = body?["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
             Assert.Equal("FAIL", probe?["status"]?.GetValue<string>());
             Assert.Equal("path is not a file", probe?["reason"]?.GetValue<string>());
             Assert.Equal("file", probe?["missing_side"]?.GetValue<string>());
