@@ -311,7 +311,7 @@ internal sealed class PythonRegexParser
 
     private readonly string _pattern;
     private readonly State _state = new();
-    private readonly PythonUnicodeTables _unicode = PythonUnicodeTables.Instance;
+    private static PythonUnicodeTables Unicode => PythonUnicodeTables.Instance;
     private readonly long _deadline;
     private int _index;
     private readonly Action _traversalTick;
@@ -587,8 +587,8 @@ internal sealed class PythonRegexParser
             if (rune.Value != '_')
             {
                 var allowed = first
-                    ? _unicode.IsIdentifierStart(rune.Value)
-                    : _unicode.IsIdentifierContinue(rune.Value);
+                    ? Unicode.IsIdentifierStart(rune.Value)
+                    : Unicode.IsIdentifierContinue(rune.Value);
                 if (!allowed)
                 {
                     return false;
@@ -691,7 +691,7 @@ internal sealed class PythonRegexParser
         }
 
         var name = GetUntil("}", "character name");
-        if (!_unicode.TryLookup(name, out var codePoint))
+        if (!Unicode.TryLookup(name, out var codePoint))
         {
             throw Error($"undefined character name '{name}'", name.Length + 4);
         }

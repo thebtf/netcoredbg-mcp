@@ -850,7 +850,7 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal("PASS", admitted["data"]?["status"]?.GetValue<string>());
             var regexResult = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
                 new JsonObject { ["plan"] = Plan(regexProbe.DeepClone().AsObject()) }, "output-regex-run", owner));
-            Assert.True(regexResult["data"]?["status"]?.GetValue<string>() == "PASS", regexResult.ToJsonString());
+            Assert.Equal("PASS", regexResult["data"]?["status"]?.GetValue<string>());
             Assert.Equal(0, regexResult["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["matched_line_count"]?.GetValue<int>());
             regexProbe["required"] = new JsonArray("(");
             var invalidPattern = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
