@@ -193,6 +193,144 @@ def test_replay_rejects_evidence_without_required_gui_effect(tmp_path, bad):
         gui.replay(frames, witnesses, *paths)
 
 
+INVOKE_PROMPT = '''# Debugging WPF / Avalonia / WinForms Apps
+
+## UI Interaction While Debugging
+
+| Action | Tool |
+|--------|------|
+| Activate button (preferred) | ui_invoke(automation_id="btnSave") — uses InvokePattern, no mouse |
+| Click button (coordinate) | ui_click(automation_id="btnSave") — mouse click, needs visible element |
+
+## WinForms Differences
+'''
+
+
+def invoke_evidence(tmp_path):
+    program = tmp_path / "ProviderAttachFixture.dll"
+    program.write_bytes(b"owned WPF fixture")
+    source = tmp_path / "PatternScene.cs"
+    source.write_bytes(b"owned WPF fixture source")
+    oracle = tmp_path / "fixture"
+    fixture = observation()
+    fixture["input"] = {"count": 0}
+    fixture["rejections"] = []
+    root, = fixture["windows"]
+    main = {"pid": fixture["pid"], "hwnd": root["handle"], "thread": 10, "birth": 1664403200.0, "visible": True}
+    foreign = {"pid": 4243, "hwnd": "70003", "thread": 11, "birth": 1664403201.0, "visible": True}
+    decoy = {"pid": 4243, "handle": "70003", "processStartTicks": "638000000010000000",
+             "title": "Discovery Decoy", "visible": True, "exitRequested": False, "marker": {"text": "Decoy marker"},
+             "events": {"activated": 1, "focus": 1, "key": 0, "mouse": 0, "invoke": 0},
+             "childEvents": {"focus": 1, "mouse": 0}}
+    exchange = prompt_exchange(INVOKE_PROMPT)
+    exchange["request"]["params"]["name"] = "debug-gui"
+    frames = []
+
+    def append(request, response):
+        frames.extend({"direction": direction, "text": json.dumps(message)}
+                      for direction, message in (("sent", request), ("received", response)))
+
+    def tool(name, args, result):
+        ident = len(frames) // 2 + 1
+        append({"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": {"name": name, "arguments": args}},
+               {"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": json.dumps(result)}]}})
+
+    def sample(label, seq, count):
+        controls = {"checked": False, "expanded": False, "checkedCount": 0, "uncheckedCount": 0,
+                    "expandedCount": 0, "collapsedCount": 0, "value": 0, "valueChangedCount": 0,
+                    "selected": [], "selectionChangedCount": 0, "invokeCount": count, "buttonPointerCount": 0,
+                    "replacementInvokeCount": 0}
+        observed = {**copy.deepcopy(fixture), "seq": seq, "patternControls": controls}
+        return {"label": label, "observation": observed, "window": dict(main), "frameCount": len(frames),
+                "sourceSha256": gui.sha256(source), "programSha256": gui.sha256(program), "decoyWindow": dict(foreign),
+                "decoy": [seq, {**copy.deepcopy(decoy), "seq": seq, "sampledSeq": seq}]}
+
+    append(exchange["request"], exchange["response"])
+    tool("start_debug", {"program": str(program), "cwd": str(tmp_path), "pre_build": False, "stop_at_entry": False,
+                         "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle), "NATIVE_DISCOVERY_PATTERNS": "1",
+                                 "NATIVE_DISCOVERY_PROMPT_INVOKE": "1"}}, {"data": {"success": True}})
+    before = sample("wpf-invoke-before", 1, 0)
+    tool("ui_invoke", {"automation_id": "btnSave"}, {"automationId": "btnSave", "name": "Save", "controlType": "Button",
+                                                    "invoked": True, "method": "InvokePattern"})
+    after = sample("wpf-invoke-after", 2, 1)
+    tool("stop_debug", {}, {"state": "idle", "data": {"success": True}})
+    return frames, [before, after], program, source, oracle
+
+
+def test_wpf_invoke_binds_the_rendered_preferred_selector_to_the_original_call(tmp_path):
+    frames, witnesses, *paths = invoke_evidence(tmp_path)
+    binding, invoked = gui.replay_wpf_invoke(frames, witnesses, *paths)
+    text = json.loads(frames[1]["text"])["result"]["messages"][0]["content"]["text"]
+    assert binding["renderedLine"] == text.splitlines()[binding["line"] - 1]
+    assert binding["promptRequestId"] == 1 and invoked.request["id"] == binding["toolRequestId"] == 3
+    assert invoked.request["params"] == {"name": "ui_invoke", "arguments": {"automation_id": "btnSave"}}
+
+
+@pytest.mark.parametrize("damage", ["render-selector", "wire-selector", "extra-pointer", "missing-call", "no-activation",
+                                    "double-activation", "pointer-down", "decoy-invoke", "decoy-pointer", "missing-counters",
+                                    "stale-source", "no-stop"])
+def test_wpf_invoke_rejects_unbound_actions_and_receiver_effects(tmp_path, damage):
+    frames, witnesses, *paths = invoke_evidence(tmp_path)
+    before, after = witnesses
+    if damage == "render-selector":
+        frames[1]["text"] = frames[1]["text"].replace("btnSave", "PatternInvoke")
+    elif damage == "wire-selector":
+        frames[4]["text"] = frames[4]["text"].replace("btnSave", "PatternInvoke")
+    elif damage == "extra-pointer":
+        click = json.loads(frames[4]["text"])
+        click.update(id=9, params={"name": "ui_click", "arguments": {"automation_id": "btnSave"}})
+        frames[6:6] = [{"direction": "sent", "text": json.dumps(click)},
+                       {"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": 9, "result": {}})}]
+        after["frameCount"] += 2
+    elif damage == "missing-call":
+        del frames[4:6]
+        after["frameCount"] -= 2
+    elif damage in ("no-activation", "double-activation"):
+        after["observation"]["patternControls"]["invokeCount"] = 2 if damage == "double-activation" else 0
+    elif damage == "pointer-down":
+        after["observation"]["patternControls"]["buttonPointerCount"] = 1
+    elif damage in ("decoy-invoke", "decoy-pointer"):
+        after["decoy"][1]["events"]["invoke" if damage == "decoy-invoke" else "mouse"] += 1
+    elif damage == "missing-counters":
+        for sample in (before, after):
+            del sample["decoy"][1]["events"]
+    elif damage == "stale-source":
+        paths[1].write_bytes(b"different source")
+    elif damage == "no-stop":
+        del frames[-2:]
+    with pytest.raises(ValueError):
+        gui.replay_wpf_invoke(frames, witnesses, *paths)
+
+
+@pytest.mark.parametrize("damage", [None, "forced", "survivor", "reused-target", "other-decoy", "late-invoke"])
+def test_wpf_invoke_cleanup_must_retire_the_original_sampled_processes(tmp_path, damage):
+    _, witnesses, *_ = invoke_evidence(tmp_path)
+    terminal = witnesses[-1]
+    main, decoy = terminal["window"], terminal["decoyWindow"]
+
+    def exited(pid, observed):
+        return {"pid": pid, "exit_code": 0, "forced": False, "remaining_observed_processes": 0,
+                "inventory": [{"pid": observed["pid"], "birth": observed["birth"]}]}
+
+    processes = {"peer": exited(4200, main), "decoy": exited(decoy["pid"], decoy)}
+    final_observation = copy.deepcopy(terminal["observation"])
+    if damage is None:
+        gui.require_invoke_cleanup(processes, terminal, final_observation)
+        return
+    if damage == "forced":
+        processes["decoy"]["forced"] = True
+    elif damage == "survivor":
+        processes["peer"]["remaining_observed_processes"] = 1
+    elif damage == "reused-target":
+        processes["peer"]["inventory"][0]["birth"] += 1
+    elif damage == "other-decoy":
+        processes["decoy"]["pid"] += 1
+    elif damage == "late-invoke":
+        final_observation["patternControls"]["invokeCount"] += 1
+    with pytest.raises(ValueError):
+        gui.require_invoke_cleanup(processes, terminal, final_observation)
+
+
 WINFORMS_PROMPT = '''# Debugging WPF / Avalonia / WinForms Apps
 
 ## WinForms Differences

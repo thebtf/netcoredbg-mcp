@@ -14,14 +14,15 @@ from pathlib import Path
 import psutil
 
 from .native_inspection_runner import top_fixture_frame
+from .native_pattern_actions_consumer import FIELDS, PatternOracle, require_effect
 from .native_protocol_prompt_exception import MISTAKES, console_text, stop
 from .native_provider_evidence import original_tool_pairs
-from .native_replacement_verify import require, sha256
+from .native_replacement_verify import load, require, save, sha256
 from .native_window_discovery_consumer import (
     Call, DecoyOracle, MARKERS, MARKER_ID, MARKER_TYPE, Oracle, Recorder, call,
     depth, find_facts, read_observation, require_fresh_pair, state, tree_facts, wait_for_phase,
 )
-from .native_window_read_pair import run
+from .native_window_read_pair import drained, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures/ProviderAttachFixture/DiscoveryScene.cs"
 MARKER = "// DEBUG_MISTAKES_DISPATCHER_BREAKPOINT"
@@ -324,7 +325,7 @@ async def journey(wire, program, oracle_dir, decoy_dir, framework, side, *, sour
     return recorder
 
 
-WINFORMS_PROMPT = {"name": "debug-gui"}
+DEBUG_GUI_PROMPT = {"name": "debug-gui"}
 WINFORMS_HEADING = "## WinForms Differences"
 WINDOW_BIRTH_TOLERANCE_SECONDS = 1
 WINFORMS_STEPS = (
@@ -335,7 +336,7 @@ WINFORMS_TOOLS = tuple(literal.split("(", 1)[0] for literal, _ in WINFORMS_STEPS
 
 
 def winforms_anchors(exchange):
-    lines, start = console_text(exchange, WINFORMS_PROMPT, "# Debugging WPF / Avalonia / WinForms Apps")
+    lines, start = console_text(exchange, DEBUG_GUI_PROMPT, "# Debugging WPF / Avalonia / WinForms Apps")
     require(lines.count(WINFORMS_HEADING) == 1 and lines.index(WINFORMS_HEADING) > start,
             "missing or misplaced WinForms Differences heading")
     start = lines.index(WINFORMS_HEADING) + 1
@@ -434,7 +435,7 @@ def replay_winforms(frames, witnesses, program, oracle):
 
 async def winforms_journey(wire, program, oracle_dir, decoy_dir, framework, side):
     require(framework == "winforms", "WinForms prompt witness requires SmokeTestApp")
-    plan = winforms_anchors(await wire.call("prompts/get", WINFORMS_PROMPT))
+    plan = winforms_anchors(await wire.call("prompts/get", DEBUG_GUI_PROMPT))
     launch = await call(wire, "start_debug", winforms_launch(program, oracle_dir))
     require(launch.error is None and launch.body.get("success") is True, "the installed fixture did not start")
     await wait_for_phase(Oracle(oracle_dir), "main", required=("main",))
@@ -466,11 +467,187 @@ async def winforms_journey(wire, program, oracle_dir, decoy_dir, framework, side
     return recorder
 
 
+INVOKE_SOURCE = SOURCE.with_name("PatternScene.cs")
+INVOKE_HEADING = "## UI Interaction While Debugging"
+INVOKE_PREFIX = "| Activate button (preferred) | "
+INVOKE_LABELS = ("wpf-invoke-before", "wpf-invoke-after")
+
+
+def invoke_anchor(exchange):
+    lines, title = console_text(exchange, DEBUG_GUI_PROMPT, "# Debugging WPF / Avalonia / WinForms Apps")
+    require(lines.count(INVOKE_HEADING) == 1 and lines.index(INVOKE_HEADING) > title,
+            "missing UI Interaction While Debugging heading")
+    start = lines.index(INVOKE_HEADING) + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+    preferred = [i for i in range(start, end) if lines[i].startswith(INVOKE_PREFIX)]
+    require(len(preferred) == 1, "missing or duplicated preferred button row")
+    index, = preferred
+    rendered = lines[index]
+    match = re.fullmatch(r'(ui_invoke\(automation_id="(btnSave)"\)) — uses InvokePattern, no mouse \|',
+                         rendered[len(INVOKE_PREFIX):])
+    if match is None:
+        raise ValueError(f'expected literal ui_invoke(automation_id="btnSave"); got {rendered!r}')
+    return {"promptRequestId": exchange["request"]["id"], "messageIndex": 0, "heading": INVOKE_HEADING,
+            "line": index + 1, "column": len(INVOKE_PREFIX) + 1, "renderedLine": rendered,
+            "sourceLiteral": match[1], "arguments": {"automation_id": match[2]}}
+
+
+def invoke_launch(program, oracle):
+    launch = winforms_launch(program, oracle)
+    launch["env"].update(NATIVE_DISCOVERY_PATTERNS="1", NATIVE_DISCOVERY_PROMPT_INVOKE="1")
+    return launch
+
+
+def replay_wpf_invoke(frames, witnesses, program, source, oracle, *, require_stop=True):
+    samples = [row for row in witnesses if row.get("label") in INVOKE_LABELS]
+    require(tuple(row["label"] for row in samples) == INVOKE_LABELS, "missing WPF invoke brackets")
+    before, after = samples
+    raw = [json.loads(row["text"]) for row in frames]
+    renders = [i for i, row in enumerate(raw) if frames[i]["direction"] == "sent" and row.get("method") == "prompts/get"]
+    require(len(renders) == 1, "expected one original debug-gui render request")
+    render, = renders
+    replies = [i for i, row in enumerate(raw) if frames[i]["direction"] == "received" and row.get("id") == raw[render]["id"]]
+    require(len(replies) == 1, "expected one original debug-gui render response")
+    rendered, = replies
+    anchor = invoke_anchor({"request": raw[render], "response": raw[rendered]})
+    calls = []
+    order = []
+    for pair in original_tool_pairs(frames).values():
+        req, reply = pair["request"], pair["response"]
+        params = req["params"]
+        calls.append(Call(params["name"], params["arguments"], req, reply))
+        order.extend(raw.index(message) for message in (req, reply))
+    expected = ("start_debug", "ui_invoke", "stop_debug") if require_stop else ("start_debug", "ui_invoke")
+    require(tuple(row.name for row in calls) == expected, "missing or extra WPF invoke journey calls")
+    launch, invoked = calls[:2]
+    require(render < rendered < order[0] < order[1] < before["frameCount"] <= order[2] < order[3]
+            < after["frameCount"] <= len(frames), "render, invoke and receiver samples are not in wire order")
+    require(launch.arguments == invoke_launch(program, oracle) and launch.error is None
+            and launch.body.get("success") is True, "installed peer did not launch the literal Save receiver")
+    if require_stop:
+        stopped = calls[2]
+        require(after["frameCount"] <= order[4] < order[5] and stopped.arguments == {} and stopped.error is None
+                and stopped.body.get("success") is True and stopped.envelope.get("state") == "idle",
+                "the original stop did not retire the WPF session")
+    require(invoked.arguments == anchor["arguments"], "WPF invoke changed the rendered selector")
+    body = invoked.body
+    require(invoked.error is None and body.get("automationId") == anchor["arguments"]["automation_id"]
+            and body.get("name") == "Save" and body.get("controlType") == "Button"
+            and body.get("invoked") is True and body.get("method") == "InvokePattern", "unconfirmed Save InvokePattern reply")
+
+    initial, settled = (owned_window(sample["observation"], sample["window"]) for sample in samples)
+    require(all(initial[key] == settled[key] for key in ("pid", "started", "windows"))
+            and before["window"] == after["window"], "the owned WPF receiver changed lifetime")
+    require(before["decoyWindow"] == after["decoyWindow"], "the decoy changed lifetime")
+    require_fresh_pair(before["decoy"], after["decoy"], initial)
+    old_decoy, new_decoy = before["decoy"][1], after["decoy"][1]
+    require(old_decoy.keys() == new_decoy.keys() and all(old_decoy[key] == new_decoy[key] for key in old_decoy
+            if key not in ("seq", "sampledSeq")), "the independent decoy changed during WPF invoke")
+    digests = (sha256(program), sha256(source))
+    controls = []
+    for expected_seq, sample in enumerate(samples, 1):
+        observed, foreign = sample["observation"], sample["decoy"][1]
+        require((sample["programSha256"], sample["sourceSha256"]) == digests, "WPF fixture bytes changed")
+        require(observed["seq"] == expected_seq and not observed["rejections"], "missing fresh WPF receiver sample")
+        require_live_identity(sample["window"], initial["pid"], initial["windows"]["main"]["hwnd"], initial["started"])
+        require_foreign_window(foreign, initial)
+        require_live_identity(sample["decoyWindow"], foreign["pid"], foreign["handle"], foreign["processStartTicks"])
+        require(foreign.get("exitRequested") is False, "the decoy was not live during invoke")
+        for key, fields in (("events", {"activated", "focus", "key", "mouse", "invoke"}), ("childEvents", {"focus", "mouse"})):
+            counts = foreign.get(key)
+            require(isinstance(counts, dict) and set(counts) == fields
+                    and all(type(value) is int and value >= 0 for value in counts.values()), "missing live decoy counters")
+        value = observed.get("patternControls")
+        require(isinstance(value, dict) and set(value) == FIELDS
+                and all(type(value[key]) is int and value[key] >= 0 for key in FIELDS if key.endswith("Count")),
+                "missing live WPF pattern counters")
+        controls.append(value)
+    require(controls[0]["invokeCount"] == controls[0]["buttonPointerCount"] == 0, "WPF receiver was already used")
+    require_effect(controls[0], controls[1], "ui_invoke")
+    anchor.update(toolRequestId=invoked.request["id"], params=invoked.request["params"])
+    return anchor, invoked
+
+
+async def wpf_invoke_journey(wire, program, oracle_dir, decoy_dir, framework, side):
+    require(framework == "wpf", "the prompt invoke witness requires ProviderAttachFixture")
+    anchor = invoke_anchor(await wire.call("prompts/get", DEBUG_GUI_PROMPT))
+    launch = await call(wire, "start_debug", invoke_launch(program, oracle_dir))
+    require(launch.error is None and launch.body.get("success") is True, "the installed WPF fixture did not start")
+    oracle, decoy = PatternOracle(oracle_dir, framework), DecoyOracle(decoy_dir)
+    await wait_for_phase(oracle, "main", required=("main",))
+    bound = state(read_observation(oracle_dir), required=("main",))
+    digests = {"programSha256": sha256(program), "sourceSha256": sha256(INVOKE_SOURCE)}
+    witnesses = []
+
+    async def witness(label):
+        raw = await oracle.snapshot(bound, wire.next_id)
+        foreign = await decoy.bracket()
+        sample = {"label": label, "frameCount": len(wire.frames), "observation": raw, "window": observe_window(raw),
+                  "decoy": foreign, "decoyWindow": observe_hwnd(foreign[1]["handle"]), **digests}
+        with (oracle_dir / "witnesses.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(sample) + "\n")
+        witnesses.append(sample)
+
+    await witness(INVOKE_LABELS[0])
+    await call(wire, "ui_invoke", anchor["arguments"])
+    await witness(INVOKE_LABELS[1])
+    binding, invoked = replay_wpf_invoke(wire.frames, witnesses, program, INVOKE_SOURCE, oracle_dir, require_stop=False)
+    recorder = Recorder(framework, side)
+    recorder.record("tool:ui_invoke", "one InvokePattern activation of the rendered Save button without pointer-down",
+                    {"literal": binding["sourceLiteral"], "arguments": invoked.arguments, "method": invoked.body["method"]}, [invoked])
+    return recorder
+
+
+def require_invoke_cleanup(processes, terminal, final_observation):
+    require(drained(processes), "WPF prompt processes did not exit naturally")
+    settled = terminal["observation"]
+    require(all(final_observation.get(key) == settled[key] for key in ("pid", "processStartTicks", "seq", "patternControls")),
+            "the final WPF observation changed after the invoke sample")
+    main, decoy = terminal["window"], terminal["decoyWindow"]
+    require(processes["decoy"]["pid"] == decoy["pid"] != processes["peer"]["pid"] != main["pid"],
+            "cleanup belonged to a different peer or decoy")
+    for role, observed in (("peer", main), ("decoy", decoy)):
+        require(any(item["pid"] == observed["pid"] and item["birth"] == observed["birth"]
+                    for item in processes[role]["inventory"]), f"{role} cleanup missed the sampled lifetime")
+
+
+def run_wpf_invoke():
+    env = os.environ
+    require(env.get("PARITY_STATE_CASE") == "prompt-wpf-invoke", "wrong hosted prompt invoke selection")
+    run("NCD-043", ("ui_invoke",), wpf_invoke_journey, profiles=("primary",), frameworks=("wpf",))
+    scratch = Path(env["PARITY_SCRATCH"]).resolve(strict=True)
+    output = scratch / "read-diagnostic"
+    program = scratch / "ProviderAttachFixture/ProviderAttachFixture.dll"
+    stamp = load(output / "identity.json")
+    expected = {"card": "NCD-043", "scope": "owned-reads", "journey": "prompt-wpf-invoke",
+                "sourceSha": env["GITHUB_SHA"], "runId": int(env["GITHUB_RUN_ID"]),
+                "attempt": int(env["GITHUB_RUN_ATTEMPT"]), "jobId": int(env["PARITY_JOB_ID"]),
+                "requestedProfiles": ["primary"], "requestedReferenceFrameworks": ["wpf"],
+                "fixtureDigests": {"wpf": sha256(program)}}
+    require(all(stamp.get(key) == value for key, value in expected.items()), "prompt invoke evidence belongs to another run")
+    for side in ("reference", "candidate"):
+        label = f"wpf-{side}"
+        frames = load(output / f"{label}-wire.json")
+        with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as journal:
+            samples = [json.loads(line) for line in journal]
+        oracle = scratch / "installed-read" / f"primary-wpf-{side}" / "fixture"
+        binding, _ = replay_wpf_invoke(frames, samples, program, INVOKE_SOURCE, oracle)
+        terminal = next(sample for sample in samples if sample["label"] == INVOKE_LABELS[-1])
+        require_invoke_cleanup(load(output / f"{label}-processes.json"), terminal,
+                               load(output / f"{label}-observation.json"))
+        save(output / f"{label}-prompt-invoke.json", {"identity": stamp, "binding": binding})
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--winforms-navigation", action="store_true")
-    if parser.parse_args().winforms_navigation:
+    selections = parser.add_mutually_exclusive_group()
+    selections.add_argument("--winforms-navigation", action="store_true")
+    selections.add_argument("--wpf-invoke", action="store_true")
+    args = parser.parse_args()
+    if args.winforms_navigation:
         run("NCD-043", WINFORMS_TOOLS, winforms_journey, profiles=("primary",), frameworks=("winforms",))
+    elif args.wpf_invoke:
+        run_wpf_invoke()
     else:
         run("NCD-043", TOOLS, journey, profiles=("primary",), frameworks=("wpf",))
 
