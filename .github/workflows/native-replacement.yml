@@ -45,6 +45,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -124,6 +125,7 @@ on:
             values-buffer,
             values-controls,
             smoke-plan-files,
+            smoke-state-matrix,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -895,8 +897,8 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-plan-files:
-    name: Smoke plan file paths / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files')
+    name: ${{ inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-state-matrix')
     runs-on: ${{ matrix.image }}
     timeout-minutes: 18
     strategy:
@@ -934,11 +936,11 @@ jobs:
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope == 'smoke-plan-files'
+        if: inputs.scope != 'preflight'
         with:
           python-version: "3.12"
       - name: Install isolated comparison dependencies
-        if: inputs.scope == 'smoke-plan-files'
+        if: inputs.scope != 'preflight'
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Check the diagnostic failure controls
         if: inputs.scope == 'smoke-plan-files'
@@ -954,6 +956,22 @@ jobs:
         with:
           name: installed-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-044-smoke-plans-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+      - name: Check the matrix evidence failure controls
+        if: inputs.scope == 'smoke-state-matrix'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py
+      - name: Compare generated cases, waits and budgets through installed MCP
+        if: inputs.scope == 'smoke-state-matrix'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+      - name: Retain original matrix plans, public frames and file witness values
+        if: always() && inputs.scope == 'smoke-state-matrix'
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-state-matrix-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
 
   monitor-data:
