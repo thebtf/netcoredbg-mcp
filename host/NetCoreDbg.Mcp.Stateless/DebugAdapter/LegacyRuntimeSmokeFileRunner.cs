@@ -763,6 +763,12 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (effect is not null) effect.PlanCleanupEvidence = observedCleanup;
                 MergePlanCleanup(cleanup, observedCleanup);
             }
+            if (effect is { BaselineCleanupUnconfirmed: true })
+            {
+                cleanup["status"] = "FAIL";
+                cleanup["failures"]!.AsArray().Add("Debug session startup cleanup is unconfirmed.");
+                effect.PlanCleanupEvidence = cleanup;
+            }
         }
         cancellationToken.ThrowIfCancellationRequested();
         if (Text(cleanup["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE" or "INVALID_SETUP"))
@@ -822,8 +828,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         };
         if (baseline.Launch is not { } launch) return result;
 
-        (JsonObject? data, string? error) = effect?.BaselineLaunch is { } execute
-            ? await execute(launch, cancellationToken).ConfigureAwait(false)
+        (JsonObject? data, string? error) = effect is { BaselineLaunch: { } execute }
+            ? await execute(launch, effect, cancellationToken).ConfigureAwait(false)
             : (null, "launch service unavailable");
         string status = data is null ? "BLOCKED" : "PASS";
         var outcome = new JsonObject

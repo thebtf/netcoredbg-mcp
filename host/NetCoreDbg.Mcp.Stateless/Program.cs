@@ -1061,10 +1061,9 @@ internal static partial class Program
                 var muxId = mux?.GetValue<string>();
                 if (name is (StartDebug or AttachDebug) && _legacySessionId is not null)
                     return LegacyError("A debug session is already active; stop it before starting another.");
-                if (mutation && _legacyStarting)
-                    return LegacyError("A debug session is starting.");
-                if (mutation && _legacyStopping)
-                    return LegacyError("A debug session is stopping.");
+                if (mutation && (_legacyStarting || _legacyStopping) &&
+                    name != "runtime_smoke_stop" && !LegacyRuntimeSmokeFacade.IsReadOnly(name))
+                    return LegacyError(_legacyStarting ? "A debug session is starting." : "A debug session is stopping.");
                 if ((mutation || (name is (DebuggeeActivity or VerifyDebugFreshness) && muxId is not null)) && name is not (StartDebug or AttachDebug) && _legacySessionId is not null)
                 {
                     var timeout = 60.0;
@@ -4393,11 +4392,14 @@ internal static partial class Program
                 return observer(probe, token);
             }
 
-            async Task<(JsonObject? Data, string? Error)> Launch(JsonObject launch, CancellationToken token)
+            async Task<(JsonObject? Data, string? Error)> Launch(JsonObject launch, LegacyRuntimeSmokeEffect runEffect, CancellationToken token)
             {
                 if (projectRoot is null) return (null, "Resolved project root is required for runtime smoke launch.");
                 var arguments = launch.Deserialize<Dictionary<string, JsonElement>>()!;
                 arguments.TryAdd("pre_build", JsonSerializer.SerializeToElement(false));
+                if (arguments.TryGetValue("build_configuration", out var configuration) &&
+                    configuration.ValueKind == JsonValueKind.String && configuration.GetString() == string.Empty)
+                    arguments.Remove("build_configuration");
                 await _legacyLifecycle.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
@@ -4416,9 +4418,12 @@ internal static partial class Program
                         }
                         finally
                         {
-                            if (cleanup is not null && sessionId is null && generation != _legacySessionGeneration &&
-                                _legacySessionId is null && LegacyIdleCleanupConfirmed())
-                                cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner);
+                            if (sessionId is null && generation != _legacySessionGeneration)
+                            {
+                                runEffect.BaselineCleanupUnconfirmed = _legacySessionId is not null || !LegacyIdleCleanupConfirmed();
+                                if (cleanup is not null && !runEffect.BaselineCleanupUnconfirmed)
+                                    cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner);
+                            }
                         }
                         if (started.StructuredContent is not { } body)
                             return (null, "Runtime smoke launch did not return an observed result.");
