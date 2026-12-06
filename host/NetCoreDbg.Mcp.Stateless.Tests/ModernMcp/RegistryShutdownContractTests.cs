@@ -3275,6 +3275,25 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("diagnostic JSON path is invalid", (string?)rejected?["reason"]);
         Assert.Equal(0, (int?)rejected?["value"]?["observation_count"]);
 
+        var original = probe["wait_json"]!.DeepClone();
+        probe.AsObject().Remove("wait_json");
+        probe["poll"] = new JsonObject { ["path"] = scratch, ["pattern"] = "other-diagnostic.json" };
+        var outsideDirectory = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-poll-outside"));
+        var directoryRefusal = outsideDirectory["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("BLOCKED", (string?)directoryRefusal?["status"]);
+        Assert.Equal("diagnostic JSON path is invalid", (string?)directoryRefusal?["reason"]);
+        Assert.Equal(0, (int?)directoryRefusal?["value"]?["observation_count"]);
+        Assert.Null(directoryRefusal?["value"]?["poll"]?["matched_path"]);
+
+        probe["poll"] = new JsonObject { ["path"] = path, ["pattern"] = "different-name.json" };
+        var explicitPoll = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-poll-file"));
+        var pollResult = explicitPoll["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("PASS", (string?)pollResult?["status"]);
+        Assert.Equal(path, (string?)pollResult?["value"]?["poll"]?["matched_path"]);
+        Assert.Equal(marker, (string?)pollResult?["value"]?["observations"]?[0]?["value"]?["marker"]);
+
+        probe.AsObject().Remove("poll");
+        probe["wait_json"] = original;
         probe["wait_json"]!["path"] = path;
         await File.WriteAllTextAsync(path, """{"status":"unrecognized","observations":[{"value":{"ready":true}}]}""");
         var malformed = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-malformed-file"));

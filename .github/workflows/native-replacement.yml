@@ -606,13 +606,13 @@ jobs:
       - name: Observe the original durable launch and its stop without retrying cleanup
         if: inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic'
         run: python -m tests.native_output_parity linux-x64 --journey smoke-v1-launch --diagnostic
-      - name: Check app diagnostics and affected plan callers
-        if: always() && inputs.scope == 'smoke-app-diagnostics'
+      - name: Check the shared explicit diagnostic file caller
+        if: always() && (inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll')
         shell: pwsh
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
           --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
           --logger 'trx;LogFileName=app-diagnostics.trx'
       - name: Check mixed oracle and owned output under controlled DAP

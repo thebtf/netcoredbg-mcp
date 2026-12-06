@@ -63,6 +63,37 @@ internal static class LinuxRegularJsonFile
         }
     }
 
+    internal static SafeFileHandle OpenScopedDiagnosticDirectory(SafeFileHandle root, string relative) =>
+        OpenDestinationDescriptor(root, relative, PathOnly | DirectoryFlag);
+
+    internal static IEnumerable<string> EnumerateScopedDiagnosticNames(SafeFileHandle directory) =>
+        Directory.EnumerateFileSystemEntries(DescriptorName(directory)).Select(static path => Path.GetFileName(path));
+
+    internal static SafeFileHandle? PinScopedDiagnosticFile(SafeFileHandle directory, string name)
+    {
+        SafeFileHandle identity;
+        try { identity = OpenDestinationDescriptor(directory, name, PathOnly); }
+        catch (FileNotFoundException) { return null; }
+        catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 18 or 40 }) { return null; }
+        try { RequireRegular(identity, name, long.MaxValue, singleLink: true); return identity; }
+        catch (NotRegularJsonFileException) { identity.Dispose(); return null; }
+        catch { identity.Dispose(); throw; }
+    }
+
+    internal static FileStream OpenPinnedDiagnosticFile(SafeFileHandle identity, string name, int maximumBytes)
+    {
+        var admitted = RequireRegular(identity, name, maximumBytes, singleLink: true);
+        return OpenReader(DescriptorName(identity), admitted, maximumBytes);
+    }
+
+    internal static decimal DiagnosticWriteNanoseconds(SafeFileHandle file)
+    {
+        const uint statMtime = 0x40;
+        if (Stat(file, "", 0x1000, statMtime, out var info) != 0) throw Error("diagnostic artifact");
+        if ((info.Mask & statMtime) == 0) throw new IOException("Diagnostic modification time is unavailable.");
+        return (decimal)info.MtimeSeconds * 1_000_000_000 + info.MtimeNanoseconds;
+    }
+
     internal static FileStream CreateFixtureSpool()
     {
         const string scratch = "/tmp";
@@ -245,6 +276,8 @@ internal static class LinuxRegularJsonFile
         [FieldOffset(28)] internal ushort Mode;
         [FieldOffset(32)] internal ulong Inode;
         [FieldOffset(40)] internal ulong Size;
+        [FieldOffset(112)] internal long MtimeSeconds;
+        [FieldOffset(120)] internal uint MtimeNanoseconds;
         [FieldOffset(136)] internal ulong Device;
     }
 
