@@ -1034,6 +1034,14 @@ jobs:
           -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise fixture writing, plan admission and affected legacy cleanup callers
+        if: inputs.scope == 'smoke-fixture-restore'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LegacyRuntimeSmoke_PlanPath|FullyQualifiedName~LegacyRuntimeSmoke_V1|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1|FullyQualifiedName~LegacyRuntimeSmoke_DurableV1|FullyQualifiedName~LinuxFileObservationWorkerTests'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Exercise legacy launch and the affected launch and stop callers
         if: inputs.scope == 'smoke-v1-launch'
         run: >-

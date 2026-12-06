@@ -16,6 +16,10 @@ internal static class LinuxRegularJsonFile
     // after classifying that inode do we open it for reading, through our own fd.
     private const int PathOnly = 0x200000;
     private const int CloseOnExec = 0x80000;
+    private const int WriteOnly = 1;
+    private const int Create = 0x40;
+    private const int Exclusive = 0x80;
+    private static ulong DirectoryFlag => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000UL : 0x10000UL;
     private const uint StatType = 0x1;
     private const uint StatSize = 0x200;
 
@@ -31,8 +35,7 @@ internal static class LinuxRegularJsonFile
 
     internal static SafeFileHandle OpenScopedDirectory(string path)
     {
-        var directoryFlag = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000UL : 0x10000UL;
-        var directory = OpenScopedDescriptor(-100, path, directoryFlag, NoSymlinks);
+        var directory = OpenScopedDescriptor(-100, path, PathOnly | DirectoryFlag, NoSymlinks);
         try { RequireLocalVolume(directory, path); return directory; }
         catch { directory.Dispose(); throw; }
     }
@@ -44,7 +47,7 @@ internal static class LinuxRegularJsonFile
         try
         {
             directory.DangerousAddRef(ref retain);
-            identity = OpenScopedDescriptor(directory.DangerousGetHandle().ToInt32(), relative, 0, Beneath | NoSymlinks | NoMounts);
+            identity = OpenScopedDescriptor(directory.DangerousGetHandle().ToInt32(), relative, PathOnly, ScopedResolution);
         }
         finally { if (retain) directory.DangerousRelease(); }
         using (identity)
@@ -52,6 +55,58 @@ internal static class LinuxRegularJsonFile
             var admitted = RequireRegular(identity, relative, maximumBytes, singleLink: true);
             return OpenReader(DescriptorName(identity), admitted, maximumBytes);
         }
+    }
+
+    internal static void ValidateScopedDestination(SafeFileHandle directory, string relative) =>
+        UseScopedDestination(directory, relative, validateOnly: true);
+
+    internal static FileStream OpenScopedDestination(SafeFileHandle directory, string relative) =>
+        UseScopedDestination(directory, relative, validateOnly: false)!;
+
+    private static FileStream? UseScopedDestination(SafeFileHandle directory, string relative, bool validateOnly)
+    {
+        var retain = false;
+        try
+        {
+            directory.DangerousAddRef(ref retain);
+            var root = directory.DangerousGetHandle().ToInt32();
+            var separator = relative.LastIndexOf('/');
+            using var parent = separator < 0 ? null : OpenScopedDescriptor(root, relative[..separator], PathOnly | DirectoryFlag, ScopedResolution);
+            var parentFd = parent?.DangerousGetHandle().ToInt32() ?? root;
+            var leaf = relative[(separator + 1)..];
+
+            SafeFileHandle identity;
+            try { identity = OpenScopedDescriptor(parentFd, leaf, PathOnly, ScopedResolution); }
+            catch (FileNotFoundException)
+            {
+                if (validateOnly) return null;
+
+                // The exclusive create must use the parent held during the absence check.
+                var created = OpenScopedDescriptor(parentFd, leaf, WriteOnly | Create | Exclusive, ScopedResolution, mode: 438); // 0666 before umask
+                return OpenWriter(created, relative, null);
+            }
+            using (identity)
+            {
+                var admitted = RequireRegular(identity, relative, long.MaxValue, singleLink: true);
+                if (validateOnly) return null;
+
+                var writer = OpenDescriptor(DescriptorName(identity), WriteOnly | CloseOnExec);
+                return OpenWriter(writer, relative, admitted);
+            }
+        }
+        finally { if (retain) directory.DangerousRelease(); }
+    }
+
+    private static FileStream OpenWriter(SafeFileHandle writer, string path, StatInfo? admitted)
+    {
+        try
+        {
+            var actual = RequireRegular(writer, path, long.MaxValue, singleLink: true);
+            if (admitted is { } expected && (actual.Inode != expected.Inode || actual.Device != expected.Device))
+                throw new IOException("The admitted destination no longer identifies the writable file.");
+            return new FileStream(writer, FileAccess.Write, 8192, isAsync: false);
+        }
+        catch { writer.Dispose(); throw; }
     }
 
     private static FileStream OpenReader(string descriptor, StatInfo? admitted, int maximumBytes)
@@ -73,7 +128,7 @@ internal static class LinuxRegularJsonFile
     private static string DescriptorName(SafeFileHandle identity) =>
         "/proc/self/fd/" + identity.DangerousGetHandle().ToInt64().ToString(CultureInfo.InvariantCulture);
 
-    private static StatInfo RequireRegular(SafeFileHandle identity, string path, int maximumBytes, bool singleLink)
+    private static StatInfo RequireRegular(SafeFileHandle identity, string path, long maximumBytes, bool singleLink)
     {
         var required = StatType | StatSize | (singleLink ? StatInode | StatLinks : 0);
         if (Stat(identity, "", 0x1000 /* AT_EMPTY_PATH */, required, out var info) != 0)
@@ -96,10 +151,12 @@ internal static class LinuxRegularJsonFile
     private const ulong NoSymlinks = 0x4;
     private const ulong Beneath = 0x8;
 
-    private static SafeFileHandle OpenScopedDescriptor(int directory, string path, ulong flags, ulong resolve)
+    private const ulong ScopedResolution = Beneath | NoSymlinks | NoMounts;
+
+    private static SafeFileHandle OpenScopedDescriptor(int directory, string path, ulong flags, ulong resolve, ulong mode = 0)
     {
         // openat2 has the same syscall number on the supported Linux x64 and arm64 hosts.
-        var how = new OpenHow { Flags = PathOnly | CloseOnExec | flags, Mode = 0, Resolve = resolve };
+        var how = new OpenHow { Flags = CloseOnExec | flags, Mode = mode, Resolve = resolve };
         var fd = OpenAt2(437, directory, path, in how, 24);
         if (fd < 0) throw Error(path);
         return new SafeFileHandle(fd, ownsHandle: true);

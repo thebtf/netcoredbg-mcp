@@ -433,7 +433,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesBaselineLaunch(JsonNode? plan) => BaselineSteps(plan, BaselineLaunchKind).Any();
     internal static bool UsesBaselineHygiene(JsonNode? plan) => BaselineSteps(plan, BaselineHygieneKind).Any();
     internal static bool RequiresProjectRoot(JsonNode? plan) => UsesOwnedLaunch(plan) || UsesAppDiagnostics(plan) ||
-        LegacyRuntimeSmokeV1.UsesFreshness(plan) || LegacyRuntimeSmokeV1.UsesHygiene(plan) ||
+        LegacyRuntimeSmokeV1.UsesFreshness(plan) || LegacyRuntimeSmokeV1.UsesHygiene(plan) || LegacyRuntimeSmokeV1.UsesRestore(plan) ||
         BaselineSteps(plan, BaselineHygieneKind).Any(step => !string.IsNullOrEmpty(Text(step["file"])));
 
     private static IEnumerable<JsonObject> BaselineSteps(JsonNode? plan, string kind) => plan is JsonObject root &&

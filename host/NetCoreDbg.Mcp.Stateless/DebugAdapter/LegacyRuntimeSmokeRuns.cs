@@ -14,7 +14,7 @@ internal sealed record LegacyRuntimeSmokeCleanupScope(
     Func<Task<string?>> Stop,
     Func<Task<(int? Count, string? Error)>> ObserveRegistry)
 {
-    internal Func<LegacySmokeV1Teardown, Task<LegacySmokeV1CleanupObservation>>? FinishV1 { get; init; }
+    internal Func<LegacySmokeV1Teardown, LegacyFixtureRestoreExecution?, Task<LegacySmokeV1CleanupObservation>>? FinishV1 { get; init; }
 }
 
 internal sealed class LegacyRuntimeSmokeEffect

@@ -4181,7 +4181,7 @@ internal static partial class Program
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
             {
-                V1 = v1 ? new(RunV1Step, teardown => cleanup!.FinishV1!(teardown)) : null,
+                V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup!.FinishV1!(teardown, fixtures)) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
@@ -4626,7 +4626,7 @@ internal static partial class Program
                 return null;
             }
 
-            async Task<LegacySmokeV1CleanupObservation> FinishV1(LegacySmokeV1Teardown teardown)
+            async Task<LegacySmokeV1CleanupObservation> FinishV1(LegacySmokeV1Teardown teardown, LegacyFixtureRestoreExecution? fixtures)
             {
                 if (_legacySmokeTestSynchronization is { } synchronization)
                     await synchronization.BeforeV1Cleanup().ConfigureAwait(false);
@@ -4639,6 +4639,15 @@ internal static partial class Program
 
                     var groupsBefore = _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray();
                     var stopError = teardown.Stop ? await StopUnderGate().ConfigureAwait(false) : null;
+                    LegacyFixtureRestoreOutcome[]? restored = null;
+                    if (fixtures is not null && teardown.Restores is { } requests)
+                    {
+                        _legacyGate.Release();
+                        try { restored = await fixtures.RestoreCleanupAsync(requests).ConfigureAwait(false); }
+                        finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
+                        if (!HasScope())
+                            return new(stopError, null, changed, groupsBefore, null, null) { Restores = restored };
+                    }
                     JsonObject? hygiene = null;
                     if (teardown.Hygiene)
                     {
@@ -4658,7 +4667,7 @@ internal static partial class Program
                         else _legacyOutputEvidence.Clear();
                     }
                     return new(stopError, resetError, null, groupsBefore,
-                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene };
+                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene, Restores = restored };
                 }
                 finally { _legacyGate.Release(); }
             }

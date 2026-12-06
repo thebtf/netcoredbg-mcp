@@ -548,6 +548,64 @@ internal sealed class NativeShimStage
         catch { handle.Dispose(); throw; }
     }
 
+    internal static List<SafeFileHandle> PinFixtureAncestors(string path)
+    {
+        var volume = Path.GetPathRoot(path);
+        if (volume is not { Length: 3 } || volume[1] != ':' || GetDriveTypeWindows(volume) != 3)
+            throw new IOException("Fixture restore requires a project on a fixed local drive.");
+
+        var handles = PinAncestors(path);
+        try
+        {
+            var expected = NativeDbgshimCache.ToExtendedPath(path);
+            var buffer = new System.Text.StringBuilder(expected.Length + 1);
+            var length = GetFinalPathNameByHandle(handles[^1], buffer, (uint)buffer.Capacity, 0);
+            if (length == 0 || length >= buffer.Capacity || !buffer.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Fixture project root could not be pinned without aliases.");
+            return handles;
+        }
+        catch
+        {
+            for (var index = handles.Count - 1; index >= 0; index--) handles[index].Dispose();
+            throw;
+        }
+    }
+
+    internal static void ValidateScopedDestinationFile(SafeFileHandle parent, string name)
+    {
+        using var handle = OpenFixtureDestinationHandle(parent, name, validateOnly: true);
+    }
+
+    internal static FileStream OpenScopedDestinationFile(SafeFileHandle parent, string name)
+    {
+        var handle = OpenFixtureDestinationHandle(parent, name, validateOnly: false)!;
+        try { return new FileStream(handle, FileAccess.Write, 8192, isAsync: false); }
+        catch { handle.Dispose(); throw; }
+    }
+
+    private static SafeFileHandle? OpenFixtureDestinationHandle(SafeFileHandle parent, string name, bool validateOnly)
+    {
+        var access = (validateOnly ? 0u : 0x40000000u) | 0x00100000 | 0x80;
+        SafeFileHandle handle;
+        try { handle = OpenRelativeName(parent, name, access, 0, 1, directory: false); }
+        catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 })
+        {
+            if (validateOnly) return null;
+            handle = OpenRelativeName(parent, name, access, 0, 2, directory: false);
+        }
+        try
+        {
+            if (GetFileTypeWindows(handle) != 1 || !GetFileInformationByHandle(handle, out var info)
+                || (info.Attributes & (0x400 | 0x40 | 0x10)) != 0 || info.NumberOfLinks != 1)
+                throw new IOException("Fixture destination is not an admitted regular file.");
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, System.Text.StringBuilder path, uint capacity, uint flags);
+
     private static SafeFileHandle OpenRelativeName(SafeFileHandle parent, string relative, uint access, uint share,
         uint disposition, bool directory)
     {

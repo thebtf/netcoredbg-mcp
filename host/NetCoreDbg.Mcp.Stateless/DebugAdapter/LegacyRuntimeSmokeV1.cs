@@ -23,17 +23,21 @@ internal sealed record LegacySmokeV1HygieneStep(string Phase, LegacySmokeHygiene
 internal sealed record LegacySmokeV1FreshnessStep(string Phase, LegacyDebugFreshness.Arguments Arguments)
     : LegacySmokeV1Step(Phase, "verify_debug_freshness");
 
-internal readonly record struct LegacySmokeV1Teardown(bool Stop, bool Hygiene, bool Reset);
+internal sealed record LegacySmokeV1RestoreStep(string Phase, LegacyFixtureRestoreRequest Restore)
+    : LegacySmokeV1Step(Phase, "fixture.restore");
+
+internal readonly record struct LegacySmokeV1Teardown(bool Stop, bool Hygiene, bool Reset, LegacyFixtureRestoreRequest[]? Restores = null);
 
 internal sealed record LegacySmokeV1CleanupObservation(string? StopError, string? ResetError, string? ScopeError,
     string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints)
 {
     internal JsonObject? Hygiene { get; init; }
+    internal LegacyFixtureRestoreOutcome[]? Restores { get; init; }
 }
 
-internal sealed record LegacySmokeV1Scope(
+internal sealed record LegacySmokeV1Scope(string? ProjectRoot,
     Func<LegacySmokeV1Step, LegacyRuntimeSmokeEffect, CancellationToken, Task<JsonObject>> RunStep,
-    Func<LegacySmokeV1Teardown, Task<LegacySmokeV1CleanupObservation>> Cleanup);
+    Func<LegacySmokeV1Teardown, LegacyFixtureRestoreExecution?, Task<LegacySmokeV1CleanupObservation>> Cleanup);
 
 internal static class LegacyRuntimeSmokeV1
 {
@@ -44,6 +48,7 @@ internal static class LegacyRuntimeSmokeV1
     private const string Freshness = "freshness";
     private const string Preflight = "preflight";
     private const string Hygiene = "debug_hygiene_preflight";
+    private const string Restore = "fixture.restore";
     private const string VerifyFreshness = "verify_debug_freshness";
     private static readonly string[] FreshnessFields = ["expected_process_id", "expected_process_name", "expected_workspace", "expected_sources", "expected_modules", "expected_artifacts", "require_active_process"];
     private static readonly string[] LaunchFields = ["program", "cwd", "args", "env", "stop_at_entry", "pre_build", "build_project", "build_configuration"];
@@ -61,6 +66,11 @@ internal static class LegacyRuntimeSmokeV1
     internal static bool UsesFreshness(JsonNode? plan) => UsesOperation(plan, Freshness, VerifyFreshness);
     internal static bool UsesHygiene(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
         (Truth(root[Preflight]) || UsesOperation(plan, Preflight, Hygiene));
+
+    internal static bool UsesRestore(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
+        (UsesOperation(plan, Restore, Restore) ||
+         root["teardown"] is JsonObject teardown && teardown["restore_files"] is JsonArray { Count: > 0 } ||
+         root["cleanup"] is JsonObject cleanup && cleanup["restore_files"] is JsonArray { Count: > 0 });
 
     private static bool UsesOperation(JsonNode? plan, string section, string operation) => plan is JsonObject root && IsPlan(root) &&
         (root[section] is JsonObject configured && OperationName(configured, operation) == operation ||
@@ -185,6 +195,19 @@ internal static class LegacyRuntimeSmokeV1
                 steps.Add(new LegacySmokeV1FreshnessStep(phase, freshnessArgs));
                 return null;
             }
+            if (name == Restore)
+            {
+                var path = Text(Argument("path", out _));
+                var text = Text(Argument("baseline_text", out _));
+                var file = Text(Argument("baseline_file", out _));
+                if (string.IsNullOrEmpty(path) || (text is null) == string.IsNullOrEmpty(file))
+                {
+                    invalidArgument = true;
+                    return $"{location} contains invalid fixture restore arguments";
+                }
+                steps.Add(new LegacySmokeV1RestoreStep(phase, new(location, path, text, file)));
+                return null;
+            }
             if (name is not (Checkpoint or AssertSince)) return $"{location} is outside the native v1 operation subset";
 
             string checkpointKey = name == Checkpoint ? "name" : "checkpoint";
@@ -240,6 +263,7 @@ internal static class LegacyRuntimeSmokeV1
     private static string? OperationName(JsonObject raw, string? defaultName = null) => raw.ContainsKey("op") ? Text(raw["op"]) switch
     {
         Launch => Launch,
+        Restore => Restore,
         "debug.freshness.verify" => VerifyFreshness,
         "debug.hygiene_preflight" => Hygiene,
         "debug.output_checkpoint" => Checkpoint,
@@ -253,6 +277,7 @@ internal static class LegacyRuntimeSmokeV1
         bool reset = true;
         JsonNode? stopMode = null;
         bool hygiene = false;
+        List<LegacyFixtureRestoreRequest>? restores = null;
         foreach (string section in new[] { "teardown", "cleanup" })
         {
             if (!root.TryGetPropertyValue(section, out var raw)) continue;
@@ -264,13 +289,24 @@ internal static class LegacyRuntimeSmokeV1
                     case "stop_debug": stopMode = value; break;
                     case "reset_runtime_smoke": reset = Truth(value); break;
                     case "debug_hygiene": hygiene = Truth(value); break;
-                    case "instrumentation_groups" or "restore_files" when value is JsonArray { Count: 0 }: break;
+                    case "instrumentation_groups" when value is JsonArray { Count: 0 }: break;
+                    case "restore_files" when value is JsonArray files:
+                        for (int index = 0; index < files.Count; index++)
+                        {
+                            if (files[index] is not JsonObject entry || Text(entry["path"]) is not { Length: > 0 } path)
+                                return $"invalid {section}.restore_files[{index}]";
+                            var text = Text(entry["baseline_text"]);
+                            var file = Text(entry["baseline_file"]);
+                            if ((text is null) == string.IsNullOrEmpty(file)) return $"invalid {section}.restore_files[{index}] baseline";
+                            (restores ??= []).Add(new($"{section}.restore_files[{index}]", path, text, file));
+                        }
+                        break;
                     default: return $"unsupported v1 {section} field: {key}";
                 }
             }
         }
         bool stop = Text(stopMode) == "graceful" || Boolean(stopMode, out bool enabled) && enabled;
-        teardown = new(stop, hygiene, reset);
+        teardown = new(stop, hygiene, reset, restores?.ToArray());
         return !stop && Truth(stopMode) ? "only graceful v1 debug stop is supported" : null;
     }
 
@@ -291,9 +327,8 @@ internal static class LegacyRuntimeSmokeV1
             status = Text(admission["status"])!;
             result["can_run"] = false;
             reason = Text(admission["reason"]) ?? "invalid plan schema";
-            foreach (var (key, value) in admission)
-                if (key == "validation_errors" || key.StartsWith("accepted_", StringComparison.Ordinal) ||
-                    key is "operation_aliases" or "operation_required_fields") result[key] = value?.DeepClone();
+            AddSchemaHelp();
+            result["validation_errors"] = admission["validation_errors"]?.DeepClone();
             result["cleanup"] = CleanupResult(default, new(null, null, null, null, null, null), observed: false);
             return Summarize();
         }
@@ -303,9 +338,11 @@ internal static class LegacyRuntimeSmokeV1
         double maxSeconds = plan.MaxSeconds;
         var deadline = ExpireAsync(maxSeconds, started, execution, finished.Token);
         var scope = effect?.V1;
+        var teardown = plan.Teardown with { Restores = null };
+        LegacyFixtureRestoreExecution? fixtures = null;
         try
         {
-            foreach (var step in plan.Steps)
+            foreach (var step in TryPrepareRestores(plan) ? plan.Steps : [])
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (actionCount >= plan.MaxActions) { (status, reason) = ("IMPASSE", "action budget exhausted"); break; }
@@ -313,9 +350,11 @@ internal static class LegacyRuntimeSmokeV1
                 JsonObject observed;
                 try
                 {
-                    observed = scope is null
-                        ? new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke operation service unavailable" }
-                        : await scope.RunStep(step, effect!, execution.Token).ConfigureAwait(false);
+                    observed = step is LegacySmokeV1RestoreStep restore
+                        ? await fixtures!.RestoreAsync(restore.Restore, execution.Token).ConfigureAwait(false)
+                        : scope is null
+                            ? new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke operation service unavailable" }
+                            : await scope.RunStep(step, effect!, execution.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (execution.IsCancellationRequested) { throw; }
                 catch (Exception exception)
@@ -381,9 +420,13 @@ internal static class LegacyRuntimeSmokeV1
             try { await deadline.ConfigureAwait(false); }
             finally
             {
-                var cleanup = await FinishAsync(plan.Teardown, scope).ConfigureAwait(false);
-                if (effect is not null) effect.PlanCleanupEvidence = cleanup;
-                result["cleanup"] = cleanup;
+                try
+                {
+                    var cleanup = await FinishAsync(teardown, scope, fixtures).ConfigureAwait(false);
+                    if (effect is not null) effect.PlanCleanupEvidence = cleanup;
+                    result["cleanup"] = cleanup;
+                }
+                finally { fixtures?.Dispose(); }
             }
         }
         if (Text(result["cleanup"]?["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE"))
@@ -396,6 +439,33 @@ internal static class LegacyRuntimeSmokeV1
         result["compact"]!["cleanup"] = Compact(result["cleanup"]);
         result["cleanup_evidence_omitted"] = true;
         return result;
+
+        bool TryPrepareRestores(Plan accepted)
+        {
+            var restores = accepted.Teardown.Restores;
+            var operations = accepted.Steps.OfType<LegacySmokeV1RestoreStep>();
+            if (restores is null && !operations.Any()) return true;
+            var requests = (restores ?? []).Concat(operations.Select(static step => step.Restore));
+            var prepared = LegacyFixtureRestoreExecution.Prepare(scope?.ProjectRoot, requests, execution.Token);
+            fixtures = prepared.Execution;
+            if (prepared.Errors.Count == 0)
+            {
+                teardown = accepted.Teardown;
+                return true;
+            }
+            (status, reason) = ("FAIL", "invalid plan schema");
+            result["validation_errors"] = prepared.Errors;
+            AddSchemaHelp();
+            teardown = new(false, false, true);
+            return false;
+        }
+
+        void AddSchemaHelp()
+        {
+            foreach (var (key, value) in admission)
+                if (key.StartsWith("accepted_", StringComparison.Ordinal) || key is "operation_aliases" or "operation_required_fields")
+                    result[key] = value?.DeepClone();
+        }
 
         bool Expired() => execution.IsCancellationRequested || started.Elapsed.TotalSeconds > maxSeconds;
 
@@ -441,13 +511,14 @@ internal static class LegacyRuntimeSmokeV1
         }
     }
 
-    private static async Task<JsonObject> FinishAsync(LegacySmokeV1Teardown teardown, LegacySmokeV1Scope? scope)
+    private static async Task<JsonObject> FinishAsync(LegacySmokeV1Teardown teardown, LegacySmokeV1Scope? scope,
+        LegacyFixtureRestoreExecution? fixtures)
     {
         LegacySmokeV1CleanupObservation observed;
         try
         {
             observed = scope is null ? Unavailable("owned runtime smoke cleanup service unavailable")
-                : await scope.Cleanup(teardown).ConfigureAwait(false);
+                : await scope.Cleanup(teardown, fixtures).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -463,6 +534,7 @@ internal static class LegacyRuntimeSmokeV1
         var attempted = new JsonArray();
         var failures = new JsonArray();
         var resetFailures = new JsonArray();
+        var restoredFiles = new JsonArray();
         JsonObject? debugStop = null;
         var remaining = RuntimeState(observation.RemainingGroups, observation.RemainingCheckpoints);
         string? scopeError = observation.ScopeError;
@@ -487,6 +559,14 @@ internal static class LegacyRuntimeSmokeV1
                 failures.Add(new JsonObject { ["operation"] = "stop_debug", ["mode"] = "graceful", ["reason"] = stopError, ["result"] = debugStop.DeepClone() });
             }
         }
+        if (teardown.Restores is { } planned && observation.Restores is { } observedRestores)
+            for (int index = 0; index < observedRestores.Length; index++)
+            {
+                var outcome = observedRestores[index];
+                attempted.Add($"restore_file:{planned[index].Path}");
+                if (outcome.Result is { } restored) restoredFiles.Add(restored);
+                else failures.Add(new JsonObject { ["operation"] = Restore, ["path"] = outcome.Path, ["reason"] = outcome.Error });
+            }
         if (teardown.Hygiene)
         {
             attempted.Add(Hygiene);
@@ -511,7 +591,7 @@ internal static class LegacyRuntimeSmokeV1
         return new()
         {
             ["status"] = failures.Count == 0 ? "PASS" : "FAIL", ["attempted"] = attempted, ["failures"] = failures,
-            ["restored_files"] = new JsonArray(), ["debug_stop"] = debugStop, ["reset_failures"] = resetFailures,
+            ["restored_files"] = restoredFiles, ["debug_stop"] = debugStop, ["reset_failures"] = resetFailures,
             ["remaining_runtime_smoke_state"] = remaining,
         };
 
