@@ -253,7 +253,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         return "only cleanup of a tracepoint requested by this case is supported";
                     var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                     List<JsonObject>? matched = null;
-                    foreach (var probe in prepared.SelectMany(transition => transition.Before.Concat(transition.After)))
+                    foreach (var probe in LeafProbes(prepared.SelectMany(transition => transition.Before.Concat(transition.After))))
                     {
                         if (Text(probe["kind"]) != "debug.tracepoint" || !TryTracepointLocation(probe, out var probeFile, out var probeLine)
                             || probeLine != guardLine || !pathComparer.Equals(probeFile, guardFile)) continue;
@@ -493,7 +493,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 foreach (var source in sources)
                 {
                     if (source is not JsonObject entry || entry["probe"] is not JsonObject input ||
-                        Text(input["kind"]) is not ("file.json" or "output.since" or "output.field" or "debug.evaluate" or "app_diagnostics" or "process.metric"))
+                        Text(input["kind"]) is not ("file.json" or "output.since" or "output.field" or "debug.evaluate" or "app_diagnostics" or "process.metric" or "debug.tracepoint"))
                         return "native oracle_pack source kind is unsupported";
                     if (UnsupportedProbe(input, allowLaunchDiagnostics) is { } reason) return reason;
                 }
@@ -593,13 +593,18 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (item["transitions"] is JsonArray transitions)
                 foreach (var transition in transitions.OfType<JsonObject>())
                     if (transition["probes"] is JsonArray probes)
-                        foreach (var probe in probes.OfType<JsonObject>())
-                        {
-                            if (Text(probe["kind"]) != "oracle_pack") yield return probe;
-                            else if (probe["sources"] is JsonArray sources)
-                                foreach (var source in sources.OfType<JsonObject>())
-                                    if (source["probe"] is JsonObject leaf) yield return leaf;
-                        }
+                        foreach (var probe in LeafProbes(probes.OfType<JsonObject>())) yield return probe;
+    }
+
+    private static IEnumerable<JsonObject> LeafProbes(IEnumerable<JsonObject> probes)
+    {
+        foreach (var probe in probes)
+        {
+            if (Text(probe["kind"]) != "oracle_pack") yield return probe;
+            else if (probe["sources"] is JsonArray sources)
+                foreach (var source in sources.OfType<JsonObject>())
+                    if (source["probe"] is JsonObject leaf) yield return leaf;
+        }
     }
 
     internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");

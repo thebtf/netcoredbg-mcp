@@ -72,6 +72,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-phases' && 'Installed before and after smoke probes / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-cancel' && 'Installed owned smoke cancellation / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-nested-tracepoint' && 'Nested smoke tracepoint / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-tracepoint' && 'Smoke tracepoint / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-process-metric' && 'Installed owned process metrics / NCD-044' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
@@ -182,6 +183,7 @@ on:
             smoke-file-phases,
             smoke-cancel,
             smoke-tracepoint,
+            smoke-nested-tracepoint,
             smoke-process-metric,
             intel-shim-diagnostic,
           ]
@@ -328,8 +330,8 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearQuarantinesDirectSourceMutations|FullyQualifiedName~LegacyCompat_InstrumentationGroups_IncompatibleOwnerAdmissionPreservesFirst|FullyQualifiedName~LegacyCompat_InstrumentationGroups_SharedConditionalBreakpointIsPreservedOrRefused|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_CancelledStartupRemainsCancelled'
 
   instrumentation-stock:
-    name: ${{ inputs.scope == 'smoke-process-metric' && 'Installed owned process metrics' || inputs.scope == 'smoke-tracepoint' && inputs.mode == 'preflight' && 'Controlled smoke tracepoint' || inputs.scope == 'smoke-tracepoint' && 'Installed smoke tracepoint' || inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-process-metric')))
+    name: ${{ inputs.scope == 'smoke-process-metric' && 'Installed owned process metrics' || inputs.scope == 'smoke-tracepoint' && inputs.mode == 'preflight' && 'Controlled smoke tracepoint' || inputs.scope == 'smoke-nested-tracepoint' && 'Installed nested smoke tracepoint' || inputs.scope == 'smoke-tracepoint' && 'Installed smoke tracepoint' || inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-nested-tracepoint' || inputs.scope == 'smoke-process-metric')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: ${{ inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64' && 60 || 18 }}
     strategy:
@@ -356,18 +358,18 @@ jobs:
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe only the selected real stock instrumentation profile
         if: inputs.scope != 'qualification' && (inputs.scope != 'smoke-tracepoint' || inputs.mode != 'preflight') && (inputs.scope != 'smoke-process-metric' || matrix.platform == 'windows-x64')
-        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'smoke-process-metric' && 'smoke-process-metric' || inputs.scope == 'smoke-tracepoint' && 'smoke-tracepoint' || inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'smoke-process-metric' && 'smoke-process-metric' || inputs.scope == 'smoke-nested-tracepoint' && 'smoke-nested-tracepoint' || inputs.scope == 'smoke-tracepoint' && 'smoke-tracepoint' || inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
       - name: Observe installed metrics during and after an independent Linux attach
         if: inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64'
         run: >-
           python -m tests.native_lifecycle_driver --journey attach-metric --platform linux-x64
           --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
       - name: Check controlled tracepoint retirement after stop
-        if: inputs.scope == 'smoke-tracepoint' && always() && !cancelled()
+        if: (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-nested-tracepoint') && always() && !cancelled()
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard${{ inputs.scope == 'smoke-nested-tracepoint' && '|FullyQualifiedName~LegacyRuntimeSmoke_OraclePack' || '' }}'
           --results-directory "${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/managed"
           --logger 'trx;LogFileName=tracepoint-stop.trx'
       - name: Check metric projection and target birth guards

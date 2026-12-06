@@ -287,7 +287,7 @@ class Journey:
         )
         await self.finish()
 
-    async def exercise_smoke_tracepoint(self):
+    async def exercise_smoke_tracepoint(self, *, nested=False):
         src = self.source
         trace_line, checkpoint = marker(src, "GROUP_POINT"), marker(src, "CHECKPOINT")
         require(trace_line < checkpoint, "The tracepoint must precede a distinct user stop")
@@ -302,7 +302,25 @@ class Journey:
         before = {**probe, "expected_hit_count": 0}
         after = {**probe, "expected_hit_count": 1, "expected_route": "before-group-point"}
 
-        async def sample(label, phase, requested, status):
+        pack_id = "fixture-tracepoint-pack"
+        schema = "netcoredbg.runtime_smoke.diagnostics.v1"
+
+        def request_for(leaf):
+            if not nested:
+                return leaf
+            return {
+                "kind": "oracle_pack",
+                "name": pack_id,
+                "id": pack_id,
+                "schema": schema,
+                "status": "PASS",
+                "checks": [],
+                "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32_768},
+                "sources": [{"id": probe["name"], "probe": leaf}],
+            }
+
+        async def sample(label, phase, leaf, status):
+            requested = request_for(leaf)
             started = await self.call("runtime_smoke_run_probe", label, probe=requested, phase=phase)
             run_id = started.get("run_id")
             require(
@@ -329,15 +347,33 @@ class Journey:
             (observed,) = samples[phase]
             require(
                 samples["after" if phase == "before" else "before"] == []
-                and observed.get("kind") == probe["kind"] and observed.get("name") == probe["name"]
+                and observed.get("kind") == requested["kind"]
+                and observed.get("name") == requested["name"]
                 and observed.get("status") == status,
                 f"{label}: wrong phase or probe observation: {transition}",
             )
-            return observed
+            if not nested:
+                return observed
+            pack = observed["value"]
+            (source,) = pack["sources"]
+            (manifest,) = pack["manifest"]["sources"]
+            require(
+                observed.get("evidence_ref") == f"diagnostic:oracle_pack:{pack_id}"
+                and pack.get("id") == pack_id and pack.get("schema") == schema
+                and pack.get("status") == status and pack.get("source_count") == 1
+                and source.get("id") == probe["name"] and source.get("kind") == probe["kind"]
+                and source.get("status") == status
+                and manifest == {
+                    "id": source["id"], "kind": source["kind"], "status": source["status"],
+                    "classification": "ORACLE_SOURCE_PASS", "evidence_ref": source.get("evidence_ref"),
+                },
+                f"{label}: wrong nested source or provenance: {observed}",
+            )
+            return source
 
-        for phase, requested in (("before", before), ("after", after)):
+        for phase, leaf in (("before", before), ("after", after)):
             validation = await self.call(
-                "runtime_smoke_validate_probe", f"validate-{phase}", probe=requested, phase=phase
+                "runtime_smoke_validate_probe", f"validate-{phase}", probe=request_for(leaf), phase=phase
             )
             require(
                 validation.get("status") == "PASS" and validation.get("can_run") is True
@@ -365,14 +401,17 @@ class Journey:
             cursor.get("tracepoint_id") == trace_id and cursor.get("buffer_size") == 0,
             "Pre-release cursor was not empty and bound to the armed ID",
         )
-        no_hit = await sample("observe-unreleased-route", "after", after, "BLOCKED")
-        require(
-            no_hit.get("classification") == "NO_ROUTE_HIT"
-            and no_hit.get("evidence_ref") == evidence_ref
-            and no_hit.get("value") == armed["value"]
-            and self.rows()[-1]["phase"] == "ready",
-            f"The armed route reported a hit before release: {no_hit}",
-        )
+        if nested:
+            require(self.rows()[-1]["phase"] == "ready", "The nested before probe advanced the fixture")
+        else:
+            no_hit = await sample("observe-unreleased-route", "after", after, "BLOCKED")
+            require(
+                no_hit.get("classification") == "NO_ROUTE_HIT"
+                and no_hit.get("evidence_ref") == evidence_ref
+                and no_hit.get("value") == armed["value"]
+                and self.rows()[-1]["phase"] == "ready",
+                f"The armed route reported a hit before release: {no_hit}",
+            )
 
         self.release("first")
         rows = await self.stop_at("first", "before-checkpoint", src, checkpoint, "RunPass")
@@ -393,15 +432,16 @@ class Journey:
             and value.get("logs") == delta["entries"],
             f"After probe did not observe exactly one hit for the armed ID: {observed}",
         )
-        mismatch = await sample(
-            "observe-wrong-count", "after", {**after, "expected_hit_count": 2}, "FAIL"
-        )
-        require(
-            mismatch.get("evidence_ref") == evidence_ref and mismatch.get("value") == value
-            and mismatch.get("reason") == "tracepoint hit count did not match"
-            and mismatch.get("expected") == {"hit_count": 2, "route": after["expected_route"]},
-            f"The incorrect count did not preserve the actual observed hit: {mismatch}",
-        )
+        if not nested:
+            mismatch = await sample(
+                "observe-wrong-count", "after", {**after, "expected_hit_count": 2}, "FAIL"
+            )
+            require(
+                mismatch.get("evidence_ref") == evidence_ref and mismatch.get("value") == value
+                and mismatch.get("reason") == "tracepoint hit count did not match"
+                and mismatch.get("expected") == {"hit_count": 2, "route": after["expected_route"]},
+                f"The incorrect count did not preserve the actual observed hit: {mismatch}",
+            )
         retained = await self.call("get_trace_delta", "unchanged-route-delta", cursor=cursor)
         require(
             retained == delta and self.rows() == rows,
@@ -411,6 +451,16 @@ class Journey:
             (await self.call("remove_tracepoint", tracepoint_id=trace_id)).get("removed") == trace_id,
             "Could not remove the tracepoint armed by the probe",
         )
+        if nested:
+            self.release("second")
+            await self.continue_to("second", "before-checkpoint", src, checkpoint, "RunPass")
+            retired = await self.call("get_trace_log", "retired-trace-after-second-pass")
+            require(
+                retired.get("entries") == delta["entries"] and retired.get("truncated") is False,
+                "The second pass changed the retained trace log at the preserved checkpoint",
+            )
+            await self.finish()
+            return
         require(
             (await self.call("remove_breakpoint", file=str(src), line=checkpoint)).get("removed") is True,
             "Could not remove the user checkpoint",
@@ -715,8 +765,8 @@ async def observe(side, entry, adapter, environment, directory, output, program,
             family.sample()
             if profile == "programmable":
                 await journey.exercise_programmable()
-            elif profile == "smoke-tracepoint":
-                await journey.exercise_smoke_tracepoint()
+            elif profile in ("smoke-tracepoint", "smoke-nested-tracepoint"):
+                await journey.exercise_smoke_tracepoint(nested=profile == "smoke-nested-tracepoint")
             elif profile == "smoke-process-metric":
                 await journey.exercise_smoke_process_metric(output)
             else:
@@ -930,7 +980,9 @@ async def capture(platform, *, profile, prepared=None):
     save(
         evidence / "summary.json",
         {
-            "card": "NCD-044" if profile in ("smoke-tracepoint", "smoke-process-metric") else "NCD-039",
+            "card": "NCD-044" if profile in (
+                "smoke-tracepoint", "smoke-nested-tracepoint", "smoke-process-metric"
+            ) else "NCD-039",
             "diagnostic": profile,
             "failures": failures,
         },
@@ -943,7 +995,10 @@ if __name__ == "__main__":
     parser.add_argument("platform", choices=PLATFORMS)
     parser.add_argument(
         "--profile",
-        choices=("stock", "programmable", "candidate-prefix", "smoke-tracepoint", "smoke-process-metric"),
+        choices=(
+            "stock", "programmable", "candidate-prefix", "smoke-tracepoint",
+            "smoke-nested-tracepoint", "smoke-process-metric",
+        ),
         default="stock",
     )
     args = parser.parse_args()

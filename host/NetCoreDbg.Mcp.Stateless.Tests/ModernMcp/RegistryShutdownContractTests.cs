@@ -2459,7 +2459,6 @@ public sealed class RegistryShutdownContractTests
             var beforeStop = await harness.Fixture.ReadTranscriptAsync();
             var requested = TraceArguments(probeLine);
             requested["kind"] = "debug.tracepoint";
-            requested["phase"] = "before";
             var plan = new JsonObject
             {
                 ["schema"] = "netcoredbg.runtime_smoke.v2",
@@ -2469,7 +2468,14 @@ public sealed class RegistryShutdownContractTests
                     ["transitions"] = new JsonArray(new JsonObject
                     {
                         ["action"] = new JsonObject { ["kind"] = "wait", ["idle_ms"] = 30_000 },
-                        ["probes"] = new JsonArray(requested),
+                        ["probes"] = new JsonArray(new JsonObject
+                        {
+                            ["kind"] = "oracle_pack", ["phase"] = "before", ["id"] = "owned-trace",
+                            ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["status"] = "PASS",
+                            ["checks"] = new JsonArray(),
+                            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+                            ["sources"] = new JsonArray(new JsonObject { ["id"] = "trace", ["probe"] = requested }),
+                        }),
                     }),
                     ["cleanup"] = new JsonArray(new JsonObject { ["kind"] = "debug.tracepoint.remove", ["file"] = source, ["line"] = probeLine }),
                 }),
