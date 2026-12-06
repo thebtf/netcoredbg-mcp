@@ -42,6 +42,11 @@ RESTORE_SEEDS = {
     "outside": b"harness-owned outside sentinel",
 }
 RESTORE_ROWS = tuple(f"{name}/{step}" for name in ("restore", "outside-restore") for step in ("validate", "run"))
+RESTORE_V2_SEEDS = {
+    "baseline": '{"run_id": "baseline é😀"}'.encode("utf-8"),
+    "restored": b'{"run_id": "original destination"}',
+    "outside": RESTORE_SEEDS["outside"],
+}
 
 
 def plan_source(path: Path, kind: str) -> dict:
@@ -164,6 +169,27 @@ def make_restore_inputs(project: Path, evidence: Path) -> tuple[dict[str, Path],
     return paths, files
 
 
+def make_restore_v2_inputs(project: Path, evidence: Path) -> tuple[dict[str, Path], dict[str, Path]]:
+    files = {
+        "baseline": project / "baseline.json",
+        "restored": project / "restored.json",
+        "outside": project.parent / "outside-sentinel.txt",
+    }
+    for name, content in RESTORE_V2_SEEDS.items():
+        with files[name].open("xb") as stream:
+            stream.write(content)
+    paths = {}
+    for name, target in (("outside-restore", files["outside"]), ("restore", files["restored"])):
+        plan = file_json_plan({"id": name, "expression": EXPRESSION}, files["restored"])
+        plan["cases"][0]["transitions"][0]["settle"] = {"idle_ms": 0}
+        plan["baseline"] = {"steps": [{"id": name, "kind": "fixture.restore", "path": str(target),
+                                      "baseline_file": str(files["baseline"])}]}
+        path = paths[name] = project / f"{name}.json"
+        path.write_bytes(json.dumps(plan).encode("utf-8"))
+        shutil.copyfile(path, evidence / path.name)
+    return paths, files
+
+
 def restore_snapshot(files: dict[str, Path], evidence: Path, stage: str) -> dict[str, str | None]:
     evidence.mkdir(exist_ok=True)
     snapshots = {}
@@ -222,6 +248,36 @@ def restore_result_error(data: dict, run_id: str, files: dict[str, Path], *, out
     if cleanup.get("restored_files") != expected:
         return "missing ordered text and outside-baseline restoration receipts"
     return None
+
+
+def restore_v2_result_error(data: dict, run_id: str, step_id: str, destination: Path,
+                            content: bytes, *, outside: bool) -> str | None:
+    status = "INVALID_SETUP" if outside else "PASS"
+    if (data.get("final") is not True or data.get("run_id") != run_id or data.get("stopped") is True or
+            data.get("status") != status):
+        return f"expected the original, uncancelled durable v2 result with status {status}"
+    try:
+        baseline = data["baseline"]
+        (step,) = baseline["steps"]
+        result = step["result"]
+        step_status = "BLOCKED" if outside else "PASS"
+        if (baseline["status"] != step_status or step["status"] != step_status or
+                step["id"] != step_id or step["kind"] != "fixture.restore" or result["status"] != step_status):
+            return "wrong baseline step identity or status for fixture.restore"
+        if type(data.get("action_count")) is not int or data["action_count"] != 0 or data["cleanup"]["status"] != "PASS":
+            return "v2 fixture restore did not finish with zero case actions and successful cleanup"
+        if outside:
+            if (baseline["failed_step_id"] != step_id or baseline["failed_step"] != step or
+                    data["reason"] != "baseline setup failed" or data["cases"] != [] or
+                    "outside project root" not in result["reason"].lower()):
+                return "outside destination was not refused by the named baseline step before any case"
+            return None
+        if (result["path"] != str(destination) or result["source"] != "baseline_file" or
+                result["char_count"] != len(content.decode("utf-8")) or result["byte_count"] != len(content)):
+            return "baseline receipt did not describe the restored UTF-8 file"
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return "missing complete v2 fixture.restore baseline receipt"
+    return result_error(data, run_id, destination, json.loads(content)["run_id"])
 
 
 async def call(peer: Peer, tool: str, arguments: dict) -> tuple[int, dict, dict]:
@@ -300,12 +356,16 @@ async def exercise(peer: Peer, owned: Owned, inputs: dict, marker: Path, safe_ma
     record["afterRuns"] = await idle(peer)
 
 
-async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Path, record: dict) -> None:
-    paths, files = make_restore_inputs(project, evidence)
+async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Path, record: dict,
+                           *, version: int) -> None:
+    v2 = version == 2
+    paths, files = (make_restore_v2_inputs if v2 else make_restore_inputs)(project, evidence)
+    case_count = 1 if v2 else 0
+    seeds = RESTORE_V2_SEEDS if v2 else RESTORE_SEEDS
     record["restoreFiles"] = {name: str(path) for name, path in files.items()}
     record["beforeValidation"] = await idle(peer)
     record["initialProcesses"] = owned.observe()
-    expected = {name: RESTORE_SEEDS[name].hex() if name in RESTORE_SEEDS else None for name in files}
+    expected = {name: seeds[name].hex() if name in seeds else None for name in files}
     snapshots = evidence / "fixture-bytes"
     rows = record["rows"]
     for name, path in paths.items():
@@ -318,7 +378,7 @@ async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Pa
             "requestId": request, "data": data, "beforeBytes": before, "afterBytes": after,
             "error": (restore_bytes_error(before, expected, "validation input") or
                       restore_bytes_error(after, before, "validation mutated a fixture") or
-                      validation_error(data, source, case_count=0)),
+                      validation_error(data, source, case_count=case_count)),
         }
     record["afterValidation"] = await idle(peer)
     seen_run_ids = set()
@@ -333,11 +393,20 @@ async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Pa
             seen_run_ids.add(run_id)
             validation = data.get("validation")
             result = await durable(peer, run_id, row)
-            error = (validation_error(validation, plan_source(path, "json"), case_count=0)
+            error = (validation_error(validation, plan_source(path, "json"), case_count=case_count)
                      if isinstance(validation, dict) else "missing run admission validation")
-            error = error or restore_result_error(result, run_id, files, outside=outside)
+            if v2:
+                target = files["outside" if outside else "restored"]
+                error = error or restore_v2_result_error(result, run_id, name, target, seeds["baseline"], outside=outside)
+            else:
+                error = error or restore_result_error(result, run_id, files, outside=outside)
         after = restore_snapshot(files, snapshots, f"{name}-after-run")
         row["afterBytes"] = after
+        if v2:
+            expected_after = before if outside else {**expected, "restored": seeds["baseline"].hex()}
+            row["error"] = (error or restore_bytes_error(before, expected, "run input") or
+                            restore_bytes_error(after, expected_after, "run output"))
+            continue
         expected_before = {key: expected[key] for key in ("earlier", "outside")} if outside else expected
         expected_after = before | expected_before if outside else {
             **expected, "created": RESTORE_TEXT.encode("utf-8").hex(),
@@ -373,7 +442,7 @@ async def close_peer(process: asyncio.subprocess.Process, owned: Owned, cleanup:
 
 
 async def observe(side: str, executable: Path, adapter: Path, workspace: Path, evidence: Path,
-                  stamp: dict, *, fixture_restore: bool = False) -> dict:
+                  stamp: dict, *, restore_version: int | None = None) -> dict:
     workspace.mkdir()
     evidence.mkdir()
     project = workspace / "project"
@@ -383,7 +452,7 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
     record = {"rows": {}, "cleanup": {}, "issues": []}
     frames = []
     try:
-        inputs = {} if fixture_restore else make_inputs(workspace, evidence, marker, safe_marker)
+        inputs = {} if restore_version else make_inputs(workspace, evidence, marker, safe_marker)
         env = pair.environment(workspace, executable, adapter)
         command = [str(executable)]
         if side == "candidate":
@@ -418,8 +487,8 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
                     tools = await peer.load_tools()
                     require(all(tool in tools for tool in (VALIDATE, RUN, RESULT, STATE)),
                             "peer did not advertise the required public tools")
-                    if fixture_restore:
-                        await exercise_restore(peer, owned, project, evidence, record)
+                    if restore_version is not None:
+                        await exercise_restore(peer, owned, project, evidence, record, version=restore_version)
                     else:
                         value = f"ncd044-{stamp['runId']}-{stamp['attempt']}-{side}"
                         await exercise(peer, owned, inputs, marker, safe_marker, record, value)
@@ -445,7 +514,7 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
             record["issues"].append("natural MCP EOF and observed process cleanup not confirmed")
         if {"debugger", "debuggee"}.intersection(cleanup.get("roles", [])):
             record["issues"].append("adapter or debuggee activity was observed in the peer's process tree")
-        if fixture_restore and "initialProcesses" in record:
+        if restore_version and "initialProcesses" in record:
             initial = {(proc["pid"], proc["create_time"]) for proc in record["initialProcesses"]}
             if any((proc["pid"], proc["create_time"]) not in initial for proc in cleanup.get("observed", [])):
                 record["issues"].append("a new descendant appeared after fixture-restore validation began")
@@ -457,9 +526,9 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
 
 
 async def observe_pair(entries: dict, adapter: Path, work: Path, archive: Path, stamp: dict,
-                       *, fixture_restore: bool = False) -> dict:
+                       *, restore_version: int | None = None) -> dict:
     return {side: await observe(side, executable, adapter, work / side, archive / side, stamp,
-                                fixture_restore=fixture_restore)
+                                restore_version=restore_version)
             for side, executable in entries.items()}
 
 
@@ -468,8 +537,8 @@ def run(args: argparse.Namespace) -> int:
     require(os.environ.get("GITHUB_ACTIONS") == "true", "a hosted GitHub Actions job is required")
     stamp = pair.admission("NCD-044", args.platform, checkout, args.source_sha,
                            run_id=args.run_id, attempt=args.attempt, owned_children=2)
-    label = f"{LABEL}-fixture-restore" if args.fixture_restore else LABEL
-    rows = RESTORE_ROWS if args.fixture_restore else ROW_NAMES
+    label = {1: f"{LABEL}-fixture-restore", 2: f"{LABEL}-fixture-restore-v2"}.get(args.restore_version, LABEL)
+    rows = RESTORE_ROWS if args.restore_version else ROW_NAMES
     scratch = pair.owned_scratch(label, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(label, args.platform, args.run_id, args.attempt)
     archive.mkdir()
@@ -500,7 +569,7 @@ def run(args: argparse.Namespace) -> int:
             with consumer_family() as family:
                 observed = asyncio.run(observe_pair({"candidate": candidate, "reference": reference},
                                                    adapter, scratch, archive, stamp,
-                                                   fixture_restore=args.fixture_restore))
+                                                   restore_version=args.restore_version))
                 summary["processFamily"] = family()
             native, released = observed["candidate"], observed["reference"]
             summary["rows"] = {name: compare_row(native["rows"].get(name), released["rows"].get(name)) for name in rows}
@@ -526,7 +595,11 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--fixture-restore", action="store_true", help="Run only the v1 fixture restore comparison")
+    restore = parser.add_mutually_exclusive_group()
+    restore.add_argument("--fixture-restore", dest="restore_version", action="store_const", const=1,
+                         help="Run only the v1 fixture restore comparison")
+    restore.add_argument("--fixture-restore-v2", dest="restore_version", action="store_const", const=2,
+                         help="Run only the v2 baseline fixture restore comparison")
     return run(parser.parse_args())
 
 

@@ -112,3 +112,37 @@ def test_restore_snapshot_detects_early_and_outside_writes(tmp_path: Path):
     assert (evidence / "before-outside.bin").read_bytes() == b"harness-owned outside sentinel"
     assert (evidence / "after-outside.bin").read_bytes() == b"unexpected overwrite"
 
+
+def test_v2_restore_requires_the_baseline_receipt_and_restored_json_value(tmp_path: Path):
+    destination = tmp_path / "destination.json"
+    content = '{"run_id": "é😀"}'.encode("utf-8")
+    step = {"id": "restore", "kind": "fixture.restore", "status": "PASS", "result": {
+        "status": "PASS", "path": str(destination), "source": "baseline_file", "char_count": 16, "byte_count": 20,
+    }}
+    probe = {"kind": "file.json", "status": "PASS", "value": "é😀", "jsonpath": "$.run_id",
+             "resolved_path": str(destination)}
+    reply = {"status": "PASS", "final": True, "run_id": "saved-id", "cleanup": {"status": "PASS"},
+             "action_count": 0, "baseline": {"status": "PASS", "steps": [step]},
+             "cases": [{"transitions": [{"probes": {"before": [], "after": [probe]}}]}]}
+    assert smoke.restore_v2_result_error(reply, "saved-id", "restore", destination, content, outside=False) is None
+    assert smoke.restore_v2_result_error({**reply, "baseline": None}, "saved-id", "restore", destination,
+                                         content, outside=False)
+    probe["value"] = "stale-destination-value"
+    assert smoke.restore_v2_result_error(reply, "saved-id", "restore", destination, content, outside=False)
+
+
+def test_v2_outside_restore_requires_a_durable_baseline_failure_and_no_cases(tmp_path: Path):
+    destination = tmp_path / "outside.json"
+    step = {"id": "outside-restore", "kind": "fixture.restore", "status": "BLOCKED", "result": {
+        "status": "BLOCKED", "reason": "Restore path outside project root",
+    }}
+    baseline = {"status": "BLOCKED", "failed_step_id": "outside-restore", "failed_step": step, "steps": [step]}
+    reply = {"status": "INVALID_SETUP", "reason": "baseline setup failed", "final": True, "run_id": "saved-id",
+             "cases": [], "action_count": 0, "cleanup": {"status": "PASS"}, "baseline": baseline}
+    assert smoke.restore_v2_result_error(reply, "saved-id", "outside-restore", destination, b"{}", outside=True) is None
+    for wrong in ({"baseline": None}, {"cases": [{}]}, {"run_id": "another-id"}, {"action_count": 1}):
+        assert smoke.restore_v2_result_error({**reply, **wrong}, "saved-id", "outside-restore",
+                                             destination, b"{}", outside=True)
+    step["result"]["reason"] = "unsupported baseline step kind"
+    assert smoke.restore_v2_result_error(reply, "saved-id", "outside-restore", destination, b"{}", outside=True)
+
