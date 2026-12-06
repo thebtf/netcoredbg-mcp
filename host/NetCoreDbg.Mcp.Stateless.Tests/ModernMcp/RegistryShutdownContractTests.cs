@@ -1662,6 +1662,97 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_OraclePackComparesOwnedOutputWithFileValue()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string marker = "actual-from-owned-output";
+        const string owner = "oracle-output-owner";
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject
+            {
+                ["category"] = "stdout", ["output"] = $"source=oracle reason=ready value={marker}\n",
+            }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        var file = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "output-oracle.json");
+        await File.WriteAllTextAsync(file, JsonSerializer.Serialize(new { value = marker }));
+        var plan = FileJsonSmokePlan(file, marker);
+        var output = new JsonObject
+        {
+            ["kind"] = "output.field", ["checkpoint"] = "before", ["source"] = "oracle", ["reason"] = "ready", ["field"] = "value",
+        };
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "oracle_pack",
+            ["phase"] = "after",
+            ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1",
+            ["id"] = "output-oracle",
+            ["status"] = "PASS",
+            ["checks"] = new JsonArray(),
+            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+            ["sources"] = new JsonArray(
+                new JsonObject { ["id"] = "file", ["probe"] = new JsonObject { ["kind"] = "file.json", ["path"] = file, ["jsonpath"] = "$.value" } },
+                new JsonObject { ["id"] = "output", ["probe"] = output }),
+        });
+        var checkpoint = Content(await harness.CallLegacyWithMetaAsync("output_checkpoint", new JsonObject { ["name"] = "before" }, "oracle-output-checkpoint", owner));
+        Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+        var launched = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "oracle-output-launch", owner));
+        Assert.True((bool?)launched["data"]?["success"]);
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+            _ = await harness.CallLegacyWithMetaAsync("get_threads", new JsonObject(), "oracle-output-barrier", owner);
+
+            JsonObject Args() => new() { ["plan"] = plan.DeepClone() };
+            var denied = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan", Args(), "oracle-output-foreign", "other-owner"));
+            Assert.NotNull(denied["error"]);
+            var direct = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", Args(), "oracle-output-agree", owner));
+            Assert.Equal("PASS", (string?)direct["data"]?["status"]);
+            var sources = direct["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["sources"];
+            Assert.Equal(marker, (string?)sources?[0]?["value"]);
+            Assert.Equal("output.field", (string?)sources?[1]?["kind"]);
+            Assert.Equal(marker, (string?)sources?[1]?["value"]);
+
+            const string changed = "different-file-value";
+            await File.WriteAllTextAsync(file, JsonSerializer.Serialize(new { value = changed }));
+            var started = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan", Args(), "oracle-output-disagree", owner));
+            var id = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            var finished = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result", new JsonObject
+            {
+                ["run_id"] = id, ["timeout_ms"] = 5000,
+            }, "oracle-output-wait", owner).WaitAsync(TimeSpan.FromSeconds(10)));
+            var result = finished["data"];
+            Assert.True((bool?)result?["final"]);
+            Assert.Equal(id, (string?)result?["run_id"]);
+            var observed = result?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal("DISAGREEING_SOURCES", (string?)observed?["classification"]);
+            Assert.Equal(changed, (string?)observed?["requested"]?["source_values"]?["file"]);
+            Assert.Equal(marker, (string?)observed?["requested"]?["source_values"]?["output"]);
+
+            await File.WriteAllTextAsync(file, """{"value":{"matched_line_count":1,"missing_required":[],"forbidden_matches":[]}}""");
+            output.Clear();
+            output["kind"] = "output.since";
+            output["checkpoint"] = "before";
+            output["required"] = new JsonArray(marker);
+            output["regex"] = false;
+            var counted = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", Args(), "oracle-output-count", owner));
+            Assert.Equal("PASS", (string?)counted["data"]?["status"]);
+            var value = counted["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["sources"]?[1]?["value"];
+            Assert.Equal(1, (int?)value?["matched_line_count"]);
+        }
+        finally
+        {
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "oracle-output-stop", owner).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_LargeSelectionErrorKeepsEarlierDurableEvidence()
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
