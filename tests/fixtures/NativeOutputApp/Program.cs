@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 
 var directory = Environment.GetEnvironmentVariable("NCD042_OUTPUT_DIR");
 if (directory is null || !Path.IsPathFullyQualified(directory) || !Directory.Exists(directory)
@@ -10,6 +11,9 @@ var prefix = Path.Combine(directory, nonce.ToString("N"));
 using var self = Process.GetCurrentProcess();
 using (var receipt = new StreamWriter(new FileStream(prefix + ".identity", FileMode.CreateNew)))
     receipt.WriteLine(FormattableString.Invariant($"{self.Id} {self.StartTime.ToUniversalTime().Ticks - DateTime.UnixEpoch.Ticks}"));
+
+var diagnosticPath = Environment.GetEnvironmentVariable("NCD044_DIAGNOSTIC_FILE");
+if (diagnosticPath is not null) WriteDiagnostic(ready: false, self.Id);
 
 Console.OutputEncoding = Encoding.UTF8;
 Console.WriteLine("NCD042 before [β]");
@@ -24,7 +28,29 @@ if (Environment.GetEnvironmentVariable("NCD042_SMOKE_ORACLE") == "1")
     Console.WriteLine($"source=oracle reason=ready marker={nonce:N}");
 Console.Error.WriteLine("NCD042 final stderr");
 Console.WriteLine("NCD042 after barrier");
+if (diagnosticPath is not null)
+{
+    if (!Released("diagnostic-ready")) return 3;
+    WriteDiagnostic(ready: true, self.Id);
+    File.WriteAllText(prefix + ".diagnostic-ready-published", string.Empty);
+    if (!Released("diagnostic-mismatch")) return 3;
+    WriteDiagnostic(ready: true, self.Id + 1);
+    File.WriteAllText(prefix + ".diagnostic-mismatch-published", string.Empty);
+}
 return Released("exit") ? 0 : 3;
+
+void WriteDiagnostic(bool ready, int pid)
+{
+    var stage = diagnosticPath + ".stage";
+    File.WriteAllText(stage, JsonSerializer.Serialize(new
+    {
+        schema = "netcoredbg.runtime_smoke.diagnostics.v1",
+        app = new { name = "NativeOutputApp", process_id = pid },
+        status = "PASS",
+        observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { ready, marker = Guid.NewGuid().ToString("N") } } },
+    }));
+    File.Move(stage, diagnosticPath!, overwrite: true);
+}
 
 bool Released(string phase)
 {

@@ -8,6 +8,7 @@ from .native_output_parity import (
     require_mixed_oracle,
     require_retired_checkpoint,
 )
+from .native_smoke_app_diagnostics import CONDITION, require_acquired
 
 
 def test_full_clear_rejects_lost_repeated_rows_even_when_it_empties_the_buffer():
@@ -75,3 +76,22 @@ def test_mixed_oracle_disagreement_rejects_relabelled_file_value_as_output():
     sources[1]["value"] = files["file"]
     with pytest.raises(ValueError, match="written file and owned output"):
         require_mixed_oracle(result, files["file"], files["output"], "output.field")
+
+
+def test_app_diagnostics_needs_the_pid_observed_outside_the_file():
+    file = {"app": {"process_id": 44}, "observations": [{"value": {"ready": True, "marker": "reported"}}]}
+    value = {
+        "wait_json": {"observed": True, "polls": 2, "condition": {
+            "jsonpath": CONDITION, "expected": True, "matched": True, "value": True,
+        }},
+        "observations": file["observations"],
+        "freshness": {"status": "PASS", "process": {"process_id": 44, "expected_process_id": 44}},
+        "manifest": {"sources": [{"classification": "APP_DIAGNOSTICS_OBSERVED", "artifact_path": "app.json"}]},
+    }
+    result = {"status": "PASS", "cleanup": {"status": "PASS"}, "cases": [
+        {"transitions": [{"probes": {"after": [{"status": "PASS", "value": value}]}}]},
+    ]}
+    require_acquired(result, file, 44, "app.json", delayed=True)
+    value["freshness"]["process"]["process_id"] = 45
+    with pytest.raises(ValueError, match="live owned PID"):
+        require_acquired(result, file, 44, "app.json", delayed=True)

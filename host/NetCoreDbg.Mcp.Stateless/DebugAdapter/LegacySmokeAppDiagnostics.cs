@@ -75,7 +75,11 @@ internal static class LegacySmokeAppDiagnostics
         if (invalid)
         {
             result["value"] = null;
-            result["validation_errors"] = new JsonArray(errors!.Select(message => (JsonNode?)JsonValue.Create(message)).ToArray());
+            var errorsValue = new JsonArray(errors!.Select(message => (JsonNode?)JsonValue.Create(message)).ToArray());
+            result["validation_errors"] = LegacyRuntimeSmokeFileRunner.Compact(errorsValue);
+            result["requested"] = new JsonObject { ["kind"] = Kind, ["validation_errors"] = result["validation_errors"]?.DeepClone() };
+            result["accepted"] = new JsonObject { ["schema"] = Schema, ["probe_kinds"] = new JsonArray(Kind) };
+            result["next_step"] = "Fix the app_diagnostics payload before running it.";
             return result;
         }
 
@@ -117,6 +121,12 @@ internal static class LegacySmokeAppDiagnostics
                 : new JsonObject { ["omitted_fields"] = new JsonArray("wait_json") };
             result["accepted"] = new JsonObject { ["source"] = "app_diagnostics.wait_json", ["poll"] = "app_diagnostics.poll", ["wait_json"] = "app_diagnostics.wait_json" };
             result["next_step"] = "Retry app_diagnostics.wait_json after the app writes the diagnostic artifact.";
+        }
+        else if (status == "BLOCKED" && observations.OfType<JsonObject>().FirstOrDefault(item => Text(item["status"]) == "BLOCKED") is { } blocked)
+        {
+            foreach (var field in new[] { "reason", "requested", "accepted", "next_step", "backend_result" })
+                if (blocked.TryGetPropertyValue(field, out var detail))
+                    result[field] = LegacyRuntimeSmokeFileRunner.Compact(detail, omitTrees: true);
         }
         return result;
     }

@@ -20,6 +20,7 @@ from .native_inspection_runner import InspectionWire, data
 from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
+from .native_smoke_app_diagnostics import exercise_diagnostics
 
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "NativeOutputApp"
@@ -149,7 +150,7 @@ async def exercise_output_oracle(call, project, evidence, nonce):
         require_mixed_oracle(result, file_value, output_value, output["kind"])
 
 
-async def exercise(wire, family, workspace: Path, program: Path, side, oracle_evidence=None):
+async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey):
     ids = count(1)
     nonce = uuid4().hex
     identity = workspace / f"{nonce}.identity"
@@ -170,6 +171,11 @@ async def exercise(wire, family, workspace: Path, program: Path, side, oracle_ev
                     return out, err
                 await asyncio.sleep(0.035)
 
+    project = program.parents[3]
+    launch_env = {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce,
+                  "NCD042_SMOKE_ORACLE": "1" if journey == "mixed-output-oracle" else "0"}
+    if journey == "app-diagnostics":
+        launch_env["NCD044_DIAGNOSTIC_FILE"] = str(project / f"{nonce}.diagnostic.json")
     family.begin()
     started = data(
         await call(
@@ -178,8 +184,7 @@ async def exercise(wire, family, workspace: Path, program: Path, side, oracle_ev
             cwd=str(program.parent),
             pre_build=False,
             stop_at_entry=False,
-            env={"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce,
-                 "NCD042_SMOKE_ORACLE": "1" if oracle_evidence is not None else "0"},
+            env=launch_env,
         )
     )
     require(started.get("success") is True, "Could not launch the isolated output fixture")
@@ -192,6 +197,10 @@ async def exercise(wire, family, workspace: Path, program: Path, side, oracle_ev
         "Output was not independently produced by the admitted target",
     )
     target = targets[0]
+    if journey == "app-diagnostics":
+        (workspace / f"{nonce}.after").touch(exist_ok=False)
+        await exercise_diagnostics(call, project, workspace, evidence, nonce, pid)
+        return await stop_output_fixture(call, family, target, ticks, nonce)
     require(
         before_out == [BEFORE, "NCD042 before barrier"] and before_err == ["NCD042 before stderr"],
         "Unexpected early output or category",
@@ -217,11 +226,11 @@ async def exercise(wire, family, workspace: Path, program: Path, side, oracle_ev
         *(f"NCD042 sample-{i:02} Σ" for i in range(1, 53)),
         "NCD042 after barrier",
     ]
-    if oracle_evidence is not None:
+    if journey == "mixed-output-oracle":
         expected.insert(-1, f"source=oracle reason=ready marker={nonce}")
     require(stdout == expected, "Wrong real stdout ordering")
-    if oracle_evidence is not None:
-        await exercise_output_oracle(call, program.parents[3], oracle_evidence, nonce)
+    if journey == "mixed-output-oracle":
+        await exercise_output_oracle(call, program.parents[3], evidence, nonce)
         return await stop_output_fixture(call, family, target, ticks, nonce)
     for lines, selected in ((50, stdout[-50:]), (0, stdout), (-2, stdout[2:]), (-1000, [])):
         args = {} if lines == 50 else {"lines": lines}
@@ -341,7 +350,7 @@ async def stop_output_fixture(call, family, target, ticks, nonce):
     }
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, *, smoke_oracle=False):
+async def observe(side, entry, adapter, environment, cwd, out, program, journey):
     family = Family()
     out.mkdir()
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
@@ -366,7 +375,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, *, smoke
             require(init.get("protocolVersion") == PROTOCOL, "Wrong output MCP dialect")
             await wire.send(method="notifications/initialized", params={})
             family.sample()
-            fixture = await exercise(wire, family, cwd, program, side, out if smoke_oracle else None)
+            fixture = await exercise(wire, family, cwd, program, side, out, journey)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -422,7 +431,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, *, smoke
         )
 
 
-async def capture(platform, *, smoke_oracle=False):
+async def capture(platform, journey="stock-output-boundary"):
     root, inputs = prepare(platform, FIXTURE)
     evidence = root / "evidence"
     native, wheel, project, sdk = (
@@ -463,13 +472,13 @@ async def capture(platform, *, smoke_oracle=False):
         adapter = cwd / "stock" / stock.name
         require(sha256(adapter) == digest, "Installed peer would use a different debugger")
         try:
-            await observe(side, entry, adapter, env, cwd, evidence / side, program, smoke_oracle=smoke_oracle)
+            await observe(side, entry, adapter, env, cwd, evidence / side, program, journey)
         except (ValueError, OSError) as exc:
             failures.append(str(exc))
     save(
         evidence / "summary.json",
-        {"card": "NCD-044" if smoke_oracle else "NCD-042",
-         "diagnostic": "mixed-output-oracle" if smoke_oracle else "stock-output-boundary", "failures": failures},
+        {"card": "NCD-042" if journey == "stock-output-boundary" else "NCD-044",
+         "diagnostic": journey, "failures": failures},
     )
     require(not failures, "; ".join(failures))
 
@@ -477,6 +486,7 @@ async def capture(platform, *, smoke_oracle=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument("--smoke-oracle", action="store_true")
+    parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics"),
+                        default="stock-output-boundary")
     args = parser.parse_args()
-    asyncio.run(capture(args.platform, smoke_oracle=args.smoke_oracle))
+    asyncio.run(capture(args.platform, args.journey))

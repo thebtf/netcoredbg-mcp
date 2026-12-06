@@ -4475,9 +4475,7 @@ internal static partial class Program
                 if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session) || !_isUsable(session))
                     return Unavailable("WARN", "session_unavailable", "app diagnostics freshness expectations declared but no session is available");
                 var snapshot = session.GetLegacyResourceState();
-                var inventory = session.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
-                if (!snapshot.Complete || !snapshot.DetailsComplete || inventory.Status != DapRuntimeInventoryStatus.Success)
-                    return Unavailable("WARN", "session_incomplete", "The admitted session did not provide a complete freshness snapshot.");
+                var inventory = expected.Modules.Length > 0 ? session.GetRuntimeInventory(true, MaximumSerializedInspectionBytes) : default;
                 using var document = JsonDocument.Parse(inventory.SerializedContent ?? """{"modules":[]}""");
                 var project = _legacyAttachSession is null ? _legacyResolvedLaunch?.ProjectRoot ?? diagnosticProject : diagnosticProject;
                 try

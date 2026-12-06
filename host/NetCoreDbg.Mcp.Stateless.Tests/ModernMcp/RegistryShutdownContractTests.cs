@@ -1836,6 +1836,24 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("BLOCKED", (string?)rejected?["status"]);
         Assert.Equal("diagnostic JSON path is invalid", (string?)rejected?["reason"]);
         Assert.Equal(0, (int?)rejected?["value"]?["observation_count"]);
+
+        probe["wait_json"]!["path"] = path;
+        await File.WriteAllTextAsync(path, """{"status":"unrecognized","observations":[{"value":{"ready":true}}]}""");
+        var malformed = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-malformed-file"));
+        var missing = malformed["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("invalid app_diagnostics diagnostic", (string?)missing?["reason"]);
+        Assert.Equal(schema, (string?)missing?["accepted"]?["schema"]);
+        Assert.Equal("app_diagnostics", (string?)missing?["requested"]?["kind"]);
+
+        await File.WriteAllTextAsync(path, """
+            {"status":"BLOCKED","observations":[{"value":{"ready":true},"status":"BLOCKED",
+            "reason":"awaiting report","requested":{"sequence":2},"accepted":{"sequence":1},"next_step":"Read the next report."}]}
+            """);
+        var reportsBlocked = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-reported-blocked"));
+        var reported = reportsBlocked["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("awaiting report", (string?)reported?["reason"]);
+        Assert.Equal(2, (int?)reported?["requested"]?["sequence"]);
+        Assert.Equal("Read the next report.", (string?)reported?["next_step"]);
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
