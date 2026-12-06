@@ -1232,9 +1232,7 @@ internal static partial class Program
                         return LegacyGroupFailure(groupName, "group not found");
                     if (name == GroupInspect)
                         return WithLegacyBreakpointState(() => LegacyGroupResponse(_legacyGroups[groupName], inspect: true));
-                    if (_legacyStarting || _legacyStopping || (_legacySessionId is null && _legacyBreakpointSessionId is not null))
-                        return LegacyError("A breakpoint or lifecycle operation is still settling.");
-
+                    if (LegacyGroupLifecycleSettling()) return LegacyError("A breakpoint or lifecycle operation is still settling.");
                     LegacyInstrumentationGroup group;
                     if (name == GroupCreate)
                     {
@@ -1245,66 +1243,8 @@ internal static partial class Program
                             return LegacyGroupFailure(groupName, "unsupported overlapping breakpoint predicates or tracepoint");
                     }
                     else group = _legacyGroups[groupName];
-                    var files = group.Breakpoints.Select(static point => point.File)
-                        .Concat(group.Tracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer).ToArray();
-                    if (files.Any(file => !IsLegacyGroupMutationSourceConfirmed(file)))
-                        return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this group.", "unknown");
-                    if (_legacySessionId is not null)
-                    {
-                        if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
-                        breakpointHeld = true;
-                        _legacyBreakpointSessionId = _legacySessionId;
-                    }
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _legacyTraceRevision++;
-                    if (name == GroupCreate)
-                    {
-                        _legacyGroups.Add(groupName, group);
-                        _legacyTracepoints.AddRange(group.Tracepoints);
-                        if (group.Tracepoints.Count != 0) _legacyTraceManagerCreated = true;
-                    }
-                    if (_legacySessionId is { } groupSession)
-                    {
-                        var replacements = files.Select(file => (File: file,
-                            Lines: SnapshotLegacyBreakpointLines(file, name == GroupClear ? group : null))).ToArray();
-                        foreach (var file in files)
-                        {
-                            MarkLegacyBreakpointUnconfirmed(file);
-                            _legacyGroupUnconfirmedFiles.Add(file);
-                        }
-                        _legacyGate.Release();
-                        gateHeld = false;
-                        CallToolResult? failed = null;
-                        foreach (var replacement in replacements)
-                        {
-                            var groupRequest = LegacyRequest(name == GroupClear ? RemoveBreakpoint : AddBreakpoint, groupSession, new Dictionary<string, JsonElement>
-                            {
-                                ["file"] = JsonSerializer.SerializeToElement(replacement.File),
-                                ["line"] = JsonSerializer.SerializeToElement(name == GroupClear ? 1 : replacement.Lines[0].Line),
-                            });
-                            var groupUpdate = await UpdateBreakpointAsync(groupRequest, context.JsonRpcRequest.Id, cancellationToken,
-                                remove: name == GroupClear, replacement.Lines).ConfigureAwait(false);
-                            if (groupUpdate.IsError == true) { failed = groupUpdate; break; }
-                        }
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        if (_legacySessionId != groupSession || failed is not null)
-                            return LegacyUncertainError("Group retained; breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
-                        foreach (var file in files)
-                        {
-                            _legacyGroupUnconfirmedFiles.Remove(file);
-                            _legacyUnconfirmedBreakpointFiles.Remove(file);
-                        }
-                    }
-                    if (name == GroupClear)
-                    {
-                        _legacyGroups.Remove(groupName);
-                        foreach (var point in group.Tracepoints) _legacyTracepoints.Remove(point);
-                        _legacyResources.SignalBreakpoints();
-                        return LegacyGroupCleared(group);
-                    }
-                    _legacyResources.SignalBreakpoints();
-                    return WithLegacyBreakpointState(() => LegacyGroupResponse(group, inspect: false));
+                    return await ApplyLegacyGroupUnderGateAsync(group, name == GroupClear, context.JsonRpcRequest.Id, cancellationToken)
+                        .ConfigureAwait(false);
                 }
                 if (name is AddTracepoint or RemoveTracepoint)
                 {
@@ -3580,6 +3520,102 @@ internal static partial class Program
             return true;
         }
 
+        private bool LegacyGroupLifecycleSettling() => _legacyStarting || _legacyStopping ||
+            _legacySessionId is null && _legacyBreakpointSessionId is not null;
+
+        private async Task<CallToolResult> ApplyLegacyGroupUnderGateAsync(LegacyInstrumentationGroup group, bool clear,
+            RequestId requestId, CancellationToken cancellationToken)
+        {
+            var files = group.Breakpoints.Select(static point => point.File)
+                .Concat(group.Tracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer).ToArray();
+            if (files.Any(file => !IsLegacyGroupMutationSourceConfirmed(file)))
+                return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this group.", "unknown");
+            var groupSession = _legacySessionId;
+            if (groupSession is not null)
+            {
+                if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
+                _legacyBreakpointSessionId = groupSession;
+            }
+            bool gateHeld = true;
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _legacyTraceRevision++;
+                if (!clear)
+                {
+                    _legacyGroups.Add(group.Name, group);
+                    _legacyTracepoints.AddRange(group.Tracepoints);
+                    if (group.Tracepoints.Count != 0) _legacyTraceManagerCreated = true;
+                }
+                if (groupSession is not null)
+                {
+                    var replacements = files.Select(file => (File: file,
+                        Lines: SnapshotLegacyBreakpointLines(file, clear ? group : null))).ToArray();
+                    foreach (var file in files)
+                    {
+                        MarkLegacyBreakpointUnconfirmed(file);
+                        _legacyGroupUnconfirmedFiles.Add(file);
+                    }
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    bool failed = false;
+                    foreach (var replacement in replacements)
+                    {
+                        var request = LegacyRequest(clear ? RemoveBreakpoint : AddBreakpoint, groupSession, new Dictionary<string, JsonElement>
+                        {
+                            ["file"] = JsonSerializer.SerializeToElement(replacement.File),
+                            ["line"] = JsonSerializer.SerializeToElement(clear ? 1 : replacement.Lines[0].Line),
+                        });
+                        var update = await UpdateBreakpointAsync(request, requestId, cancellationToken, remove: clear, replacement.Lines)
+                            .ConfigureAwait(false);
+                        if (update.IsError == true) { failed = true; break; }
+                    }
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    gateHeld = true;
+                    if (_legacySessionId != groupSession || failed)
+                        return LegacyUncertainError("Group retained; breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
+                    foreach (var file in files)
+                    {
+                        _legacyGroupUnconfirmedFiles.Remove(file);
+                        _legacyUnconfirmedBreakpointFiles.Remove(file);
+                    }
+                }
+                if (clear)
+                {
+                    _legacyGroups.Remove(group.Name);
+                    foreach (var point in group.Tracepoints) _legacyTracepoints.Remove(point);
+                }
+                _legacyResources.SignalBreakpoints();
+                return clear ? LegacyGroupCleared(group) : WithLegacyBreakpointState(() => LegacyGroupResponse(group, inspect: false));
+            }
+            finally
+            {
+                if (!gateHeld) await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                if (groupSession is not null)
+                {
+                    _legacyBreakpointSessionId = null;
+                    _legacyBreakpointGate.Release();
+                }
+            }
+        }
+
+        private async Task<JsonObject> ClearLegacySmokeGroupUnderGateAsync(string name, RequestId requestId, CancellationToken cancellationToken)
+        {
+            if (name.StartsWith(LegacySmokeTraceGroupPrefix, StringComparison.Ordinal) || !_legacyGroups.TryGetValue(name, out var group))
+                return new JsonObject { ["status"] = "FAIL", ["reason"] = "instrumentation group not found", ["group"] = name };
+            if (LegacyGroupLifecycleSettling())
+                return new JsonObject { ["status"] = "FAIL", ["reason"] = "A breakpoint or lifecycle operation is still settling.", ["group"] = name };
+            var reply = await ApplyLegacyGroupUnderGateAsync(group, clear: true, requestId, cancellationToken).ConfigureAwait(false);
+            if (reply.StructuredContent is { } body)
+            {
+                if (body.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+                    return new JsonObject { ["status"] = "FAIL", ["reason"] = error.GetString(), ["group"] = name };
+                if (body.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+                    return JsonNode.Parse(data.GetRawText())!.AsObject();
+            }
+            return new JsonObject { ["status"] = "FAIL", ["reason"] = "Instrumentation group cleanup outcome is unconfirmed.", ["group"] = name };
+        }
+
         private CallToolResult LegacyGroupEnvelope(object data, params string[] actions)
         {
             var state = LegacySnapshot().State;
@@ -4199,6 +4235,17 @@ internal static partial class Program
                     return await RunLegacySmokeV1OutputAsync(output, generation, sessionId, owner, token).ConfigureAwait(false);
                 if (step is LegacySmokeV1HygieneStep hygiene)
                     return await RunHygiene(hygiene.Hygiene, token).ConfigureAwait(false);
+                if (step is LegacySmokeV1GroupClearStep clear)
+                {
+                    await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        if (!MatchesSmokeSession())
+                            return new JsonObject { ["status"] = "FAIL", ["reason"] = "Debug session changed before instrumentation cleanup.", ["group"] = clear.Group };
+                        return await ClearLegacySmokeGroupUnderGateAsync(clear.Group, requestId, token).ConfigureAwait(false);
+                    }
+                    finally { _legacyGate.Release(); }
+                }
                 if (step is LegacySmokeV1FreshnessStep freshness)
                 {
                     await _legacyGate.WaitAsync(token).ConfigureAwait(false);
@@ -4225,8 +4272,7 @@ internal static partial class Program
                 await _legacyGate.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing
-                        || sessionId is not null && (!_legacyHasOwner || _legacyOwner != owner))
+                    if (!MatchesSmokeSession())
                         return new JsonObject { ["status"] = "FAIL", ["reason"] = "Debug session changed before runtime smoke hygiene." };
                     var result = await RunLegacyHygieneUnderGateAsync(file, scopeError, hygiene.ClearBreakpoints, hygiene.ClearTraceLog,
                         hygiene.ClearExceptionFilters, requestId, token).ConfigureAwait(false);
@@ -4234,6 +4280,9 @@ internal static partial class Program
                 }
                 finally { _legacyGate.Release(); }
             }
+
+            bool MatchesSmokeSession() => generation == _legacySessionGeneration && sessionId == _legacySessionId &&
+                !_legacyStarting && !_legacyStopping && !_legacyAttachClosing && (sessionId is null || _legacyHasOwner && _legacyOwner == owner);
 
             Task<JsonObject> Observe(JsonObject probe, CancellationToken token)
             {
@@ -4637,6 +4686,15 @@ internal static partial class Program
                     if (scopeError is not null)
                         return new(teardown.Stop ? scopeError : null, teardown.Reset ? scopeError : null, scopeError, null, null, null);
 
+                    JsonObject[]? groupClears = null;
+                    if (teardown.Groups is { } groups)
+                    {
+                        groupClears = new JsonObject[groups.Length];
+                        for (int index = 0; index < groups.Length; index++)
+                            groupClears[index] = HasScope()
+                                ? await ClearLegacySmokeGroupUnderGateAsync(groups[index], requestId, CancellationToken.None).ConfigureAwait(false)
+                                : new JsonObject { ["status"] = "FAIL", ["reason"] = changed, ["group"] = groups[index] };
+                    }
                     var groupsBefore = _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray();
                     var stopError = teardown.Stop ? await StopUnderGate().ConfigureAwait(false) : null;
                     LegacyFixtureRestoreOutcome[]? restored = null;
@@ -4646,7 +4704,7 @@ internal static partial class Program
                         try { restored = await fixtures.RestoreCleanupAsync(requests).ConfigureAwait(false); }
                         finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
                         if (!HasScope())
-                            return new(stopError, null, changed, groupsBefore, null, null) { Restores = restored };
+                            return new(stopError, null, changed, groupsBefore, null, null) { GroupClears = groupClears, Restores = restored };
                     }
                     JsonObject? hygiene = null;
                     if (teardown.Hygiene)
@@ -4667,7 +4725,7 @@ internal static partial class Program
                         else _legacyOutputEvidence.Clear();
                     }
                     return new(stopError, resetError, null, groupsBefore,
-                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene, Restores = restored };
+                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene, GroupClears = groupClears, Restores = restored };
                 }
                 finally { _legacyGate.Release(); }
             }

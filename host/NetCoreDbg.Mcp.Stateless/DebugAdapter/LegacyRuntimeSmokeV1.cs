@@ -26,12 +26,17 @@ internal sealed record LegacySmokeV1FreshnessStep(string Phase, LegacyDebugFresh
 internal sealed record LegacySmokeV1RestoreStep(string Phase, LegacyFixtureRestoreRequest Restore)
     : LegacySmokeV1Step(Phase, "fixture.restore");
 
-internal readonly record struct LegacySmokeV1Teardown(bool Stop, bool Hygiene, bool Reset, LegacyFixtureRestoreRequest[]? Restores = null);
+internal sealed record LegacySmokeV1GroupClearStep(string Phase, string Group)
+    : LegacySmokeV1Step(Phase, "instrumentation_group_clear");
+
+internal readonly record struct LegacySmokeV1Teardown(bool Stop, bool Hygiene, bool Reset, LegacyFixtureRestoreRequest[]? Restores = null,
+    string[]? Groups = null);
 
 internal sealed record LegacySmokeV1CleanupObservation(string? StopError, string? ResetError, string? ScopeError,
     string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints)
 {
     internal JsonObject? Hygiene { get; init; }
+    internal JsonObject[]? GroupClears { get; init; }
     internal LegacyFixtureRestoreOutcome[]? Restores { get; init; }
 }
 
@@ -49,6 +54,7 @@ internal static class LegacyRuntimeSmokeV1
     private const string Preflight = "preflight";
     private const string Hygiene = "debug_hygiene_preflight";
     private const string Restore = "fixture.restore";
+    private const string GroupClear = "instrumentation_group_clear";
     private const string VerifyFreshness = "verify_debug_freshness";
     private static readonly string[] FreshnessFields = ["expected_process_id", "expected_process_name", "expected_workspace", "expected_sources", "expected_modules", "expected_artifacts", "require_active_process"];
     private static readonly string[] LaunchFields = ["program", "cwd", "args", "env", "stop_at_entry", "pre_build", "build_project", "build_configuration"];
@@ -195,6 +201,16 @@ internal static class LegacyRuntimeSmokeV1
                 steps.Add(new LegacySmokeV1FreshnessStep(phase, freshnessArgs));
                 return null;
             }
+            if (name == GroupClear)
+            {
+                if (Text(Argument("name", out _)) is not { } group)
+                {
+                    invalidArgument = true;
+                    return $"{location} contains an invalid instrumentation group name";
+                }
+                steps.Add(new LegacySmokeV1GroupClearStep(phase, group));
+                return null;
+            }
             if (name == Restore)
             {
                 var path = Text(Argument("path", out _));
@@ -264,6 +280,7 @@ internal static class LegacyRuntimeSmokeV1
     {
         Launch => Launch,
         Restore => Restore,
+        "instrumentation.group_clear" => GroupClear,
         "debug.freshness.verify" => VerifyFreshness,
         "debug.hygiene_preflight" => Hygiene,
         "debug.output_checkpoint" => Checkpoint,
@@ -278,6 +295,7 @@ internal static class LegacyRuntimeSmokeV1
         JsonNode? stopMode = null;
         bool hygiene = false;
         List<LegacyFixtureRestoreRequest>? restores = null;
+        List<string>? groups = null;
         foreach (string section in new[] { "teardown", "cleanup" })
         {
             if (!root.TryGetPropertyValue(section, out var raw)) continue;
@@ -289,7 +307,13 @@ internal static class LegacyRuntimeSmokeV1
                     case "stop_debug": stopMode = value; break;
                     case "reset_runtime_smoke": reset = Truth(value); break;
                     case "debug_hygiene": hygiene = Truth(value); break;
-                    case "instrumentation_groups" when value is JsonArray { Count: 0 }: break;
+                    case "instrumentation_groups" when value is JsonArray names:
+                        foreach (var name in names)
+                        {
+                            if (Text(name) is not { } group) return $"{section}.instrumentation_groups must contain strings";
+                            (groups ??= []).Add(group);
+                        }
+                        break;
                     case "restore_files" when value is JsonArray files:
                         for (int index = 0; index < files.Count; index++)
                         {
@@ -306,7 +330,7 @@ internal static class LegacyRuntimeSmokeV1
             }
         }
         bool stop = Text(stopMode) == "graceful" || Boolean(stopMode, out bool enabled) && enabled;
-        teardown = new(stop, hygiene, reset, restores?.ToArray());
+        teardown = new(stop, hygiene, reset, restores?.ToArray(), groups?.ToArray());
         return !stop && Truth(stopMode) ? "only graceful v1 debug stop is supported" : null;
     }
 
@@ -541,6 +565,18 @@ internal static class LegacyRuntimeSmokeV1
         if (observed && scopeError is null && (observation.GroupsBefore is null || observation.RemainingGroups is null || observation.RemainingCheckpoints is null))
             scopeError = "runtime smoke cleanup scope was not observed";
         if (scopeError is not null) failures.Add(new JsonObject { ["operation"] = "runtime_smoke_scope", ["reason"] = scopeError });
+        if (teardown.Groups is { } plannedGroups && observation.GroupClears is { } clearedGroups)
+            for (int index = 0; index < clearedGroups.Length; index++)
+            {
+                var name = plannedGroups[index];
+                var outcome = clearedGroups[index];
+                attempted.Add($"{GroupClear}:{name}");
+                if (Text(outcome["status"]) != "PASS") failures.Add(new JsonObject
+                {
+                    ["operation"] = GroupClear, ["name"] = name, ["reason"] = Text(outcome["reason"]) ?? "instrumentation cleanup failed",
+                    ["result"] = outcome,
+                });
+            }
         if (observation.GroupsBefore is { Length: > 0 } groups)
             failures.Add(new JsonObject
             {
