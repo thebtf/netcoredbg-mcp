@@ -947,7 +947,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Exercise only native plan path contracts

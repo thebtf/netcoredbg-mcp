@@ -134,6 +134,45 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         }
     }
 
+    internal ulong? CaptureWorkingSetBytes()
+    {
+        try
+        {
+            if (!IsCurrent()) return null;
+            var bytes = ParseWorkingSetBytes(ReadProcText(_processDirectory, _processDirectoryIdentity.Mount, "status"));
+            return IsCurrent() ? bytes : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException
+            or EntryPointNotFoundException or DllNotFoundException or DecoderFallbackException)
+        {
+            return null;
+        }
+    }
+
+    private static ulong? ParseWorkingSetBytes(string status)
+    {
+        ulong? bytes = null;
+        var rows = status.AsSpan();
+        while (!rows.IsEmpty)
+        {
+            int end = rows.IndexOf('\n');
+            var row = end < 0 ? rows : rows[..end];
+            rows = end < 0 ? default : rows[(end + 1)..];
+            if (!row.StartsWith("VmRSS:", StringComparison.Ordinal)) continue;
+            if (bytes.HasValue) return null;
+
+            var fields = row[6..].Trim(" \t");
+            int separator = fields.IndexOfAny(' ', '\t');
+            if (separator <= 0 || !fields[separator..].Trim(" \t").SequenceEqual("kB")) return null;
+            var number = fields[..separator];
+            if (number.IndexOfAnyExceptInRange('0', '9') >= 0 ||
+                !ulong.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out ulong kilobytes) ||
+                kilobytes > ulong.MaxValue / 1024) return null;
+            bytes = checked(kilobytes * 1024);
+        }
+        return bytes;
+    }
+
     public void Dispose()
     {
         _processRoot.Dispose();

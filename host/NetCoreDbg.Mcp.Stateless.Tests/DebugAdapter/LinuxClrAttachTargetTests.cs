@@ -52,6 +52,26 @@ public sealed class LinuxClrAttachTargetTests
         Assert.Equal(expected, (bool)Call(TargetType.GetMethod("UidsMatch", Static)!, null, status, 1200u));
 
     [Theory]
+    [InlineData("VmHWM:\t8 kB\nVmRSS:\t 2 kB\nRssAnon:\t1 kB\n", 2048UL)]
+    [InlineData("VmRSS:\t0 kB\n", 0UL)]
+    [InlineData("VmRSS:\t18014398509481983 kB\n", 18446744073709550592UL)]
+    public void Status_ExactVmRssRecord_ConvertsKilobytesToBytes(string status, ulong expected) =>
+        Assert.Equal(expected, (ulong)Call(TargetType.GetMethod("ParseWorkingSetBytes", Static)!, null, status));
+
+    [Theory]
+    [InlineData("VmHWM:\t8 kB\nRssAnon:\t1 kB\n")]
+    [InlineData("VmRSSExtra:\t2 kB\nvmrss:\t2 kB\n")]
+    [InlineData("VmRSS:\t2 kB\nVmRSS:\t2 kB\n")]
+    [InlineData("VmRSS:\t-2 kB\n")]
+    [InlineData("VmRSS:\t2 KB\n")]
+    [InlineData("VmRSS:\t2kB\n")]
+    [InlineData("VmRSS:\t2\0 kB\n")]
+    [InlineData("VmRSS:\t2 kB extra\n")]
+    [InlineData("VmRSS:\t18014398509481984 kB\n")]
+    public void Status_MissingAmbiguousMalformedOrOverflowingVmRss_Refuses(string status) =>
+        Assert.Null(Call(TargetType.GetMethod("ParseWorkingSetBytes", Static)!, null, status));
+
+    [Theory]
     [InlineData("", "/tmp")]
     [InlineData("TMP=/alternate\0TEMP=/alternate\0TMPDIR_HINT=/unrelated\0", "/tmp")]
     [InlineData("TMPDIR=\0", "/tmp")]
@@ -105,19 +125,24 @@ public sealed class LinuxClrAttachTargetTests
             Assert.Equal("/tmp", Property<string>(target, "ClrTempDirectory"));
             Assert.False(Property<bool>(target, "IsExited"));
             Assert.True(Current(target));
+            var captureWorkingSet = TargetType.GetMethod("CaptureWorkingSetBytes", Instance)!;
+            Assert.NotNull(Call(captureWorkingSet, target));
 
             await child.StandardInput.WriteLineAsync("move");
             Assert.Equal("moved", await child.StandardOutput.ReadLineAsync().WaitAsync(timeout));
             Assert.True(Current(target));
+            Assert.NotNull(Call(captureWorkingSet, target));
 
             child.StandardInput.Close();
             await child.WaitForExitAsync().WaitAsync(timeout);
             Assert.Equal(0, child.ExitCode);
             Assert.True(Property<bool>(target, "IsExited"));
             Assert.False(Current(target));
+            Assert.Null(Call(captureWorkingSet, target));
 
             target.Dispose();
             Assert.Throws<ObjectDisposedException>(() => Property<bool>(target, "IsExited"));
+            Assert.Null(Call(captureWorkingSet, target));
         }
         finally
         {
