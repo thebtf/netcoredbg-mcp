@@ -163,6 +163,46 @@ async def exercise_output_oracle(call, project, evidence, nonce):
         require_mixed_oracle(result, file_value, output_value, output["kind"])
 
 
+async def exercise_output_phases(call, project, evidence, nonce):
+    path = project / f"{nonce}-output-phase.json"
+    save(path, {"value": nonce})
+    (evidence / "phase-witness.json").write_bytes(path.read_bytes())
+    field = {"kind": "output.field", "name": "owned", "checkpoint": "middle", "source": "oracle",
+             "reason": "ready", "field": "marker", "expected": "not-the-original"}
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "output-phases", "transitions": [{
+        "settle": {"idle_ms": 0}, "probes": [
+            {"kind": "output.since", "name": "implicit", "checkpoint": "middle",
+             "required": ["NCD042 after barrier"], "regex": False},
+            {**field, "phases": ["before", "after"]},
+            {"kind": "oracle_pack", "schema": "netcoredbg.runtime_smoke.diagnostics.v1", "phase": "before",
+             "id": "before-only", "status": "PASS", "checks": [],
+             "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32_768},
+             "sources": [{"id": "file", "probe": {"kind": "file.json", "path": str(path), "jsonpath": "$.value"}},
+                         {"id": "output", "probe": field}]},
+        ],
+    }]}]}
+    save(evidence / "output-phases-plan.json", plan)
+    validation = data(await call("runtime_smoke_validate_plan", "output-phases-validate", plan=plan))
+    require(validation.get("can_run") is True and not validation.get("run_id"), "output phase plan was not admitted without executing")
+    result = data(await call("run_runtime_smoke", "output-phases-run", plan=plan))
+    require(result["status"] == "FAIL" and result["action_count"] == 0, "the deliberate after-only mismatch was lost")
+    (case,) = result["cases"]
+    (transition,) = case["transitions"]
+    before, after = (transition["probes"][phase] for phase in ("before", "after"))
+    require(len(before) == 3 and len(after) == 2, "the actual output phases were not retained separately")
+    for phase, rows in (("before", before), ("after", after)):
+        since, marker = rows[:2]
+        require((since["kind"], since["name"], since["status"], since["value"]["matched_line_count"])
+                == ("output.since", "implicit", "PASS", 1), f"the implicit checkpoint probe lost its {phase} observation")
+        require((marker["kind"], marker["name"], marker["status"], marker["value"], marker["expected"])
+                == ("output.field", "owned", "PASS" if phase == "before" else "FAIL", nonce, "not-the-original"),
+                f"the named output mismatch was judged in the wrong phase: {phase}")
+    oracle = before[2]
+    require(oracle["kind"] == "oracle_pack" and oracle["status"] == "PASS"
+            and [(source["id"], source["value"]) for source in oracle["value"]["sources"]]
+            == [("file", nonce), ("output", nonce)], "the before-only oracle did not preserve both original sources")
+
+
 def require_owned_cleanup(result, run_id):
     require(
         result.get("run_id") == run_id and result.get("final") is True
@@ -1641,7 +1681,7 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
                 await asyncio.sleep(0.035)
 
     project = program.parents[3]
-    oracle_output = journey in ("mixed-output-oracle", V1_OUTPUT, V2_PREFLIGHT)
+    oracle_output = journey in ("mixed-output-oracle", "output-phases", V1_OUTPUT, V2_PREFLIGHT)
     launch_env = {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce,
                   "NCD042_SMOKE_ORACLE": "1" if oracle_output else "0"}
     if journey == V1_OUTPUT:
@@ -1721,6 +1761,9 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
                                         environment, mode, target, ticks, nonce, marker, launched_at)
     if journey == "mixed-output-oracle":
         await exercise_output_oracle(call, program.parents[3], evidence, nonce)
+        return await stop_output_fixture(call, family, target, ticks, nonce)
+    if journey == "output-phases":
+        await exercise_output_phases(call, program.parents[3], evidence, nonce)
         return await stop_output_fixture(call, family, target, ticks, nonce)
     for lines, selected in ((50, stdout[-50:]), (0, stdout), (-2, stdout[2:]), (-1000, [])):
         args = {} if lines == 50 else {"lines": lines}
@@ -2017,7 +2060,7 @@ async def capture(platform, journey="stock-output-boundary", *, diagnostic=False
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics",
+    parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "output-phases", "app-diagnostics",
                                               DIRECTORY_POLL, *PRE_EOF_JOURNEYS),
                         default="stock-output-boundary")
     parser.add_argument("--diagnostic", action="store_true", help="Observe only the installed Linux durable v1 launch")

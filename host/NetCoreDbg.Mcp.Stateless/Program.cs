@@ -4900,21 +4900,6 @@ internal static partial class Program
                         return observed;
                     }
                     foreach (var item in fieldResult) observed[item.Key] = item.Value?.DeepClone();
-                    if (fieldResult["status"]?.GetValue<string>() == "PASS" && (probe.ContainsKey("expected") || probe.ContainsKey("expect")))
-                    {
-                        var expected = probe.ContainsKey("expected") ? probe["expected"] : probe["expect"];
-                        observed["expected"] = expected?.DeepClone();
-                        var actual = fieldResult["value"]!.GetValue<string>();
-                        var matches = expected is JsonValue expectedValue && expectedValue.TryGetValue<string>(out var expectedText) &&
-                            (expectedText.StartsWith("contains:", StringComparison.Ordinal)
-                                ? actual.Contains(expectedText[9..], StringComparison.Ordinal)
-                                : string.Equals(actual, expectedText, StringComparison.Ordinal));
-                        if (!matches)
-                        {
-                            observed["status"] = "FAIL";
-                            observed["reason"] = "expected value did not match";
-                        }
-                    }
                     return observed;
                 }
                 var required = probe["required"] is JsonArray requiredItems ? requiredItems.Select(item => item!.GetValue<string>()).ToArray() : [];
@@ -10788,7 +10773,7 @@ internal static partial class Program
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan from an inline object or a local project JSON/YAML file. file.json, debug.evaluate, debug.tracepoint and process.metric accept before and after. process.metric samples a live owned Windows debug target or an already attached Linux target. oracle_pack accepts file and output sources. Output probes and oracle packs containing output sources are after-only.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan from an inline object or a local project JSON/YAML file. file.json, debug.evaluate, debug.tracepoint and process.metric accept before and after. process.metric samples a live owned Windows debug target or an already attached Linux target. oracle_pack accepts file and output sources. Output probes and oracle packs also accept before and after.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("run_runtime_smoke", "Run a supported inline runtime-smoke plan. debug.evaluate and debug.tracepoint can execute code in the owned debug session.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_probe", "Validate a supported runtime-smoke probe without taking debugger actions. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_run_probe", "Start a durable runtime-smoke probe. Tracepoint guards remove only points created by their case. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
