@@ -116,7 +116,9 @@ internal static class LegacyRuntimeSmokeV1
                 foreach (string key in LaunchFields)
                 {
                     var value = Argument(key, out bool present);
-                    if (present) launchArgs.Add(key, JsonSerializer.SerializeToElement(value));
+                    if (!present || key == "build_configuration" && !Truth(value)) continue;
+                    launchArgs.Add(key, key is "pre_build" or "stop_at_entry"
+                        ? JsonSerializer.SerializeToElement(Truth(value)) : JsonSerializer.SerializeToElement(value));
                 }
                 steps.Add(new LegacySmokeV1LaunchStep(phase, launchArgs));
                 return null;
