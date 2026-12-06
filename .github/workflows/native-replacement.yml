@@ -52,6 +52,7 @@ run-name: >-
       inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && 'Authenticated stale grid refusals / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-selection' && 'Installed owned grid selection / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-reads' && 'Installed read-only grid actions / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open' && 'Installed closed Open dialog comparison / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-probe' && 'Open returned path and isolated Save probe / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'file-dialogs' && 'Installed Open and Save dialogs / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'owned-reads' && 'Installed virtualized item / NCD-034' ||
@@ -101,6 +102,7 @@ on:
             owned-reads,
             file-dialogs,
             file-dialog-probe,
+            file-dialog-closed-open,
             grid-reads,
             grid-selection,
             grid-row-actions,
@@ -866,7 +868,7 @@ jobs:
           if-no-files-found: warn
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["file-dialogs","file-dialog-probe","grid-reads","grid-selection","grid-row-actions","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["file-dialogs","file-dialog-probe","file-dialog-closed-open","grid-reads","grid-selection","grid-row-actions","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1286,7 +1288,7 @@ jobs:
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
-      (inputs.card == 'NCD-034' && contains(fromJSON('["owned-reads","file-dialogs","file-dialog-probe","grid-reads","grid-selection","grid-row-actions","grid-stale"]'), inputs.scope)) ||
+      (inputs.card == 'NCD-034' && contains(fromJSON('["owned-reads","file-dialogs","file-dialog-probe","file-dialog-closed-open","grid-reads","grid-selection","grid-row-actions","grid-stale"]'), inputs.scope)) ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
@@ -1498,7 +1500,7 @@ jobs:
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'file-dialog-probe' || env.PARITY_MODE == 'grid-reads' || env.PARITY_MODE == 'grid-selection' || env.PARITY_MODE == 'grid-row-actions' || env.PARITY_MODE == 'grid-stale'
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'file-dialog-probe' || env.PARITY_MODE == 'file-dialog-closed-open' || env.PARITY_MODE == 'grid-reads' || env.PARITY_MODE == 'grid-selection' || env.PARITY_MODE == 'grid-row-actions' || env.PARITY_MODE == 'grid-stale'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1704,6 +1706,10 @@ jobs:
           if ($env:PARITY_MODE -eq 'file-dialog-probe') { python -m tests.native_file_dialog_consumer --probe }
           else { python -m tests.native_file_dialog_consumer }
 
+      - name: Compare one Open call after the original owned dialog closes
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-closed-open'
+        run: python -m tests.native_file_dialog_consumer --closed-open
+
       - name: Compare owned grid reads, aliases and viewport through installed peers
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-reads'
         shell: pwsh
@@ -1731,7 +1737,7 @@ jobs:
         run: python -m tests.native_grid_stale_consumer --mcp-positive --scope-replacement
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && (env.PARITY_MODE == 'grid-stale' || env.PARITY_MODE == 'grid-row-actions' || env.PARITY_MODE == 'grid-selection' || env.PARITY_MODE == 'grid-reads' || env.PARITY_MODE == 'file-dialog-probe' || env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
+        if: always() && (env.PARITY_MODE == 'grid-stale' || env.PARITY_MODE == 'grid-row-actions' || env.PARITY_MODE == 'grid-selection' || env.PARITY_MODE == 'grid-reads' || env.PARITY_MODE == 'file-dialog-closed-open' || env.PARITY_MODE == 'file-dialog-probe' || env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

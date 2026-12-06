@@ -1,4 +1,4 @@
-"""Compare installed Open and Save acceptance or probe candidate Save alone."""
+"""Observe installed Open and Save behavior on owned file dialogs."""
 
 import argparse
 import asyncio
@@ -7,7 +7,7 @@ from functools import partial
 
 from .native_replacement_verify import require
 from .native_window_discovery_consumer import (
-    Oracle, Recorder, call, decoy_observation, publish_fixture_command, wait_for_phase, witness_log,
+    DecoyOracle, Oracle, Recorder, call, decoy_observation, publish_fixture_command, wait_for_phase, witness_log,
 )
 from .native_window_read_pair import run
 
@@ -87,7 +87,77 @@ def unchanged_dialog(before, after):
             after.get("dialogResult") is None, "the refused call changed or accepted a live dialog")
 
 
-async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, probe=False):
+def require_unaccepted_close(opened, closed):
+    identity = ("pid", "processStartTicks", "ownerHandle", "dialogHandle", "generation", "openSeq", "title", "role")
+    require(all(opened[field] == closed[field] for field in identity)
+            and opened["kind"] == closed["kind"] == "open" and opened["openSeq"] == opened["seq"]
+            and closed["closeSeq"] == closed["seq"] == opened["seq"] + 1
+            and closed["phase"] == "closed" and closed["dialogDestroyed"] is True and closed["dialogVisible"] is False
+            and closed["outcome"] == "closed" and closed["dialogResult"] is False and closed["fileOkCount"] == 0
+            and all(closed.get(field) is None for field in ("acceptedPath", "returnedPath", "markerRead", "markerWritten")),
+            "the original Open dialog was not destroyed without acceptance")
+
+
+def closed_open_facts(answer, before, after):
+    completed = answer.body.get("completed") is True
+    require(completed or answer.error is not None, "Open reply neither refused nor claimed success")
+    effects = {field: {"before": before[field], "after": after[field]} for field in before.keys() - {"seq"}
+               if before[field] != after[field]}
+    return {"originalAccepted": False, "reply": "claimed-success" if completed else "refused", "decoyChanges": effects}
+
+
+async def closed_open(wire, own, decoy_dir, recorder):
+    opened = await own.command(wire, "open-file-dialog", "open", "closed-open:original-live")
+    original = await own.command(wire, "close-file-dialog", "closed", "closed-open:original-closed")
+    require_unaccepted_close(opened, original)
+    path = str(own.directory / "file-dialog-data" / FILES["open"][0])
+    require(opened["expectedPath"] == path, "the original Open path is not the disposable input")
+
+    foreign = await decoy_observation(decoy_dir)
+    require(foreign["pid"] != own.pid and foreign["handle"] != own.owner, "the decoy is not a separate owner")
+    decoy = DialogOracle(decoy_dir, "decoy", foreign["pid"], foreign["handle"])
+    decoy.birth = foreign["processStartTicks"]
+    await decoy.command(wire, "open-file-dialog", "open", "closed-open:decoy-live")
+    before = await decoy.command(wire, "sample-file-dialog", "open", "closed-open:decoy-before")
+    require(before["dialogHandle"] != original["dialogHandle"] and before["kind"] == "open"
+            and before["fileOkCount"] == 0 and isinstance(before["editStateHash"], str)
+            and len(before["editStateHash"]) == 64, "no untouched same-title decoy was established")
+    owner = DecoyOracle(decoy_dir)
+    _, owner_before = await owner.bracket()
+    witness_log(decoy_dir, "closed-open:owner-before", owner_before, next_request=wire.next_id)
+    answer = await call(wire, TOOL, {"path": path})
+    after = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), "closed-open:decoy-after",
+                                retain_receiver_error=True)
+    _, owner_after = await owner.bracket()
+    witness_log(decoy_dir, "closed-open:owner-after", owner_after, next_request=wire.next_id)
+    if after["phase"] == "open":
+        await decoy.command(wire, "close-file-dialog", "closed", "closed-open:decoy-cleanup")
+
+    for sample in (owner_before, owner_after):
+        require((sample["pid"], sample["processStartTicks"], sample["handle"]) == (decoy.pid, decoy.birth, decoy.owner),
+                "the owner observations did not belong to the decoy")
+    require(all(after[field] == before[field] for field in ("dialogHandle", "generation", "openSeq", "kind")),
+            "the decoy observation did not belong to the same Open dialog")
+    facts = closed_open_facts(answer, before, after)
+    facts["decoyOwnerChanges"] = {field: {"before": owner_before[field], "after": owner_after[field]}
+                                 for field in ("events", "childEvents", "marker") if owner_before[field] != owner_after[field]}
+    recorder.record(f"tool:{TOOL}", "Open after the original dialog closed", facts, [answer])
+
+
+def compare_closed_open(reference, candidate, tools):
+    key = f"tool:{TOOL}"
+    require(tuple(tools) == (TOOL,) and set(reference.rows) == set(candidate.rows) == {key},
+            "the closed Open comparison requires exactly one observation per side")
+    left, right = reference.rows[key], candidate.rows[key]
+    facts = right["facts"]
+    require(len(left["raw"]) == len(right["raw"]) == 1 and facts["reply"] == "refused"
+            and not facts["decoyChanges"] and not facts["decoyOwnerChanges"],
+            "the candidate did not refuse Open once with the decoy untouched")
+    return {key: {"reference": left["facts"], "candidate": facts,
+                  "referenceCalls": left["raw"], "candidateCalls": right["raw"]}}
+
+
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, probe=False, closed_open_only=False):
     recorder = Recorder(framework, side)
     launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
         "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}, "pre_build": False, "stop_at_entry": False})
@@ -98,6 +168,11 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, prob
     tree = await call(wire, "ui_get_window_tree", {"max_depth": 0})
     require(not tree.error, "the main window could not be observed before showing a modal")
     own = DialogOracle(oracle_dir, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
+
+    if closed_open_only:
+        own.birth = bound["started"]
+        await closed_open(wire, own, decoy_dir, recorder)
+        return recorder
 
     if probe:
         require(side == "candidate", "Save probe requires the native installed candidate")
@@ -191,8 +266,12 @@ def compare_dialogs(reference, candidate, tools):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", action="store_true", help="probe the candidate native Save edit without a reference peer")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--probe", action="store_true", help="probe the candidate native Save edit without a reference peer")
+    mode.add_argument("--closed-open", action="store_true", help="compare one Open call after the owned dialog closes")
     args = parser.parse_args()
-    run("NCD-034", (TOOL,), partial(journey, probe=args.probe), profiles=("primary",),
-        reference_frameworks=() if args.probe else None, compare_observations=compare_dialogs,
-        scope="file-dialog-probe" if args.probe else "file-dialogs", decoy_environment=PROFILE)
+    scope = "file-dialog-closed-open" if args.closed_open else "file-dialog-probe" if args.probe else "file-dialogs"
+    run("NCD-034", (TOOL,), partial(journey, probe=args.probe, closed_open_only=args.closed_open), profiles=("primary",),
+        reference_frameworks=() if args.probe else None,
+        compare_observations=compare_closed_open if args.closed_open else compare_dialogs,
+        scope=scope, decoy_environment=PROFILE)
