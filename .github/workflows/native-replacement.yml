@@ -45,6 +45,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics' && 'Installed explicit application diagnostics / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-output-oracle' && 'Installed mixed output oracle / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-oracle' && 'Installed file oracle pack / NCD-044' ||
@@ -138,6 +139,7 @@ on:
             smoke-file-oracle,
             smoke-output-oracle,
             smoke-app-diagnostics,
+            smoke-owned-cleanup,
             smoke-file-phases,
             smoke-cancel,
             smoke-tracepoint,
@@ -523,8 +525,8 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
 
   output-stock:
-    name: ${{ inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || inputs.scope == 'smoke-app-diagnostics')))
+    name: ${{ inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-owned-cleanup')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 14
     strategy:
@@ -556,6 +558,9 @@ jobs:
       - name: Acquire a scoped diagnostic and verify its PID through installed MCP peers
         if: inputs.scope == 'smoke-app-diagnostics'
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey app-diagnostics
+      - name: Cancel a pending plan and observe only its owned debugger family exit
+        if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-owned-cleanup
       - name: Check app diagnostics and affected plan callers
         if: always() && inputs.scope == 'smoke-app-diagnostics'
         shell: pwsh

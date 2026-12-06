@@ -10,6 +10,7 @@ from collections import Counter
 from itertools import count
 from pathlib import Path
 from shutil import copytree
+from time import monotonic
 from typing import cast
 from uuid import uuid4
 
@@ -150,7 +151,178 @@ async def exercise_output_oracle(call, project, evidence, nonce):
         require_mixed_oracle(result, file_value, output_value, output["kind"])
 
 
-async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey):
+def require_owned_cleanup(result, run_id):
+    require(
+        result.get("run_id") == run_id and result.get("final") is True
+        and result.get("stopped") is True and result.get("lifecycle_status") == "STOPPED"
+        and result.get("status") == "IMPASSE",
+        "The durable cleanup result did not retain the stopped run",
+    )
+    cleanup = result.get("cleanup")
+    require(
+        isinstance(cleanup, dict) and cleanup.get("status") == "PASS" and cleanup.get("failures") == []
+        and cleanup.get("attempted") == ["debug.stop:graceful", "process.registry.assert_empty"]
+        and type(cleanup.get("process_registry_after")) is int and cleanup["process_registry_after"] == 0,
+        "The cleanup did not stop first and then observe an empty registry",
+    )
+    stop = cleanup.get("debug_stop")
+    operation = stop.get("result") if isinstance(stop, dict) else None
+    outcome = operation.get("result") if isinstance(operation, dict) else None
+    require(
+        isinstance(stop, dict) and isinstance(operation, dict) and isinstance(outcome, dict)
+        and outcome.get("success") is True and stop.get("status") == operation.get("status") == "PASS"
+        and stop.get("mode") == operation.get("mode") == "graceful",
+        "The cleanup did not report a successful nested graceful stop",
+    )
+
+
+def process_observation(family, pid):
+    try:
+        process = family.process(pid)
+        birth = process.create_time()
+        require(birth is not None, f"Could not identify PID {pid}")
+        status = process.status()
+        return {"pid": pid, "birth": birth, "parent": process.ppid(), "status": status,
+                "live": process.is_running() and status != psutil.STATUS_ZOMBIE}
+    except psutil.NoSuchProcess:
+        return {"pid": pid, "birth": None, "live": False}
+
+
+async def exercise_owned_cleanup(
+    call, family, peer, workspace, program, evidence, adapter, environment, target, ticks, nonce, launched_at,
+):
+    require(family.sample(program), "Could not enumerate the fixture family before cleanup")
+    (adapter_id,) = family.current_adapters(str(adapter))
+    paths = {stage: workspace / f"{nonce}.{stage}" for stage in ("after", "exit")}
+    owned = {"target": target, "adapter": adapter_id}
+    neighbor_nonce = uuid4().hex
+    neighbor_paths = {stage: workspace / f"{neighbor_nonce}.{stage}" for stage in ("identity", "after", "exit")}
+    command = [environment["DOTNET_HOST_PATH"], str(program)]
+    neighbor_proof = {"nonce": neighbor_nonce, "command": command, "forced": False}
+    proof = {"owned": owned, "fixtureTicks": ticks, "nonce": nonce, "launchRequestedAt": launched_at,
+             "neighbor": neighbor_proof, "driverPid": family.owner, "peerPid": peer.pid}
+    neighbor = None
+    stdout, stderr = evidence / "neighbor-stdout.log", evidence / "neighbor-stderr.log"
+
+    async def wait_barrier(neighbor, out, err):
+        async with asyncio.timeout(8):
+            while not (stdout.read_bytes().splitlines()[-1:] == [out]
+                       and stderr.read_bytes().splitlines()[-1:] == [err]):
+                require(neighbor.returncode is None, "The independent fixture exited before its barrier")
+                await asyncio.sleep(.035)
+
+    def observe_owned():
+        return {name: process_observation(family, pid) for name, (pid, _) in owned.items()}
+
+    def observe_neighbor(neighbor):
+        row = process_observation(family, neighbor.pid)
+        peer_process = family.process(peer.pid)
+        row["peerDescendants"] = [child.pid for child in peer_process.children(recursive=True)]
+        require(peer.returncode is None and peer_process.is_running(), "The MCP peer exited before EOF")
+        return row
+
+    try:
+        with stdout.open("xb") as out, stderr.open("xb") as err:
+            neighbor = await asyncio.create_subprocess_exec(
+                *command, cwd=program.parent, env={**environment, "NCD042_OUTPUT_DIR": str(workspace),
+                                                   "NCD042_OUTPUT_NONCE": neighbor_nonce, "NCD042_SMOKE_ORACLE": "1"},
+                stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=err,
+            )
+        await wait_barrier(neighbor, b"NCD042 before barrier", b"NCD042 before stderr")
+        neighbor_pid, neighbor_ticks = map(int, neighbor_paths["identity"].read_text(encoding="utf-8").split())
+        before = neighbor_proof["before"] = observe_neighbor(neighbor)
+        neighbor_proof["beforeObservedAt"] = monotonic()
+        neighbor_proof["fixtureTicks"] = neighbor_ticks
+        require(
+            before["live"] and neighbor_pid == neighbor.pid and abs(before["birth"] - neighbor_ticks / 10_000_000) < 1
+            and before["parent"] == family.owner and neighbor_pid not in before["peerDescendants"]
+            and neighbor_pid not in {target[0], adapter_id[0], peer.pid}
+            and {target[0], adapter_id[0]}.issubset(before["peerDescendants"])
+            and stdout.read_bytes().splitlines() == [BEFORE.encode(), b"NCD042 before barrier"]
+            and stderr.read_bytes().splitlines() == [b"NCD042 before stderr"],
+            "The neighbor did not independently reach its before barrier outside the MCP family",
+        )
+        wait_ms = 8000
+        plan = {
+            "schema": "netcoredbg.runtime_smoke.v2",
+            "cases": [{"id": "owned-cleanup", "transitions": [
+                {"id": "held-wait", "action": {"kind": "wait", "idle_ms": wait_ms},
+                 "settle": {"idle_ms": 0}, "probes": []},
+            ]}],
+            "cleanup": {"steps": [{"kind": "process.registry.assert_empty"}, {"kind": "debug.stop"}]},
+        }
+        save(evidence / "owned-cleanup-plan.json", plan)
+        proof["admissionRequestedAt"] = monotonic()
+        admission = data(await call("runtime_smoke_run_plan", "cleanup-admit", plan=plan))
+        run_id = proof["runId"] = admission["run_id"]
+        require(isinstance(run_id, str) and bool(run_id), "Cleanup plan did not get a durable run ID")
+        async with family.monitor_shutdown():
+            active = data(await call("runtime_smoke_get_result", "cleanup-active", run_id=run_id))
+            before_stop = proof["beforeStop"] = observe_owned()
+            proof["barriersBeforeStop"] = {stage: path.exists() for stage, path in paths.items()}
+            require(active.get("run_id") == run_id and active.get("final") is False and active.get("status") == "RUNNING",
+                    "The wait was not pending before cancellation")
+            require(all(before_stop[name]["live"] and before_stop[name]["birth"] == identity[1]
+                        for name, identity in owned.items()) and not any(proof["barriersBeforeStop"].values()),
+                    "The original target or adapter exited before plan cleanup, or an original barrier was released")
+            proof["stopRequestedAt"] = monotonic()
+            require((proof["stopRequestedAt"] - proof["admissionRequestedAt"]) * 1000 < wait_ms,
+                    "The held wait could have expired before cancellation")
+            stop = data(await call("runtime_smoke_stop", "cleanup-stop", run_id=run_id))
+            require(stop.get("run_id") == run_id, "Cancellation did not address the admitted run")
+            while True:
+                result = data(await call("runtime_smoke_get_result", "cleanup-durable", run_id=run_id))
+                require(result.get("run_id") == run_id, "The cleanup result belongs to another run")
+                if result.get("final") is True:
+                    break
+                await asyncio.sleep(.035)
+            require_owned_cleanup(result, run_id)
+            async with asyncio.timeout(5):
+                while True:
+                    after_stop = proof["afterStop"] = observe_owned()
+                    if not any(after_stop[name]["live"] and after_stop[name]["birth"] == identity[1]
+                               for name, identity in owned.items()):
+                        break
+                    await asyncio.sleep(.035)
+            proof["goneBeforeEofAt"] = monotonic()
+            proof["barriersAfterStop"] = {stage: path.exists() for stage, path in paths.items()}
+            require(peer.returncode is None and not any(proof["barriersAfterStop"].values())
+                    and proof["goneBeforeEofAt"] - launched_at < 35,
+                    "The original processes were not gone before EOF with their barriers still held")
+
+        neighbor_paths["after"].touch(exist_ok=False)
+        neighbor_proof["afterReleasedAt"] = monotonic()
+        await wait_barrier(neighbor, b"NCD042 after barrier", b"NCD042 final stderr")
+        after = neighbor_proof["after"] = observe_neighbor(neighbor)
+        neighbor_proof["afterObservedAt"] = monotonic()
+        require(after["live"] and after["birth"] == before["birth"] and after["parent"] == family.owner
+                and neighbor.pid not in after["peerDescendants"], "The independent fixture did not survive cleanup")
+        require(
+            stdout.read_bytes().splitlines() == [
+                BEFORE.encode(), b"NCD042 before barrier", BEFORE.encode(),
+                *(f"NCD042 sample-{i:02} Σ".encode() for i in range(1, 53)),
+                f"source=oracle reason=ready marker={neighbor_nonce}".encode(), b"NCD042 after barrier",
+            ] and stderr.read_bytes().splitlines() == [b"NCD042 before stderr", AFTER.encode(), b"NCD042 final stderr"],
+            "The independent fixture did not produce its own nonce-bound after output",
+        )
+        neighbor_paths["exit"].touch(exist_ok=False)
+        neighbor_proof["exitReleasedAt"] = monotonic()
+        neighbor_proof["exit"] = await neighbor.wait()
+        require(neighbor_proof["exit"] == 0, "The independent fixture did not exit naturally")
+        return proof
+    finally:
+        if neighbor is not None and neighbor.returncode is None:
+            try:
+                neighbor.kill()
+            except ProcessLookupError:
+                pass
+            else:
+                neighbor_proof["forced"] = True
+            neighbor_proof["exit"] = await neighbor.wait()
+        save(evidence / "owned-cleanup-observations.json", proof)
+
+
+async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment):
     ids = count(1)
     nonce = uuid4().hex
     identity = workspace / f"{nonce}.identity"
@@ -176,6 +348,7 @@ async def exercise(wire, family, workspace: Path, program: Path, side, evidence,
                   "NCD042_SMOKE_ORACLE": "1" if journey == "mixed-output-oracle" else "0"}
     if journey == "app-diagnostics":
         launch_env["NCD044_DIAGNOSTIC_FILE"] = str(project / f"{nonce}.diagnostic.json")
+    launched_at = monotonic()
     family.begin()
     started = data(
         await call(
@@ -205,6 +378,11 @@ async def exercise(wire, family, workspace: Path, program: Path, side, evidence,
         before_out == [BEFORE, "NCD042 before barrier"] and before_err == ["NCD042 before stderr"],
         "Unexpected early output or category",
     )
+
+    if journey == "smoke-owned-cleanup":
+        return await exercise_owned_cleanup(
+            call, family, wire.process, workspace, program, evidence, adapter, environment, target, ticks, nonce, launched_at,
+        )
 
     require_bound_status(await call("output_checkpoint", "mark-middle", name="middle"), "PASS")
     require_bound_status(
@@ -356,6 +534,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey)
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
     command += ["--project", str(program.parents[3])]
     eof, forced, failure, fixture = False, False, None, None
+    eof_requested_at = None
     with (out / "stderr.log").open("xb") as err:
         peer = await asyncio.create_subprocess_exec(
             *command,
@@ -375,11 +554,17 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey)
             require(init.get("protocolVersion") == PROTOCOL, "Wrong output MCP dialect")
             await wire.send(method="notifications/initialized", params={})
             family.sample()
-            fixture = await exercise(wire, family, cwd, program, side, out, journey)
+            # NativeOutputApp exits on its own after 45 seconds without the first release.
+            # Bound this journey from before launch so such an exit cannot pass as cleanup.
+            async with asyncio.timeout(35 if journey == "smoke-owned-cleanup" else None):
+                fixture = await exercise(wire, family, cwd, program, side, out, journey,
+                                         adapter=adapter, environment=environment)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
             async with family.monitor_shutdown():
+                if journey == "smoke-owned-cleanup":
+                    eof_requested_at = monotonic()
                 cast(asyncio.StreamWriter, peer.stdin).close()
                 try:
                     async with asyncio.timeout(10):
@@ -408,6 +593,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey)
                     "exit": peer.returncode,
                     "forced": forced,
                     "eof": eof,
+                    **({"eofRequestedAt": eof_requested_at} if eof_requested_at is not None else {}),
                     "cleanup": cleanup,
                     "failure": failure,
                 },
@@ -486,7 +672,7 @@ async def capture(platform, journey="stock-output-boundary"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics"),
+    parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics", "smoke-owned-cleanup"),
                         default="stock-output-boundary")
     args = parser.parse_args()
     asyncio.run(capture(args.platform, args.journey))

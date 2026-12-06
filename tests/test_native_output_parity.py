@@ -6,6 +6,7 @@ from .native_output_parity import (
     require_full_clear,
     require_limited_search,
     require_mixed_oracle,
+    require_owned_cleanup,
     require_retired_checkpoint,
 )
 from .native_smoke_app_diagnostics import CONDITION, require_acquired
@@ -95,3 +96,30 @@ def test_app_diagnostics_needs_the_pid_observed_outside_the_file():
     value["freshness"]["process"]["process_id"] = 45
     with pytest.raises(ValueError, match="live owned PID"):
         require_acquired(result, file, 44, "app.json", delayed=True)
+
+
+@pytest.mark.parametrize("defect", ["order", "stop", "count", "run"])
+def test_owned_cleanup_rejects_false_durable_receipts(defect):
+    stop = {"status": "PASS", "mode": "graceful", "result": {"success": True}}
+    cleanup = {
+        "status": "PASS",
+        "attempted": ["debug.stop:graceful", "process.registry.assert_empty"],
+        "failures": [],
+        "debug_stop": {"status": "PASS", "mode": "graceful", "result": stop},
+        "process_registry_after": 0,
+    }
+    result = {
+        "run_id": "owned", "status": "IMPASSE", "lifecycle_status": "STOPPED",
+        "stopped": True, "final": True, "cleanup": cleanup,
+    }
+    require_owned_cleanup(result, "owned")
+    if defect == "order":
+        cleanup["attempted"].reverse()
+    elif defect == "stop":
+        stop["result"]["success"] = False
+    elif defect == "count":
+        cleanup["process_registry_after"] = False
+    else:
+        result["run_id"] = "other"
+    with pytest.raises(ValueError, match="cleanup"):
+        require_owned_cleanup(result, "owned")
