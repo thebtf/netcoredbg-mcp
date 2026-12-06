@@ -14,19 +14,20 @@ internal static class LegacySmokeAppDiagnostics
     private const string Schema = "netcoredbg.runtime_smoke.diagnostics.v1";
     private const int MaximumBytes = 16 * 1024 * 1024;
 
-    internal static string? Unsupported(JsonObject probe)
+    internal static string? Unsupported(JsonObject probe, bool allowLaunchSource = false)
     {
         if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native diagnostic files require Windows or 64-bit Linux";
         var poll = probe["poll"] as JsonObject;
         var wait = probe["wait_json"] as JsonObject;
-        if ((wait is null) == (poll is null) || wait?["pattern"] is not null)
-            return "native app_diagnostics requires one explicit wait_json file or poll source";
-        var source = poll ?? wait!;
-        if (source.Any(item => item.Key is not ("path" or "timeout_ms" or "poll_interval_ms") &&
-                !(poll is null ? item.Key == "condition" : item.Key is "pattern" or "since")) ||
+        var source = poll ?? wait;
+        if (wait is not null && poll is not null || source is null && !allowLaunchSource || wait?["pattern"] is not null)
+            return "native app_diagnostics requires one explicit source or a diagnostic baseline launch";
+        if (source?.Any(item => item.Key is not ("path" or "timeout_ms" or "poll_interval_ms") &&
+                !(poll is null ? item.Key == "condition" : item.Key is "pattern" or "since")) == true ||
             probe.Any(item => item.Key is not ("kind" or "phase" or "phases" or "name" or "schema" or "app" or "process" or "workspace"
                 or "loaded_sources" or "sources" or "modules" or "status" or "observations" or "limits" or "redaction" or "wait_json" or "poll")))
             return "unsupported app_diagnostics field";
+        if (source is null) return null;
         if (Text(source["path"]) is not { Length: > 0 and <= 4096 }) return "diagnostic JSON path must be bounded";
         if (wait?["condition"] is JsonObject condition && Text(condition["jsonpath"]) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength })
             return "diagnostic JSONPath must be bounded";
@@ -43,13 +44,91 @@ internal static class LegacySmokeAppDiagnostics
         return null;
     }
 
-    internal static async Task<JsonObject> ObserveAsync(JsonObject probe, string? project,
-        Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver, CancellationToken token)
+    internal sealed class LaunchSource(JsonObject contract, string project, string workingDirectory, string fullDirectory, string fullFile,
+        (decimal Modified, string Name)? boundary)
     {
+        internal JsonObject Contract => contract;
+
+        internal JsonObject Apply(JsonObject probe, CancellationToken token)
+        {
+            if (probe["wait_json"] is not null || probe["poll"] is not null) return probe;
+            using var root = PinnedFrameSourceRoot.TryOpen(project);
+            var advertised = Inspect(root, fullFile, null, token);
+            var since = boundary;
+            if (advertised is { } file && (since is null || Compare(file, since.Value) > 0)) since = file;
+            bool directoryFallback = advertised is null || Inspect(root, fullDirectory, since, token) is not null;
+            var evidence = contract["evidence"]!.AsObject();
+            var source = new JsonObject { ["path"] = evidence[directoryFallback ? "directory" : "path"]?.DeepClone(),
+                ["timeout_ms"] = 0, ["poll_interval_ms"] = 50 };
+            if (directoryFallback && since is { } cursor)
+                source["since"] = Cursor(cursor);
+            var bound = probe.DeepClone().AsObject();
+            bound[directoryFallback ? "poll" : "wait_json"] = source;
+            return bound;
+        }
+
+        internal string WorkingDirectory => workingDirectory;
+
+        internal static JsonObject Cursor((decimal Modified, string Name) cursor) => new()
+        {
+            ["mtime_ns"] = cursor.Modified, ["name"] = cursor.Name,
+        };
+    }
+
+    internal static LaunchSource PrepareLaunch(JsonObject contract, JsonObject launch, string project, CancellationToken token)
+    {
+        string cwd = Text(launch["cwd"]) is { Length: > 0 } workingDirectory ? Path.GetFullPath(workingDirectory)
+            : Path.GetDirectoryName(Path.GetFullPath(Text(launch["program"])!))!;
+        var evidence = contract["evidence"]!.AsObject();
+        string directory = Path.GetFullPath(Text(evidence["directory"])!, cwd);
+        string file = Path.GetFullPath(Text(evidence["path"])!, cwd);
+        using var root = PinnedFrameSourceRoot.TryOpen(project) ?? throw new IOException("Diagnostic launch project root is not available.");
+        root.RequireDiagnosticPathWithinProject(directory);
+        var boundary = Inspect(root, directory, null, token);
+        var copy = contract.DeepClone().AsObject();
+        if (boundary is { } cursor) copy["_launch_boundary_since"] = LaunchSource.Cursor(cursor);
+        var environment = launch["env"] as JsonObject;
+        if (environment is null) launch["env"] = environment = new JsonObject();
+        var names = contract["env_var_names"]!.AsObject();
+        environment[Text(names["directory"])!] = evidence["directory"]?.DeepClone();
+        environment[Text(names["path"])!] = evidence["path"]?.DeepClone();
+        environment[Text(names["schema"])!] = Schema;
+        return new(copy, project, cwd, directory, file, boundary);
+    }
+
+    private static (decimal Modified, string Name)? Inspect(PinnedFrameSourceRoot? root, string path,
+        (decimal Modified, string Name)? since, CancellationToken token)
+    {
+        try
+        {
+            var found = root?.FindNewestDiagnostic(path, static name => name.EndsWith(".json", OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal), since, MaximumBytes, open: false, token);
+            return found is { } selected ? (selected.Modified, Path.GetFileName(selected.Path)) : null;
+        }
+        catch (Exception failure) when (failure is FileNotFoundException or DirectoryNotFoundException ||
+            failure is IOException { InnerException: Win32Exception { NativeErrorCode: 2 or 3 } }) { return null; }
+    }
+
+    private static int Compare((decimal Modified, string Name) left, (decimal Modified, string Name) right)
+    {
+        int time = left.Modified.CompareTo(right.Modified);
+        return time != 0 ? time : PinnedFrameSourceRoot.CompareDiagnosticNames(left.Name, right.Name);
+    }
+
+    internal static async Task<JsonObject> ObserveAsync(JsonObject probe, string? project,
+        Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver, CancellationToken token,
+        LaunchSource? launch = null)
+    {
+        string? launchDirectory = null;
+        if (launch is not null && probe["wait_json"] is null && probe["poll"] is null)
+        {
+            probe = launch.Apply(probe, token);
+            launchDirectory = launch.WorkingDirectory;
+        }
         bool poll = probe["poll"] is JsonObject;
         var source = poll ? "poll" : "wait_json";
         var sourceId = $"app_diagnostics.{source}";
-        var lookup = await ReadAsync(probe[source]!.AsObject(), project, poll, token).ConfigureAwait(false);
+        var lookup = await ReadAsync(probe[source]!.AsObject(), project, poll, launchDirectory, token).ConfigureAwait(false);
         var declaration = probe;
         JsonObject? freshness = null;
         bool invalid = false;
@@ -147,7 +226,7 @@ internal static class LegacySmokeAppDiagnostics
         return result;
     }
 
-    private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(JsonObject wait, string? project, bool poll, CancellationToken token)
+    private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(JsonObject wait, string? project, bool poll, string? launchDirectory, CancellationToken token)
     {
         string raw = Text(wait["path"])!;
         int timeout = (int?)wait["timeout_ms"] ?? 0;
@@ -167,7 +246,7 @@ internal static class LegacySmokeAppDiagnostics
         var matcher = poll ? DiagnosticPattern(pattern ?? "*.json") : null;
         var missing = since is null ? "diagnostic JSON not observed" : "diagnostic JSON not observed after since cursor";
         string path;
-        try { path = Path.GetFullPath(raw); }
+        try { path = launchDirectory is null ? Path.GetFullPath(raw) : Path.GetFullPath(raw, launchDirectory); }
         catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException)
         { evidence["reason"] = "diagnostic JSON path is invalid"; return (null, evidence); }
         using var root = project is null ? null : PinnedFrameSourceRoot.TryOpen(project);
@@ -185,8 +264,8 @@ internal static class LegacySmokeAppDiagnostics
             evidence["polls"] = ++polls;
             try
             {
-                var selected = poll ? root.OpenNewestDiagnostic(path, matcher!.IsMatch, since, MaximumBytes, token)
-                    : ((FileStream File, string Path, decimal Modified)?)null;
+                var selected = poll ? root.FindNewestDiagnostic(path, matcher!.IsMatch, since, MaximumBytes, open: true, token)
+                    : ((FileStream? File, string Path, decimal Modified)?)null;
                 using var file = poll ? selected?.File : root.OpenFile(path, MaximumBytes);
                 if (file is null) throw new FileNotFoundException(missing);
                 string matchedPath = selected?.Path ?? path;

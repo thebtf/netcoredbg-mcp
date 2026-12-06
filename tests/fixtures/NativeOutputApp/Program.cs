@@ -12,6 +12,24 @@ using var self = Process.GetCurrentProcess();
 using (var receipt = new StreamWriter(new FileStream(prefix + ".identity", FileMode.CreateNew)))
     receipt.WriteLine(FormattableString.Invariant($"{self.Id} {self.StartTime.ToUniversalTime().Ticks - DateTime.UnixEpoch.Ticks}"));
 
+if (Environment.GetEnvironmentVariable("NCD044_PUBLISH_LAUNCH_DIAGNOSTIC") == "1")
+{
+    var advertisedDirectory = Environment.GetEnvironmentVariable("NETCOREDBG_MCP_APP_DIAGNOSTICS_DIR");
+    var advertisedPath = Environment.GetEnvironmentVariable("NETCOREDBG_MCP_APP_DIAGNOSTICS_PATH");
+    var schema = Environment.GetEnvironmentVariable("NETCOREDBG_MCP_APP_DIAGNOSTICS_SCHEMA");
+    if (advertisedDirectory is null || advertisedPath is null || schema != "netcoredbg.runtime_smoke.diagnostics.v1") return 4;
+    var stage = Path.Combine(advertisedDirectory, "live-report.stage");
+    File.WriteAllText(stage, JsonSerializer.Serialize(new
+    {
+        schema, app = new { name = "NativeOutputApp", process_id = self.Id }, status = "PASS",
+        observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new
+        {
+            marker = Guid.NewGuid().ToString("N"), advertisedDirectory, advertisedPath, launchNonce = nonce.ToString("N"),
+        } } },
+    }));
+    File.Move(stage, Path.Combine(advertisedDirectory, "live-report.json"));
+}
+
 var diagnosticPath = Environment.GetEnvironmentVariable("NCD044_DIAGNOSTIC_FILE");
 if (diagnosticPath is not null) WriteDiagnostic(ready: false, self.Id);
 

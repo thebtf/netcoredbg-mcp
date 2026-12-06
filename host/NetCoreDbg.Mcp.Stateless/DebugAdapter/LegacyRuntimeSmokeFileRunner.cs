@@ -46,7 +46,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     private const string BaselineRestoreKind = "fixture.restore";
 
     private abstract record BaselineStep(string Id, string Kind);
-    private sealed record BaselineLaunchStep(string Id, JsonObject Launch) : BaselineStep(Id, BaselineLaunchKind);
+    private sealed record BaselineLaunchStep(string Id, JsonObject Launch, JsonObject? Diagnostics) : BaselineStep(Id, BaselineLaunchKind);
     private sealed record BaselineControlStep(string Id, HeadlessAction Action) : BaselineStep(Id, BaselineControlKind);
     private sealed record BaselineHygieneStep(string Id, LegacySmokeHygiene Hygiene) : BaselineStep(Id, BaselineHygieneKind);
     private sealed record BaselineRestoreStep(string Id, LegacyFixtureRestoreRequest Request) : BaselineStep(Id, BaselineRestoreKind);
@@ -107,9 +107,10 @@ internal static class LegacyRuntimeSmokeFileRunner
         baseline = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
         if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion")) return "unsupported plan field";
-        if (PrepareBaseline(root["baseline"], out baseline) is { } baselineError) return baselineError;
-        if (baseline?.Exists(static step => step is BaselineLaunchStep) == true && root.ContainsKey("diagnostics"))
-            return "baseline launch does not support diagnostic launch metadata";
+        var generatedDiagnostics = root["diagnostics"] is JsonObject diagnostics && diagnostics["app_diagnostics"] is JsonObject app
+            ? app["diagnostic_launch"] as JsonObject : null;
+        if (PrepareBaseline(root["baseline"], generatedDiagnostics, out baseline) is { } baselineError) return baselineError;
+        bool hasLaunchDiagnostics = baseline?.Exists(static step => step is BaselineLaunchStep { Diagnostics: not null }) == true;
         if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
             return "only plan cleanup with up to 16 debug.stop, process.registry.assert_empty, fixture.restore or debug.trace_log.clear steps is supported";
         if (root.TryGetPropertyValue("diagnostics", out var diagnosticMetadata) &&
@@ -119,7 +120,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 {
                     ["diagnostic_launch"] = LegacyRuntimeSmokeValidation.AppDiagnosticsLaunchContract(Text(root["name"]))
                 }
-            }) || !UsesAppDiagnostics(root))) return "only generated diagnostic metadata for an explicit wait_json probe is supported";
+            }) || !UsesAppDiagnostics(root))) return "only generated app diagnostic plan metadata is supported";
         if (root["budgets"] is JsonObject budgets && !Only(budgets, "max_actions", "max_elapsed_seconds")) return "unsupported budget field";
         if (root["generate"] is JsonObject generate && !Only(generate, "template", "matrix", "id_pattern")) return "unsupported generate field";
         foreach (var (item, rendered) in Cases(root, generated))
@@ -153,7 +154,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 {
                     if (++probeCount > 16) return "up to 16 probes per case are supported";
                     if (probeNode is not JsonObject candidate) return "each probe must be an object";
-                    string? reason = UnsupportedProbe(candidate);
+                    string? reason = UnsupportedProbe(candidate, allowLaunchDiagnostics: hasLaunchDiagnostics);
                     if (reason is not null) return reason;
                     if (Text(candidate["kind"]) == "oracle_pack" && candidate["sources"] is JsonArray sources)
                     {
@@ -207,7 +208,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         return null;
     }
 
-    private static string? PrepareBaseline(JsonNode? raw, out List<BaselineStep>? baseline)
+    private static string? PrepareBaseline(JsonNode? raw, JsonObject? fallbackDiagnostics, out List<BaselineStep>? baseline)
     {
         baseline = null;
         if (raw is null or JsonObject { Count: 0 }) return null;
@@ -225,10 +226,22 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 case BaselineLaunchKind:
                     if (launches) return "baseline supports at most one isolated_profile.launch";
-                    if (!Only(step, "id", "kind", "launch")) return "unsupported baseline step field";
+                    if (!Only(step, "id", "kind", "launch", "app_diagnostics")) return "unsupported baseline step field";
                     if (step["launch"] is not JsonObject launch) return "isolated_profile.launch requires a launch object";
                     if (ValidateBaselineLaunch(launch) is { } error) return error;
-                    baseline.Add(new BaselineLaunchStep(id, launch));
+                    JsonObject? diagnostics = fallbackDiagnostics;
+                    if (step["app_diagnostics"] is { } rawDiagnostics)
+                    {
+                        if (rawDiagnostics is not JsonObject diagnostic || !Only(diagnostic, "evidence_dir", "file_name"))
+                            return "unsupported launch app_diagnostics field";
+                        var evidenceDir = Text(diagnostic["evidence_dir"]);
+                        var fileName = Text(diagnostic["file_name"]);
+                        if (diagnostic["evidence_dir"] is not null && !OrdinaryDiagnosticPath(evidenceDir, directory: true) ||
+                            diagnostic["file_name"] is not null && !OrdinaryDiagnosticPath(fileName, directory: false))
+                            return "launch app_diagnostics expects an ordinary project-relative directory and file name";
+                        diagnostics = LegacyRuntimeSmokeValidation.AppDiagnosticsLaunchContract(null, evidenceDir, fileName);
+                    }
+                    baseline.Add(new BaselineLaunchStep(id, launch, diagnostics));
                     launches = true;
                     break;
                 case BaselineControlKind:
@@ -260,6 +273,15 @@ internal static class LegacyRuntimeSmokeFileRunner
 
         static bool Flag(JsonObject step, string key, bool fallback) =>
             step.TryGetPropertyValue(key, out var value) ? LegacyRuntimeSmokeValidation.Truth(value) : fallback;
+    }
+
+    private static bool OrdinaryDiagnosticPath(string? value, bool directory)
+    {
+        if (value is not { Length: <= 4096 }) return false;
+        if (value.Length == 0) return true;
+        var parts = value.Split(['/', '\\']);
+        return (directory || parts.Length == 1) && parts.All(part => part.Length != 0 && part is not "." and not ".." &&
+            part.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.') && !part.EndsWith('.'));
     }
 
     private static string? ValidateBaselineLaunch(JsonObject launch)
@@ -371,10 +393,10 @@ internal static class LegacyRuntimeSmokeFileRunner
             foreach (var item in generated ?? LegacyRuntimeSmokeV2.Generate(root, [])) yield return (item, true);
     }
 
-    private static string? UnsupportedProbe(JsonObject probe, bool oracleSource = false)
+    private static string? UnsupportedProbe(JsonObject probe, bool oracleSource = false, bool allowLaunchDiagnostics = false)
     {
         if (probe["name"] is not null && Text(probe["name"]) is null) return "probe name must be a string";
-        if (Text(probe["kind"]) == "app_diagnostics") return LegacySmokeAppDiagnostics.Unsupported(probe);
+        if (Text(probe["kind"]) == "app_diagnostics") return LegacySmokeAppDiagnostics.Unsupported(probe, allowLaunchDiagnostics);
         if (Text(probe["kind"]) == "debug.tracepoint")
         {
             if (!Only(probe, "kind", "phase", "phases", "name", "file", "line", "expression", "expected_hit_count", "expected_route", "expected", "expect"))
@@ -605,6 +627,8 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 var baselineResult = await ExecuteBaselineAsync(baseline, effect, fixtures, cancellationToken).ConfigureAwait(false);
                 result["baseline"] = baselineResult;
+                if (effect?.DiagnosticLaunch is { } diagnosticLaunch)
+                    result["diagnostic_launch"] = diagnosticLaunch.Contract.DeepClone();
                 if (baselineResult["cleanup"] is JsonObject baselineCleanup && Text(baselineCleanup["status"]) == "FAIL")
                 {
                     cleanup["status"] = "FAIL";
@@ -1020,9 +1044,9 @@ internal static class LegacyRuntimeSmokeFileRunner
             JsonObject data;
             if (step is BaselineLaunchStep launch)
             {
-                (JsonObject? observed, string? error) = effect is { BaselineLaunch: { } execute }
-                    ? await execute(launch.Launch, effect, cancellationToken).ConfigureAwait(false)
-                    : (null, "launch service unavailable");
+                (JsonObject? observed, string? error, LegacySmokeAppDiagnostics.LaunchSource? diagnostics) =
+                    await ExecuteBaselineLaunchAsync(launch, effect, cancellationToken).ConfigureAwait(false);
+                if (observed is not null && diagnostics is not null) effect!.DiagnosticLaunch = diagnostics;
                 data = observed is not null ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = observed }
                     : new JsonObject
                     {
@@ -1032,6 +1056,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("launch") },
                         ["next_step"] = "Connect a service adapter for launch."
                     };
+                if (diagnostics is not null) data["diagnostic_launch"] = diagnostics.Contract.DeepClone();
             }
             else if (step is BaselineControlStep control)
             {
@@ -1073,6 +1098,24 @@ internal static class LegacyRuntimeSmokeFileRunner
             break;
         }
         return result;
+    }
+
+    private static async Task<(JsonObject? Observed, string? Error, LegacySmokeAppDiagnostics.LaunchSource? Diagnostics)>
+        ExecuteBaselineLaunchAsync(BaselineLaunchStep step, LegacyRuntimeSmokeEffect? effect, CancellationToken token)
+    {
+        if (effect?.BaselineLaunch is not { } execute) return (null, "launch service unavailable", null);
+        var launch = step.Launch;
+        LegacySmokeAppDiagnostics.LaunchSource? diagnostics = null;
+        if (step.Diagnostics is { } contract)
+        {
+            if (effect.DiagnosticProjectRoot is not { } project) return (null, "diagnostic launch project root is unavailable", null);
+            launch = launch.DeepClone().AsObject();
+            try { diagnostics = LegacySmokeAppDiagnostics.PrepareLaunch(contract, launch, project, token); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            { return (null, $"diagnostic launch source is unavailable: {error.Message}", null); }
+        }
+        var (observed, failure) = await execute(launch, effect, token).ConfigureAwait(false);
+        return (observed, failure, diagnostics);
     }
 
     private static async Task<JsonObject> RestoreFixtureAsync(FixtureEffects? fixtures, LegacyFixtureRestoreRequest request, bool admit,

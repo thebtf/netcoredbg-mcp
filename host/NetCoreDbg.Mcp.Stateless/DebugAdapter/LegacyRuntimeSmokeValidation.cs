@@ -264,10 +264,10 @@ internal static class LegacyRuntimeSmokeValidation
         if (op == "fixture.restore") Restore(prefix, args, errors);
     }
 
-    internal static JsonObject AppDiagnosticsLaunchContract(string? name)
+    internal static JsonObject AppDiagnosticsLaunchContract(string? name, string? evidenceDirectory = null, string? fileName = null)
     {
         const string baseDir = ".agent/runtime-smoke/app-diagnostics";
-        var directory = baseDir;
+        string directory = string.IsNullOrEmpty(evidenceDirectory) ? baseDir : evidenceDirectory.Replace('\\', '/');
         if (!string.IsNullOrEmpty(name))
         {
             var part = name.Replace('\\', '/').Split('/')[^1];
@@ -281,7 +281,7 @@ internal static class LegacyRuntimeSmokeValidation
             var safe = builder.ToString().Trim('.', '-');
             directory += "/" + (safe.Length == 0 ? "app-diagnostics" : safe);
         }
-        return new JsonObject { ["kind"] = "app_diagnostics", ["schema"] = Diagnostic, ["env_var_names"] = EnvNames(), ["evidence"] = new JsonObject { ["directory"] = directory, ["path"] = directory + "/app-diagnostics.json" }, ["redacted_env_values"] = true };
+        return new JsonObject { ["kind"] = "app_diagnostics", ["schema"] = Diagnostic, ["env_var_names"] = EnvNames(), ["evidence"] = new JsonObject { ["directory"] = directory, ["path"] = directory + "/" + (string.IsNullOrEmpty(fileName) ? "app-diagnostics.json" : fileName) }, ["redacted_env_values"] = true };
     }
     private static JsonObject EnvNames() => new() { ["directory"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_DIR", ["path"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_PATH", ["schema"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_SCHEMA" };
     private static JsonObject Limits() => new() { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 };

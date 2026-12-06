@@ -551,14 +551,14 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
 
   output-stock:
-    name: ${{ inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight' || inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene' || inputs.scope == 'smoke-v1-launch' && 'Installed legacy smoke launch' || inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-app-diagnostics-poll' && 'Diagnostic directory poll' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || (inputs.scope == 'smoke-v1-launch' && inputs.mode != 'preflight'))))
+    name: ${{ inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight' || inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene' || inputs.scope == 'smoke-v1-launch' && 'Installed legacy smoke launch' || inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-launch-diagnostics' && 'Installed launch diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' && 'Diagnostic directory poll' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || ((inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-launch-diagnostics') && inputs.mode != 'preflight'))))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 14
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic' && '["linux-x64"]' || (inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || inputs.scope == 'smoke-baseline-build') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic' && '["linux-x64"]' || (inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-launch-diagnostics') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -587,6 +587,9 @@ jobs:
       - name: Compare selection from an actual diagnostic directory
         if: inputs.scope == 'smoke-app-diagnostics-poll'
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey app-diagnostics-poll
+      - name: Observe the real launch diagnostics publisher in both installed peers
+        if: inputs.scope == 'smoke-launch-diagnostics'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-launch-diagnostics
       - name: Cancel a pending plan and observe only its owned debugger family exit
         if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup'
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-owned-cleanup
@@ -1103,7 +1106,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch|FullyQualifiedName~LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results

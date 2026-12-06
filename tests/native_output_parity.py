@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import asyncio
 import json
 import re
@@ -27,13 +28,14 @@ PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "NativeOutputApp"
 BASELINE_LAUNCH = "smoke-baseline-launch"
 BASELINE_BUILD = "smoke-baseline-build"
+LAUNCH_DIAGNOSTICS = "smoke-launch-diagnostics"
 V1_OUTPUT = "smoke-v1-output"
 V1_LAUNCH = "smoke-v1-launch"
 V1_SCOPE = "smoke-v1-scope"
 V2_PREFLIGHT = "smoke-v2-preflight"
 DIRECTORY_POLL = "app-diagnostics-poll"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
-PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, *PAIRED_MODES)
+PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, LAUNCH_DIAGNOSTICS, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -1468,6 +1470,81 @@ async def exercise_v2_preflight(call, wire, family, workspace, program, evidence
         save(evidence / "v2-preflight-observations.json", proof)
 
 
+async def exercise_launch_diagnostic(call, family, peer, workspace, program, evidence, adapter):
+    project = program.parents[3]
+    nonce = uuid4().hex
+    relative = f"launch-diagnostic-{nonce}"
+    directory = project / relative
+    directory.mkdir()
+    stale, fresh = directory / "older.json", directory / "live-report.json"
+    identity = workspace / f"{nonce}.identity"
+    save(stale, {"schema": SCHEMA, "app": {"name": "StaleApp"}, "status": "PASS", "observations": []})
+    os.utime(stale, ns=(1_700_000_000_000_000_000,) * 2)
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "baseline": {"steps": [{
+        "kind": "isolated_profile.launch", "app_diagnostics": {"evidence_dir": relative}, "launch": {
+            "program": str(program), "cwd": str(project), "pre_build": False,
+            "env": {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce, "NCD044_PUBLISH_LAUNCH_DIAGNOSTIC": "1"},
+        },
+    }]}, "cases": [{"id": "owned-launch-diagnostic", "transitions": [{
+        "action": {"kind": "wait", "idle_ms": 750}, "settle": {"idle_ms": 0}, "probes": [{
+            "kind": "app_diagnostics", "phase": "after", "schema": SCHEMA, "app": {"name": "declared"},
+            "status": "PASS", "observations": [], "redaction": {"omit_fields": ["raw_tree"]},
+            "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32768},
+        }],
+    }]}], "cleanup": {"steps": [{"kind": "debug.stop"}, {"kind": "process.registry.assert_empty"}]}}
+    save(evidence / "launch-diagnostics-plan.json", plan)
+    (evidence / "stale.json").write_bytes(stale.read_bytes())
+    validation = data(await call("runtime_smoke_validate_plan", "launch-diagnostic-validate", plan=plan))
+    require(validation["can_run"] is True and not validation.get("run_id") and not identity.exists() and not fresh.exists(),
+            f"Validation did not admit the original unpublished launch diagnostic: {validation}")
+    family.begin()
+    run = asyncio.create_task(call("run_runtime_smoke", "launch-diagnostic-run", plan=plan))
+    try:
+        async with family.monitor_shutdown():
+            while not fresh.is_file() or not identity.is_file():
+                family.sample(program)
+                require(not run.done(), f"Plan ended before its owned application published: {run.result() if run.done() else ''}")
+                await asyncio.sleep(.025)
+            pid, birth_ticks = map(int, identity.read_text(encoding="utf-8").split())
+            actual = process_observation(family, pid)
+            family.sample(program)
+            (target,) = family.current_targets()
+            (adapter_id,) = family.current_adapters(str(adapter))
+            require(actual["live"] and target[0] == pid and actual["birth"] == target[1]
+                    and abs(actual["birth"] - birth_ticks / 10_000_000) < 1
+                    and {pid, adapter_id[0]}.issubset(peer_descendants(family, peer)),
+                    "The diagnostic publisher was not the original live owned target")
+            published = json.loads(fresh.read_bytes())
+            save(evidence / "fresh.json", published)
+            result = data(await run)
+            (case,) = result["cases"]
+            (transition,) = case["transitions"]
+            (probe,) = transition["probes"]["after"]
+            value = probe["value"]
+            source = value["poll"]
+            advertised = f"{relative}/app-diagnostics.json"
+            publication = published["observations"][0]["value"]
+            require(result["status"] == probe["status"] == "PASS" and value["observations"] == published["observations"]
+                    and published["app"]["process_id"] == pid and publication["advertisedPath"] == advertised
+                    and publication["advertisedDirectory"] == relative and publication["launchNonce"] == nonce
+                    and result["diagnostic_launch"]["evidence"]["path"] == advertised
+                    and source["observed"] is True and source["matched_path"] == str(fresh.resolve())
+                    and source["since"] == {"name": stale.name, "mtime_ns": stale.stat().st_mtime_ns}
+                    and value["freshness"]["status"] == "PASS", "Launch did not return the original fresh application diagnostic")
+            require(result["cleanup"]["status"] == "PASS" and result["cleanup"]["process_registry_after"] == 0
+                    and not identity.with_suffix(".after").exists(), "The original plan reported incomplete cleanup or target release")
+            async with asyncio.timeout(5):
+                while any((row := process_observation(family, pid))["live"] and row["birth"] == birth
+                          for pid, birth in (target, adapter_id)):
+                    await asyncio.sleep(.035)
+            return {"target": target, "adapter": adapter_id, "fixtureTicks": birth_ticks,
+                    "live": actual, "result": result, "marker": publication["marker"]}
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+
 async def exercise(wire, family, workspace: Path, program: Path | None, side, evidence, journey, *, adapter, environment,
                    mode=None, diagnostic=False, neighbor_program=None):
     ids = count(1)
@@ -1478,6 +1555,8 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
     if journey == DIRECTORY_POLL:
         return await exercise_directory_poll(call, workspace / "project", evidence)
     assert program is not None
+    if journey == LAUNCH_DIAGNOSTICS:
+        return await exercise_launch_diagnostic(call, family, wire.process, workspace, program, evidence, adapter)
     if journey in (BASELINE_LAUNCH, BASELINE_BUILD):
         proof = await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence, adapter,
                                                environment, mode, neighbor_program=neighbor_program)
@@ -1725,7 +1804,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
     with (out / "stderr.log").open("xb") as err:
         peer = await asyncio.create_subprocess_exec(
             *command,
-            cwd=cwd,
+            cwd=project if journey == LAUNCH_DIAGNOSTICS else cwd,
             env={**environment, "NETCOREDBG_PATH": str(adapter)},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,

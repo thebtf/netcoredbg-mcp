@@ -4220,6 +4220,7 @@ internal static partial class Program
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
                 FixtureProjectRoot = fixtureProjectRoot,
+                DiagnosticProjectRoot = projectRoot,
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
                     ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry(), () => cleanup!.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
@@ -4799,7 +4800,8 @@ internal static partial class Program
             return (probe, token) => (string?)probe["kind"] switch
             {
                 "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
-                    (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken), token),
+                    (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken),
+                    token, effect?.DiagnosticLaunch),
                 "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe, generation, sessionId, owner, effect, token),
                 _ => ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token),
             };

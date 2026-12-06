@@ -60,8 +60,8 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             : OpenDarwinSource(relative);
     }
 
-    internal (FileStream File, string Path, decimal Modified)? OpenNewestDiagnostic(string full, Func<string, bool> matches,
-        (decimal Modified, string Name)? since, int maximumBytes, CancellationToken token)
+    internal (FileStream? File, string Path, decimal Modified)? FindNewestDiagnostic(string full, Func<string, bool> matches,
+        (decimal Modified, string Name)? since, int maximumBytes, bool open, CancellationToken token)
     {
         full = Path.TrimEndingDirectorySeparator(full);
         SafeFileHandle? folder = null;
@@ -128,6 +128,7 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
                 if (OperatingSystem.IsWindows()) NativeShimStage.VerifyDiagnosticDirectoryIdentity(folder, current);
                 else LinuxRegularJsonFile.VerifyDiagnosticDirectoryIdentity(folder, current);
             }
+            if (!open) return (null, Path.Combine(parent, selected.Name), selected.Modified);
             var file = OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedDiagnosticFile(directory, selectedEntry, winner)
                 : LinuxRegularJsonFile.OpenPinnedDiagnosticFile(winner, selectedEntry, maximumBytes);
             try
@@ -149,7 +150,12 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
         ? LinuxRegularJsonFile.DiagnosticWriteNanoseconds(file)
         : ((decimal)File.GetLastWriteTimeUtc(file).Ticks - DateTime.UnixEpoch.Ticks) * 100;
 
-    private static int CompareDiagnosticNames(string left, string right)
+    internal void RequireDiagnosticPathWithinProject(string full)
+    {
+        if (full != prefix[..^1]) _ = RelativeWorkspacePath(full);
+    }
+
+    internal static int CompareDiagnosticNames(string left, string right)
     {
         var a = left.EnumerateRunes();
         var b = right.EnumerateRunes();

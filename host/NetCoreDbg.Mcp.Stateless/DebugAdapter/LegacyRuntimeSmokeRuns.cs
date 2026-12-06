@@ -25,6 +25,8 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? BaselineHygiene { get; init; }
     internal bool BaselineCleanupUnconfirmed { get; set; }
     internal string? FixtureProjectRoot { get; init; }
+    internal string? DiagnosticProjectRoot { get; init; }
+    internal LegacySmokeAppDiagnostics.LaunchSource? DiagnosticLaunch { get; set; }
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
     internal LegacySmokeV1Scope? V1 { get; init; }
