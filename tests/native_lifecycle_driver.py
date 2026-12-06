@@ -49,6 +49,7 @@ from .installed_python_reference import (
 )
 from .installed_reference_consumer import require
 from .native_lifecycle_launch import (
+    ATTACH_RETRY_WITNESS,
     JOURNEYS,
     LAUNCH_OPTIONS,
     MUX_OTHER,
@@ -719,6 +720,10 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
                     observed["attach"]["targetExit"] == {"code": 0, "forcedByObserver": False} and
                     all(f"witnesses/{witness}/sample-{number}.json" in record["evidence"]
                         for number in (1, 2, 3)), "the passive attach witnesses are incomplete")
+            if record["label"] == "candidate" and record["identity"]["platform"] == "linux-x64":
+                require(all(f"witnesses/{witness}/{name}" in record["evidence"]
+                            for name in ("sample-4.json", ATTACH_RETRY_WITNESS)),
+                        "the retained attach retry witnesses are incomplete")
         elif scope == "owner-tools":
             owner_tools = observed["ownerTools"]
             require(owner_tools["targetExitedBeforeEof"] is True and
@@ -1190,7 +1195,7 @@ def run_owned(
         )
         require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
         entries = {"candidate": executable, "reference": reference}
-        if args.journey in (COMPOUND, SHIM_ALTERNATE, STEALTH):
+        if args.journey in (COMPOUND, SHIM_ALTERNATE, STEALTH, "attach"):
             hashes["referenceEntrySha256"] = pair.sha256(reference)
         if args.journey == STEALTH:
             adapter = load_adapter("stock", checkout, work, args.platform, hashes)
@@ -1217,19 +1222,20 @@ def run_owned(
         identity = {**stamp, **hashes}
         pair.save(archive / "identity.json", identity)
         planned = plans(entries, work, args.journey, shim_inputs=shim_inputs)
+        retain_capture = args.journey in (SHIM_ALTERNATE, "attach")
         records = run_sides(
             planned,
             platform_key=args.platform,
             adapter=adapter,
             program=program,
             source_sha=args.source_sha,
-            identity=identity if shim_inputs is not None else hashes,
+            identity=identity if retain_capture else hashes,
             checkout=checkout,
             logs=logs,
             archive=archive,
         )
         for label, record in records.items():
-            if shim_inputs is not None:
+            if retain_capture:
                 retain_compound_capture(args.journey, planned[label], archive, record)
             pair.save(archive / "sides" / f"{label}.json", record)
         summary = summarize(stamp, hashes, records)

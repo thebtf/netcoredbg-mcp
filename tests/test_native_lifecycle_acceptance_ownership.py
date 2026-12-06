@@ -115,7 +115,7 @@ def test_current_linux_attach_cannot_reuse_historical_gap(monkeypatch):
         ownership._attach(capture)
 
 
-def _retry_source(mutation):
+def _retry_source(mutation, *, rotated):
     stage = json.loads((mutation.raw / "observation.json").read_bytes())["attach"]
     target = stage["target"]["pid"]
     adapter = stage["adapter"]["pid"]
@@ -137,13 +137,18 @@ def _retry_source(mutation):
         marker = "ncd037-stage-cleanup-marker"
         original = {f"clr-debug-pipe-{target}-54321-{end}": file(inode, 0o010600, 2 if first else 1)
                     for inode, end in enumerate(("in", "out"), 1)}
+        pinned = {name: row.copy() for name, row in original.items()}
+        if rotated and not first:
+            for name, row in original.items():
+                row["inode"] += 100
+                pinned[name]["links"] = 0
         adapter_fifos = {f"clr-debug-pipe-{adapter}-54346-{end}": file(inode, 0o010700, 1)
                          for inode, end in enumerate(("in", "out"), 6)}
         resources[phase] = {"stage": file(3, 0o040700, 0 if last else 2),
                             "lease": file(4, 0o040700, 2 if first else 0),
                             "marker": {**file(5, 0o100600, 0 if marker_removed else 1), "size": 0},
                             "stageEntries": [marker, "netcoredbg"] if first else [] if marker_removed else [marker],
-                            "originals": original, "leased": {**original, **adapter_fifos} if first else {},
+                            "originals": original, "pinnedOriginals": pinned, "leased": {**original, **adapter_fifos} if first else {},
                             "adapterLive": first}
     failure = {"state": "unknown", "error": ownership.ATTACH_RETAINED_ERROR}
     denial = {"state": "unknown", "error": "Debug session is owned by another agent."}
@@ -175,7 +180,10 @@ def _retry_source(mutation):
 
 
 @pytest.mark.parametrize("defect, error", [
-    (None, None), ("different-inode", "FIFO identity"), ("different-device", "FIFO identity"),
+    (None, None), ("rotated", None), ("different-inode", "FIFO identity"), ("different-device", "FIFO identity"),
+    ("unpinned-start", "FIFO identity"), ("old-linked", "FIFO identity"), ("wrong-owner", "FIFO identity"),
+    ("aliased-new-fifo", "FIFO identity"), ("alias-to-adapter", "FIFO identity"),
+    ("replaced-after-foreign", "FIFO identity"),
     ("missing-marker", "marker"), ("replaced-marker", "marker"), ("stage-survived", "stage"),
     ("stage-gone-before-retry", "stage"), ("lease-survived", "lease"), ("adapter-stayed-live", "adapter did not exit"),
     ("same-mux", "mux identity"), ("duplicate-retry-id", "retry IDs"),
@@ -188,7 +196,8 @@ def _retry_source(mutation):
 ])
 def test_installed_linux_retry_replays_original_mcp_clr_and_resource_evidence(monkeypatch, defect, error):
     original, identity, mutation = _current_attach(monkeypatch)
-    _retry_source(mutation)
+    _retry_source(mutation, rotated=defect in {"rotated", "old-linked", "wrong-owner", "aliased-new-fifo",
+                                               "alias-to-adapter", "replaced-after-foreign"})
     if defect == "same-mux":
         def use_owner(frames):
             next(f for f in frames if f.get("id") == 7 and f["direction"] == "sent")["params"]["_meta"]["muxSessionId"] = "agent-A"
@@ -206,12 +215,28 @@ def test_installed_linux_retry_replays_original_mcp_clr_and_resource_evidence(mo
             retry["afterFailedStop"]["debuggerAttached"] = True
             mutation.replace("witnesses/attach-oracle/sample-3.json", retry["afterFailedStop"])
         mutation.replace_stage("attach", still_debugged)
-    elif defect is not None:
+    elif error is not None:
         def change_resource(resources):
             failed = resources["afterFailure"]
             original_fifo = next(iter(failed["originals"].values()))
             if defect in ("different-inode", "different-device", "missing-original"):
                 original_fifo["device" if defect == "different-device" else "inode"] += 100
+            elif defect == "unpinned-start":
+                next(iter(resources["beforeStop"]["pinnedOriginals"].values()))["inode"] += 100
+            elif defect == "old-linked":
+                next(iter(failed["pinnedOriginals"].values()))["links"] = 1
+            elif defect == "wrong-owner":
+                original_fifo["uid"] += 1
+            elif defect == "aliased-new-fifo":
+                first, second = failed["originals"].values()
+                first["inode"] = second["inode"]
+            elif defect == "alias-to-adapter":
+                before = resources["beforeStop"]
+                adapter_fifo = next(row for name, row in before["leased"].items() if name not in before["originals"])
+                original_fifo["inode"] = adapter_fifo["inode"]
+            elif defect == "replaced-after-foreign":
+                first, second = resources["beforeRetry"]["originals"].values()
+                first["inode"], second["inode"] = second["inode"], first["inode"]
             elif defect == "missing-marker":
                 failed["stageEntries"] = []
             elif defect == "replaced-marker":

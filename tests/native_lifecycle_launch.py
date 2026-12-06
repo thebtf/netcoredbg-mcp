@@ -2194,19 +2194,36 @@ def require_retry_snapshot(resources: dict, phase: str) -> None:
         return (type(info["device"]) is int and info["device"] >= 0 and
                 type(info["inode"]) is int and info["inode"] > 0)
 
-    require(set(before["originals"]) == names == set(current["originals"]),
-            "Retry must observe both original target CLR FIFO names")
     initial = phase == "beforeStop"
     retried = phase == "afterRetry"
     marker_removed = phase in ("beforeRetry", "afterRetry")
-    for name in names:
-        original = before["originals"][name]
-        require(real_inode(original) and original["device"] == before["lease"]["device"] and
-                original["uid"] == uid and original["mode"] in (stat.S_IFIFO | 0o600, stat.S_IFIFO | 0o700) and
-                original["links"] == 2 and current["originals"][name] == {**original, "links": 2 if initial else 1},
-                "Original CLR FIFO identity or 2-to-1 link count changed")
-    require(len({(item["device"], item["inode"]) for item in before["originals"].values()}) == 2,
-            "Both original CLR FIFOs identify the same inode")
+    original = before["originals"]
+    named = current["originals"]
+    pinned_originals = current.get("pinnedOriginals", {})
+    require(set(original) == names == set(named) == set(pinned_originals),
+            "Retry FIFO identity requires both target paths and both pinned originals")
+    require(all(real_inode(row) and row["device"] == before["lease"]["device"] and
+                row["uid"] == uid and row["mode"] in (stat.S_IFIFO | 0o600, stat.S_IFIFO | 0o700) and
+                row["links"] == 2 for row in original.values()) and
+            len({row["inode"] for row in original.values()}) == 2,
+            "Original CLR FIFO identity or initial two-link count is invalid")
+    if initial:
+        require(pinned_originals == original, "Pinned CLR FIFO identity differs from the initial target paths")
+    elif phase == "afterFailure":
+        single_links = {name: {**row, "links": 1} for name, row in original.items()}
+        stable = named == single_links and pinned_originals == single_links
+        rotated = (
+            pinned_originals == {name: {**row, "links": 0} for name, row in original.items()} and
+            all(real_inode(row) and row == {**single_links[name], "inode": row["inode"]}
+                for name, row in named.items()) and
+            len({row["inode"] for row in named.values()}) == 2 and
+            {row["inode"] for row in named.values()}.isdisjoint(row["inode"] for row in before["leased"].values())
+        )
+        require(stable or rotated, "Post-detach CLR FIFO identity must be a stable or fully rotated pair")
+    else:
+        detached = resources["afterFailure"]
+        require(named == detached["originals"] and pinned_originals == detached["pinnedOriginals"],
+                "Post-detach CLR FIFO identity changed during the cleanup retry")
     leased = current["leased"]
     if initial:
         require({name: leased.get(name) for name in names} == before["originals"],
@@ -2325,6 +2342,8 @@ async def linux_attach_retry(
             verify_entry(stage_handle, ATTACH_RETRY_MARKER, marker)
             os.unlink(ATTACH_RETRY_MARKER, dir_fd=stage_handle)
 
+        original_handles = {}
+
         def snapshot(phase):
             initial = phase == "beforeStop"
             final = phase == "afterRetry"
@@ -2341,6 +2360,7 @@ async def linux_attach_retry(
                 "marker": {**retry_stat(pinned_marker), "size": pinned_marker.st_size},
                 "originals": {name: retry_stat(os.stat(name, dir_fd=temp_handle, follow_symlinks=False))
                               for name in fifo_names},
+                "pinnedOriginals": {name: retry_stat(os.fstat(handle)) for name, handle in original_handles.items()},
                 "leased": {name: retry_stat(os.stat(name, dir_fd=lease_handle, follow_symlinks=False))
                            for name in os.listdir(lease_handle)} if initial else {},
                 "adapterLive": live(*adapter_id) is not None,
@@ -2351,6 +2371,10 @@ async def linux_attach_retry(
                     "A second adapter was observed in the original MCP peer's process tree")
 
         try:
+            for name in fifo_names:
+                handle = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=temp_handle)
+                stack.callback(os.close, handle)
+                original_handles[name] = handle
             snapshot("beforeStop")
             ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("adapter", adapter),
                         ports.owner("external", incarnation)], owned, live)
@@ -2359,12 +2383,13 @@ async def linux_attach_retry(
             retry["failedStopReply"] = failure[1]
             require(refusal_of(*failure) == ATTACH_RETAINED_ERROR and state_event(failure[1]) == "unknown",
                     "The blocked stage removal did not retain the original attach owner")
-            snapshot("afterFailure")
-            ports.snapshot(custody, "afterFailedStop", live)
             retry["afterFailedStop"] = await sample_sibling(directory, 3, incarnation)
             require(managed_attachment_transition(result["before"], result["duringAttach"], retry["afterFailedStop"],
                                                    incarnation) == "observed-detached",
                     "The original fixture did not prove CLR detach before the cleanup retry")
+            require(live(*adapter_id) is None, "Exact stock adapter did not exit before the retry")
+            snapshot("afterFailure")
+            ports.snapshot(custody, "afterFailedStop", live)
             foreign = await stop("foreignStopRequestId", MUX_OTHER)
             retry["foreignStopReply"] = foreign[1]
             require_mux_refusal("stop_debug", foreign[1], MUX_OWNER)
