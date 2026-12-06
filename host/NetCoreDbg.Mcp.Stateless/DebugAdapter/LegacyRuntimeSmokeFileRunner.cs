@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file sources. file.json, debug.tracepoint, process.metric and file-backed oracle_pack support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file and output sources. file.json, debug.tracepoint, process.metric and file-only oracle_pack support before and after phases; probes using output and debug.evaluate are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
@@ -161,7 +161,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             foreach (var item in generated ?? LegacyRuntimeSmokeV2.Generate(root, [])) yield return (item, true);
     }
 
-    private static string? UnsupportedProbe(JsonObject probe)
+    private static string? UnsupportedProbe(JsonObject probe, bool oracleSource = false)
     {
         if (probe["name"] is not null && Text(probe["name"]) is null) return "probe name must be a string";
         if (Text(probe["kind"]) == "debug.tracepoint")
@@ -181,12 +181,15 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (Text(probe["id"]) is not { Length: > 0 and <= 4096 }) return "oracle_pack requires a bounded ID";
             if (probe["sources"] is JsonArray sources)
             {
-                if (sources.Count > 16) return "oracle_pack has too many file sources";
+                if (sources.Count > 16) return "oracle_pack has too many sources";
+                bool observesBefore = LegacyRuntimeSmokeV2.RunsInPhase(probe, "before");
                 foreach (var source in sources)
                 {
                     if (source is not JsonObject entry || entry["probe"] is not JsonObject input
-                        || Text(input["kind"]) != "file.json") return "native oracle_pack requires file.json sources";
-                    if (UnsupportedProbe(input) is { } reason) return reason;
+                        || Text(input["kind"]) != "file.json" && !IsOutputProbe(input))
+                        return "native oracle_pack requires file.json, output.since or output.field sources";
+                    if (observesBefore && IsOutputProbe(input)) return "oracle_pack output sources are after-only";
+                    if (UnsupportedProbe(input, oracleSource: true) is { } reason) return reason;
                 }
             }
             return null;
@@ -196,7 +199,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (!Only(probe, "kind", "phase", "phases", "name", "pid", "process_id")) return "unsupported process.metric field";
             return TryMetricPid(probe, out _) ? null : "process.metric requires a positive PID if one is supplied";
         }
-        if (Text(probe["kind"]) != "file.json" && Text(probe["phase"]) != "after")
+        if (!oracleSource && Text(probe["kind"]) != "file.json" && Text(probe["phase"]) != "after")
             return "only file.json, debug.tracepoint and process.metric support before-phase observation";
         if (Text(probe["kind"]) == "output.since")
         {
@@ -281,7 +284,14 @@ internal static class LegacyRuntimeSmokeFileRunner
                         foreach (var probe in probes.OfType<JsonObject>()) yield return probe;
     }
 
-    internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
+    private static bool IsOutputProbe(JsonObject probe) => Text(probe["kind"]) is "output.since" or "output.field";
+
+    private static IEnumerable<JsonObject> OracleSources(JsonObject probe) =>
+        probe["sources"] is JsonArray sources ? sources.OfType<JsonObject>() : [];
+
+    internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe =>
+        IsOutputProbe(probe) || Text(probe["kind"]) == "oracle_pack" &&
+        OracleSources(probe).Any(entry => entry["probe"] is JsonObject input && IsOutputProbe(input)));
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
     internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
@@ -450,9 +460,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 }
                                 else if (kind == "oracle_pack")
                                 {
-                                    if (OperatingSystem.IsLinux() && probe["sources"] is JsonArray { Count: > 0 })
+                                    if (OperatingSystem.IsLinux() && OracleSources(probe).Any(entry => Text(entry["probe"]?["kind"]) == "file.json"))
                                         fileObservation ??= new LinuxFileObservationSession();
-                                    observation = await ObserveOraclePackAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                                    observation = await ObserveOraclePackAsync(probe, fileObservation, probeObserver, executionToken).ConfigureAwait(false);
                                 }
                                 else if (kind == "debug.tracepoint" && tracepoints is not null)
                                     observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
@@ -462,7 +472,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 else
                                 {
                                     observation = probeObserver is null || kind == "debug.tracepoint"
-                                        ? new JsonObject { ["name"] = Text(probe["name"]) ?? kind, ["kind"] = kind, ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
+                                        ? MissingObserver(probe, kind)
                                         : await probeObserver(probe, executionToken).ConfigureAwait(false);
                                 }
                                 if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
@@ -890,8 +900,13 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
+    private static JsonObject MissingObserver(JsonObject probe, string kind) => new()
+    {
+        ["name"] = Text(probe["name"]) ?? kind, ["kind"] = kind, ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable"
+    };
+
     private static async Task<JsonObject> ObserveOraclePackAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
-        CancellationToken cancellationToken)
+        Func<JsonObject, CancellationToken, Task<JsonObject>>? probeObserver, CancellationToken cancellationToken)
     {
         const string kind = "oracle_pack";
         const string disagreement = "DISAGREEING_SOURCES";
@@ -905,10 +920,17 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var input = entry["probe"]!.AsObject();
-                var observation = await ObserveAsync(input, fileObservation, cancellationToken).ConfigureAwait(false);
+                string sourceKind = Text(input["kind"])!;
+                JsonObject observation;
+                if (sourceKind == "file.json")
+                    observation = await ObserveAsync(input, fileObservation, cancellationToken).ConfigureAwait(false);
+                else if (probeObserver is not null)
+                    observation = await probeObserver(input, cancellationToken).ConfigureAwait(false);
+                else
+                    observation = MissingObserver(input, sourceKind);
                 string current = Text(observation["status"])!;
                 string id = Text(entry["id"])!;
-                var source = new JsonObject { ["id"] = id, ["kind"] = "file.json", ["status"] = current };
+                var source = new JsonObject { ["id"] = id, ["kind"] = sourceKind, ["status"] = current };
                 if (observation.TryGetPropertyValue("value", out var selected))
                 {
                     if (current == "PASS") comparable.Add(id, selected);
@@ -924,7 +946,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 };
                 var provenance = new JsonObject
                 {
-                    ["id"] = id, ["kind"] = "file.json", ["status"] = current, ["classification"] = classification
+                    ["id"] = id, ["kind"] = sourceKind, ["status"] = current, ["classification"] = classification
                 };
                 foreach (string field in new[] { "reason", "evidence_ref" })
                     if (Text(observation[field]) is { Length: > 0 } text)

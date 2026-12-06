@@ -1745,6 +1745,12 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal("PASS", (string?)counted["data"]?["status"]);
             var value = counted["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["sources"]?[1]?["value"];
             Assert.Equal(1, (int?)value?["matched_line_count"]);
+
+            var before = Args();
+            before["plan"]!["cases"]![0]!["transitions"]![0]!["probes"]![0]!["phase"] = "before";
+            var unsupported = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", before, "oracle-output-before", owner));
+            Assert.False((bool?)unsupported["data"]?["can_run"]);
+            Assert.Equal("oracle_pack output sources are after-only", (string?)unsupported["data"]?["reason"]);
         }
         finally
         {

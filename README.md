@@ -1523,11 +1523,12 @@ JSON or YAML file.
 
 Supported probes are `file.json`, `output.since`, `output.field`,
 `debug.evaluate`, `debug.tracepoint`, `process.metric`, and `oracle_pack` with
-`file.json` sources. Each source counts toward the case's probe limit. The file,
-tracepoint, process-metric, and file-backed oracle probes support before and
-after phases. The other probes are after-only. An ordinary probe failure does
-not skip the remaining probes in that transition. When outcomes differ, `FAIL` takes precedence over `BLOCKED` and
-`IMPASSE`. A failed transition or an exhausted budget stops subsequent transitions
+`file.json`, `output.field`, or `output.since` sources. Each source counts
+toward the case's probe limit. File probes, tracepoints, process metrics, and
+oracle packs with only file sources support before and after phases. Output
+probes, oracle packs with output sources, and evaluation probes are after-only.
+An ordinary probe failure does not skip the remaining probes in that transition.
+When outcomes differ, `FAIL` takes precedence over `BLOCKED` and `IMPASSE`. A failed transition or an exhausted budget stops subsequent transitions
 and retains the observations already made. An unknown evaluation outcome stops
 later probes and reports `IMPASSE`. Cleanup can remove tracepoints created by the
 case.
