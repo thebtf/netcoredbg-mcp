@@ -45,6 +45,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-output-oracle' && 'Installed mixed output oracle / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-oracle' && 'Installed file oracle pack / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-transitions' && 'Installed ordered smoke transitions / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
@@ -134,6 +135,7 @@ on:
             smoke-state-matrix,
             smoke-transitions,
             smoke-file-oracle,
+            smoke-output-oracle,
             smoke-file-phases,
             smoke-cancel,
             smoke-tracepoint,
@@ -519,8 +521,8 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
 
   output-stock:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')
+    name: ${{ inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && inputs.scope == 'smoke-output-oracle'))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 14
     strategy:
@@ -544,7 +546,20 @@ jobs:
       - name: Install external observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe stock output and checkpoint boundaries
+        if: inputs.scope != 'smoke-output-oracle'
         run: python -m tests.native_output_parity ${{ matrix.platform }}
+      - name: Compare file and owned debugger output through the installed MCP peers
+        if: inputs.scope == 'smoke-output-oracle'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --smoke-oracle
+      - name: Check mixed oracle and owned output under controlled DAP
+        if: always() && inputs.scope == 'smoke-output-oracle'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_OraclePack|FullyQualifiedName~LegacyRuntimeSmoke_Output'
+          --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
+          --logger 'trx;LogFileName=mixed-oracle.trx'
       - name: Check controlled diagnostic categories and owner interruption
         if: inputs.scope == 'qualification'
         shell: pwsh
@@ -587,7 +602,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && (inputs.scope != 'qualification' || steps.output-archive.outcome != 'success')
         with:
-          name: diagnostic-NCD-042-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 

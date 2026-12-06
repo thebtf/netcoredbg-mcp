@@ -5,6 +5,7 @@ from .native_output_parity import (
     require_bound_status,
     require_full_clear,
     require_limited_search,
+    require_mixed_oracle,
     require_retired_checkpoint,
 )
 
@@ -52,3 +53,25 @@ def test_checkpoint_failure_needs_the_actual_forbidden_marker():
             "FAIL",
             BEFORE,
         )
+
+
+def test_mixed_oracle_disagreement_rejects_relabelled_file_value_as_output():
+    files = {"file": "different", "output": "live-output"}
+    sources = [
+        {"id": "file", "kind": "file.json", "status": "PASS", "value": files["file"]},
+        {"id": "output", "kind": "output.field", "status": "PASS", "value": files["output"]},
+    ]
+    manifest = [{"id": row["id"], "kind": row["kind"], "classification": "DISAGREEING_SOURCES"} for row in sources]
+    probe = {
+        "status": "BLOCKED", "classification": "DISAGREEING_SOURCES", "reason": "DISAGREEING_SOURCES",
+        "evidence_ref": "diagnostic:oracle_pack:mixed-output",
+        "requested": {"source_values": files},
+        "value": {"sources": sources, "manifest": {"sources": manifest}, "source_values": files},
+    }
+    result = {"status": "BLOCKED", "cleanup": {"status": "PASS"}, "cases": [
+        {"id": "mixed-output", "transitions": [{"probes": {"after": [probe]}}]}
+    ]}
+    require_mixed_oracle(result, files["file"], files["output"], "output.field")
+    sources[1]["value"] = files["file"]
+    with pytest.raises(ValueError, match="written file and owned output"):
+        require_mixed_oracle(result, files["file"], files["output"], "output.field")

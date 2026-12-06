@@ -77,7 +77,79 @@ def require_retired_checkpoint(body, side):
         )
 
 
-async def exercise(wire, family, workspace: Path, program: Path, side):
+def require_mixed_oracle(result, file_value, output_value, kind):
+    status = "PASS" if file_value == output_value else "BLOCKED"
+    (case,) = result["cases"]
+    (transition,) = case["transitions"]
+    (probe,) = transition["probes"]["after"]
+    require(
+        result["status"] == probe["status"] == status
+        and result["cleanup"]["status"] == "PASS"
+        and case["id"] == "mixed-output"
+        and probe["evidence_ref"] == "diagnostic:oracle_pack:mixed-output",
+        "Wrong mixed-oracle result or cleanup",
+    )
+    sources = probe["value"]["sources"]
+    require(
+        [(row["id"], row["kind"], row["value"], row["status"]) for row in sources]
+        == [("file", "file.json", file_value, "PASS"), ("output", kind, output_value, "PASS")],
+        "Oracle did not retain the values from the written file and owned output",
+    )
+    classification = "ORACLE_SOURCE_PASS" if status == "PASS" else "DISAGREEING_SOURCES"
+    manifest = probe["value"]["manifest"]["sources"]
+    require(
+        [(row["id"], row["kind"], row["classification"]) for row in manifest]
+        == [("file", "file.json", classification), ("output", kind, classification)],
+        "Wrong mixed-oracle source provenance",
+    )
+    if status == "BLOCKED":
+        values = {"file": file_value, "output": output_value}
+        require(
+            probe["classification"] == probe["reason"] == "DISAGREEING_SOURCES"
+            and probe["requested"]["source_values"] == probe["value"]["source_values"] == values,
+            "Disagreement did not retain the two original values",
+        )
+    else:
+        require("source_values" not in probe["value"], "Agreeing sources reported disagreement")
+
+
+async def exercise_output_oracle(call, project, evidence, nonce):
+    field = {"kind": "output.field", "checkpoint": "middle", "source": "oracle", "reason": "ready", "field": "marker"}
+    since = {"kind": "output.since", "checkpoint": "middle", "required": ["NCD042 after barrier"], "regex": False}
+    count = {"matched_line_count": 1, "missing_required": [], "forbidden_matches": []}
+    for mode, file_value, output_value, output in (
+        ("field-agree", nonce, nonce, field),
+        ("field-disagree", f"different-{nonce}", nonce, field),
+        ("count-agree", count, count, since),
+    ):
+        path = project / f"{nonce}-{mode}.json"
+        save(path, {"value": file_value})
+        (evidence / f"{mode}-file.json").write_bytes(path.read_bytes())
+        probe = {"kind": "oracle_pack", "schema": "netcoredbg.runtime_smoke.diagnostics.v1", "phase": "after",
+                 "id": "mixed-output", "status": "PASS", "checks": [],
+                 "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32_768},
+                 "sources": [{"id": "file", "probe": {"kind": "file.json", "path": str(path), "jsonpath": "$.value"}},
+                             {"id": "output", "probe": output}]}
+        plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "mixed-output", "transitions": [
+            {"id": "observe", "settle": {"idle_ms": 0}, "probes": [probe]}
+        ]}]}
+        save(evidence / f"{mode}-plan.json", plan)
+        if mode == "field-disagree":
+            admission = data(await call("runtime_smoke_run_plan", mode, plan=plan))
+            run_id = admission["run_id"]
+            async with asyncio.timeout(8):
+                while True:
+                    result = data(await call("runtime_smoke_get_result", "mixed-result", run_id=run_id))
+                    require(result["run_id"] == run_id, "A different oracle run was returned")
+                    if result["final"]:
+                        break
+                    await asyncio.sleep(.035)
+        else:
+            result = data(await call("run_runtime_smoke", mode, plan=plan))
+        require_mixed_oracle(result, file_value, output_value, output["kind"])
+
+
+async def exercise(wire, family, workspace: Path, program: Path, side, oracle_evidence=None):
     ids = count(1)
     nonce = uuid4().hex
     identity = workspace / f"{nonce}.identity"
@@ -106,7 +178,8 @@ async def exercise(wire, family, workspace: Path, program: Path, side):
             cwd=str(program.parent),
             pre_build=False,
             stop_at_entry=False,
-            env={"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce},
+            env={"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce,
+                 "NCD042_SMOKE_ORACLE": "1" if oracle_evidence is not None else "0"},
         )
     )
     require(started.get("success") is True, "Could not launch the isolated output fixture")
@@ -144,7 +217,12 @@ async def exercise(wire, family, workspace: Path, program: Path, side):
         *(f"NCD042 sample-{i:02} Σ" for i in range(1, 53)),
         "NCD042 after barrier",
     ]
+    if oracle_evidence is not None:
+        expected.insert(-1, f"source=oracle reason=ready marker={nonce}")
     require(stdout == expected, "Wrong real stdout ordering")
+    if oracle_evidence is not None:
+        await exercise_output_oracle(call, program.parents[3], oracle_evidence, nonce)
+        return await stop_output_fixture(call, family, target, ticks, nonce)
     for lines, selected in ((50, stdout[-50:]), (0, stdout), (-2, stdout[2:]), (-1000, [])):
         args = {} if lines == 50 else {"lines": lines}
         result = data(await call("get_output_tail", f"tail-{lines}", category="stdout", **args))
@@ -227,6 +305,11 @@ async def exercise(wire, family, workspace: Path, program: Path, side):
         ),
         "FAIL",
     )
+    return await stop_output_fixture(call, family, target, ticks, nonce)
+
+
+async def stop_output_fixture(call, family, target, ticks, nonce):
+    pid = target[0]
     async with family.monitor_shutdown():
         live = family.process(pid)
         require(
@@ -258,7 +341,7 @@ async def exercise(wire, family, workspace: Path, program: Path, side):
     }
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program):
+async def observe(side, entry, adapter, environment, cwd, out, program, *, smoke_oracle=False):
     family = Family()
     out.mkdir()
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
@@ -283,7 +366,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program):
             require(init.get("protocolVersion") == PROTOCOL, "Wrong output MCP dialect")
             await wire.send(method="notifications/initialized", params={})
             family.sample()
-            fixture = await exercise(wire, family, cwd, program, side)
+            fixture = await exercise(wire, family, cwd, program, side, out if smoke_oracle else None)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -339,7 +422,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program):
         )
 
 
-async def capture(platform):
+async def capture(platform, *, smoke_oracle=False):
     root, inputs = prepare(platform, FIXTURE)
     evidence = root / "evidence"
     native, wheel, project, sdk = (
@@ -380,12 +463,13 @@ async def capture(platform):
         adapter = cwd / "stock" / stock.name
         require(sha256(adapter) == digest, "Installed peer would use a different debugger")
         try:
-            await observe(side, entry, adapter, env, cwd, evidence / side, program)
+            await observe(side, entry, adapter, env, cwd, evidence / side, program, smoke_oracle=smoke_oracle)
         except (ValueError, OSError) as exc:
             failures.append(str(exc))
     save(
         evidence / "summary.json",
-        {"card": "NCD-042", "diagnostic": "stock-output-boundary", "failures": failures},
+        {"card": "NCD-044" if smoke_oracle else "NCD-042",
+         "diagnostic": "mixed-output-oracle" if smoke_oracle else "stock-output-boundary", "failures": failures},
     )
     require(not failures, "; ".join(failures))
 
@@ -393,4 +477,6 @@ async def capture(platform):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    asyncio.run(capture(parser.parse_args().platform))
+    parser.add_argument("--smoke-oracle", action="store_true")
+    args = parser.parse_args()
+    asyncio.run(capture(args.platform, smoke_oracle=args.smoke_oracle))

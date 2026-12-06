@@ -1727,8 +1727,11 @@ public sealed class RegistryShutdownContractTests
             {
                 ["run_id"] = id, ["timeout_ms"] = 5000,
             }, "oracle-output-wait", owner).WaitAsync(TimeSpan.FromSeconds(10)));
-            var result = finished["data"];
-            Assert.True((bool?)result?["final"]);
+            Assert.True((bool?)finished["data"]?["final"]);
+            Assert.Equal("BLOCKED", (string?)finished["data"]?["status"]);
+            var retained = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = id }, "oracle-output-result", owner));
+            var result = retained["data"];
             Assert.Equal(id, (string?)result?["run_id"]);
             var observed = result?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
             Assert.Equal("DISAGREEING_SOURCES", (string?)observed?["classification"]);
