@@ -144,7 +144,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         planCleanup = null;
         baseline = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
-        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion", "metrics_thresholds", "input_policy")) return "unsupported plan field";
+        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion", "metrics_thresholds", "input_policy", "run_confidence")) return "unsupported plan field";
         bool noGlobalInput = NoGlobalInput(root["input_policy"]);
         if (root["metrics_thresholds"] is JsonObject metricsThresholds)
         {
@@ -664,6 +664,42 @@ internal static class LegacyRuntimeSmokeFileRunner
         string status = "PASS";
         string reason = "runtime smoke v2 scenario passed";
 
+        bool observeOperator = LegacyRuntimeSmokeConfidence.Requested(plan!["run_confidence"]);
+        Func<string, string, bool, CancellationToken, Task<JsonObject>>? inputWindow = null;
+        Func<ValueTask>? inputRelease = null;
+        if (observeOperator)
+        {
+            if (effect?.InputWindow is { } supplied && effect.InputRelease is { } release)
+            {
+                inputWindow = supplied;
+                inputRelease = release;
+            }
+            else if (LegacyRuntimeSmokeInputObserver.TryOpen() is { } opened)
+            {
+                if (opened.Session is null)
+                {
+                    // Monitoring is unavailable, so no probe or action may run: the run is refused here
+                    // and reports the real observation status instead of assuming a clean window.
+                    var unavailable = LegacyRuntimeSmokeConfidence.FromWindow(new JsonObject
+                    {
+                        ["status"] = "BLOCKED",
+                        ["basis"] = "monitor_unavailable",
+                        ["reason"] = opened.Failure,
+                    });
+                    result["run_confidence"] = unavailable;
+                    result["operator_isolated"] = false;
+                    result["blocked"] = LegacyRuntimeSmokeConfidence.BlockedDetails(unavailable);
+                    result["validation_errors"] = new JsonArray(opened.Failure ?? "input monitor unavailable");
+                    status = "BLOCKED";
+                    reason = Text(result["blocked"]!["reason"]) ?? "operator-free scenario confidence is unproven";
+                    UpdateSummary();
+                    return result;
+                }
+                inputWindow = opened.Session.Window;
+                inputRelease = opened.Session.ReleaseAsync;
+            }
+        }
+
         using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var finished = new CancellationTokenSource();
         var deadline = maxSeconds is double seconds
@@ -728,6 +764,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 bool unknownCaseEffect = false;
                 bool unconfirmedEvaluation = false;
                 bool evidenceOmitted = false;
+                JsonObject? confidenceBlocked = null;
                 try
                 {
                     foreach (var transition in item.Transitions)
@@ -854,11 +891,23 @@ internal static class LegacyRuntimeSmokeFileRunner
                             }
                             return true;
                         }
+                        JsonObject? transitionConfidence = null;
                         try
                         {
                             CheckDeadline();
-                            beforeComplete = await ObservePhaseAsync(transition.Before, before, afterPhase: false).ConfigureAwait(false);
-                            if (beforeComplete)
+                            if (inputWindow is not null)
+                            {
+                                transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(
+                                    await inputWindow(Text(item.Data["id"]) ?? "", Text(transition.Data["id"]) ?? "", false, executionToken).ConfigureAwait(false));
+                                if (confidenceBlocked is not null || transitionConfidence["product_verdict_allowed"]?.GetValue<bool>() != true)
+                                {
+                                    confidenceBlocked = LegacyRuntimeSmokeConfidence.BlockedDetails(transitionConfidence);
+                                    beforeComplete = false;
+                                }
+                            }
+                            if (confidenceBlocked is null)
+                                beforeComplete = await ObservePhaseAsync(transition.Before, before, afterPhase: false).ConfigureAwait(false);
+                            if (beforeComplete && confidenceBlocked is null)
                             {
                                 metricClock.Start();
                                 if (transition.Action is { } action)
@@ -872,6 +921,13 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 settled = true;
                                 metricClock.Stop();
                                 await ObservePhaseAsync(transition.After, after, afterPhase: true).ConfigureAwait(false);
+                                if (inputWindow is not null && confidenceBlocked is null)
+                                {
+                                    transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(
+                                        await inputWindow(Text(item.Data["id"]) ?? "", Text(transition.Data["id"]) ?? "", true, executionToken).ConfigureAwait(false));
+                                    if (transitionConfidence["product_verdict_allowed"]?.GetValue<bool>() != true)
+                                        confidenceBlocked = LegacyRuntimeSmokeConfidence.BlockedDetails(transitionConfidence);
+                                }
                             }
                         }
                         catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
@@ -895,10 +951,31 @@ internal static class LegacyRuntimeSmokeFileRunner
                         long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
                         var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut);
                         int priorRefs = refs.Count;
+                        if (confidenceBlocked is not null)
+                        {
+                            // The final monitor check follows the work it covers, so a refused window
+                            // after work must not erase what was actually dispatched. Only the window
+                            // verdict and its observations are withheld; the carried block is recorded
+                            // both on the transition and on its case and run.
+                            var refused = ProjectTransition(item, transition, actions, before, after, refs,
+                                latency, settled, null, unknownEffect, workerReason);
+                            refused["status"] = "BLOCKED";
+                            refused["reason"] = Text(confidenceBlocked["reason"]) ?? "operator-free scenario confidence is unproven";
+                            refused["blocked"] = confidenceBlocked.DeepClone();
+                            refused["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = new JsonArray() };
+                            refused["run_confidence"] = transitionConfidence?.DeepClone();
+                            (status, reason) = ("BLOCKED", Text(refused["reason"])!);
+                            SetCaseStatus(caseResult, status, reason);
+                            caseResult["blocked"] = confidenceBlocked.DeepClone();
+                            if (transitionConfidence is not null) caseResult["run_confidence"] = transitionConfidence.DeepClone();
+                            TryAppendTransition(caseResult, refused, latency, FitsEvidence);
+                            break;
+                        }
                         while (true)
                         {
                             var projected = ProjectTransition(item, transition, actions, before, after, refs,
                                 latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, workerReason);
+                            if (transitionConfidence is not null) projected["run_confidence"] = transitionConfidence.DeepClone();
                             (status, reason) = (Text(projected["status"])!, Text(projected["reason"])!);
                             SetCaseStatus(caseResult, status, reason);
                             if (TryAppendTransition(caseResult, projected, latency, FitsEvidence)) break;
@@ -1003,6 +1080,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             finished.Cancel();
             await deadline.ConfigureAwait(false);
+            if (inputRelease is not null) await inputRelease().ConfigureAwait(false);
             if (cancellationToken.IsCancellationRequested && usesCaseCleanup)
                 while (nextCase < executable.Count)
                     await ApplyCaseCleanupAsync(executable[nextCase++], null).ConfigureAwait(false);
@@ -1030,6 +1108,19 @@ internal static class LegacyRuntimeSmokeFileRunner
         cancellationToken.ThrowIfCancellationRequested();
         if (Text(cleanup["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE" or "INVALID_SETUP"))
             (status, reason) = ("FAIL", "teardown failed");
+        if (observeOperator && inputWindow is not null)
+        {
+            var aggregate = LegacyRuntimeSmokeConfidence.Aggregate(result["cases"]!.AsArray()
+                .OfType<JsonObject>().Select(row => (JsonObject?)row["run_confidence"]))!;
+            result["run_confidence"] = aggregate;
+            if (aggregate["product_verdict_allowed"]?.GetValue<bool>() != true)
+            {
+                result["operator_isolated"] = false;
+                result["blocked"] = LegacyRuntimeSmokeConfidence.BlockedDetails(aggregate);
+                if (status == "PASS")
+                    (status, reason) = ("BLOCKED", Text(result["blocked"]!["reason"])!);
+            }
+        }
         UpdateSummary();
         return result;
 
@@ -1108,6 +1199,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
         if (result["baseline_evidence_omitted"] is { } baselineOmitted) compact["baseline_evidence_omitted"] = baselineOmitted.DeepClone();
         if (result["input_policy"] is not null) RecordNoGlobalInput(compact);
+        if (result["run_confidence"] is JsonObject confidence) compact["run_confidence"] = Compact(confidence);
+        if (result["operator_isolated"] is not null) compact["operator_isolated"] = result["operator_isolated"]?.DeepClone();
         result["compact"] = compact;
     }
 

@@ -33,6 +33,15 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal JsonObject? PlanCleanupEvidence { get; set; }
     internal bool ConfirmedFixtureCleanupRefusal { get; set; }
     internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
+
+    /// <summary>
+    /// A supplied passive observer window plus its release. Both null means the host opens the
+    /// platform observer for the admitted run; a supplied pair is used by tests and by any host
+    /// that already owns an equivalent observer.
+    /// </summary>
+    internal Func<string, string, bool, CancellationToken, Task<JsonObject>>? InputWindow { get; init; }
+    internal Func<ValueTask>? InputRelease { get; init; }
+
     internal int TracepointsRemoved { get; private set; }
     internal string? TracepointCleanupFailure { get; private set; }
 
