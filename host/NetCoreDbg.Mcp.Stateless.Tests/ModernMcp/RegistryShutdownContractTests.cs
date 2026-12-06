@@ -1769,7 +1769,8 @@ public sealed class RegistryShutdownContractTests
         const string marker = "from-diagnostic-file-only";
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
-        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var scratch = Path.GetDirectoryName(harness.ProgramPath)!;
+        var root = Directory.CreateDirectory(Path.Combine(scratch, "diagnostic-project")).FullName;
         harness.SetProjectRoot(root);
         var path = Path.Combine(root, "app-diagnostic.json");
         var plan = FileJsonSmokePlan(path, "unused");
@@ -1815,6 +1816,26 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("diagnostic:app_diagnostics:ReportingFixture", (string?)observed?["evidence_ref"]);
         Assert.True((bool?)observed?["value"]?["wait_json"]?["condition"]?["matched"]);
         Assert.Equal(marker, (string?)observed?["value"]?["observations"]?[0]?["value"]?["marker"]);
+        Assert.Equal("app-diagnostic.json", (string?)observed?["value"]?["manifest"]?["sources"]?[0]?["artifact_path"]);
+
+        var probe = plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!;
+        var run = Content(await harness.CallLegacyAsync("runtime_smoke_run_probe",
+            new JsonObject { ["probe"] = probe.DeepClone() }, "diagnostics-probe"));
+        var id = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+        var wait = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = id, ["timeout_ms"] = 5000 }, "diagnostics-wait").WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("PASS", (string?)wait["data"]?["status"]);
+        var retained = Content(await harness.CallLegacyAsync("runtime_smoke_get_result", new JsonObject { ["run_id"] = id }, "diagnostics-retained"));
+        Assert.Equal(marker, (string?)retained["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["observations"]?[0]?["value"]?["marker"]);
+
+        var rival = Path.Combine(scratch, "other-diagnostic.json");
+        File.Copy(path, rival);
+        probe["wait_json"]!["path"] = rival;
+        var refused = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-outside"));
+        var rejected = refused["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("BLOCKED", (string?)rejected?["status"]);
+        Assert.Equal("diagnostic JSON path is invalid", (string?)rejected?["reason"]);
+        Assert.Equal(0, (int?)rejected?["value"]?["observation_count"]);
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
@@ -6801,7 +6822,7 @@ public sealed class RegistryShutdownContractTests
             var generation = Assert.IsType<long>(type.GetField("_legacySessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
             var method = type.GetMethod("CreateLegacySmokeObserver", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.NotNull(method);
-            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner, null]));
+            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner, null, null]));
         }
         public SemaphoreSlim LegacySessionAdmissionGate
         {

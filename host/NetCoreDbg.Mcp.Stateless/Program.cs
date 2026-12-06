@@ -2248,7 +2248,7 @@ internal static partial class Program
                         else
                         {
                             var effect = CreateLegacySmokeEffect(prepared.Plan, generation, _legacySessionId, muxId);
-                            var observer = CreateLegacySmokeObserver(prepared.Plan, generation, _legacySessionId, muxId, effect);
+                            var observer = CreateLegacySmokeObserver(prepared.Plan, generation, _legacySessionId, muxId, effect, prepared.DiagnosticProject);
                             Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = observer is null && effect is null ? null :
                                 (plan, token) => LegacyRuntimeSmokeFileRunner.RunAsync(plan, token, observer, effect);
                             data = _legacySmoke.Start(name, prepared, muxId, runner, effect);
@@ -2305,8 +2305,24 @@ internal static partial class Program
                     else
                     {
                         var plan = JsonNode.Parse(value.GetRawText());
-                        var effect = CreateLegacySmokeEffect(plan, _legacySessionGeneration, _legacySessionId, muxId);
-                        var observer = CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect);
+                        var generation = _legacySessionGeneration;
+                        var diagnosticSessionId = _legacySessionId;
+                        string? diagnosticProject = null;
+                        if (LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan) &&
+                            (bool?)LegacyRuntimeSmokeFileRunner.Validate(plan)["can_run"] == true)
+                        {
+                            _legacyGate.Release();
+                            gateHeld = false;
+                            diagnosticProject = await ProjectRootResolver.ResolveAsync(context.Server, cancellationToken,
+                                context.Params.InputResponses, context.JsonRpcRequest.Context?.ProtocolVersion).ConfigureAwait(false);
+                            await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                            gateHeld = true;
+                            if (generation != _legacySessionGeneration || diagnosticSessionId != _legacySessionId || _legacyStarting ||
+                                _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != muxId))
+                                return LegacyError("Debug session changed before runtime smoke admission.");
+                        }
+                        var effect = CreateLegacySmokeEffect(plan, generation, diagnosticSessionId, muxId);
+                        var observer = CreateLegacySmokeObserver(plan, generation, diagnosticSessionId, muxId, effect, diagnosticProject);
                         _legacyGate.Release();
                         gateHeld = false;
                         try
@@ -4425,12 +4441,56 @@ internal static partial class Program
         }
 
         private Func<JsonObject, CancellationToken, Task<JsonObject>>? CreateLegacySmokeObserver(
-            JsonNode? plan, long generation, string? sessionId, string? owner, LegacyRuntimeSmokeEffect? effect)
+            JsonNode? plan, long generation, string? sessionId, string? owner, LegacyRuntimeSmokeEffect? effect, string? diagnosticProject)
         {
-            if (!LegacyRuntimeSmokeFileRunner.UsesOutput(plan) && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
-            return (probe, token) => probe["kind"]?.GetValue<string>() == "debug.evaluate" && effect is not null
-                ? ObserveLegacySmokeEvaluationAsync(probe, generation, sessionId, owner, effect, token)
-                : ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token);
+            if (!LegacyRuntimeSmokeFileRunner.UsesOutput(plan) && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)
+                && !LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan)) return null;
+            return (probe, token) => (string?)probe["kind"] switch
+            {
+                "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
+                    (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken), token),
+                "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe, generation, sessionId, owner, effect, token),
+                _ => ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token),
+            };
+        }
+
+        private async Task<JsonObject> ObserveLegacyDiagnosticFreshnessAsync(LegacyDebugFreshness.Arguments expected,
+            string? diagnosticProject, long generation, string? sessionId, string? owner, CancellationToken token)
+        {
+            bool SameGeneration() => _legacySessionGeneration == generation && _legacySessionId == sessionId &&
+                !_legacyStarting && !_legacyStopping && !_legacyAttachClosing && (!_legacyHasOwner || _legacyOwner == owner);
+
+            static JsonObject Unavailable(string status, string kind, string reason) => new()
+            {
+                ["status"] = status,
+                ["reason"] = status == "WARN" ? "debug freshness evidence incomplete" : "debug freshness mismatch",
+                ["warnings"] = status == "WARN" ? new JsonArray(new JsonObject { ["kind"] = kind, ["reason"] = reason }) : new JsonArray(),
+                ["mismatches"] = status == "FAIL" ? new JsonArray(new JsonObject { ["kind"] = kind, ["reason"] = reason }) : new JsonArray(),
+            };
+
+            await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (!SameGeneration()) return Unavailable("FAIL", "session_changed", "The original diagnostic session is no longer available.");
+                if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session) || !_isUsable(session))
+                    return Unavailable("WARN", "session_unavailable", "app diagnostics freshness expectations declared but no session is available");
+                var snapshot = session.GetLegacyResourceState();
+                var inventory = session.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
+                if (!snapshot.Complete || !snapshot.DetailsComplete || inventory.Status != DapRuntimeInventoryStatus.Success)
+                    return Unavailable("WARN", "session_incomplete", "The admitted session did not provide a complete freshness snapshot.");
+                using var document = JsonDocument.Parse(inventory.SerializedContent ?? """{"modules":[]}""");
+                var project = _legacyAttachSession is null ? _legacyResolvedLaunch?.ProjectRoot ?? diagnosticProject : diagnosticProject;
+                try
+                {
+                    return JsonSerializer.SerializeToNode(LegacyDebugFreshness.Verify(expected, project, snapshot.ProcessId,
+                        snapshot.ProcessName, snapshot.Sources, document.RootElement.GetProperty("modules")))!.AsObject();
+                }
+                catch (Exception exception) when (exception is ArgumentException or NotSupportedException or IOException)
+                {
+                    return Unavailable("FAIL", "invalid_path", "Invalid or unavailable freshness path.");
+                }
+            }
+            finally { _legacyGate.Release(); }
         }
 
         private async Task<JsonObject> ObserveLegacySmokeOutputAsync(JsonObject probe, long generation,

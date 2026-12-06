@@ -10,7 +10,7 @@ internal sealed class LegacyRuntimeSmokeFacade
     internal LegacyRuntimeSmokeFacade() : this(new LegacyRuntimeSmokeRuns()) { }
     internal LegacyRuntimeSmokeFacade(LegacyRuntimeSmokeRuns runs) => _runs = runs;
 
-    internal sealed record Prepared(JsonObject? Plan, JsonObject Data);
+    internal sealed record Prepared(JsonObject? Plan, JsonObject Data, string? DiagnosticProject = null);
 
     internal static bool IsTool(string name) => name is "runtime_smoke_validate_plan" or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe"
         or "runtime_smoke_run_plan" or "runtime_smoke_get_result" or "runtime_smoke_wait_for_result" or "runtime_smoke_stop"
@@ -78,7 +78,10 @@ internal sealed class LegacyRuntimeSmokeFacade
             {
                 var probe = JsonNode.Parse(rawProbe.GetRawText())!.AsObject();
                 var (plan, validation) = LegacyRuntimeSmokeProbe.Prepare(probe, options);
-                return new(name == "runtime_smoke_run_probe" && CanRun(validation) ? plan : null, validation);
+                if (name != "runtime_smoke_run_probe" || !CanRun(validation)) return new(null, validation);
+                var diagnosticProject = LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan)
+                    ? await resolveRoot(token).ConfigureAwait(false) : null;
+                return new(plan, validation, diagnosticProject);
             }
             catch (ArgumentException exception)
             {
@@ -94,11 +97,16 @@ internal sealed class LegacyRuntimeSmokeFacade
         if (hasPlan == hasPath)
             return new(null, PlanInputError("provide exactly one runtime smoke plan input: plan or plan_path", null));
         if (!hasPath)
-            return PreparePlan(JsonNode.Parse(rawPlan.GetRawText())!.AsObject(), null);
+        {
+            var prepared = PreparePlan(JsonNode.Parse(rawPlan.GetRawText())!.AsObject(), null);
+            return name != "runtime_smoke_validate_plan" && LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(prepared.Plan)
+                ? prepared with { DiagnosticProject = await resolveRoot(token).ConfigureAwait(false) } : prepared;
+        }
 
         var project = await resolveRoot(token).ConfigureAwait(false);
         var file = await LegacyRuntimeSmokePlanFile.ReadAsync(project, rawPath.GetString()!, token).ConfigureAwait(false);
-        return file.Plan is { } loadedPlan ? PreparePlan(loadedPlan, file.Source) : new(null, PlanInputError(file.Error!, file.Source));
+        return file.Plan is { } loadedPlan ? PreparePlan(loadedPlan, file.Source) with { DiagnosticProject = project }
+            : new(null, PlanInputError(file.Error!, file.Source));
     }
 
     internal JsonObject Start(string name, Prepared prepared, string? owner, Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = null, LegacyRuntimeSmokeEffect? effect = null)

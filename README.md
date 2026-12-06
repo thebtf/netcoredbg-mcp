@@ -1527,6 +1527,10 @@ Supported probes are `file.json`, `output.since`, `output.field`,
 toward the case's probe limit. File probes, tracepoints, process metrics, and
 oracle packs with only file sources support before and after phases. Output
 probes, oracle packs with output sources, and evaluation probes are after-only.
+`app_diagnostics.wait_json` reads an explicit file under the resolved project
+root in either phase. It can wait for a JSONPath condition and compare reported
+freshness expectations with the owned debug session. Directory polling and
+implicit launch sources are not supported.
 An ordinary probe failure does not skip the remaining probes in that transition.
 When outcomes differ, `FAIL` takes precedence over `BLOCKED` and `IMPASSE`. A failed transition or an exhausted budget stops subsequent transitions
 and retains the observations already made. An unknown evaluation outcome stops

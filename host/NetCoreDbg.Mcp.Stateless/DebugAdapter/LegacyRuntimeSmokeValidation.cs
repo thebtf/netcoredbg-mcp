@@ -366,7 +366,7 @@ internal static class LegacyRuntimeSmokeValidation
         {
             if (limits[key] is null) errors.Add($"{kind}.limits.{key} is required"); else if (!Int(limits[key], out var n)) errors.Add($"{kind}.limits.{key} must be an integer"); else if (n < 0) errors.Add($"{kind}.limits.{key} must be >= 0"); else if (n > maximum) errors.Add($"{kind}.limits.{key} must be <= {maximum}");
         }
-        Unsafe(payload, kind, errors);
+        ValidateDiagnosticEvidence(payload, kind, errors);
         switch (kind) { case "oracle_pack": Oracle(payload, errors); break; case "app_diagnostics": App(payload, errors); break; case "semantic_probe": ProbeName("semantic_probe.kind", payload["kind"], errors); if (Eq(payload["status"], "BLOCKED")) { if (payload["on_blocked"] is JsonObject blocked) Blocked("semantic_probe.on_blocked", blocked, errors); else errors.Add("semantic_probe.on_blocked must be an object for BLOCKED"); } break; case "tracepoint_guardrail": Guardrail(payload, errors); break; }
         if (kind == "tracepoint_guardrail" && payload.ContainsKey("mode") && !new[] { "allow", "block", "unsafe" }.Contains(Str(payload["mode"]))) errors.Add("tracepoint_guardrail.mode must be one of: allow, block, unsafe");
     }
@@ -374,10 +374,10 @@ internal static class LegacyRuntimeSmokeValidation
     private static void Status(string prefix, JsonNode? status, List<string> errors) { if (status is not null && !Statuses.Contains(Str(status))) errors.Add($"{prefix}.status must be one of: {string.Join(", ", Statuses)}"); }
     private static void ProbeName(string path, JsonNode? value, List<string> errors) { if (value is not null && !Probes.Contains(Str(value))) errors.Add($"{path} must be one of: {string.Join(", ", Probes)}"); }
     private static void Blocked(string prefix, JsonObject obj, List<string> errors) { foreach (var key in new[] { "reason", "requested", "accepted", "next_step" }) if (obj[key] is null || Eq(obj[key], "")) errors.Add($"{prefix}.{key} is required for BLOCKED"); }
-    private static void Unsafe(JsonNode? node, string path, List<string> errors)
+    internal static void ValidateDiagnosticEvidence(JsonNode? node, string path, List<string> errors)
     {
-        if (node is JsonObject obj) foreach (var item in obj) { var p = path + "." + item.Key; if (Omitted.Contains(item.Key)) errors.Add($"{p} must be omitted or summarized"); Unsafe(item.Value, p, errors); }
-        else if (node is JsonArray list) for (var i = 0; i < list.Count; i++) Unsafe(list[i], $"{path}[{i}]", errors);
+        if (node is JsonObject obj) foreach (var item in obj) { var p = path + "." + item.Key; if (Omitted.Contains(item.Key)) errors.Add($"{p} must be omitted or summarized"); ValidateDiagnosticEvidence(item.Value, p, errors); }
+        else if (node is JsonArray list) for (var i = 0; i < list.Count; i++) ValidateDiagnosticEvidence(list[i], $"{path}[{i}]", errors);
     }
     private static void Oracle(JsonObject payload, List<string> errors)
     {

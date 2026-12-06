@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file and output sources. file.json, debug.tracepoint, process.metric and file-only oracle_pack support before and after phases; probes using output and debug.evaluate are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file and output sources. file.json, debug.tracepoint, process.metric, file-only oracle_pack and explicit app_diagnostics.wait_json support before and after phases; probes using output and debug.evaluate are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
@@ -29,7 +29,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         executable = [];
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
-        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric", "oracle_pack");
+        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric", "oracle_pack", "app_diagnostics");
         result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
@@ -53,7 +53,15 @@ internal static class LegacyRuntimeSmokeFileRunner
     private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable)
     {
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
-        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets")) return "unsupported plan field";
+        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics")) return "unsupported plan field";
+        if (root.TryGetPropertyValue("diagnostics", out var diagnosticMetadata) &&
+            (!JsonNode.DeepEquals(diagnosticMetadata, new JsonObject
+            {
+                ["app_diagnostics"] = new JsonObject
+                {
+                    ["diagnostic_launch"] = LegacyRuntimeSmokeValidation.AppDiagnosticsLaunchContract(Text(root["name"]))
+                }
+            }) || !UsesAppDiagnostics(root))) return "only generated diagnostic metadata for an explicit wait_json probe is supported";
         if (root["budgets"] is JsonObject budgets && !Only(budgets, "max_actions", "max_elapsed_seconds")) return "unsupported budget field";
         if (root["generate"] is JsonObject generate && !Only(generate, "template", "matrix", "id_pattern")) return "unsupported generate field";
         foreach (var (item, rendered) in Cases(root, generated))
@@ -164,6 +172,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     private static string? UnsupportedProbe(JsonObject probe, bool oracleSource = false)
     {
         if (probe["name"] is not null && Text(probe["name"]) is null) return "probe name must be a string";
+        if (Text(probe["kind"]) == "app_diagnostics") return LegacySmokeAppDiagnostics.Unsupported(probe);
         if (Text(probe["kind"]) == "debug.tracepoint")
         {
             if (!Only(probe, "kind", "phase", "phases", "name", "file", "line", "expression", "expected_hit_count", "expected_route", "expected", "expect"))
@@ -295,6 +304,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
     internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
+    internal static bool UsesAppDiagnostics(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "app_diagnostics");
 
     private static bool Patterns(JsonNode? node) => node is null ||
         (node is JsonArray { Count: <= 256 } items && items.All(item => Text(item) is string text && text.Length <= 4096));
@@ -1009,7 +1019,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         else if (status == "BLOCKED") result["reason"] = "oracle pack reported BLOCKED";
         else if (status == "FAIL") result["reason"] = Text(probe["status"]) == "FAIL" ? "oracle pack reported FAIL" : "oracle source failed";
         else if (status == "IMPASSE") result["reason"] = "oracle source impasse";
-        var bounded = BoundOracleEvidence(value, limits);
+        var bounded = BoundDiagnosticEvidence(value, limits);
         result["value"] = bounded;
         if (status == "BLOCKED" && result.ContainsKey("accepted"))
         {
@@ -1021,7 +1031,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         return result;
     }
 
-    private static JsonObject BoundOracleEvidence(JsonObject value, JsonObject limits)
+    internal static JsonObject BoundDiagnosticEvidence(JsonObject value, JsonObject limits)
     {
         var compact = Compact(value, limits["max_text_length"]!.GetValue<int>(), limits["max_list_items"]!.GetValue<int>(), omitTrees: true)!.AsObject();
         if (BoundedBytes(compact, limits["max_json_bytes"]!.GetValue<int>()) is not null) return compact;
@@ -1152,14 +1162,19 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         return result;
     }
-    private static bool Equal(JsonNode? left, JsonNode? right, bool typedNumbers = false)
+    internal static bool DiagnosticConditionEquals(JsonNode? left, JsonNode? right) => Equal(left, right, distinguishBooleans: true);
+
+    private static bool Equal(JsonNode? left, JsonNode? right, bool typedNumbers = false, bool distinguishBooleans = false)
     {
         if (left is null || right is null) return left is null && right is null;
-        if (typedNumbers && left.GetValueKind() != right.GetValueKind()) return false;
+        var leftKind = left.GetValueKind();
+        var rightKind = right.GetValueKind();
+        if (leftKind != rightKind && (typedNumbers || distinguishBooleans &&
+            (leftKind is JsonValueKind.True or JsonValueKind.False || rightKind is JsonValueKind.True or JsonValueKind.False))) return false;
         if (left is JsonArray sequence && right is JsonArray other)
-            return sequence.Count == other.Count && sequence.Select((item, i) => Equal(item, other[i], typedNumbers)).All(equal => equal);
+            return sequence.Count == other.Count && sequence.Select((item, i) => Equal(item, other[i], typedNumbers, distinguishBooleans)).All(equal => equal);
         if (left is JsonObject mapping && right is JsonObject comparison)
-            return mapping.Count == comparison.Count && mapping.All(pair => comparison.TryGetPropertyValue(pair.Key, out var item) && Equal(pair.Value, item, typedNumbers));
+            return mapping.Count == comparison.Count && mapping.All(pair => comparison.TryGetPropertyValue(pair.Key, out var item) && Equal(pair.Value, item, typedNumbers, distinguishBooleans));
         if (left.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False &&
             right.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
         {
