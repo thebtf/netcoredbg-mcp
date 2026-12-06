@@ -21,10 +21,11 @@ from .native_inspection_runner import InspectionWire, data
 from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
-from .native_smoke_app_diagnostics import exercise_diagnostics
+from .native_smoke_app_diagnostics import CONDITION, SCHEMA, exercise_diagnostics, read_document
 
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "NativeOutputApp"
+BASELINE_LAUNCH = "smoke-baseline-launch"
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -158,6 +159,10 @@ def require_owned_cleanup(result, run_id):
         and result.get("status") == "IMPASSE",
         "The durable cleanup result did not retain the stopped run",
     )
+    require_graceful_cleanup(result)
+
+
+def require_graceful_cleanup(result):
     cleanup = result.get("cleanup")
     require(
         isinstance(cleanup, dict) and cleanup.get("status") == "PASS" and cleanup.get("failures") == []
@@ -354,13 +359,194 @@ async def exercise_owned_cleanup(
         save(evidence / "owned-cleanup-observations.json", proof)
 
 
-async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment):
-    ids = count(1)
+async def exercise_baseline_launch(call, family, peer, workspace, program, evidence, adapter, environment, mode):
     nonce = uuid4().hex
+    project = program.parents[3]
+    diagnostic = project / f"{nonce}.diagnostic.json"
     identity = workspace / f"{nonce}.identity"
+    barriers = {stage: workspace / f"{nonce}.{stage}" for stage in
+                ("after", "diagnostic-ready", "diagnostic-mismatch", "exit")}
+    plan = {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "baseline": {"steps": [{"kind": "isolated_profile.launch", "launch": {
+            "program": str(program), "cwd": str(program.parent), "pre_build": False, "stop_at_entry": False,
+            "env": {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce,
+                    "NCD044_DIAGNOSTIC_FILE": str(diagnostic)},
+        }}]},
+        "cases": [{"id": "baseline-launch", "transitions": [{
+            "id": "observe", "settle": {"idle_ms": 0}, "probes": [
+                {"kind": "app_diagnostics", "phase": "after", "schema": SCHEMA, "app": {"name": FIXTURE},
+                 "status": "PASS", "observations": [], "redaction": {"omit_fields": ["raw_tree"]},
+                 "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32_768},
+                 "wait_json": {"path": str(diagnostic), "condition": {"jsonpath": CONDITION, "expected": True},
+                               "timeout_ms": 8000, "poll_interval_ms": 50}},
+                {"kind": "output.since", "phase": "after"},
+            ],
+        }]}],
+        "cleanup": {"steps": [{"kind": "debug.stop"}, {"kind": "process.registry.assert_empty"}]},
+    }
+    save(evidence / "baseline-plan.json", plan)
+    proof = {"mode": mode, "nonce": nonce, "peerPid": peer.pid, "driverPid": family.owner}
+    neighbor = execution = None
+    neighbor_proof = {}
+
+    async def execute():
+        if mode == "direct":
+            return data(await call("run_runtime_smoke", "baseline-direct", plan=plan))
+        admitted = data(await call("runtime_smoke_run_plan", "baseline-admit", plan=plan))
+        run_id = proof["runId"] = admitted.get("run_id")
+        require(isinstance(run_id, str) and bool(run_id), f"Baseline plan did not get a durable run ID: {admitted}")
+        await call("runtime_smoke_wait_for_result", "baseline-wait", run_id=run_id, timeout_ms=12000)
+        result = data(await call("runtime_smoke_get_result", "baseline-result", run_id=run_id))
+        require(result.get("run_id") == run_id and result.get("final") is True,
+                "The retained result is not the final result of the original run")
+        return result
+
+    def peer_children():
+        process = family.process(peer.pid)
+        require(peer.returncode is None and process.is_running() and not peer.stdin.is_closing(),
+                "The original MCP peer was not live with its input open")
+        return [child.pid for child in process.children(recursive=True)]
+
+    try:
+        family.begin()
+        async with family.monitor_shutdown():
+            validation = data(await call("runtime_smoke_validate_plan", "baseline-validate", plan=plan))
+        complete = family.sample(program)
+        proof["afterValidation"] = {"identityCreated": identity.exists(), "diagnosticCreated": diagnostic.exists(),
+                                    "targets": family.current_targets(), "adapters": family.current_adapters(str(adapter))}
+        require(validation.get("can_run") is True and not validation.get("run_id") and complete
+                and not any(proof["afterValidation"].values()), "Validation did not admit the plan without launching it")
+
+        neighbor_nonce = uuid4().hex
+        neighbor_paths = {stage: workspace / f"{neighbor_nonce}.{stage}" for stage in ("identity", "after", "exit")}
+        command = [environment["DOTNET_HOST_PATH"], str(program)]
+        proof["neighbor"] = neighbor_proof
+        neighbor_proof.update(nonce=neighbor_nonce, command=command, forced=False)
+        with (evidence / "neighbor-stdout.log").open("xb") as stdout, (evidence / "neighbor-stderr.log").open("xb") as stderr:
+            neighbor = await asyncio.create_subprocess_exec(
+                *command, cwd=program.parent, stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                env={**environment, "NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": neighbor_nonce},
+            )
+        async with asyncio.timeout(8):
+            while (evidence / "neighbor-stdout.log").read_bytes().splitlines()[-1:] != [b"NCD042 before barrier"]:
+                require(neighbor.returncode is None, "The independent console exited before its barrier")
+                await asyncio.sleep(.035)
+        neighbor_pid, neighbor_ticks = map(int, neighbor_paths["identity"].read_text(encoding="utf-8").split())
+        neighbor_before = neighbor_proof["before"] = process_observation(family, neighbor.pid)
+        neighbor_proof["fixtureTicks"] = neighbor_ticks
+        require(neighbor_before["live"] and neighbor_pid == neighbor.pid and neighbor_before["parent"] == family.owner
+                and abs(neighbor_before["birth"] - neighbor_ticks / 10_000_000) < 1 and neighbor.pid not in peer_children(),
+                "The independent console was not a live sibling outside the peer family")
+        require(family.sample(program), "Could not sample the process tree before baseline execution")
+        family.begin()
+        proof["launchRequestedAt"] = monotonic()
+        execution = asyncio.create_task(execute())
+        async with family.monitor_shutdown():
+            while not diagnostic.is_file():
+                if execution.done():
+                    raise ValueError(f"Plan returned before the fixture published its initial diagnostic: {execution.result()}")
+                await asyncio.sleep(.035)
+            pid, ticks = map(int, identity.read_text(encoding="utf-8").split())
+            initial = read_document(diagnostic, pid, False)
+            save(evidence / "diagnostic-initial.json", initial)
+            require(family.sample(program), "Could not sample the baseline process tree while the probe was held")
+            (target,) = family.current_targets()
+            (adapter_id,) = family.current_adapters(str(adapter))
+            owned = proof["owned"] = {"target": target, "adapter": adapter_id}
+            proof["fixtureTicks"] = ticks
+            proof["beforeRelease"] = before_release = {name: process_observation(family, key[0]) for name, key in owned.items()}
+            proof["aliveObservedAt"] = monotonic()
+            proof["peerDescendantsBeforeRelease"] = descendants = peer_children()
+            require(target[0] == pid and abs(target[1] - ticks / 10_000_000) < 1
+                    and pid != adapter_id[0] and {pid, adapter_id[0]}.issubset(descendants)
+                    and all(before_release[name]["live"] and before_release[name]["birth"] == birth
+                            for name, (_, birth) in owned.items())
+                    and not execution.done() and not any(path.exists() for path in barriers.values()),
+                    "The held fixture and stock adapter are not the original live descendants of this plan")
+            barriers["after"].touch(exist_ok=False)
+            barriers["diagnostic-ready"].touch(exist_ok=False)
+            proof["probeReleasedAt"] = monotonic()
+            result = await execution
+            ready = read_document(diagnostic, pid, True)
+            save(evidence / "diagnostic-ready.json", ready)
+            marker = ready["observations"][0]["value"]["marker"]
+            require(re.fullmatch(r"[0-9a-f]{32}", marker) and marker != initial["observations"][0]["value"]["marker"],
+                    "The fixture did not publish a fresh probe nonce")
+            proof["marker"] = marker
+            (step,) = result["baseline"]["steps"]
+            launch = step["result"]["result"]
+            require(result["status"] == result["baseline"]["status"] == step["status"] == "PASS"
+                    and step["kind"] == "isolated_profile.launch" and launch.get("success") is True
+                    and Path(launch["program"]).resolve() == program,
+                    "The plan did not launch the requested baseline program")
+            (case,) = result["cases"]
+            (transition,) = case["transitions"]
+            probe, checkpoint = transition["probes"]["after"]
+            require(case["id"] == "baseline-launch" and transition["id"] == "observe"
+                    and probe["kind"] == "app_diagnostics" and probe["status"] == "PASS"
+                    and probe["value"]["app"]["process_id"] == pid
+                    and probe["value"]["observations"] == ready["observations"]
+                    and probe["value"]["wait_json"]["observed"] is True
+                    and probe["value"]["wait_json"]["condition"] == {"jsonpath": CONDITION, "expected": True,
+                                                                        "matched": True, "value": True},
+                    "The following probe did not return the fixture's independently published nonce")
+            require(checkpoint["kind"] == "output.since" and checkpoint["status"] == "PASS",
+                    "The baseline did not anchor the implicit default output checkpoint")
+            require_graceful_cleanup(result)
+            async with asyncio.timeout(5):
+                while True:
+                    after = proof["afterCleanup"] = {name: process_observation(family, key[0]) for name, key in owned.items()}
+                    if not any(after[name]["live"] and after[name]["birth"] == birth
+                               for name, (_, birth) in owned.items()):
+                        break
+                    await asyncio.sleep(.035)
+            proof["goneBeforeEofAt"] = monotonic()
+            require(proof["goneBeforeEofAt"] - proof["launchRequestedAt"] < 35
+                    and not any(barriers[stage].exists() for stage in ("diagnostic-mismatch", "exit")),
+                    "A target self-exit could have been mistaken for plan cleanup")
+            proof["peerDescendantsAfterCleanup"] = peer_children()
+            idle = await call("get_debug_state", "baseline-idle")
+            data(idle, state="idle")
+
+        neighbor_after = neighbor_proof["after"] = process_observation(family, neighbor.pid)
+        require(neighbor_after["live"] and neighbor_after["birth"] == neighbor_before["birth"]
+                and neighbor_after["parent"] == family.owner and neighbor.pid not in peer_children()
+                and not neighbor_paths["after"].exists() and not neighbor_paths["exit"].exists(),
+                "Plan cleanup affected the independently owned console")
+        neighbor_paths["after"].touch(exist_ok=False)
+        neighbor_paths["exit"].touch(exist_ok=False)
+        neighbor_proof["exit"] = await neighbor.wait()
+        require(neighbor_proof["exit"] == 0, "The independent console did not exit naturally after its own release")
+        return proof
+    finally:
+        if execution is not None:
+            if not execution.done():
+                execution.cancel()
+            await asyncio.gather(execution, return_exceptions=True)
+        if neighbor is not None and neighbor.returncode is None:
+            try:
+                neighbor.kill()
+            except ProcessLookupError:
+                pass
+            else:
+                neighbor_proof["forced"] = True
+            neighbor_proof["exit"] = await neighbor.wait()
+        save(evidence / "baseline-observations.json", proof)
+
+
+async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment, mode=None):
+    ids = count(1)
 
     async def call(name, label=None, /, **args):
         return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
+
+    if mode is not None:
+        return await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence,
+                                              adapter, environment, mode)
+
+    nonce = uuid4().hex
+    identity = workspace / f"{nonce}.identity"
 
     async def read(category=None, *, label=None, **args):
         return data(await call("get_output", label, category=category, **args))["output"]
@@ -560,7 +746,7 @@ async def stop_output_fixture(call, family, target, ticks, nonce):
     }
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, journey):
+async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None):
     family = Family()
     out.mkdir()
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
@@ -588,14 +774,15 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey)
             family.sample()
             # NativeOutputApp exits on its own after 45 seconds without the first release.
             # Bound this journey from before launch so such an exit cannot pass as cleanup.
-            async with asyncio.timeout(35 if journey == "smoke-owned-cleanup" else None):
+            owned_cleanup = journey in ("smoke-owned-cleanup", BASELINE_LAUNCH)
+            async with asyncio.timeout(35 if owned_cleanup else None):
                 fixture = await exercise(wire, family, cwd, program, side, out, journey,
-                                         adapter=adapter, environment=environment)
+                                         adapter=adapter, environment=environment, mode=mode)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
             async with family.monitor_shutdown():
-                if journey == "smoke-owned-cleanup":
+                if journey in ("smoke-owned-cleanup", BASELINE_LAUNCH):
                     eof_requested_at = monotonic()
                 cast(asyncio.StreamWriter, peer.stdin).close()
                 try:
@@ -683,16 +870,21 @@ async def capture(platform, journey="stock-output-boundary"):
     )
     failures = []
     for side, entry in (("candidate", native), ("reference", wheel)):
-        cwd = root / side
-        cwd.mkdir()
-        env = private_env(cwd, platform, sdk, entry, side == "candidate")
-        copytree(stock.parent, cwd / "stock")
-        adapter = cwd / "stock" / stock.name
-        require(sha256(adapter) == digest, "Installed peer would use a different debugger")
-        try:
-            await observe(side, entry, adapter, env, cwd, evidence / side, program, journey)
-        except (ValueError, OSError) as exc:
-            failures.append(str(exc))
+        modes = ("direct", "durable") if journey == BASELINE_LAUNCH else (None,)
+        for mode in modes:
+            path = Path(side, mode) if mode else Path(side)
+            cwd = root / path
+            cwd.mkdir(parents=True)
+            env = private_env(cwd, platform, sdk, entry, side == "candidate")
+            copytree(stock.parent, cwd / "stock")
+            adapter = cwd / "stock" / stock.name
+            require(sha256(adapter) == digest, "Installed peer would use a different debugger")
+            out = evidence / path
+            out.parent.mkdir(exist_ok=True)
+            try:
+                await observe(side, entry, adapter, env, cwd, out, program, journey, mode)
+            except (ValueError, OSError) as exc:
+                failures.append(f"{mode}: {exc}" if mode else str(exc))
     save(
         evidence / "summary.json",
         {"card": "NCD-042" if journey == "stock-output-boundary" else "NCD-044",
@@ -704,7 +896,8 @@ async def capture(platform, journey="stock-output-boundary"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics", "smoke-owned-cleanup"),
+    parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics",
+                                              "smoke-owned-cleanup", BASELINE_LAUNCH),
                         default="stock-output-boundary")
     args = parser.parse_args()
     asyncio.run(capture(args.platform, args.journey))
