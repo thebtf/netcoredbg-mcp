@@ -123,6 +123,7 @@ on:
             values-stock,
             values-buffer,
             values-controls,
+            smoke-plan-files,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -895,9 +896,9 @@ jobs:
 
   smoke-plan-files:
     name: Smoke plan file paths / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && inputs.scope == 'preflight'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files')
     runs-on: ${{ matrix.image }}
-    timeout-minutes: 15
+    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
@@ -929,6 +930,28 @@ jobs:
         with:
           name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/smoke-plan-path
+          if-no-files-found: warn
+      - uses: actions/setup-python@v6
+        if: inputs.scope == 'smoke-plan-files'
+        with:
+          python-version: "3.12"
+      - name: Install isolated comparison dependencies
+        if: inputs.scope == 'smoke-plan-files'
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
+      - name: Check the diagnostic failure controls
+        if: inputs.scope == 'smoke-plan-files'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_plan_files.py
+      - name: Validate and run plan files through the two installed MCP peers
+        if: inputs.scope == 'smoke-plan-files'
+        run: >-
+          python -m tests.native_smoke_plan_files --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+      - name: Retain original plan sources, MCP frames and cleanup observations
+        if: always() && inputs.scope == 'smoke-plan-files'
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-plans-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
 
   monitor-data:

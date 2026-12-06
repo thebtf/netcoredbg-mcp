@@ -98,7 +98,7 @@ internal sealed class LegacyRuntimeSmokeFacade
 
         var project = await resolveRoot(token).ConfigureAwait(false);
         var file = await LegacyRuntimeSmokePlanFile.ReadAsync(project, rawPath.GetString()!, token).ConfigureAwait(false);
-        return file.Plan is { } plan ? PreparePlan(plan, file.Source) : new(null, PlanInputError(file.Error!, file.Source));
+        return file.Plan is { } loadedPlan ? PreparePlan(loadedPlan, file.Source) : new(null, PlanInputError(file.Error!, file.Source));
     }
 
     internal JsonObject Start(string name, Prepared prepared, string? owner, Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = null, LegacyRuntimeSmokeEffect? effect = null)
