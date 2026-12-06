@@ -5100,6 +5100,104 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("idle", (string?)idle["state"]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch(bool publishFresh)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string schema = "netcoredbg.runtime_smoke.diagnostics.v1";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"),
+            holdLaunchResponse: true);
+        harness.EnableLegacyCompat();
+        var project = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(project);
+        const string directory = "launch-diagnostics";
+        const string advertised = directory + "/app-diagnostics.json";
+        const string owner = "smoke-launch-diagnostics";
+        var files = Directory.CreateDirectory(Path.Combine(project, directory)).FullName;
+        var stale = Path.Combine(files, "older.json");
+        var fresh = Path.Combine(files, "new-report.json");
+        var independentMarker = Guid.NewGuid().ToString("N");
+        async Task Write(string path, string marker) => await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
+        {
+            schema, app = new { name = "AppDiagnosticFixture" }, status = "PASS",
+            observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { marker } } },
+        }));
+        await Write(stale, "stale-before-launch");
+        File.SetLastWriteTimeUtc(stale, DateTime.UnixEpoch.AddDays(20_000));
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v2",
+            ["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+            {
+                ["kind"] = "isolated_profile.launch",
+                ["app_diagnostics"] = new JsonObject { ["evidence_dir"] = directory },
+                ["launch"] = new JsonObject { ["program"] = harness.ProgramPath, ["cwd"] = project, ["pre_build"] = false },
+            }) },
+            ["cases"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "launch-diagnostics",
+                ["transitions"] = new JsonArray(new JsonObject
+                {
+                    ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                    ["probes"] = new JsonArray(new JsonObject
+                    {
+                        ["kind"] = "app_diagnostics", ["phase"] = "after", ["schema"] = schema,
+                        ["app"] = new JsonObject { ["name"] = "Placeholder" }, ["status"] = "PASS",
+                        ["observations"] = new JsonArray(), ["redaction"] = new JsonObject { ["omit_fields"] = new JsonArray("raw_tree") },
+                        ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 },
+                    }),
+                }),
+            }),
+            ["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
+                new JsonObject { ["kind"] = "process.registry.assert_empty" }) },
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+        var validation = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", Input(), "launch-diagnostic-validate", owner));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.False(File.Exists(fresh));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var execution = harness.CallLegacyWithMetaAsync("run_runtime_smoke", Input(), "launch-diagnostic-run", owner);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        try
+        {
+            var reached = harness.Fixture.WaitForTranscriptKindAsync("launch-response-gated", deadline.Token);
+            if (await Task.WhenAny(execution, reached) == execution)
+                Assert.Fail(Content(await execution).ToJsonString());
+            await reached;
+            var launch = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "request" && entry.Command == "launch");
+            var payload = JsonNode.Parse(Assert.IsType<string>(launch.Arguments));
+            Assert.Equal(directory, (string?)payload?["env"]?["NETCOREDBG_MCP_APP_DIAGNOSTICS_DIR"]);
+            Assert.Equal(advertised, (string?)payload?["env"]?["NETCOREDBG_MCP_APP_DIAGNOSTICS_PATH"]);
+            Assert.Equal(schema, (string?)payload?["env"]?["NETCOREDBG_MCP_APP_DIAGNOSTICS_SCHEMA"]);
+            if (publishFresh) await Write(fresh, independentMarker);
+        }
+        finally { harness.Fixture.ReleaseThreadsResponse(); }
+
+        var reply = Content(await execution.WaitAsync(deadline.Token));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(publishFresh ? "PASS" : "BLOCKED", (string?)result["status"]);
+        Assert.Equal(advertised, (string?)result["diagnostic_launch"]?["evidence"]?["path"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+        var probe = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        if (publishFresh)
+        {
+            Assert.Equal(fresh, (string?)probe?["value"]?["poll"]?["matched_path"]);
+            Assert.Equal(independentMarker, (string?)probe?["value"]?["observations"]?[0]?["value"]?["marker"]);
+        }
+        else
+        {
+            Assert.Equal("diagnostic JSON not observed after since cursor", (string?)probe?["reason"]);
+            Assert.Null(probe?["value"]?["poll"]?["matched_path"]);
+        }
+        Assert.Equal("older.json", (string?)probe?["value"]?["poll"]?["since"]?["name"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "request" && entry.Command == "disconnect");
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_DurableBaselineStopCancelsTheUnpublishedLaunch()
     {
