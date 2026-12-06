@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     private const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported probes per case. file.json and debug.tracepoint support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported probes per case. file.json, debug.tracepoint and process.metric support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, JsonObject Transition, List<JsonObject> Before, List<JsonObject> After,
         int? WaitMs, int SettleMs, HashSet<JsonObject>? GuardedTracepoints);
@@ -28,7 +28,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         executable = [];
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
-        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint");
+        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric");
         result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
@@ -159,8 +159,13 @@ internal static class LegacyRuntimeSmokeFileRunner
                 return "debug.tracepoint expected_route must be a bounded string";
             return null;
         }
+        if (Text(probe["kind"]) == "process.metric")
+        {
+            if (!Only(probe, "kind", "phase", "phases", "name", "pid", "process_id")) return "unsupported process.metric field";
+            return TryMetricPid(probe, out _) ? null : "process.metric requires a positive PID if one is supplied";
+        }
         if (Text(probe["kind"]) != "file.json" && Text(probe["phase"]) != "after")
-            return "only file.json and debug.tracepoint support before-phase observation";
+            return "only file.json, debug.tracepoint and process.metric support before-phase observation";
         if (Text(probe["kind"]) == "output.since")
         {
             if (!Only(probe, "kind", "phase", "name", "checkpoint", "required", "forbidden", "regex", "max_matches")) return "unsupported output.since field";
@@ -193,6 +198,19 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (string.Equals(Path.GetFileName(path), "diagnostic-latest.json", StringComparison.Ordinal)) return "diagnostic-latest.json alias is not supported";
         if (Text(probe["jsonpath"]) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength }) return "jsonpath must be a nonempty bounded expression";
         return null;
+    }
+
+    private static bool TryMetricPid(JsonObject probe, out int? pid)
+    {
+        pid = null;
+        if ((probe["pid"] ?? probe["process_id"]) is not { } value) return true;
+        long number;
+        bool valid = Text(value) is string text
+            ? long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out number)
+            : JsonIntegerInput.TryRead(value, out number);
+        if (!valid || number is < 1 or > int.MaxValue) return false;
+        pid = (int)number;
+        return true;
     }
 
     private static bool TryTracepointLocation(JsonObject value, out string file, out long line)
@@ -234,6 +252,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
+    internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
 
     private static bool Patterns(JsonNode? node) => node is null ||
         (node is JsonArray { Count: <= 256 } items && items.All(item => Text(item) is string text && text.Length <= 4096));
@@ -313,6 +332,55 @@ internal static class LegacyRuntimeSmokeFileRunner
                 LinuxFileObservationSession? fileObservation = null;
                 var tracepoints = effect?.Tracepoints;
                 LegacyRuntimeSmokeTracepointCleanup traceCleanup = default;
+                Dictionary<string, (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp)>? metricBaselines = null;
+                async Task<JsonObject> ObserveMetricAsync(JsonObject probe, bool afterPhase)
+                {
+                    var observed = new JsonObject
+                    {
+                        ["name"] = Text(probe["name"]) is { Length: > 0 } name ? name : "process.metric",
+                        ["kind"] = "process.metric",
+                        ["status"] = "BLOCKED",
+                        ["value"] = null,
+                    };
+                    string key = ProbeKey(probe);
+                    (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp) baseline = default;
+                    if (afterPhase && (metricBaselines is null || !metricBaselines.TryGetValue(key, out baseline)))
+                    {
+                        observed["reason"] = "process.metric baseline is missing";
+                        return observed;
+                    }
+                    _ = TryMetricPid(probe, out int? pid);
+                    if (effect?.ProcessMetric is not { } capture || await capture(pid, executionToken).ConfigureAwait(false) is not { } sample)
+                    {
+                        observed["reason"] = "owned target process metrics are unavailable";
+                        return observed;
+                    }
+                    if (afterPhase && (sample.Pid != baseline.Pid || sample.Birth != baseline.Birth))
+                    {
+                        observed["reason"] = "process.metric target changed since the baseline";
+                        return observed;
+                    }
+                    double workingSet = Math.Round(sample.WorkingSetBytes / 1048576d, 3);
+                    double? privateBytes = sample.PrivateBytes is ulong bytes ? Math.Round(bytes / 1048576d, 3) : null;
+                    observed["status"] = "PASS";
+                    observed["pid"] = sample.Pid;
+                    if (afterPhase)
+                    {
+                        observed["value"] = new JsonObject
+                        {
+                            ["action_latency_ms"] = (long)Stopwatch.GetElapsedTime(baseline.Timestamp).TotalMilliseconds,
+                            ["working_set_delta_mb"] = Math.Round(workingSet - baseline.WorkingSetMb, 3),
+                            ["private_bytes_delta_mb"] = privateBytes is double current && baseline.PrivateMb is double original
+                                ? Math.Round(current - original, 3) : null,
+                        };
+                    }
+                    else
+                    {
+                        (metricBaselines ??= new(StringComparer.Ordinal))[key] = (sample.Pid, sample.Birth, workingSet, privateBytes, Stopwatch.GetTimestamp());
+                        observed["value"] = new JsonObject { ["working_set_mb"] = workingSet, ["private_bytes_mb"] = privateBytes };
+                    }
+                    return observed;
+                }
                 async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results, bool afterPhase)
                 {
                     foreach (var probe in probes)
@@ -328,6 +396,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                         else if (kind == "debug.tracepoint" && tracepoints is not null)
                             observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
                                 afterPhase, executionToken).ConfigureAwait(false);
+                        else if (kind == "process.metric")
+                            observation = await ObserveMetricAsync(probe, afterPhase).ConfigureAwait(false);
                         else
                         {
                             observation = probeObserver is null || kind == "debug.tracepoint"

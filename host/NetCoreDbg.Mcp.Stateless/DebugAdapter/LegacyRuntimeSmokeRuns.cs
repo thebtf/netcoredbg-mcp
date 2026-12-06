@@ -13,6 +13,7 @@ internal readonly record struct LegacyRuntimeSmokeTracepointCleanup(int Removed,
 internal sealed class LegacyRuntimeSmokeEffect
 {
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
+    internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
     internal int TracepointsRemoved { get; private set; }
     internal string? TracepointCleanupFailure { get; private set; }
 

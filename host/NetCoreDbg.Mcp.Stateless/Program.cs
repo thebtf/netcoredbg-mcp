@@ -4397,9 +4397,29 @@ internal static partial class Program
 
         private LegacyRuntimeSmokeEffect? CreateLegacySmokeEffect(JsonNode? plan, long generation, string? sessionId, string? owner)
         {
-            if (LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan))
-                return new LegacyRuntimeSmokeEffect { Tracepoints = CreateLegacySmokeTracepointScope(generation, sessionId, owner) };
-            return LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
+            var tracepoints = LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
+            var processMetrics = LegacyRuntimeSmokeFileRunner.UsesProcessMetric(plan);
+            if (!tracepoints && !processMetrics && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
+            return new LegacyRuntimeSmokeEffect
+            {
+                Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner) : null,
+                ProcessMetric = processMetrics ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
+            };
+        }
+
+        private async ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?> CaptureLegacySmokeProcessMetricAsync(
+            long generation, string? sessionId, string? owner, int? pid, CancellationToken cancellationToken)
+        {
+            await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (sessionId is null || _legacySessionGeneration != generation || _legacySessionId != sessionId || !_legacyHasOwner
+                    || _legacyOwner != owner || _legacyStarting || _legacyStopping || _legacyAttachClosing
+                    || !_sessions.TryGetValue(sessionId, out var session) || !_slots.TryGetValue(sessionId, out var slot)
+                    || slot.IsClosing) return null;
+                return session.CaptureWindowsSmokeProcessMetric(pid);
+            }
+            finally { _legacyGate.Release(); }
         }
 
         private Func<JsonObject, CancellationToken, Task<JsonObject>>? CreateLegacySmokeObserver(
@@ -10277,7 +10297,7 @@ internal static partial class Program
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan from an inline object or a local project JSON/YAML file. file.json and debug.tracepoint support before and after; output.since, output.field and debug.evaluate are after-only.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan from an inline object or a local project JSON/YAML file. file.json, debug.tracepoint and process.metric accept before and after. process.metric samples a live owned Windows debug target. output.since, output.field and debug.evaluate are after-only.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("run_runtime_smoke", "Run a supported inline runtime-smoke plan. debug.evaluate and debug.tracepoint can execute code in the owned debug session.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_probe", "Validate a supported runtime-smoke probe without taking debugger actions. agent_mode is blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_run_probe", "Start a durable runtime-smoke probe. Tracepoint guards remove only points created by their case. agent_mode is blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
