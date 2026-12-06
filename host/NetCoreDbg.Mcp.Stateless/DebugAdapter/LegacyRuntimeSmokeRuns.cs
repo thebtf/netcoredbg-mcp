@@ -183,44 +183,6 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    internal static JsonObject SelectionFailure(LegacyJsonPathException error, JsonObject admission, long elapsed, JsonObject cleanup)
-    {
-        const string reason = "runtime smoke runner raised exception";
-        cleanup["failed_case_cleanups"] = new JsonArray();
-        var detail = new JsonObject { ["type"] = error.ErrorType, ["message"] = error.Message };
-        var result = new JsonObject
-        {
-            ["status"] = "FAIL",
-            ["reason"] = reason,
-            ["elapsed_ms"] = elapsed,
-            ["action_count"] = 0,
-            ["completed_steps"] = new JsonArray(),
-            ["failed_assertions"] = new JsonArray(),
-            ["evidence_refs"] = new JsonArray(),
-            ["cases"] = new JsonArray(),
-            ["generated_case_count"] = 0,
-            ["metrics_thresholds"] = null,
-            ["baseline"] = null,
-            ["cleanup"] = cleanup,
-            ["exception"] = detail,
-            ["compact"] = new JsonObject
-            {
-                ["status"] = "FAIL",
-                ["reason"] = reason,
-                ["elapsed_ms"] = elapsed,
-                ["action_count"] = 0,
-                ["generated_case_count"] = 0,
-                ["case_count"] = 0,
-                ["cleanup"] = cleanup.DeepClone(),
-                ["evidence_refs"] = new JsonArray(),
-                ["exception"] = LegacyRuntimeSmokeFileRunner.Compact(detail),
-            },
-        };
-        foreach (var field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds" })
-            result[field] = admission[field]?.DeepClone();
-        return result;
-    }
-
     public JsonObject GetResult(string runId, string? owner)
     {
         lock (_gate)
@@ -497,7 +459,17 @@ internal sealed class LegacyRuntimeSmokeRuns
             result["oldest_cursor"] = 1;
             result["dropped_count"] = 0;
             result["final"] = true;
-            if (Encoding.UTF8.GetByteCount(result.ToJsonString()) > MaxResultBytes)
+            int resultBytes = Encoding.UTF8.GetByteCount(result.ToJsonString());
+            if (resultBytes > LegacyRuntimeSmokeFileRunner.MaxEvidenceBytes
+                && result["exception"] is JsonObject error && Text(error["message"]) is string message)
+            {
+                error.Remove("message");
+                error["message_length"] = message.EnumerateRunes().Count();
+                error["omitted_fields"] = new JsonArray("message");
+                if (result["compact"] is JsonObject compact) compact["exception"] = error.DeepClone();
+                resultBytes = Encoding.UTF8.GetByteCount(result.ToJsonString());
+            }
+            if (resultBytes > MaxResultBytes)
             {
                 run.Status = "FAIL";
                 result = new JsonObject

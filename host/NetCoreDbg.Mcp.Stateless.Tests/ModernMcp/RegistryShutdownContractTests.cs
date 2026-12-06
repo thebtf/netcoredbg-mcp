@@ -1628,8 +1628,12 @@ public sealed class RegistryShutdownContractTests
         Assert.True((bool?)data["final"]);
         Assert.Equal("FAIL", (string?)data["status"]);
         Assert.Equal("PASS", (string?)data["cleanup"]?["status"]);
-        Assert.Equal("KeyError", (string?)data["exception"]?["type"]);
+        var exception = Assert.IsType<JsonObject>(data["exception"]);
+        Assert.Equal("KeyError", (string?)exception["type"]);
         var result = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(data["cases"])));
+        Assert.Null(exception["message"]);
+        Assert.Equal(index.Length, (int?)exception["message_length"]);
+        Assert.Equal("message", (string?)Assert.Single(Assert.IsType<JsonArray>(exception["omitted_fields"])));
         var retained = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(result["transitions"])));
         Assert.Equal("completed", (string?)retained["id"]);
         Assert.Equal(marker, (string?)retained["after"]?["file.json.run_id"]);

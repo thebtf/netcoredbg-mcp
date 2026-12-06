@@ -14,7 +14,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     private const int MaxFileBytes = 16 * 1024 * 1024;
 
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
-    private const int MaxEvidenceBytes = 255 * 1024;
+    internal const int MaxEvidenceBytes = 255 * 1024;
 
     private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported probes per case. file.json, debug.tracepoint and process.metric support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
@@ -552,12 +552,13 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (evaluationFailure is not null)
                 {
                     if (returned.Count == 0) cases.RemoveAt(cases.Count - 1);
-                    var failure = LegacyRuntimeSmokeRuns.SelectionFailure(evaluationFailure, admission, started.ElapsedMilliseconds, (JsonObject)cleanup.DeepClone());
-                    result["exception"] = failure["exception"]!.DeepClone();
-                    (status, reason) = ("FAIL", Text(failure["reason"])!);
+                    result["exception"] = new JsonObject
+                    {
+                        ["type"] = evaluationFailure.ErrorType,
+                        ["message"] = evaluationFailure.Message
+                    };
+                    (status, reason) = ("FAIL", "runtime smoke runner raised exception");
                     SetCaseStatus(caseResult, status, reason);
-                    UpdateSummary();
-                    if (BoundedBytes(result, MaxEvidenceBytes) is null) return failure;
                     break;
                 }
                 if (!unknownCaseEffect && (workerReason ?? traceCleanup.Failure) is { } cleanupError)
