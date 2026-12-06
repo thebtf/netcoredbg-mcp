@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
@@ -4263,6 +4264,149 @@ public sealed class RegistryShutdownContractTests
 
         static JsonObject Restore(string id, string path, string baselineFile) =>
             new() { ["id"] = id, ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baselineFile };
+    }
+
+    [Theory]
+    [InlineData(-1, false, true)]
+    [InlineData(1, false, true)]
+    [InlineData(4, true, true)]
+    [InlineData(4, true, false)]
+    public async Task LegacyRuntimeSmoke_BaselineRestoreValidatesEntireUtf8BeforeWriting(
+        int bytesPastJsonLimit, bool malformed, bool destinationExists)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const int jsonLimit = 16 * 1024 * 1024;
+        const string stepId = "restore-utf8-fixture";
+        const string witnessValue = "case-read-small-file";
+        var sourceLength = jsonLimit + bytesPastJsonLimit;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var source = Path.Combine(root, "utf8-baseline.txt");
+        var destination = Path.Combine(root, "utf8-destination.txt");
+        var witness = Path.Combine(root, "utf8-case-witness.json");
+        var sentinel = "original fixture\r\n"u8.ToArray();
+        DateTime? sentinelWriteTime = null;
+        if (destinationExists)
+        {
+            await File.WriteAllBytesAsync(destination, sentinel);
+            File.SetLastWriteTimeUtc(destination, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            sentinelWriteTime = File.GetLastWriteTimeUtc(destination);
+        }
+        await File.WriteAllTextAsync(witness, new JsonObject { ["run_id"] = witnessValue }.ToJsonString());
+        var windowsNewlines = OperatingSystem.IsWindows();
+        var expectedDigest = WriteFixtureBaseline(source, sourceLength, malformed, windowsNewlines);
+        Assert.Equal(sourceLength, new FileInfo(source).Length);
+
+        var plan = FileJsonSmokePlan(witness, witnessValue);
+        plan["cases"]![0]!["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["id"] = stepId,
+                ["kind"] = "fixture.restore",
+                ["path"] = destination,
+                ["baseline_file"] = source,
+            }),
+        };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "baseline-utf8-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        await AssertDestinationUntouchedAsync();
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "baseline-utf8-run").WaitAsync(TimeSpan.FromSeconds(15)));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+        var step = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(baseline["steps"])));
+        Assert.Equal(stepId, (string?)step["id"]);
+        Assert.Equal("fixture.restore", (string?)step["kind"]);
+        var restore = Assert.IsType<JsonObject>(step["result"]);
+        var cases = Assert.IsType<JsonArray>(result["cases"]);
+        if (malformed)
+        {
+            Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+            Assert.Equal("baseline setup failed", (string?)result["reason"]);
+            Assert.Equal("BLOCKED", (string?)baseline["status"]);
+            Assert.Equal(stepId, (string?)baseline["failed_step_id"]);
+            Assert.Equal("BLOCKED", (string?)step["status"]);
+            Assert.Equal(0, (int?)result["action_count"]);
+            Assert.Empty(cases);
+            Assert.Empty(Assert.IsType<JsonArray>(baseline["cleanup"]?["attempted"]));
+            await AssertDestinationUntouchedAsync();
+            Assert.Equal("fixture baseline read failed: invalid UTF-8 bytes", (string?)restore["reason"]);
+        }
+        else
+        {
+            Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+            Assert.Equal("PASS", (string?)baseline["status"]);
+            Assert.Equal("PASS", (string?)step["status"]);
+            Assert.Equal("baseline_file", (string?)restore["source"]);
+            Assert.Equal(1, (int?)result["action_count"]);
+            Assert.Equal(witnessValue, (string?)Assert.Single(cases)?["after"]?["file.json.run_id"]);
+            // The BOM and supplementary scalar use five extra UTF-8 bytes. CRLF adds one byte before normalization.
+            Assert.Equal(sourceLength - 6L, (long?)restore["char_count"]);
+            Assert.Equal(sourceLength - 1L, (long?)restore["byte_count"]);
+            using var actual = File.OpenRead(destination);
+            Assert.Equal(sourceLength + (windowsNewlines ? 2L : -1L), actual.Length);
+            Assert.Equal(expectedDigest, SHA256.HashData(actual));
+        }
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        async Task AssertDestinationUntouchedAsync()
+        {
+            if (sentinelWriteTime is DateTime writeTime)
+            {
+                Assert.Equal(sentinel, await File.ReadAllBytesAsync(destination));
+                Assert.Equal(writeTime, File.GetLastWriteTimeUtc(destination));
+            }
+            else Assert.False(Path.Exists(destination));
+        }
+    }
+
+    private static byte[] WriteFixtureBaseline(string path, int length, bool malformed, bool windowsNewlines)
+    {
+        const int chunkSize = 64 * 1024;
+        var padding = new byte[chunkSize];
+        Array.Fill(padding, (byte)'x');
+        using var source = File.Create(path);
+        using var expected = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        ReadOnlySpan<byte> outputNewline = windowsNewlines ? "\r\n"u8 : "\n"u8;
+
+        WriteSame("\uFEFF"u8);
+        PadTo(chunkSize - 1);
+        Write("\r\n"u8, outputNewline);
+        PadTo(2 * chunkSize - 1);
+        WriteSame("\U0001F642a"u8);
+        Write("\r"u8, outputNewline);
+        WriteSame("b"u8);
+        Write("\n"u8, outputNewline);
+        ReadOnlySpan<byte> incompleteScalar = [0xF0, 0x9F, 0x99];
+        PadTo(malformed ? length - incompleteScalar.Length : length);
+        if (malformed) source.Write(incompleteScalar);
+        return expected.GetHashAndReset();
+
+        void Write(ReadOnlySpan<byte> input, ReadOnlySpan<byte> expectedOutput)
+        {
+            source.Write(input);
+            expected.AppendData(expectedOutput);
+        }
+
+        void WriteSame(ReadOnlySpan<byte> bytes) => Write(bytes, bytes);
+
+        void PadTo(int offset)
+        {
+            for (var remaining = offset - (int)source.Position; remaining > 0;)
+            {
+                var count = Math.Min(remaining, padding.Length);
+                WriteSame(padding.AsSpan(0, count));
+                remaining -= count;
+            }
+        }
     }
 
     [Fact]
