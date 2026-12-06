@@ -241,6 +241,56 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         else Assert.Null(observed["value"]);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task LegacyRuntimeSmoke_CaseMemoryThresholdUsesTheSumOfSameBirthTransitions(bool sameBirth, bool hasPrivate)
+    {
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2",
+             "metrics_thresholds":{"working_set_delta_mb":{"max":5.5},"private_bytes_delta_mb":{"min":4}},
+             "cases":[{"id":"memory-limits","transitions":[
+               {"id":"first","action":{"kind":"wait","idle_ms":1},"settle":{"idle_ms":0},"probes":[]},
+               {"id":"second","action":{"kind":"noop"},"settle":{"idle_ms":0},"probes":[]}
+             ]}]}
+            """)!;
+        const ulong mb = 1024 * 1024;
+        ulong? Private(ulong value) => hasPrivate ? value * mb : null;
+        var samples = new Queue<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)>(
+            [(17, 70, 4 * mb, Private(4)), (17, 70, 7 * mb, Private(6)),
+             (17, 70, 7 * mb, Private(6)), (17, sameBirth ? 70UL : 71UL, 11 * mb, Private(7))]);
+        Func<int?, CancellationToken, ValueTask<(int, ulong, ulong, ulong?)?>> capture =
+            (pid, _) => ValueTask.FromResult<(int, ulong, ulong, ulong?)?>(pid is null ? samples.Dequeue() : null);
+        var effect = NewEffect();
+        Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, "test", effect, CancellationToken.None])!;
+
+        Assert.Equal(sameBirth ? "FAIL" : "PASS", (string?)result["status"]);
+        Assert.Equal(2, (int?)result["action_count"]);
+        var row = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        Assert.Equal(sameBirth ? 7d : (double?)null, (double?)row?["metrics"]?["working_set_delta_mb"]);
+        Assert.Equal(hasPrivate ? 3d : (double?)null, (double?)row?["metrics"]?["private_bytes_delta_mb"]);
+        Assert.Equal(!hasPrivate, (bool?)row?["metrics"]?["partial"]);
+        var transitions = Assert.IsType<JsonArray>(row?["transitions"]);
+        Assert.Equal(3d, (double?)transitions[0]?["metrics"]?["working_set_delta_mb"]);
+        Assert.Equal(sameBirth ? 4d : (double?)null, (double?)transitions[1]?["metrics"]?["working_set_delta_mb"]);
+        var violations = Assert.IsType<JsonArray>(row?["failed_assertions"]);
+        Assert.Equal(sameBirth ? (hasPrivate ? 2 : 1) : 0, violations.Count);
+        if (sameBirth)
+        {
+            Assert.Equal("metric threshold exceeded", (string?)result["reason"]);
+            Assert.Contains(violations, v => (string?)v?["metric"] == "working_set_delta_mb" &&
+                (double?)v?["value"] == 7d && (double?)v?["threshold"]?["max"] == 5.5d);
+        }
+        if (hasPrivate)
+            Assert.Contains(violations, v => (string?)v?["metric"] == "private_bytes_delta_mb" &&
+                (double?)v?["value"] == 3d && (double?)v?["threshold"]?["min"] == 4d);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+    }
+
     private static object NewEffect() => Activator.CreateInstance(Effect, nonPublic: true)!;
 
     private static void Invoke(string method, object effect) => Effect.GetMethod(method, Any)!.Invoke(effect, null);

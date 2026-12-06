@@ -3132,19 +3132,29 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
-    public async Task LegacyRuntimeSmoke_ActionLatencyThresholdRejectsUnsupportedMemoryRule()
+    public async Task LegacyRuntimeSmoke_CaseMemoryThresholdDoesNotTreatAnUnboundTargetAsZero()
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
         harness.EnableLegacyCompat();
-        var reply = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
-            new JsonObject { ["plan"] = JsonNode.Parse("""
-                {"schema": "netcoredbg.runtime_smoke.v2",
-                 "metrics_thresholds": {"working_set_delta_mb": {"max": 0}},
-                 "cases": [{"transitions": [{"action": {"kind": "noop"}, "probes": []}]}]}
-                """) }, "memory-limit"));
-        Assert.False((bool?)reply["data"]?["can_run"], reply.ToJsonString());
-        Assert.Equal("BLOCKED", (string?)reply["data"]?["status"]);
-        Assert.Equal("case metric threshold requires unsupported metric: working_set_delta_mb", (string?)reply["data"]?["reason"]);
+        var arguments = new JsonObject { ["plan"] = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2",
+             "metrics_thresholds":{"working_set_delta_mb":{"max":-1},"private_bytes_delta_mb":{"min":1}},
+             "cases":[{"transitions":[{"action":{"kind":"noop"},"settle":{"idle_ms":0},"probes":[]}]}]}
+            """) };
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", arguments, "memory-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        var envelope = Content(await harness.CallLegacyAsync("run_runtime_smoke", arguments, "memory-run"));
+        var result = Assert.IsType<JsonObject>(envelope["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        var row = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        Assert.Empty(Assert.IsType<JsonArray>(row?["failed_assertions"]));
+        Assert.True((bool?)row?["metrics"]?["partial"]);
+        foreach (var field in new[] { "working_set_delta_mb", "private_bytes_delta_mb" })
+        {
+            Assert.Null(row?["metrics"]?[field]);
+            Assert.Equal("BLOCKED", (string?)row?["metrics"]?["field_status"]?[field]?["status"]);
+        }
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
