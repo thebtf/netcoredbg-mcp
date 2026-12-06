@@ -2802,6 +2802,8 @@ public sealed class RegistryShutdownContractTests
     [Theory]
     [InlineData(false, "owned")]
     [InlineData(true, "owned")]
+    [InlineData(false, "empty-configuration")]
+    [InlineData(true, "empty-configuration")]
     [InlineData(false, "missing")]
     [InlineData(true, "missing")]
     [InlineData(false, "busy")]
@@ -2830,7 +2832,9 @@ public sealed class RegistryShutdownContractTests
             ["steps"] = new JsonArray(new JsonObject
             {
                 ["kind"] = "isolated_profile.launch",
-                ["launch"] = new JsonObject { ["program"] = program },
+                ["launch"] = scenario == "empty-configuration"
+                    ? new JsonObject { ["program"] = program, ["build_configuration"] = "" }
+                    : new JsonObject { ["program"] = program },
             }),
         };
         plan["cleanup"] = new JsonObject
@@ -2895,7 +2899,7 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("ready", (string?)result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]);
         var after = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"];
         Assert.Equal("PASS", (string?)after?[1]?["status"]);
-        Assert.Equal("default", (string?)after?[1]?["checkpoint"]);
+        Assert.Equal("output:default", (string?)after?[1]?["evidence_ref"]);
         Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
         Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
         var effects = (await harness.Fixture.ReadTranscriptAsync())
@@ -2903,6 +2907,111 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(new[] { "launch", "disconnect" }, effects.Select(item => item.Command));
         var idle = await Call("get_debug_state", new JsonObject(), "baseline-final-state");
         Assert.Equal("idle", (string?)idle["state"]);
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_DurableBaselineStopCancelsTheUnpublishedLaunch()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SuppressLifecycleEvents: true),
+            holdLaunchResponse: true);
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        const string owner = "baseline-owner";
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string mux = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, mux).WaitAsync(deadline.Token));
+        var plan = FileJsonSmokePlan(Path.Combine(root, "must-not-observe.json"), "unused");
+        plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "isolated_profile.launch",
+            ["launch"] = new JsonObject { ["program"] = harness.ProgramPath },
+        }) };
+        plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
+            new JsonObject { ["kind"] = "process.registry.assert_empty" }) };
+        try
+        {
+            var admitted = await Call("runtime_smoke_run_plan", new JsonObject { ["plan"] = plan }, "held-admit");
+            var runId = Assert.IsType<string>((string?)admitted["data"]?["run_id"]);
+            await harness.Fixture.WaitForTranscriptKindAsync("launch-response-gated", deadline.Token);
+            using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(deadline.Token));
+            JsonObject RunArgs() => new() { ["run_id"] = runId };
+            var foreign = await Call("runtime_smoke_stop", RunArgs(), "held-foreign-stop", "other-owner");
+            Assert.True((string?)foreign["data"]?["reason"] == "runtime smoke run not found", foreign.ToJsonString());
+            var running = await Call("runtime_smoke_get_result", RunArgs(), "held-owner-read");
+            Assert.Equal("RUNNING", (string?)running["data"]?["status"]);
+            Assert.False(adapter.HasExited);
+            var stopped = await Call("runtime_smoke_stop", RunArgs(), "held-owner-stop");
+            Assert.Null(stopped["error"]);
+            var waitArgs = RunArgs();
+            waitArgs["timeout_ms"] = 8000;
+            var terminal = await Call("runtime_smoke_wait_for_result", waitArgs, "held-owner-wait");
+            Assert.True((bool?)terminal["data"]?["final"], terminal.ToJsonString());
+            var final = await Call("runtime_smoke_get_result", RunArgs(), "held-owner-final");
+            Assert.Equal("STOPPED", (string?)final["data"]?["lifecycle_status"]);
+            Assert.Equal("PASS", (string?)final["data"]?["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)final["data"]?["cleanup"]?["process_registry_after"]);
+            Assert.True(adapter.HasExited);
+            var transcript = await harness.Fixture.ReadTranscriptAsync();
+            Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "launch");
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "launch-released");
+        }
+        finally { harness.Fixture.ReleaseThreadsResponse(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_BaselineReportsRetainedStartupStageWithoutDeclaredCleanup(bool durable)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var layout = new NativeShimStageTests.Fixture();
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(),
+            debuggerPathFactory: _ => layout.DebuggerPath,
+            provisioner: _ => throw new InvalidOperationException("The debugger is already staged."),
+            diagnostic: text =>
+            {
+                if (text.StartsWith("Debugger shim stage is owned at ", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Controlled failure before session creation.");
+            });
+        harness.SetProjectRoot(layout.Scratch);
+        harness.EnableLegacyCompat();
+        string? retained = null;
+        layout.OnCleanup(path =>
+        {
+            retained = path;
+            throw new IOException("Controlled stage retention.");
+        });
+        var plan = FileJsonSmokePlan(Path.Combine(layout.Scratch, "unused.json"), "unused");
+        plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "isolated_profile.launch",
+            ["launch"] = new JsonObject { ["program"] = layout.ProgramPath },
+        }) };
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyAsync(tool, args, id).WaitAsync(ObservationTimeout));
+        try
+        {
+            var result = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", new JsonObject { ["plan"] = plan }, "retained-baseline");
+            if (durable)
+            {
+                var runId = Assert.IsType<string>((string?)result["data"]?["run_id"]);
+                _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "retained-wait");
+                result = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "retained-result");
+            }
+            Assert.Equal("INVALID_SETUP", (string?)result["data"]?["status"]);
+            Assert.NotNull(retained);
+            Assert.True(Directory.Exists(retained));
+            Assert.True((string?)result["data"]?["cleanup"]?["status"] == "FAIL", result.ToJsonString());
+            var contract = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "retained-contract");
+            Assert.Equal("FAIL", (string?)contract["data"]?["status"]);
+            Assert.True((bool?)contract["data"]?["contaminated"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+        finally { layout.OnCleanup(null); }
+        await harness.StopAsync(CancellationToken.None);
+        Assert.False(Directory.Exists(retained));
     }
 
     [Fact]
