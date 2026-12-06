@@ -569,6 +569,25 @@ def test_rendered_function_example_binds_the_documented_keyword(method):
                                  "arguments": {"function_name": "NativePauseApp.Program.RunLoop"}}
 
 
+@pytest.mark.parametrize("mutation", ["exact", "wrong-key", "reversed"])
+def test_rendered_target_example_requires_selection_before_the_step(mutation):
+    query = "1. get_step_in_targets() — see available functions on current line"
+    step = "2. step_into(target_id=N) — step into the specific function"
+    if mutation == "wrong-key":
+        step = step.replace("target_id", "frame_id")
+    lines = [step, query] if mutation == "reversed" else [query, step]
+    guide = "\n".join([GUIDE, "step_into with target selection:", *lines])
+    request = {"method": "prompts/get", "params": {"name": "debug"}, "id": 2}
+    exchange = {"request": request, "response": {"id": 2, "result": prompt_result(guide)}}
+    if mutation != "exact":
+        with pytest.raises(ValueError, match="step|order"):
+            prompt_console.examples(exchange, target_only=True)
+        return
+    rendered = prompt_console.examples(exchange, target_only=True)
+    assert rendered["targets"]["params"] == {"name": "get_step_in_targets", "arguments": {}}
+    assert rendered["step"]["literal"] == "step_into(target_id=N)"
+
+
 SNAPSHOT_GUIDE = """# .NET Debugger Guide
 
 ## Advanced Inspection Tools

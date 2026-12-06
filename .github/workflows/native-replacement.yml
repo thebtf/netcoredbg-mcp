@@ -12,6 +12,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-examples-console' && 'MCP rendered Debug prompt on an owned console / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-snapshot-console' && 'MCP rendered Debug snapshot comparison / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-function-console' && 'MCP rendered Debug function breakpoint / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-step-console' && 'MCP rendered Debug target selection / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-exception-console' && 'MCP rendered Exception prompt on an owned throw / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && 'MCP rendered Debug Mistakes on an owned WPF dispatcher / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-winforms-navigation' && 'MCP rendered Debug GUI on an owned WinForms window / NCD-043' ||
@@ -160,6 +161,7 @@ on:
             prompt-examples-console,
             prompt-snapshot-console,
             prompt-function-console,
+            prompt-step-console,
             prompt-exception-console,
             prompt-gui,
             prompt-winforms-navigation,
@@ -688,8 +690,8 @@ jobs:
           if-no-files-found: warn
 
   console-inspection:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038'
+    name: ${{ inputs.card == 'NCD-043' && 'NCD-043 prompt target selection' || inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-038' || (inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-step-console' && inputs.scope == 'inspection-adapter'))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -736,8 +738,11 @@ jobs:
         if: inputs.scope == 'qualification' || inputs.scope == 'inspection-adapter'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe advertised capabilities and held-step cancellation on the installed peers
-        if: inputs.scope == 'inspection-adapter'
+        if: inputs.card == 'NCD-038' && inputs.scope == 'inspection-adapter'
         run: python -m tests.native_inspection_runner ${{ matrix.platform }} --controlled-only
+      - name: Follow target selection from the rendered Debug guide on installed peers
+        if: inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-step-console'
+        run: python -m tests.native_inspection_runner ${{ matrix.platform }} --prompt-step
       - name: Observe two installed console peers and their owned debuggee lifetimes
         if: inputs.scope == 'qualification'
         run: python -m tests.native_inspection_runner ${{ matrix.platform }}
@@ -775,7 +780,7 @@ jobs:
         if: always() && (inputs.scope == 'inspection-adapter' || (inputs.scope == 'qualification' && steps.inspection-archive.outcome != 'success'))
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-038-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
@@ -2017,7 +2022,7 @@ jobs:
     name: NCD-043 / ${{ matrix.platform }}
     env:
       NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'mux-active') && format('043-{0}', inputs.mcp_journey) || '043' }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-step-console'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:

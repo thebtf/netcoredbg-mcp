@@ -46,6 +46,10 @@ FUNCTION_NAME = "NativePauseApp.Program.RunLoop"
 FUNCTION_SECTIONS = (("## Execution Tools Block Automatically", (
     ("functionBreakpoint", r'- Try: (?P<call>(?P<name>add_function_breakpoint)\(function_name="MethodName"\)) — catches all entry paths'),
 )),)
+TARGET_SECTIONS = (("step_into with target selection:", (
+    ("targets", r"1\. (?P<call>(?P<name>get_step_in_targets)\(\)) — see available functions on current line"),
+    ("step", r"2\. (?P<call>(?P<name>step_into)\(target_id=N\)) — step into the specific function"),
+)),)
 HEARTBEAT = re.compile(re.escape(active.HEARTBEAT) + r"([1-9][0-9]*)")
 
 
@@ -57,7 +61,7 @@ def result(exchange):
     return value
 
 
-def examples(exchange, *, snapshot_only=False, function_only=False):
+def examples(exchange, *, snapshot_only=False, function_only=False, target_only=False):
     request, reply = exchange["request"], exchange["response"]
     require(request.get("method") == "prompts/get" and request.get("params") == PROMPT
             and type(request.get("id")) is int and type(reply.get("id")) is int
@@ -77,7 +81,8 @@ def examples(exchange, *, snapshot_only=False, function_only=False):
     require(title_index < len(lines) and lines[title_index] == title and lines.count(title) == 1,
             "not the rendered Debug guide")
     found = {}
-    sections = FUNCTION_SECTIONS if function_only else SNAPSHOT_SECTIONS if snapshot_only else SECTIONS
+    sections = (TARGET_SECTIONS if target_only else FUNCTION_SECTIONS if function_only
+                else SNAPSHOT_SECTIONS if snapshot_only else SECTIONS)
     for heading, patterns in sections:
         locations = [index for index, line in enumerate(lines) if line == heading]
         require(len(locations) == 1, f"missing or repeated Debug guide section: {heading}")
@@ -89,8 +94,8 @@ def examples(exchange, *, snapshot_only=False, function_only=False):
                        if (match := re.fullmatch(pattern, lines[index]))]
             require(len(matches) == 1, f"missing, altered or repeated Debug guide example: {label}")
             index, match = matches[0]
-            if snapshot_only:
-                require(index == previous_index + 1, f"missing or altered snapshot example order: {label}")
+            if snapshot_only or target_only:
+                require(index == previous_index + 1, f"missing or altered Debug example order: {label}")
                 previous_index = index
             groups = match.groupdict()
             arguments = {groups["key"]: int(groups["value"])} if "key" in groups else {}

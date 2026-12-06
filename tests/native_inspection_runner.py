@@ -433,7 +433,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
         journal.rows(closed=True)
 
 
-async def capture_controlled(root, inputs, evidence):
+async def capture_controlled(root, inputs, evidence, *, prompt_step=False):
     from .native_inspection_adapter import ControlledInspection, publish_adapter
 
     platform = inputs["platform"]
@@ -445,14 +445,15 @@ async def capture_controlled(root, inputs, evidence):
     for side, entry in (("candidate", native), ("reference", wheel)):
         directory = root / ("controlled-" + side)
         directory.mkdir()
-        fixture = ControlledInspection(adapter, directory)
+        fixture = ControlledInspection(adapter, directory, prompt_step=prompt_step)
         environment = private_env(directory, platform, sdk, entry, side == "candidate")
         try:
             await observe(side, entry, adapter, {**environment, **fixture.environment()}, directory, evidence / side,
                           program, project.with_name("Program.cs"), {}, controlled=fixture)
         except ValueError as exc:
             failures.append(str(exc))
-    save(evidence / "summary.json", {"diagnostic": True, "card": "NCD-038", "failures": failures, "receipt": None})
+    save(evidence / "summary.json", {"diagnostic": True, "card": "NCD-043" if prompt_step else "NCD-038",
+         "failures": failures, "receipt": None})
     require(not failures, "; ".join(failures))
 
 
@@ -491,11 +492,11 @@ async def capture_stock(root, inputs, evidence):
     require(not failures, "; ".join(failures))
 
 
-async def capture(platform, *, controlled_only=False):
+async def capture(platform, *, controlled_only=False, prompt_step=False):
     root, inputs = prepare(platform, FIXTURE)
     evidence = root / "evidence"
-    if controlled_only:
-        await capture_controlled(root, inputs, evidence)
+    if controlled_only or prompt_step:
+        await capture_controlled(root, inputs, evidence, prompt_step=prompt_step)
         return
 
     failures = []
@@ -513,6 +514,8 @@ async def capture(platform, *, controlled_only=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument("--controlled-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--controlled-only", action="store_true")
+    mode.add_argument("--prompt-step", action="store_true")
     args = parser.parse_args()
-    asyncio.run(capture(args.platform, controlled_only=args.controlled_only))
+    asyncio.run(capture(args.platform, controlled_only=args.controlled_only, prompt_step=args.prompt_step))

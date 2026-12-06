@@ -22,7 +22,8 @@ def publish_adapter(root, inputs):
 
 
 class ControlledInspection:
-    def __init__(self, adapter, directory):
+    def __init__(self, adapter, directory, *, prompt_step=False):
+        self.prompt_step = prompt_step
         self.adapter = adapter
         self.transcript = directory / "controlled.jsonl"
         self.release = directory / "release-held-step"
@@ -124,7 +125,44 @@ class ControlledInspection:
                 "The controlled transcript did not come from the original adapter birth")
         require(not any(row.get("kind") == "descendant" for row in rows), "Expected a controlled adapter without a debuggee")
 
+    async def capture_prompt_step(self, wire, family, program):
+        from .native_protocol_prompt_examples import PROMPT, examples
+
+        prompt_id = await wire.begin("prompts/get", PROMPT)
+        rendered = examples({"request": {"method": "prompts/get", "params": PROMPT, "id": prompt_id},
+                             "response": await wire.response(prompt_id)}, target_only=True)
+        await self.start_peer(wire, family, program)
+        stack = await wire.tool("prompt-stack", "get_call_stack", levels=1)
+        frame = stack["data"]["frames"][0]["id"]
+        targets = rendered["targets"]["params"]
+        offered = await wire.tool("prompt-targets", targets["name"], **targets["arguments"])
+        require(offered.get("state") == "stopped", "Target list did not come from the stopped adapter")
+        target, = offered["data"]["targets"]
+        target_id = target["id"]
+        require(type(target_id) is int and target_id > 0 and target["label"] == "Call", "Wrong adapter-issued target")
+
+        step = rendered["step"]
+        moved = await self.held_movement(wire, family, "prompt-step", step["params"]["name"], 1,
+                                         target_id=target_id)
+        require(moved.get("state") == "stopped" and moved.get("reason") == "step", "Selected step did not reach a new stop")
+        rows = await self.until(family, lambda rows: sum(r.get("event") == "stopped" for r in rows) >= 2)
+        lookup, = (r for r in rows if r.get("kind") == "request" and r.get("command") == "stepInTargets")
+        received, = (r for r in rows if r.get("kind") == "request" and r.get("command") == "stepIn")
+        completed, = (r for r in rows if r.get("kind") == "response" and r.get("command") == "stepIn")
+        reply = json.loads(completed["rawPayload"])
+        require(json.loads(lookup["arguments"])["frameId"] == frame and lookup["sequence"] < received["sequence"]
+                and json.loads(received["arguments"])["targetId"] == target_id
+                and reply["request_seq"] == received["sequence"] and reply["success"] is True,
+                "The adapter did not accept the target returned for the selected frame")
+        async with family.monitor_shutdown():
+            stopped = await wire.tool("prompt-stop", "stop_debug")
+        require(stopped.get("state") == "idle", "Could not stop the original adapter")
+        self.observed.update({"prompt": rendered, "targets": offered, "step": moved, "stop": stopped})
+
     async def capture(self, wire, family, program):
+        if self.prompt_step:
+            await self.capture_prompt_step(wire, family, program)
+            return
         await self.start_peer(wire, family, program)
 
         for label, name, arguments in (
