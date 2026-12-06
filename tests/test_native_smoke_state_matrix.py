@@ -1,7 +1,10 @@
+import asyncio
 import json
 import sys
+import time
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -393,6 +396,66 @@ def test_windows_cancellation_binds_a_distinct_unopened_after_file_through_recov
         assert errors == []
     else:
         assert any(diagnostic in error for error in errors)
+
+
+def test_windows_cancel_can_stop_a_run_whose_admission_waits_for_file_open(cancel_evidence, monkeypatch, tmp_path):
+    from tests import native_windows_file_open_watch as windows_watch
+
+    exchanges = iter(matrix.cancel_wire(cancel_evidence[0]))
+    frames = []
+    peer = SimpleNamespace(frames=frames)
+    row = {}
+    opening = asyncio.Event()
+    released = asyncio.Event()
+
+    class BlockingFileWatch:
+        def __init__(self, path):
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+
+        def broken(self):
+            if self.path.name == "cancel.json" and opening.is_set():
+                self.close()
+                return True
+            return False
+
+        def close(self):
+            if self.path.name == "cancel.json":
+                released.set()
+
+    async def call(_peer, tool, arguments):
+        expected_tool, _, data, _, _ = next(exchanges)
+        assert tool == expected_tool
+        request_id = len(frames) // 2 + 1
+
+        def record(direction, **fields):
+            frames.append({"direction": direction, "monotonicNs": time.monotonic_ns(),
+                           "text": json.dumps({"jsonrpc": "2.0", "id": request_id, **fields})})
+
+        record("sent", method="tools/call", params={"name": tool, "arguments": arguments})
+        if request_id == 1:
+            opening.set()
+            await asyncio.wait_for(released.wait(), 0.8)
+        if data["run_id"] == "fresh" and data["final"]:
+            probe, = data["cases"][0]["transitions"][0]["probes"]["after"]
+            probe["value"] = json.loads(Path(probe["resolved_path"]).read_bytes())["run_id"]
+        record("received", result={"structuredContent": {"data": data}})
+        return request_id, data, {}
+
+    async def durable(peer, run_id, _):
+        await call(peer, matrix.smoke.RESULT, {"run_id": run_id})
+
+    monkeypatch.setattr(windows_watch, "FileOpenWatch", BlockingFileWatch)
+    monkeypatch.setattr(matrix.smoke, "call", call)
+    monkeypatch.setattr(matrix.smoke, "durable", durable)
+    monkeypatch.setattr(matrix, "CANCEL_WAIT_MS", 1200)
+    asyncio.run(matrix.exercise_windows_cancel(peer, tmp_path, tmp_path / "evidence", row))
+    assert row["errors"] == []
 
 
 @pytest.mark.parametrize("platform, journey", [

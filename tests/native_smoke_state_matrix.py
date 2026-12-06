@@ -767,23 +767,28 @@ async def exercise_windows_cancel(peer: smoke.Peer, project: Path, evidence: Pat
         smoke.require(not before.broken() and not after.broken(), "the Windows canaries were opened before dispatch")
         receiver["armedNs"] = time.monotonic_ns()
 
-        async def monitor_after() -> None:
-            while not after.broken():
-                await asyncio.sleep(0.02)
-            receiver["afterBreakNs"] = time.monotonic_ns()
-            after.close()
+        def poll_break(watch: FileOpenWatch, field: str) -> bool:
+            if receiver.get(field) is not None:
+                return True
+            if not watch.broken():
+                return False
+            receiver[field] = time.monotonic_ns()
+            return True
 
-        monitor = asyncio.create_task(monitor_after())
+        async def monitor_break(watch: FileOpenWatch, field: str) -> None:
+            while not poll_break(watch, field):
+                await asyncio.sleep(0.02)
+
+        # A synchronous before-file open can block the peer from sending admission.
+        before_monitor = asyncio.create_task(monitor_break(before, "beforeBreakNs"))
+        after_monitor = asyncio.create_task(monitor_break(after, "afterBreakNs"))
         try:
             deadline = time.monotonic_ns() + CANCEL_WAIT_MS * NS_PER_MS
             _, admitted, _ = await smoke.call(peer, smoke.RUN, {"plan": make_cancel_plan(marker, after_marker)})
             run_id = smoke.run_id_of(admitted)
             smoke.require(run_id is not None and active_result(admitted, run_id), "cancellation run was not admitted active")
             async with asyncio.timeout(4):
-                while not before.broken():
-                    await asyncio.sleep(0.02)
-            receiver["beforeBreakNs"] = time.monotonic_ns()
-            before.close()
+                await before_monitor
             await asyncio.sleep(0.15)
             _, active, _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
             smoke.require(active_result(active, run_id), "the before-file open was not followed by an active result")
@@ -794,7 +799,7 @@ async def exercise_windows_cancel(peer: smoke.Peer, project: Path, evidence: Pat
             quiet_until = receiver["beforeBreakNs"] + (CANCEL_WAIT_MS + 200) * NS_PER_MS
             await asyncio.sleep(max(0, (quiet_until - time.monotonic_ns()) / 1_000_000_000))
             quiet_sample = time.monotonic_ns()
-            smoke.require(receiver["afterBreakNs"] is None and not after.broken(),
+            smoke.require(not poll_break(after, "afterBreakNs"),
                           "the canceled plan opened its distinct after-file")
             receiver["quietThroughWaitNs"] = quiet_sample
             _, terminal, _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
@@ -807,15 +812,15 @@ async def exercise_windows_cancel(peer: smoke.Peer, project: Path, evidence: Pat
                           "recovery did not admit a fresh run")
             await smoke.durable(peer, fresh_id, {})
             quiet_sample = time.monotonic_ns()
-            smoke.require(receiver["afterBreakNs"] is None and not after.broken(),
+            smoke.require(not poll_break(after, "afterBreakNs"),
                           "the canceled after-file was opened before recovery completed")
             receiver["quietThroughRecoveryNs"] = quiet_sample
         finally:
-            monitor.cancel()
-            try:
-                await monitor
-            except asyncio.CancelledError:
-                pass
+            before_monitor.cancel()
+            after_monitor.cancel()
+            for result in await asyncio.gather(before_monitor, after_monitor, return_exceptions=True):
+                if isinstance(result, Exception):
+                    raise result
     row["errors"] = cancel_errors(peer.frames or [], row, marker, recovery, after_marker=after_marker)
 
 
