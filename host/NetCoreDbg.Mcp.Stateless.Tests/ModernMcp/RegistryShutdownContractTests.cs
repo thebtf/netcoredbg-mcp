@@ -842,9 +842,12 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData(false, "launch")]
-    [InlineData(true, "step")]
-    public async Task LegacyRuntimeSmoke_V1PlanLaunchesAndStopsItsOriginalDebugger(bool durable, string launchPhase)
+    [InlineData(false, "launch", null)]
+    [InlineData(true, "step", null)]
+    [InlineData(false, "launch", "pre_build")]
+    [InlineData(true, "step", "stop_at_entry")]
+    [InlineData(true, "step", "build_configuration")]
+    public async Task LegacyRuntimeSmoke_V1PlanLaunchesAndStopsItsOriginalDebugger(bool durable, string launchPhase, string? legacyDefaultField)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         const string checkpointName = "before-v1-owned-launch";
@@ -877,21 +880,26 @@ public sealed class RegistryShutdownContractTests
         };
         var planPath = Path.Combine(root, "v1-owned-launch.json");
         string[] argv = ["--fixture-mode", "argument with spaces"];
+        var launchPlanArgs = new JsonObject { ["program"] = harness.ProgramPath };
+        switch (legacyDefaultField)
+        {
+            case "pre_build": launchPlanArgs[legacyDefaultField] = null; break;
+            case "stop_at_entry": launchPlanArgs[legacyDefaultField] = 0; break;
+            case "build_configuration": launchPlanArgs[legacyDefaultField] = false; break;
+        }
         if (durable)
         {
+            launchPlanArgs["program"] = Path.Combine(root, "must-not-launch.dll");
+            launchPlanArgs["args"] = new JsonArray(argv[0], argv[1]);
             plan["steps"] = new JsonArray(new JsonObject
             {
                 ["op"] = "launch",
                 ["program"] = harness.ProgramPath,
-                ["args"] = new JsonObject
-                {
-                    ["program"] = Path.Combine(root, "must-not-launch.dll"),
-                    ["args"] = new JsonArray(argv[0], argv[1]),
-                },
+                ["args"] = launchPlanArgs,
             });
             await File.WriteAllTextAsync(planPath, plan.ToJsonString(), deadline.Token);
         }
-        else plan["launch"] = new JsonObject { ["program"] = harness.ProgramPath };
+        else plan["launch"] = launchPlanArgs;
 
         JsonObject Input() => durable ? new() { ["plan_path"] = planPath } : new() { ["plan"] = plan.DeepClone() };
         var validation = await Call("runtime_smoke_validate_plan", Input(), "owned-launch-validate");
