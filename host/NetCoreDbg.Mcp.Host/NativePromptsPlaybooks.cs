@@ -25,7 +25,7 @@ This returns exception info + call stack + variables + recent output.
 Find the null:
 ```
 get_scopes(frame_id=...)
-get_variables(ref=...)    # scan locals for null values
+get_variables(variables_reference=...)    # scan locals for null values
 ```
 
 ### Step 3: Trace the null backwards
@@ -46,7 +46,7 @@ restart_debug(rebuild=False)
 
 ### Step 5: Verify fix
 ```
-set_variable(ref=..., name="suspect", value="new object()")
+set_variable(variables_reference=..., name="suspect", value="new object()")
 continue_execution()
 # If it works → confirms the null was the issue
 ```
@@ -73,7 +73,7 @@ Read the message carefully — it usually tells you EXACTLY what's wrong:
 
 Inspect state:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # Look for: disposed objects, empty collections, wrong phase of lifecycle
 ```
 
@@ -100,7 +100,7 @@ This returns exception info + call stack + variables + recent output.
 
 Check cancellation source:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # Look for: CancellationToken.IsCancellationRequested
 # Look for: HttpClient.Timeout value
 # Look for: Task.Delay with cancellation
@@ -202,7 +202,7 @@ This returns exception info + call stack + variables + recent output in ONE call
 
 ### Step 4: Deeper investigation (if needed)
 ```
-get_variables(ref=...)    # specific scope inspection
+get_variables(variables_reference=...)    # specific scope inspection
 get_output_tail(lines=50) # last log messages before crash
 ```
 
@@ -238,7 +238,7 @@ step_over()  # one line at a time
 
 ### Step 3: Inspect the bottleneck
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 evaluate_expression("collection.Count")  # large collection?
 evaluate_expression("query.ToQueryString()")  # N+1 query?
 ```

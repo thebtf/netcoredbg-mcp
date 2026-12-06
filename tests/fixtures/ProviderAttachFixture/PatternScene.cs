@@ -36,7 +36,9 @@ internal sealed class PatternScene
     private readonly CheckBox? _triState;
     internal GroupBox Root { get; } = new() { Header = "Patterns" };
 
-    internal PatternScene(string? oracle = null, Guid? heldInvoke = null)
+    internal void PointerPressed() => _events.PointerPressed();
+
+    internal PatternScene(string? oracle = null, Guid? heldInvoke = null, bool promptInvoke = false)
     {
         AutomationProperties.SetAutomationId(Root, "PatternGroup");
         AutomationProperties.SetAutomationId(_toggle, "PatternToggle");
@@ -68,11 +70,12 @@ internal sealed class PatternScene
             _list.SelectedIndex = 2;
 
         var panel = new StackPanel();
-        var button = new Button { Content = "Run the original receiver" };
-        AutomationProperties.SetAutomationId(button, "PatternInvoke");
-        AutomationProperties.SetName(button, "Pattern action");
+        var button = new Button { Content = promptInvoke ? "Save" : "Run the original receiver" };
+        AutomationProperties.SetAutomationId(button, promptInvoke ? "btnSave" : "PatternInvoke");
+        AutomationProperties.SetName(button, promptInvoke ? "Save" : "Pattern action");
         button.Click += (_, _) => _events.Invoked();
-        button.PreviewMouseDown += (_, _) => _events.PointerPressed();
+        if (!promptInvoke)
+            button.PreviewMouseDown += (_, _) => PointerPressed();
         panel.Children.Add(button);
         if (oracle is not null && heldInvoke is Guid token)
         {

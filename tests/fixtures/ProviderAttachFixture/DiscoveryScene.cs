@@ -46,6 +46,8 @@ internal sealed class DiscoveryScene
     private SnapshotScene? _snapshotScene;
     private readonly FocusSceneState? _focus;
 
+    private readonly bool _mistakesDispatcher;
+    private long _mistakesEntered, _mistakesCompleted;
     private long _sequence;
     private bool _exitRequested;
     private Window? _main;
@@ -58,6 +60,7 @@ internal sealed class DiscoveryScene
     private DiscoveryScene(string directory, bool decoy, bool focus)
     {
         _directory = directory;
+        _mistakesDispatcher = !decoy && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_MISTAKES_DISPATCHER") == "1";
         if (decoy)
             _decoy = new DecoySceneState();
         else if (focus)
@@ -116,11 +119,12 @@ internal sealed class DiscoveryScene
             // this window" answer is distinguishable from "focus is on this control".
             _focus.AddMainControls(content);
         }
+        var promptInvoke = role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PROMPT_INVOKE") == "1";
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             var heldInvoke = Guid.TryParseExact(Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_INVOKE"), "N", out var token)
                 ? token : (Guid?)null;
-            _patterns = new PatternScene(_directory, heldInvoke);
+            _patterns = new PatternScene(_directory, heldInvoke, promptInvoke);
             if (Environment.GetEnvironmentVariable(DiscoveryContract.EmptyReadMarkerVariable) == "1")
             {
                 _emptyReadMarker = new TextBlock { Text = string.Empty, MinWidth = 120, MinHeight = 18 };
@@ -191,6 +195,10 @@ internal sealed class DiscoveryScene
         {
             window.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler((_, _) => ++_namedPointerDown), true);
             window.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, _) => ++_namedKeyDown), true);
+        }
+        if (promptInvoke && _patterns is { } receiver)
+        {
+            window.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler((_, _) => receiver.PointerPressed()), true);
         }
         window.SourceInitialized += (_, _) => CaptureHandle(role, window);
         return window;
@@ -424,6 +432,7 @@ internal sealed class DiscoveryScene
                 panel.UpdateLayout();
                 return true;
             case DiscoveryContract.PatternSample:
+                if (_mistakesDispatcher) return SampleMistakesDispatcher(command.Sequence);
                 return _patterns is not null || Refuse("pattern controls are not enabled");
             case DiscoveryContract.AddPatternDuplicate:
                 if (_otherPatterns is not null || _patterns?.Root.Parent is not Panel patternPanel)
@@ -486,6 +495,17 @@ internal sealed class DiscoveryScene
             default:
                 return Refuse("unknown action");
         }
+    }
+
+    private bool SampleMistakesDispatcher(long sequence)
+    {
+        var window = _main!;
+        window.Dispatcher.VerifyAccess();
+        if (!window.IsLoaded || !window.IsVisible) return Refuse("dispatcher window is not ready");
+        _mistakesEntered = sequence;
+        Publish(force: true);
+        _mistakesCompleted = sequence; // DEBUG_MISTAKES_DISPATCHER_BREAKPOINT
+        return true;
     }
 
     private bool Refuse(string reason)
@@ -711,6 +731,11 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
             _focus?.Snapshot());
+        if (_mistakesDispatcher) observation["mistakesDispatcher"] = new System.Text.Json.Nodes.JsonObject
+        {
+            ["entered"] = _mistakesEntered,
+            ["completed"] = _mistakesCompleted,
+        };
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
         if (_main is not null && _emptyReadMarker is not null)
             observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject

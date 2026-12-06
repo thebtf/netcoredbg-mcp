@@ -31,7 +31,7 @@ public sealed class PromptRenderingTests
         var nativeResult = await native.Client.GetPromptAsync(name);
         var pythonResult = await _python.Server.Client.GetPromptAsync(name);
 
-        AssertResultsEqual(pythonResult, nativeResult);
+        AssertResultsEqual(pythonResult, nativeResult, correctExceptionOutput: name == "debug-exception");
     }
 
     [Theory]
@@ -113,7 +113,7 @@ public sealed class PromptRenderingTests
         Assert.Equal("I'll investigate. Let me gather details.", ((TextContentBlock)result.Messages[1].Content).Text);
     }
 
-    private static void AssertResultsEqual(GetPromptResult expected, GetPromptResult actual)
+    private static void AssertResultsEqual(GetPromptResult expected, GetPromptResult actual, bool correctExceptionOutput = false)
     {
         Assert.Equal(expected.Description, actual.Description);
         Assert.Equal(expected.Messages.Count, actual.Messages.Count);
@@ -122,6 +122,14 @@ public sealed class PromptRenderingTests
             Assert.Equal(expected.Messages[i].Role, actual.Messages[i].Role);
             var expectedText = Assert.IsType<TextContentBlock>(expected.Messages[i].Content).Text;
             var actualText = Assert.IsType<TextContentBlock>(actual.Messages[i].Content).Text;
+            if (correctExceptionOutput && i == 2)
+            {
+                const string released = "\nReturns exception info + call stack + local variables + recent output in ONE call.\n";
+                Assert.Contains(released, expectedText);
+                expectedText = expectedText.Replace(released,
+                    "\nReturns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.\n",
+                    StringComparison.Ordinal);
+            }
             Assert.Equal(expectedText, actualText);
         }
     }

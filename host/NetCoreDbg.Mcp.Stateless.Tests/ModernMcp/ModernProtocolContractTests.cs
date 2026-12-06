@@ -3140,7 +3140,7 @@ public sealed class ModernProtocolContractTests
                 new JsonObject { ["uri"] = "debug://breakpoints" }, new RequestId("function-invalidation-subscribe")));
             var initial = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/read",
                 new JsonObject { ["uri"] = "debug://breakpoints" }, new RequestId("function-invalidation-before")));
-            Assert.NotNull(JsonNode.Parse(initial["contents"]![0]!["text"]!.GetValue<string>())?[source]);
+            Assert.NotNull(JsonNode.Parse(initial["contents"]![0]!["text"]!.GetValue<string>())?[OperatingSystem.IsWindows() ? source.ToLowerInvariant() : source]);
             Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_function_breakpoint", new JsonObject { ["function_name"] = "Example.Method" }, owner))["error"]);
             Assert.True(await updates.WaitAsync(TimeSpan.FromSeconds(3)));
             await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync("resources/read",
@@ -3445,7 +3445,7 @@ public sealed class ModernProtocolContractTests
             var response = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/read",
                 new JsonObject { ["uri"] = "debug://breakpoints" }, new RequestId(Guid.NewGuid().ToString("N"))));
             var resource = Assert.IsType<JsonObject>(JsonNode.Parse(response["contents"]![0]!["text"]!.GetValue<string>()));
-            Assert.Equal("i == 2", resource[source]?[0]?["condition"]?.GetValue<string>());
+            Assert.Equal("i == 2", resource[OperatingSystem.IsWindows() ? source.ToLowerInvariant() : source]?[0]?["condition"]?.GetValue<string>());
             Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
             active = false;
             var retained = await LegacyConsoleCallAsync(driver, "list_breakpoints", new JsonObject { ["file"] = source }, owner);
@@ -3559,7 +3559,7 @@ public sealed class ModernProtocolContractTests
         Assert.False(add["data"]?["verified"]?.GetValue<bool>());
         Assert.True(await updates.WaitAsync(TimeSpan.FromSeconds(10)));
         var resource = await ReadResourceAsync();
-        var entry = Assert.Single(Assert.IsType<JsonArray>(resource[source]));
+        var entry = Assert.Single(Assert.IsType<JsonArray>(resource[OperatingSystem.IsWindows() ? source.ToLowerInvariant() : source]));
         Assert.Equal(2, entry?["line"]?.GetValue<int>());
         Assert.Null(entry?["dap_line"]);
         Assert.Null(entry?["condition"]);
@@ -7582,11 +7582,119 @@ public sealed class ModernProtocolContractTests
         finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
+    [Fact]
+    public async Task LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", SpawnDescendant: true)),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "state-first-read-owner" };
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureRecordAsync("descendant", observation.Token);
+            var descendant = Assert.Single(await driver.ReadFixtureTranscriptAsync(observation.Token),
+                static entry => entry.Kind == "descendant");
+            var confirmedPid = Assert.IsType<int>(descendant.ProcessId);
+
+            // No threads request has been made yet: the released server reports an empty list and a
+            // zero count for a live session, and derives liveness from the observed process identity.
+            var initial = await WaitForLegacyStateAsync(driver, "state-before-first-threads-read",
+                data => data["state"]?.GetValue<string>() == "stopped" && data["processId"]?.GetValue<int>() == confirmedPid);
+            Assert.Empty(Assert.IsType<JsonArray>(initial["threads"]));
+            Assert.Equal(0, initial["threadCount"]?.GetValue<int>());
+            Assert.Equal(1, initial["currentThreadId"]?.GetValue<int>());
+            Assert.Equal(confirmedPid, initial["debuggeePid"]?.GetValue<int>());
+            Assert.True(initial["debuggeeAlive"]?.GetValue<bool>());
+
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var observed = await ReadLegacyStateResourceAsync(driver, "state-after-first-threads-read");
+            var threads = Assert.IsType<JsonArray>(observed["threads"]);
+            Assert.Equal([1, 2], threads.Select(static thread => thread?["id"]?.GetValue<int>()).ToArray());
+            Assert.Equal(2, observed["threadCount"]?.GetValue<int>());
+            Assert.True(observed["debuggeeAlive"]?.GetValue<bool>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_StateResource_ExitedThreadEventPrunesRetainedList()
+    {
+        var script = new JsonObject
+        {
+            ["continue"] = new JsonObject
+            {
+                ["entries"] = new JsonArray(new JsonObject
+                {
+                    ["event"] = "thread",
+                    ["body"] = new JsonObject { ["reason"] = "exited", ["threadId"] = 2 },
+                }, new JsonObject
+                {
+                    ["event"] = "stopped",
+                    ["body"] = new JsonObject { ["reason"] = "breakpoint", ["threadId"] = 1, ["allThreadsStopped"] = true },
+                }),
+            },
+        };
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = script.ToJsonString() }),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "state-thread-exit-owner" };
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var observed = await ReadLegacyStateResourceAsync(driver, "state-before-thread-exit");
+            Assert.Equal(2, observed["threadCount"]?.GetValue<int>());
+
+            var resumed = await LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject { ["thread_id"] = 1 }, owner);
+            Assert.Equal("stopped", (string?)resumed["state"]);
+            Assert.Equal("breakpoint", (string?)resumed["reason"]);
+            Assert.Equal(1, (int?)resumed["thread_id"]);
+            Assert.False((bool?)resumed["timed_out"]);
+
+            // The second thread reported "exited" with no later threads read: the released server
+            // drops the reported thread and keeps the rest instead of discarding the whole list.
+            var pruned = await ReadLegacyStateResourceAsync(driver, "state-after-thread-exit");
+            var threads = Assert.IsType<JsonArray>(pruned["threads"]);
+            Assert.Equal(1, Assert.Single(threads)?["id"]?.GetValue<int>());
+            Assert.Equal(1, pruned["threadCount"]?.GetValue<int>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
     private static async Task<JsonObject> ReadLegacyStateResourceAsync(ModernMcpProcessDriver driver, string id)
     {
         var result = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/read",
             new JsonObject { ["uri"] = "debug://state" }, new RequestId(id)));
         return Assert.IsType<JsonObject>(JsonNode.Parse(result["contents"]![0]!["text"]!.GetValue<string>()));
+    }
+
+    private static async Task<JsonObject> WaitForLegacyStateAsync(
+        ModernMcpProcessDriver driver, string id, Func<JsonObject, bool> condition, TimeSpan? timeout = null)
+    {
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(10));
+        var attempt = 0;
+        while (true)
+        {
+            var data = await ReadLegacyStateResourceAsync(driver, $"{id}-{attempt++}");
+            if (condition(data)) return data;
+            if (DateTime.UtcNow >= deadline)
+                throw new Xunit.Sdk.XunitException($"debug://state did not satisfy the expected condition within the deadline. Last value: {data.ToJsonString()}");
+            await Task.Delay(TimeSpan.FromMilliseconds(50));
+        }
     }
 
     [Fact]
