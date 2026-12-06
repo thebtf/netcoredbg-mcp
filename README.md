@@ -1515,20 +1515,28 @@ For long-lived orchestration, use the lifecycle family:
 consumer-mode release gate and the examples in [`docs/examples/`](docs/examples/)
 for WPF workflow, WPF DataGrid drag/drop, and diagnostic-plan shapes.
 
-The source-built opt-in `--legacy-compat` host supports one inline v2 case with
-one transition and up to 16 after-phase `file.json`, `output.since`,
-`output.field`, or `debug.evaluate` probes. It also supports an optional
-`ui.noop` action and no cleanup. Probes run in order; ordinary failures do not
-stop later probes, and `FAIL` takes precedence over `BLOCKED` and `IMPASSE`.
-An unknown evaluation outcome stops later probes and reports `IMPASSE`.
-Duplicate probe paths are rejected before execution. A
-`file.json` probe reads an explicitly named, absolute JSON file of up to 16 MiB.
-Windows requires a fixed drive and rejects device paths and reparse points; its
-path checks are point-in-time. On 64-bit Linux, the probe checks the open file's
-type before reading it. Selectors use the base `jsonpath-ng` dialect, not its
-filter extension. Zero matches yield `null`, one yields that value, and multiple
-matches yield a list in selection order. `diagnostic-latest.json` and file-based
-plan inputs are still refused. Process metrics are reported as unavailable.
+The source-built opt-in `--legacy-compat` host runs declared and generated v2
+cases in order. Each case supports multiple transitions and up to 16 probe
+entries in total. Omit the action or use `noop`, `ui.noop`, or `wait`. Submit an
+inline plan or use `plan_path` with `runtime_smoke_run_plan` for an in-project
+JSON or YAML file.
+
+Supported probes are `file.json`, `output.since`, `output.field`,
+`debug.evaluate`, `debug.tracepoint`, and `process.metric`. The file, tracepoint,
+and process-metric probes support before and after phases. The other probes are
+after-only. A failed probe or an exhausted budget stops later transitions and
+retains the observations already made. An unknown evaluation outcome stops later
+probes and reports `IMPASSE`. Cleanup can remove tracepoints created by the case.
+`process.metric` requires an owned target on Windows or an owned attached target
+on Linux.
+
+`file.json` reads a named absolute JSON file of up to 16 MiB. Windows requires a
+fixed drive and rejects device paths and reparse points. Its path checks are
+point-in-time. On 64-bit Linux, the probe checks the open file's type before
+reading it. Selectors use the base `jsonpath-ng` dialect. Zero matches yield
+`null`, one yields that value, and multiple matches yield a list in selection
+order. Duplicate probe paths in the same transition and phase are rejected
+before execution. `diagnostic-latest.json` is still refused.
 
 An `output.since` probe uses an existing named output checkpoint. Patterns are
 regular expressions by default; set `regex=false` to match literal strings.

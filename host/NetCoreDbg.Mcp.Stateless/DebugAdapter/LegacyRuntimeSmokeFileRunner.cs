@@ -16,10 +16,11 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     private const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported probes per case. file.json, debug.tracepoint and process.metric support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported probes per case. file.json, debug.tracepoint and process.metric support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
-    private sealed record SmokeCase(JsonObject Data, JsonObject Transition, List<JsonObject> Before, List<JsonObject> After,
-        int? WaitMs, int SettleMs, HashSet<JsonObject>? GuardedTracepoints);
+    private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
+    private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
+        int? WaitMs, int SettleMs);
 
     internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _);
 
@@ -59,45 +60,54 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             if (!(rendered ? Only(item, "id", "transitions", "rendered_from", "cleanup") : Only(item, "id", "transitions", "cleanup"))) return "unsupported case field";
             if (item["id"] is not null && Text(item["id"]) is null) return "case id must be a string";
-            if (item["transitions"] is not JsonArray { Count: 1 } transitions || transitions[0] is not JsonObject transition) return "exactly one transition per case is supported";
-            if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
-            if (transition["id"] is not null && Text(transition["id"]) is null) return "transition id must be a string";
-            int? waitMs = null;
-            if (transition.ContainsKey("action"))
+            if (item["transitions"] is not JsonArray { Count: >= 1 and <= 16 } transitions) return "one to 16 transitions per case are supported";
+            var prepared = new List<SmokeTransition>(transitions.Count);
+            int probeCount = 0;
+            foreach (var node in transitions)
             {
-                if (transition["action"] is not JsonObject action) return "unsupported action";
-                switch (Text(action["kind"]))
+                if (node is not JsonObject transition) return "each transition must be an object";
+                if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
+                if (transition["id"] is not null && Text(transition["id"]) is null) return "transition id must be a string";
+                int? waitMs = null;
+                if (transition.ContainsKey("action"))
                 {
-                    case "noop" or "ui.noop" when Only(action, "kind"):
-                        break;
-                    case "wait" when Only(action, "kind", "idle_ms"):
-                        if (!TryWaitDuration(action, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
-                        waitMs = duration;
-                        break;
-                    default:
-                        return "only noop, ui.noop and wait without extra action fields are supported";
+                    if (transition["action"] is not JsonObject action) return "unsupported action";
+                    switch (Text(action["kind"]))
+                    {
+                        case "noop" or "ui.noop" when Only(action, "kind"):
+                            break;
+                        case "wait" when Only(action, "kind", "idle_ms"):
+                            if (!TryWaitDuration(action, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
+                            waitMs = duration;
+                            break;
+                        default:
+                            return "only noop, ui.noop and wait without extra action fields are supported";
+                    }
                 }
-            }
-            int settleMs = 250;
-            if (transition.ContainsKey("settle"))
-            {
-                if (transition["settle"] is not JsonObject settle || !Only(settle, "idle_ms")) return "only settle idle_ms=0 or the default settle is supported";
-                if (settle.ContainsKey("idle_ms"))
+                int settleMs = 250;
+                if (transition.ContainsKey("settle"))
                 {
-                    if (settle["idle_ms"] is not JsonValue idle || !idle.TryGetValue<int>(out int ms) || ms != 0) return "only settle idle_ms=0 or the default settle is supported";
-                    settleMs = 0;
+                    if (transition["settle"] is not JsonObject settle || !Only(settle, "idle_ms")) return "only settle idle_ms=0 or the default settle is supported";
+                    if (settle.ContainsKey("idle_ms"))
+                    {
+                        if (settle["idle_ms"] is not JsonValue idle || !idle.TryGetValue<int>(out int ms) || ms != 0) return "only settle idle_ms=0 or the default settle is supported";
+                        settleMs = 0;
+                    }
                 }
-            }
-            if (transition["probes"] is not JsonArray { Count: >= 1 and <= 16 } probes) return "one to 16 probes are supported";
-            var before = new List<JsonObject>();
-            var after = new List<JsonObject>();
-            foreach (var node in probes)
-            {
-                if (node is not JsonObject candidate) return "each probe must be an object";
-                string? reason = UnsupportedProbe(candidate);
-                if (reason is not null) return reason;
-                if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
-                if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
+                if (transition["probes"] is not JsonArray { Count: >= 1 and <= 16 } probes) return "one to 16 probes are supported";
+                var before = new List<JsonObject>();
+                var after = new List<JsonObject>();
+                probeCount += probes.Count;
+                if (probeCount > 16) return "one to 16 probes per case are supported";
+                foreach (var probeNode in probes)
+                {
+                    if (probeNode is not JsonObject candidate) return "each probe must be an object";
+                    string? reason = UnsupportedProbe(candidate);
+                    if (reason is not null) return reason;
+                    if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
+                    if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
+                }
+                prepared.Add(new SmokeTransition(transition, before, after, waitMs, settleMs));
             }
             HashSet<JsonObject>? guardedTracepoints = null;
             if (item.TryGetPropertyValue("cleanup", out var cleanup))
@@ -110,7 +120,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         return "only cleanup of a tracepoint requested by this case is supported";
                     var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                     bool matched = false;
-                    foreach (var probe in probes.OfType<JsonObject>())
+                    foreach (var probe in prepared.SelectMany(transition => transition.Data["probes"]!.AsArray()).OfType<JsonObject>())
                     {
                         if (Text(probe["kind"]) != "debug.tracepoint" || !TryTracepointLocation(probe, out var probeFile, out var probeLine)
                             || probeLine != guardLine || !pathComparer.Equals(probeFile, guardFile)) continue;
@@ -120,7 +130,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (!matched) return "tracepoint cleanup does not match a probe in this case";
                 }
             }
-            executable.Add(new SmokeCase(item, transition, before, after, waitMs, settleMs, guardedTracepoints));
+            executable.Add(new SmokeCase(item, prepared, guardedTracepoints));
         }
         return null;
     }
@@ -319,139 +329,198 @@ internal static class LegacyRuntimeSmokeFileRunner
                     break;
                 }
 
-                var actions = new JsonArray();
-                var before = new JsonArray();
-                var after = new JsonArray();
-                var metricClock = new Stopwatch();
-                bool beforeComplete = false;
-                bool settled = false;
-                bool timedOut = false;
-                bool unknownEffect = false;
-                string? unknownReason = null;
-                LegacyJsonPathException? evaluationFailure = null;
+                var caseResult = CreateCaseResult(item);
+                cases.Add(caseResult);
+                var caseCleanup = caseResult["cleanup"]!.AsObject();
+                var returned = caseResult["transitions"]!.AsArray();
                 LinuxFileObservationSession? fileObservation = null;
                 var tracepoints = effect?.Tracepoints;
                 LegacyRuntimeSmokeTracepointCleanup traceCleanup = default;
-                Dictionary<string, (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp)>? metricBaselines = null;
-                async Task<JsonObject> ObserveMetricAsync(JsonObject probe, bool afterPhase)
-                {
-                    var observed = new JsonObject
-                    {
-                        ["name"] = Text(probe["name"]) is { Length: > 0 } name ? name : "process.metric",
-                        ["kind"] = "process.metric",
-                        ["status"] = "BLOCKED",
-                        ["value"] = null,
-                    };
-                    string key = ProbeKey(probe);
-                    (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp) baseline = default;
-                    if (afterPhase && (metricBaselines is null || !metricBaselines.TryGetValue(key, out baseline)))
-                    {
-                        observed["reason"] = "process.metric baseline is missing";
-                        return observed;
-                    }
-                    _ = TryMetricPid(probe, out int? pid);
-                    if (effect?.ProcessMetric is not { } capture || await capture(pid, executionToken).ConfigureAwait(false) is not { } sample)
-                    {
-                        observed["reason"] = "owned target process metrics are unavailable";
-                        return observed;
-                    }
-                    if (afterPhase && (sample.Pid != baseline.Pid || sample.Birth != baseline.Birth))
-                    {
-                        observed["reason"] = "process.metric target changed since the baseline";
-                        return observed;
-                    }
-                    double workingSet = Math.Round(sample.WorkingSetBytes / 1048576d, 3);
-                    double? privateBytes = sample.PrivateBytes is ulong bytes ? Math.Round(bytes / 1048576d, 3) : null;
-                    observed["status"] = "PASS";
-                    observed["pid"] = sample.Pid;
-                    if (afterPhase)
-                    {
-                        observed["value"] = new JsonObject
-                        {
-                            ["action_latency_ms"] = (long)Stopwatch.GetElapsedTime(baseline.Timestamp).TotalMilliseconds,
-                            ["working_set_delta_mb"] = Math.Round(workingSet - baseline.WorkingSetMb, 3),
-                            ["private_bytes_delta_mb"] = privateBytes is double current && baseline.PrivateMb is double original
-                                ? Math.Round(current - original, 3) : null,
-                        };
-                    }
-                    else
-                    {
-                        (metricBaselines ??= new(StringComparer.Ordinal))[key] = (sample.Pid, sample.Birth, workingSet, privateBytes, Stopwatch.GetTimestamp());
-                        observed["value"] = new JsonObject { ["working_set_mb"] = workingSet, ["private_bytes_mb"] = privateBytes };
-                    }
-                    return observed;
-                }
-                async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results, bool afterPhase)
-                {
-                    foreach (var probe in probes)
-                    {
-                        CheckDeadline();
-                        string kind = Text(probe["kind"])!;
-                        JsonObject observation;
-                        if (kind == "file.json")
-                        {
-                            if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
-                            observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
-                        }
-                        else if (kind == "debug.tracepoint" && tracepoints is not null)
-                            observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
-                                afterPhase, executionToken).ConfigureAwait(false);
-                        else if (kind == "process.metric")
-                            observation = await ObserveMetricAsync(probe, afterPhase).ConfigureAwait(false);
-                        else
-                        {
-                            observation = probeObserver is null || kind == "debug.tracepoint"
-                                ? new JsonObject { ["name"] = Text(probe["name"]) ?? kind, ["kind"] = kind, ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
-                                : await probeObserver(probe, executionToken).ConfigureAwait(false);
-                        }
-                        if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
-                            effect?.MarkEvaluationResolved();
-                        observation["path"] = ProbeKey(probe);
-                        results.Add(observation);
-                        unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
-                        if (unknownEffect) unknownReason = Text(observation["reason"]);
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (unknownEffect || fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null) return false;
-                        CheckDeadline();
-                    }
-                    return true;
-                }
+                LegacyJsonPathException? evaluationFailure = null;
+                string? workerReason = null;
+                bool unknownCaseEffect = false;
+                bool unconfirmedEvaluation = false;
+                bool evidenceOmitted = false;
                 try
                 {
-                    CheckDeadline();
-                    beforeComplete = await ObservePhaseAsync(item.Before, before, afterPhase: false).ConfigureAwait(false);
-                    if (beforeComplete)
+                    foreach (var transition in item.Transitions)
                     {
-                        metricClock.Start();
-                        if (item.WaitMs is int waitMs)
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (maxActions is BigInteger actionLimit && actionCount >= actionLimit)
                         {
-                            var actionClock = Stopwatch.StartNew();
-                            if (waitMs != 0) await Task.Delay(waitMs, executionToken).ConfigureAwait(false);
-                            CheckDeadline();
-                            actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = actionClock.ElapsedMilliseconds });
+                            (status, reason) = ("IMPASSE", "action budget exhausted");
+                            break;
                         }
-                        else if (item.Transition.ContainsKey("action"))
-                            actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
-                        if (item.SettleMs != 0) await Task.Delay(item.SettleMs, executionToken).ConfigureAwait(false);
-                        CheckDeadline();
-                        settled = true;
-                        metricClock.Stop();
-                        await ObservePhaseAsync(item.After, after, afterPhase: true).ConfigureAwait(false);
+                        if (DeadlineExpired())
+                        {
+                            (status, reason) = ("IMPASSE", TimeoutReason(effect));
+                            break;
+                        }
+                        var actions = new JsonArray();
+                        var before = new JsonArray();
+                        var after = new JsonArray();
+                        var metricClock = new Stopwatch();
+                        bool beforeComplete = false;
+                        bool settled = false;
+                        bool timedOut = false;
+                        bool unknownEffect = false;
+                        string? unknownReason = null;
+                        Dictionary<string, (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp)>? metricBaselines = null;
+                        async Task<JsonObject> ObserveMetricAsync(JsonObject probe, bool afterPhase)
+                        {
+                            var observed = new JsonObject
+                            {
+                                ["name"] = Text(probe["name"]) is { Length: > 0 } name ? name : "process.metric",
+                                ["kind"] = "process.metric",
+                                ["status"] = "BLOCKED",
+                                ["value"] = null,
+                            };
+                            string key = ProbeKey(probe);
+                            (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp) baseline = default;
+                            if (afterPhase && (metricBaselines is null || !metricBaselines.TryGetValue(key, out baseline)))
+                            {
+                                observed["reason"] = "process.metric baseline is missing";
+                                return observed;
+                            }
+                            _ = TryMetricPid(probe, out int? pid);
+                            if (effect?.ProcessMetric is not { } capture || await capture(pid, executionToken).ConfigureAwait(false) is not { } sample)
+                            {
+                                observed["reason"] = "owned target process metrics are unavailable";
+                                return observed;
+                            }
+                            if (afterPhase && (sample.Pid != baseline.Pid || sample.Birth != baseline.Birth))
+                            {
+                                observed["reason"] = "process.metric target changed since the baseline";
+                                return observed;
+                            }
+                            double workingSet = Math.Round(sample.WorkingSetBytes / 1048576d, 3);
+                            double? privateBytes = sample.PrivateBytes is ulong bytes ? Math.Round(bytes / 1048576d, 3) : null;
+                            observed["status"] = "PASS";
+                            observed["pid"] = sample.Pid;
+                            if (afterPhase)
+                            {
+                                observed["value"] = new JsonObject
+                                {
+                                    ["action_latency_ms"] = (long)Stopwatch.GetElapsedTime(baseline.Timestamp).TotalMilliseconds,
+                                    ["working_set_delta_mb"] = Math.Round(workingSet - baseline.WorkingSetMb, 3),
+                                    ["private_bytes_delta_mb"] = privateBytes is double current && baseline.PrivateMb is double original
+                                        ? Math.Round(current - original, 3) : null,
+                                };
+                            }
+                            else
+                            {
+                                (metricBaselines ??= new(StringComparer.Ordinal))[key] = (sample.Pid, sample.Birth, workingSet, privateBytes, Stopwatch.GetTimestamp());
+                                observed["value"] = new JsonObject { ["working_set_mb"] = workingSet, ["private_bytes_mb"] = privateBytes };
+                            }
+                            return observed;
+                        }
+                        async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results, bool afterPhase)
+                        {
+                            foreach (var probe in probes)
+                            {
+                                CheckDeadline();
+                                string kind = Text(probe["kind"])!;
+                                JsonObject observation;
+                                if (kind == "file.json")
+                                {
+                                    if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
+                                    observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                                }
+                                else if (kind == "debug.tracepoint" && tracepoints is not null)
+                                    observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
+                                        afterPhase, executionToken).ConfigureAwait(false);
+                                else if (kind == "process.metric")
+                                    observation = await ObserveMetricAsync(probe, afterPhase).ConfigureAwait(false);
+                                else
+                                {
+                                    observation = probeObserver is null || kind == "debug.tracepoint"
+                                        ? new JsonObject { ["name"] = Text(probe["name"]) ?? kind, ["kind"] = kind, ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
+                                        : await probeObserver(probe, executionToken).ConfigureAwait(false);
+                                }
+                                if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
+                                    effect?.MarkEvaluationResolved();
+                                observation["path"] = ProbeKey(probe);
+                                results.Add(observation);
+                                unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
+                                if (unknownEffect) unknownReason = Text(observation["reason"]);
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (unknownEffect || fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null) return false;
+                                CheckDeadline();
+                            }
+                            return true;
+                        }
+                        try
+                        {
+                            CheckDeadline();
+                            beforeComplete = await ObservePhaseAsync(transition.Before, before, afterPhase: false).ConfigureAwait(false);
+                            if (beforeComplete)
+                            {
+                                metricClock.Start();
+                                if (transition.WaitMs is int waitMs)
+                                {
+                                    var actionClock = Stopwatch.StartNew();
+                                    if (waitMs != 0) await Task.Delay(waitMs, executionToken).ConfigureAwait(false);
+                                    CheckDeadline();
+                                    actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = actionClock.ElapsedMilliseconds });
+                                }
+                                else if (transition.Data.ContainsKey("action"))
+                                    actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
+                                if (transition.SettleMs != 0) await Task.Delay(transition.SettleMs, executionToken).ConfigureAwait(false);
+                                CheckDeadline();
+                                settled = true;
+                                metricClock.Stop();
+                                await ObservePhaseAsync(transition.After, after, afterPhase: true).ConfigureAwait(false);
+                            }
+                        }
+                        catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
+                        {
+                            evaluationFailure = ex;
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
+                        {
+                            timedOut = true;
+                            if (!beforeComplete) before.Clear();
+                            after.Clear();
+                        }
+                        finally { metricClock.Stop(); }
+
+                        cancellationToken.ThrowIfCancellationRequested();
+                        workerReason = fileObservation?.CleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
+                        if (evaluationFailure is not null) break;
+                        unknownCaseEffect = unknownEffect;
+                        unconfirmedEvaluation = effect?.EvaluationUnresolved == true && (timedOut || unknownEffect);
+                        actionCount += actions.Count;
+                        long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
+                        var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut);
+                        int priorRefs = refs.Count;
+                        while (true)
+                        {
+                            var projected = ProjectTransition(item, transition, actions, before, after, refs,
+                                latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, workerReason);
+                            (status, reason) = (Text(projected["status"])!, Text(projected["reason"])!);
+                            SetCaseStatus(caseResult, status, reason);
+                            if (TryAppendTransition(caseResult, projected, latency, FitsEvidence)) break;
+                            while (refs.Count > priorRefs) refs.RemoveAt(refs.Count - 1);
+                            if (fileBudget.HasValues)
+                            {
+                                var phases = before.Parent!.AsObject();
+                                phases.Remove("before");
+                                phases.Remove("after");
+                                fileBudget.BlockLargest();
+                                continue;
+                            }
+                            evidenceOmitted = true;
+                            result["case_evidence_omitted"] = true;
+                            if (unknownEffect) reason = unknownReason ?? "Probe outcome is unknown. Do not retry automatically.";
+                            else if (!timedOut && workerReason is null)
+                                (status, reason) = ("BLOCKED", "The complete case evidence exceeds the native response budget.");
+                            break;
+                        }
+                        if (status != "PASS" || evidenceOmitted) break;
                     }
-                }
-                catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
-                {
-                    evaluationFailure = ex;
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
-                {
-                    timedOut = true;
-                    if (!beforeComplete) before.Clear();
-                    after.Clear();
                 }
                 finally
                 {
-                    metricClock.Stop();
                     try
                     {
                         if (fileObservation is not null) await fileObservation.DisposeAsync().ConfigureAwait(false);
@@ -467,53 +536,43 @@ internal static class LegacyRuntimeSmokeFileRunner
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                string? workerReason = fileObservation?.CleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
+                workerReason ??= fileObservation?.CleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
+                if (unconfirmedEvaluation)
+                {
+                    MarkUnconfirmed(cleanup);
+                    MarkUnconfirmed(caseCleanup);
+                }
+                if (workerReason is not null)
+                {
+                    MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
+                    MarkWorkerCleanupUnconfirmed(caseCleanup, workerReason);
+                }
+                ApplyTracepointCleanup(cleanup, traceCleanup);
+                ApplyTracepointCleanup(caseCleanup, traceCleanup);
                 if (evaluationFailure is not null)
                 {
-                    if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
-                    ApplyTracepointCleanup(cleanup, traceCleanup);
+                    if (returned.Count == 0) cases.RemoveAt(cases.Count - 1);
                     var failure = LegacyRuntimeSmokeRuns.SelectionFailure(evaluationFailure, admission, started.ElapsedMilliseconds, (JsonObject)cleanup.DeepClone());
                     result["exception"] = failure["exception"]!.DeepClone();
                     (status, reason) = ("FAIL", Text(failure["reason"])!);
+                    SetCaseStatus(caseResult, status, reason);
                     UpdateSummary();
                     if (BoundedBytes(result, MaxEvidenceBytes) is null) return failure;
                     break;
                 }
-                bool unconfirmedEffect = effect?.EvaluationUnresolved == true && (timedOut || unknownEffect);
-                if (unconfirmedEffect) MarkUnconfirmed(cleanup);
-                if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
-                ApplyTracepointCleanup(cleanup, traceCleanup);
-                actionCount += actions.Count;
-                long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
-                var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut);
-                int priorRefs = refs.Count;
-                while (true)
+                if (!unknownCaseEffect && (workerReason ?? traceCleanup.Failure) is { } cleanupError)
                 {
-                    var (caseResult, caseStatus, caseReason) = ProjectCase(item, actions, before, after, refs,
-                        latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, unconfirmedEffect, workerReason, traceCleanup);
-                    cases.Add(caseResult);
-                    status = caseStatus;
-                    reason = status == "PASS" ? "runtime smoke v2 scenario passed" : caseReason;
-                    UpdateSummary();
-                    // Reserve room for a later cutoff to replace the run summary without losing earlier cases.
-                    if (BoundedBytes(result, MaxEvidenceBytes - 1024) is not null) break;
-                    cases.RemoveAt(cases.Count - 1);
-                    while (refs.Count > priorRefs) refs.RemoveAt(refs.Count - 1);
-                    if (fileBudget.HasValues)
+                    (status, reason) = ("FAIL", cleanupError);
+                    if (returned.Count > 0 && item.Transitions.Count == 1)
                     {
-                        var phases = before.Parent!.AsObject();
-                        phases.Remove("before");
-                        phases.Remove("after");
-                        fileBudget.BlockLargest();
-                        continue;
+                        returned[0]!["status"] = status;
+                        returned[0]!["reason"] = reason;
                     }
-                    result["case_evidence_omitted"] = true;
-                    if (unknownEffect) reason = unknownReason ?? "Probe outcome is unknown. Do not retry automatically.";
-                    else if (!timedOut && workerReason is null && traceCleanup.Failure is null)
-                        (status, reason) = ("BLOCKED", "The complete case evidence exceeds the native response budget.");
-                    break;
                 }
-                if (status != "PASS") break;
+                SetCaseStatus(caseResult, status, reason);
+                if (evidenceOmitted && returned.Count == 0) cases.RemoveAt(cases.Count - 1);
+                if (status == "PASS") reason = "runtime smoke v2 scenario passed";
+                if (status != "PASS" || evidenceOmitted) break;
             }
         }
         finally
@@ -532,6 +591,12 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             executionToken.ThrowIfCancellationRequested();
             if (DeadlineExpired()) throw new OperationCanceledException(executionToken);
+        }
+
+        bool FitsEvidence()
+        {
+            UpdateSummary();
+            return BoundedBytes(result, MaxEvidenceBytes - 1024) is not null;
         }
 
         void UpdateSummary()
@@ -571,9 +636,9 @@ internal static class LegacyRuntimeSmokeFileRunner
         catch (OperationCanceledException) when (finished.IsCancellationRequested) { }
     }
 
-    private static (JsonObject Result, string Status, string Reason) ProjectCase(SmokeCase item, JsonArray actions,
+    private static JsonObject ProjectTransition(SmokeCase item, SmokeTransition transition, JsonArray actions,
         JsonArray before, JsonArray after, JsonArray refs, long latency, bool settled, string? timeout, bool unknownEffect,
-        bool unconfirmedEffect, string? workerReason, LegacyRuntimeSmokeTracepointCleanup traceCleanup)
+        string? workerReason)
     {
         JsonObject? selectedFailure = null;
         int failureRank = 0;
@@ -586,11 +651,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                 selectedFailure = row;
             }
         }
-        string status = unknownEffect ? "IMPASSE" : workerReason is not null || traceCleanup.Failure is not null ? "FAIL"
+        string status = unknownEffect ? "IMPASSE" : workerReason is not null ? "FAIL"
             : timeout is not null ? "IMPASSE"
             : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
         string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Probe outcome is unknown. Do not retry automatically."
-            : workerReason ?? traceCleanup.Failure ?? timeout
+            : workerReason ?? timeout
             ?? (status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed");
         var beforeValues = ProjectPhase(before, "before");
         var afterValues = ProjectPhase(after, "after");
@@ -620,7 +685,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         var metrics = Metrics(latency);
         var transitionResult = new JsonObject
         {
-            ["id"] = item.Transition["id"]?.DeepClone(),
+            ["id"] = transition.Data["id"]?.DeepClone(),
             ["status"] = status,
             ["reason"] = reason,
             ["actions"] = actions.DeepClone(),
@@ -630,29 +695,73 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["diff"] = diff,
             ["probes"] = new JsonObject { ["before"] = before, ["after"] = after }
         };
-        if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = item.SettleMs };
+        if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = transition.SettleMs };
+        return transitionResult;
+    }
+
+    private static JsonObject CreateCaseResult(SmokeCase item)
+    {
         var caseCleanup = Cleanup();
-        if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
-        if (workerReason is not null) MarkWorkerCleanupUnconfirmed(caseCleanup, workerReason);
-        ApplyTracepointCleanup(caseCleanup, traceCleanup);
         caseCleanup["case_id"] = Text(item.Data["id"]) ?? "";
-        string caseReason = status == "PASS" ? "case passed" : reason;
         var result = new JsonObject
         {
             ["id"] = item.Data["id"]?.DeepClone(),
-            ["status"] = status,
-            ["reason"] = caseReason,
-            ["actions"] = actions.DeepClone(),
-            ["transitions"] = new JsonArray(transitionResult),
-            ["before"] = beforeValues.DeepClone(),
-            ["after"] = afterValues.DeepClone(),
-            ["diff"] = diff.DeepClone(),
-            ["metrics"] = metrics.DeepClone(),
+            ["actions"] = new JsonArray(),
+            ["transitions"] = new JsonArray(),
+            ["before"] = new JsonObject(),
+            ["after"] = new JsonObject(),
+            ["diff"] = new JsonObject(),
+            ["metrics"] = Metrics(0),
             ["failed_assertions"] = new JsonArray(),
             ["cleanup"] = caseCleanup
         };
         if (item.Data["rendered_from"] is { } rendered) result["rendered_from"] = rendered.DeepClone();
-        return (result, status, caseReason);
+        return result;
+    }
+
+    private static void SetCaseStatus(JsonObject result, string status, string reason)
+    {
+        result["status"] = status;
+        result["reason"] = status == "PASS" ? "case passed" : reason;
+    }
+
+    private static bool TryAppendTransition(JsonObject result, JsonObject transition, long latency, Func<bool> fits)
+    {
+        var transitions = result["transitions"]!.AsArray();
+        var actions = result["actions"]!.AsArray();
+        var metrics = result["metrics"]!.AsObject();
+        long previousLatency = metrics["action_latency_ms"]!.GetValue<long>();
+        int firstAction = actions.Count;
+        var previousValues = new List<(JsonObject Target, string Key, bool Existed, JsonNode? Value)>();
+
+        transitions.Add(transition);
+        foreach (var action in transition["actions"]!.AsArray()) actions.Add(action?.DeepClone());
+        metrics["action_latency_ms"] = previousLatency + latency;
+        Merge("before");
+        Merge("after");
+        Merge("diff");
+        if (fits()) return true;
+
+        transitions.RemoveAt(transitions.Count - 1);
+        while (actions.Count > firstAction) actions.RemoveAt(actions.Count - 1);
+        metrics["action_latency_ms"] = previousLatency;
+        foreach (var (target, key, existed, value) in previousValues)
+        {
+            if (existed) target[key] = value;
+            else target.Remove(key);
+        }
+        return false;
+
+        void Merge(string field)
+        {
+            var target = result[field]!.AsObject();
+            foreach (var (key, value) in transition[field]!.AsObject())
+            {
+                bool existed = target.TryGetPropertyValue(key, out var previous);
+                previousValues.Add((target, key, existed, previous));
+                target[key] = value?.DeepClone();
+            }
+        }
     }
 
     /// <summary>
