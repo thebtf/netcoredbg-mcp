@@ -32,6 +32,8 @@ public static class DiscoveryContract
 
     public const string RootAutomationId = "ScopedRoot";
     public const string MarkerAutomationId = "ScopedMarker";
+    public const string EmptyReadMarkerAutomationId = "EmptyReadMarker";
+    public const string EmptyReadMarkerVariable = "NATIVE_DISCOVERY_EMPTY_READ";
     public const string RootControlType = "Group";
     public const string MarkerControlType = "Text";
     public const string DecoyActionAutomationId = "DecoyAction";
@@ -55,6 +57,21 @@ public static class DiscoveryContract
     public const string OpenPopup = "open-popup";
     public const string PostEnter = "post-enter";
     public const string CloseChild = "close-child";
+    public const string PatternSample = "pattern-sample";
+    public const string AddPatternDuplicate = "add-pattern-duplicate";
+    public const string AddAmbiguousRead = "add-ambiguous-read";
+    public const string ShareToggleName = "share-toggle-name";
+    public const string RestoreToggleName = "restore-toggle-name";
+    public const string ArmSelectorFault = "arm-selector-fault";
+    public const string DisarmSelectorFault = "disarm-selector-fault";
+    public const string ExpandDuplicateBranches = "expand-duplicate-branches";
+    public const string ReplacePatternButton = "replace-pattern-button";
+    public const string OpenPatternDropdown = "open-pattern-dropdown";
+    public const string HidePatternRoot = "hide-pattern-root";
+    public const string ShowPatternSibling = "show-pattern-sibling";
+    public const string SnapshotSample = "snapshot-sample";
+    public const string SnapshotChange = "snapshot-change";
+    public const string SnapshotRestore = "snapshot-restore";
     public const string Exit = "exit";
 
     /// <summary>
@@ -566,6 +583,21 @@ public static class DiscoveryCommands
         DiscoveryContract.OpenPopup,
         DiscoveryContract.PostEnter,
         DiscoveryContract.CloseChild,
+        DiscoveryContract.PatternSample,
+        DiscoveryContract.AddPatternDuplicate,
+        DiscoveryContract.AddAmbiguousRead,
+        DiscoveryContract.ShareToggleName,
+        DiscoveryContract.RestoreToggleName,
+        DiscoveryContract.ArmSelectorFault,
+        DiscoveryContract.DisarmSelectorFault,
+        DiscoveryContract.ExpandDuplicateBranches,
+        DiscoveryContract.ReplacePatternButton,
+        DiscoveryContract.OpenPatternDropdown,
+        DiscoveryContract.HidePatternRoot,
+        DiscoveryContract.ShowPatternSibling,
+        DiscoveryContract.SnapshotSample,
+        DiscoveryContract.SnapshotChange,
+        DiscoveryContract.SnapshotRestore,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
         DiscoveryContract.FocusControlA,
@@ -592,7 +624,11 @@ public static class DiscoveryCommands
         string text;
         try
         {
-            text = File.ReadAllText(Path.Combine(directory, fileName));
+            // The producer atomically replaces the published command while this handle is open.
+            using var source = new FileStream(Path.Combine(directory, fileName), FileMode.Open,
+                FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var reader = new StreamReader(source);
+            text = reader.ReadToEnd();
         }
         catch (IOException)
         {

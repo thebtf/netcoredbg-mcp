@@ -16,7 +16,7 @@ internal sealed record NativeSceneTargetIdentity(
     string ExecutablePath,
     string ExecutableSha256,
     string? AssemblyVersion,
-    string? ProbeVersion);
+    string? ProbeVersion) : INativeUiProcessIdentity;
 
 internal sealed class NativeSceneObserverCleanupException(Exception inner)
     : InvalidOperationException("Native scene observer cleanup is unconfirmed.", inner)
@@ -94,6 +94,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
 
+    // A configured but unavailable primary must not be reported as the optional backend.
+    internal bool ActionsUseConfiguredBridge => !string.IsNullOrWhiteSpace(_bridgePath);
+
     internal bool SupportsVisualEvidence =>
         Volatile.Read(ref _disposed) == 0 &&
         OperatingSystem.IsWindows() &&
@@ -106,7 +109,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     private void OnUiInvokeAuthorityRevoked(NetCoreDbgSession _) => _uiInvoke.Retire();
 
     internal Task<JsonObject> InvokeAsync(string automationId, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
-        JsonObject? expectedTarget = null, bool observed = false)
+        JsonObject? expectedTarget = null, bool observed = false, JsonObject? legacyNamedSelector = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return Task.FromResult(NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observed));
@@ -124,12 +127,14 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
 
         // No observation gate or DAP lease spans this separately bounded UIA operation.
-        return _uiInvoke.InvokeAsync(
-            bridgePath, target, hwnd, automationId,
-            () => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
-                  session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
-                  TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd,
-            cancellationToken, expectedTarget, observed);
+        bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
+            TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+        if (legacyNamedSelector is not null)
+            return observed && expectedTarget is not null
+                ? _uiInvoke.InvokeLegacyNamedAsync(bridgePath, target, hwnd, automationId, legacyNamedSelector, expectedTarget, Current, cancellationToken)
+                : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", observed));
+        return _uiInvoke.InvokeAsync(bridgePath, target, hwnd, automationId, Current, cancellationToken, expectedTarget, observed);
     }
 
     internal sealed record InitialStateRoot(NativeSceneTargetIdentity Target, JsonObject Window, bool Packaged);
@@ -151,7 +156,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             session.TryGetNativeUiInvokeTargetIdentity(out var still) && still.Equals(target) ? new(target, window, packaged) : null;
     }
 
-    internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, CancellationToken token)
+    internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, StealthRestoreHandoff handoff,
+        Func<Func<bool>, bool> confirmActivation, CancellationToken token)
     {
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
             !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
@@ -160,42 +166,46 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             return new JsonObject { ["message"] = "The packaged foreground helper is unavailable." };
         bool Current() => Volatile.Read(ref _disposed) == 0 && current() && !token.IsCancellationRequested &&
             session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) && TryGetBoundWindowHandle(out var live) && live == hwnd;
-        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, token).ConfigureAwait(false);
+        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, handoff, token).ConfigureAwait(false);
         if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
         {
             var last = NativeForeground.Observe(hwnd, target.ProcessId, (bool)result["activation_attempted"]!, (bool?)result["activation_api_result"], Current());
-            last["activated"] = (bool)result["activated"]! && (bool)last["activated"]! && Current();
+            last["activated"] = (bool)result["activated"]! && (bool)last["activated"]! &&
+                confirmActivation(() => Current() && NativeForeground.IsInForeground(hwnd, target.ProcessId));
             reply["data"] = last;
         }
         return reply;
     }
 
     internal Task<JsonObject> ChangeControlAsync(string tool, JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
-        Func<bool> current, CancellationToken token)
+        Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
     {
         static Task<JsonObject> Deny(string why) => Task.FromResult(new JsonObject { ["message"] = why });
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
             !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd)) return Deny("The bound debuggee window is unavailable.");
         var primary = _bridgePath is not null;
         if (primary && !TryGetBridgePath(out _)) return Deny("The configured window provider is unavailable.");
-        if (tool == "ui_set_focus" && NativeControlFocus.SelectorRefusal(selector, primary) is { } reason) return Deny(reason);
+        var focus = tool == "ui_set_focus";
+        if (focus && NativeControlFocus.SelectorRefusal(selector, primary) is { } reason) return Deny(reason);
         if (selected is null)
         {
             if (initial is null || !target.Equals(initial.Target) || !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture))
-                return Deny("The original window could not be verified for the requested control operation.");
+                return Deny(focus ? "The original window could not be verified for control focus." : "The original window could not be verified for the requested control operation.");
             selected = initial.Window;
         }
         if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _)) return Deny("The selected window identity is unavailable.");
         bool AnchorCurrent() => TryGetBoundWindowHandle(out var now) && (now == hwnd || primary && now == selectedHwnd &&
             GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId);
-        if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged control helper is unavailable.");
+        if (NativeControlFocus.ResolveLaunch() is not { } launch)
+            return Deny(focus ? "The packaged control focus helper is unavailable." : "The packaged control helper is unavailable.");
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
-                AnchorCurrent(), token);
+                AnchorCurrent(), handoff, token);
     }
 
     internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected,
-        InitialStateRoot? initial, (int First, int Second)? transform, Func<bool> current, CancellationToken token)
+        InitialStateRoot? initial, (int First, int Second)? transform, Func<bool> current,
+        StealthRestoreHandoff handoff, CancellationToken token)
     {
         static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current()) return Deny("The debug session is unavailable or retired.");
@@ -210,7 +220,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         }
         return _uiInvoke.WindowStateAsync(bridge, target, hwnd, tool, title, selected, transform,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
-                TryGetBoundWindowHandle(out var bound) && bound == hwnd, token);
+                TryGetBoundWindowHandle(out var bound) && bound == hwnd, handoff, token);
     }
 
     internal Task<JsonObject> ObserveWindowTreeAsync(int maxDepth, int maxChildren, Func<bool> isSessionCurrent,
@@ -224,7 +234,11 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     /// </summary>
     internal Task<JsonObject> ObserveLegacyDiscoveryAsync(string tool, JsonObject arguments, JsonObject? selectedWindow,
         InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
-            tool, arguments, selectedWindow, initial, isSessionCurrent, cancellationToken);
+            tool, arguments, selectedWindow, initial, isSessionCurrent, cancellationToken, snapshot: false);
+
+    internal Task<JsonObject> ObserveLegacySnapshotAsync(JsonObject arguments, JsonObject? selectedWindow,
+        InitialStateRoot? initial, Func<bool> isSessionCurrent, CancellationToken cancellationToken) => ObserveLegacyDiscoveryCoreAsync(
+            "ui_query", arguments, selectedWindow, initial, isSessionCurrent, cancellationToken, snapshot: true);
 
     private async Task<JsonObject> ObserveBoundAsync(Func<bool> isSessionCurrent, CancellationToken cancellationToken,
         Func<string, NativeSceneTargetIdentity, long, Func<bool>, Task<JsonObject>> observe, bool allowUnconfiguredBridge = false)
@@ -254,7 +268,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     internal async Task<JsonObject?> CaptureObservedWindowPngAsync(
         JsonObject expectation,
         int maxWidth,
+        bool rejectProbablyBlack,
         Func<bool> isSessionCurrent,
+        StealthRestoreHandoff handoff,
         CancellationToken cancellationToken)
     {
         if (!TryValidateObservedWindowRequest(expectation, maxWidth, out var validatedExpectation))
@@ -288,39 +304,43 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             if (_bridgeProcess is not null)
                 await DisposeBridgeAsync().ConfigureAwait(false);
 
-            NativeSceneBridgeCallResult bridgeResult;
-            try
+            async Task<JsonObject?> Exchange(JsonObject frame, CancellationToken token)
             {
-                StartBridge(target.ProcessId);
-                bridgeResult = await _bridgeClient.SendAsync(
-                    AuthorizationNonce,
-                    new JsonObject
-                    {
-                        ["operation"] = "capture_observed_window_png",
-                        ["processId"] = target.ProcessId,
-                        ["processIdentity"] = target.ProcessIdentity,
-                        ["hwnd"] = hwnd,
-                        ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
-
-                        ["maxWidth"] = maxWidth,
-                    },
-                    cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception)
-            {
-                return null;
-            }
-            finally
-            {
-                await DisposeBridgeAsync().ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    StartBridge(target.ProcessId);
+                    if (!Current()) return null;
+                    var result = await _bridgeClient.SendAsync(AuthorizationNonce, frame, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    return result.IsAvailable ? result.Payload : null;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+                finally
+                {
+                    await DisposeBridgeAsync().ConfigureAwait(false);
+                }
             }
 
-            if (!bridgeResult.IsAvailable ||
-                bridgeResult.Payload is not { } payload ||
+            var request = new JsonObject
+            {
+                ["operation"] = "prepare_observed_window_png",
+                ["processId"] = target.ProcessId,
+                ["processIdentity"] = target.ProcessIdentity,
+                ["hwnd"] = hwnd,
+                ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
+                ["maxWidth"] = maxWidth,
+            };
+            if (rejectProbablyBlack) request["rejectProbablyBlack"] = true;
+            var payload = await ExchangeObservedWindowPngAsync(request, Exchange, Current, handoff, cancellationToken).ConfigureAwait(false);
+            if (payload is null ||
                 !IsWithinObservedWindowBounds(payload, hwnd, maxWidth) ||
                 !TryReadPng(payload, target, out var png) ||
                 !IsValidObservedWindowPng(png, payload, maxWidth))
@@ -345,6 +365,36 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         {
             _gate.Release();
         }
+    }
+
+    private static async Task<JsonObject?> ExchangeObservedWindowPngAsync(
+        JsonObject request, Func<JsonObject, CancellationToken, Task<JsonObject?>> exchange,
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken cancellationToken)
+    {
+        if (!current()) return null;
+        var prepared = await exchange(request, cancellationToken).ConfigureAwait(false);
+        if (prepared is not { Count: 6 } ||
+            !JsonNode.DeepEquals(prepared["processId"], request["processId"]) ||
+            !JsonNode.DeepEquals(prepared["processIdentity"], request["processIdentity"]) ||
+            !JsonNode.DeepEquals(prepared["hwnd"], request["hwnd"]) ||
+            !JsonNode.DeepEquals(prepared["rootRuntimeId"], request["rootRuntimeId"]) ||
+            !TryGetInt32(prepared, "width", out var width) || width < 1 || width > request["maxWidth"]!.GetValue<int>() ||
+            !TryGetInt32(prepared, "height", out var height) || height is < 1 or > MaximumObservedWindowWidth)
+            return null;
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!current() || !await handoff(current, cancellationToken).ConfigureAwait(false) || !current()) return null;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // The scene pipe serves one request per observer. The next authenticated exchange
+        // must revalidate these exact bounds and the same window root before taking pixels.
+        request["operation"] = "capture_observed_window_png";
+        request["width"] = width;
+        request["height"] = height;
+        var payload = await exchange(request, cancellationToken).ConfigureAwait(false);
+        return payload?["provenance"] is JsonObject provenance &&
+            TryGetInt32(provenance, "width", out var actualWidth) && actualWidth == width &&
+            TryGetInt32(provenance, "height", out var actualHeight) && actualHeight == height ? payload : null;
     }
 
     internal static bool TryValidateObservedWindowRequest(

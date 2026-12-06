@@ -16,9 +16,16 @@
     <PackageReference Include="Interop.UIAutomationClient" Version="10.19041.0" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../bridge/Commands/OwnedClipboardWire.cs" Link="NativeUi/OwnedClipboardWire.cs" />
+    <Compile Include="../../bridge/Commands/ProviderTextWire.cs" Link="NativeUi/ProviderTextWire.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
+    <Compile Include="../../bridge/Commands/NativeTextObservation.cs" Link="NativeUi/NativeTextObservation.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiPropertyContract.cs" Link="NativeUi/NativeUiPropertyContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiActionContract.cs" Link="NativeUi/NativeUiActionContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiReadContract.cs" Link="NativeUi/NativeUiReadContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiSelectionContract.cs" Link="NativeUi/NativeUiSelectionContract.cs" />
     <Compile Include="../../bridge/Commands/ActivationWindowPair.cs" Link="NativeUi/ActivationWindowPair.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />
@@ -32,6 +39,7 @@
     <ProjectReference Include="../../tools/enc_compiler/EncCompiler.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="DebuggerReleases/*.json" LogicalName="Samsung.netcoredbg.%(Filename).json" />
     <EmbeddedResource Include="../../LICENSE" LogicalName="NetCoreDbg.Mcp.Stateless.LICENSE" />
     <None Include="../../scripts/build-netcoredbg-enc.ps1" Link="scripts/build-netcoredbg-enc.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
@@ -40,5 +48,13 @@
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/native-scene-artifact.schema.json" Link="NativeScene/native-scene-artifact.schema.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.native-scene-artifact.schema.json" />
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/parity-corpus.json" Link="NativeScene/parity-corpus.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.parity-corpus.json" />
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/parity-corpus-v2.json" Link="NativeScene/parity-corpus-v2.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.parity-corpus-v2.json" />
+    <EmbeddedResource Include="IntelNet8Debugger.json" LogicalName="NetCoreDbg.Mcp.Stateless.IntelNet8Debugger.json" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
+    <DefineConstants>$(DefineConstants);NETCOREDBG_INTEL_NET8_BUNDLE</DefineConstants>
+  </PropertyGroup>
+  <Target Name="PublishIntelNet8Debugger" AfterTargets="Publish"
+          Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
+    <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/../../tools/native-bundle/prepare_intel_net8_debugger.py&quot; &quot;$(PublishDir)&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
+  </Target>
 </Project>

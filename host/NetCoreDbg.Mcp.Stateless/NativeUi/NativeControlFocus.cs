@@ -96,9 +96,10 @@ internal static class NativeControlFocus
             {
                 if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(pin, out handle, out required) || !primary && handle != launch.RootHwnd) return 1;
             }
-            else return Fail("No confirmed original window is available for the requested control operation.");
+            else return Fail(scroll ? "No confirmed original window is available for the requested control operation." : "No confirmed original window is available for control focus.");
             var hwnd = new IntPtr(handle);
-            if (!SessionHolds() || !OwnedHandle(hwnd, launch.ProcessId)) return Fail("The owned window changed before the control operation.");
+            if (!SessionHolds() || !OwnedHandle(hwnd, launch.ProcessId))
+                return Fail(scroll ? "The owned window changed before the control operation." : "The owned window changed before focus.");
             var automation = new CUIAutomation8Class();
             bool HoldsRoot(IUIAutomationElement e) => e.CurrentProcessId == launch.ProcessId && new IntPtr(e.CurrentNativeWindowHandle) == hwnd && OwnedHandle(hwnd, launch.ProcessId);
             var root = automation.ElementFromHandle(hwnd);

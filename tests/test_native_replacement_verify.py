@@ -58,6 +58,16 @@ class InstalledIdentityTests(unittest.TestCase):
         self.assertEqual(one["hostSha256"], two["hostSha256"])
         self.assertNotEqual(one["packageSha256"], two["packageSha256"])
 
+    def test_candidate_only_does_not_attribute_the_historical_wheel_to_a_native_run(self):
+        package = self.package("native.zip", b"runtime")
+        paired = self.stamp(package)
+        native = identity(package, self.sha, "windows:test-image", 4, 1, 7, paired=False)
+        self.assertNotIn("wheelSha256", native)
+        self.assertNotIn("referenceCommit", native)
+        self.assertEqual(native["packageSha256"], paired["packageSha256"])
+        self.assertEqual(native["hostSha256"], paired["hostSha256"])
+        self.assertIn("wheelSha256", paired)
+
     def test_wrong_checkout_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "wrong source SHA"):
             self.stamp(self.package("bundle.zip", b"runtime"), "0" * 40)

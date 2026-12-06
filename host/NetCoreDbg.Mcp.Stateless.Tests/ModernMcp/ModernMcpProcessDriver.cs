@@ -321,9 +321,19 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
         }
     }
 
+    private bool UsesReleasedEncoding(JsonNode? parameters)
+    {
+        if (!_legacyCompat) return false;
+        var version = StringValue(parameters?["_meta"]?["io.modelcontextprotocol/protocolVersion"]) ?? Client?.NegotiatedProtocolVersion;
+        return version is not null && string.CompareOrdinal(version, CurrentProtocolVersion) < 0;
+    }
+
     private ModernMcpRequestObservation ObserveRequest(RequestId id, string method, JsonNode? parameters, bool disposing = false)
     {
-        var observation = new ModernMcpRequestObservation(id, method, parameters?.DeepClone());
+        var observation = new ModernMcpRequestObservation(id, method, parameters?.DeepClone())
+        {
+            ReleasedEncoding = UsesReleasedEncoding(parameters),
+        };
         lock (_gate)
         {
             var name = method == "tools/call" ? StringValue(parameters?["name"]) : null;
@@ -610,7 +620,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
         return stdioCompletion;
     }
 
-    private static void ValidateWitness(Process process, FixtureTranscriptEntry entry)
+    internal static void ValidateWitness(Process process, FixtureTranscriptEntry entry)
     {
         var handle = process.SafeHandle;
         if (handle.IsInvalid || entry.ProcessId != process.Id || entry.ProcessStartTimeUtcTicks is not { } expectedStart
@@ -734,6 +744,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                     request.Id, request.Method, request.Parameters?.DeepClone())
                 {
                     Result = request.Result?.DeepClone().AsObject(),
+                    ReleasedEncoding = request.ReleasedEncoding,
                     ControlledProcessesExited = request.ControlledProcessesExited,
                     NoLaunchConfirmed = request.NoLaunchConfirmed,
                     CancellationCleanupConfirmed = request.CancellationCleanupConfirmed,
@@ -845,26 +856,28 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                 }
                 if (request.StartedOrder <= lastTransition || request.CompletedOrder == 0 || active is not null)
                     return false;
-                if (IsComplete(request.Result, false) && payload?["data"]?["success"]?.GetValue<bool>() == true
+                if (IsLegacyComplete(request.Result, request.ReleasedEncoding) && payload?["data"]?["success"]?.GetValue<bool>() == true
                     && payload["error"] is null)
                 {
                     active = request;
                     lastTransition = request.CompletedOrder;
                 }
-                else if (name == "attach_debug" && IsComplete(request.Result, false)
+                else if (name == "attach_debug" && IsLegacyComplete(request.Result, request.ReleasedEncoding)
                     && StringValue(payload?["error"]) is { } attachError
                     && attachError.Contains("unconfirmed", StringComparison.OrdinalIgnoreCase))
                 {
                     active = request;
                     lastTransition = request.CompletedOrder;
                 }
-                else if (IsComplete(request.Result, false) && payload?["state"]?.GetValue<string>() == "idle"
-                    && StringValue(payload["error"]) is "DAP_LAUNCH_REFUSED" or "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED" or "DAP_BREAKPOINTS_PROTOCOL_ERROR")
+                else if (IsLegacyComplete(request.Result, request.ReleasedEncoding) && payload?["state"]?.GetValue<string>() == "idle"
+                    && StringValue(payload["error"]) is { } refusal
+                    && (refusal is "DAP_LAUNCH_REFUSED" or "DAP_BREAKPOINT_OPTIONS_UNSUPPORTED" or "DAP_BREAKPOINTS_PROTOCOL_ERROR"
+                        || IsLegacyStartRefusalWording(refusal)))
                 {
                     // These results are emitted only after owned failed-start cleanup succeeds.
                     lastTransition = request.CompletedOrder;
                 }
-                else if (IsComplete(request.Result, false) && payload?["state"]?.GetValue<string>() == "idle"
+                else if (IsLegacyComplete(request.Result, request.ReleasedEncoding) && payload?["state"]?.GetValue<string>() == "idle"
                     && StringValue(payload["error"]) == "START_DEBUG_BUILD_FAILED")
                 {
                     // The completed build failed before an adapter could be started.
@@ -874,7 +887,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             }
             else if (name == "restart_debug")
             {
-                if (!IsComplete(request.Result, false) || request.CompletedOrder == 0) return false;
+                if (!IsLegacyComplete(request.Result, request.ReleasedEncoding) || request.CompletedOrder == 0) return false;
                 if (StringValue(payload?["error"]) is "No previous launch configuration for restart"
                     or "Cannot rebuild on restart: no build_project in saved configuration"
                     or "Debug session is owned by another agent.") continue;
@@ -892,11 +905,11 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                 active = request;
                 lastTransition = request.CompletedOrder;
             }
-            else if (name == "terminate_debug" && (!IsComplete(request.Result, false) || request.CompletedOrder == 0))
+            else if (name == "terminate_debug" && (!IsLegacyComplete(request.Result, request.ReleasedEncoding) || request.CompletedOrder == 0))
             {
                 return false;
             }
-            else if (name == "terminate_debug" && IsComplete(request.Result, false)
+            else if (name == "terminate_debug" && IsLegacyComplete(request.Result, request.ReleasedEncoding)
                 && StringValue(payload?["state"]) == "idle" && StringValue(payload?["data"]?["state"]) == "idle"
                 && StringValue(payload?["message"]) == "Adapter does not support terminate; used disconnect instead.")
             {
@@ -917,11 +930,11 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             }
             else if (name == "stop_debug")
             {
-                if (IsComplete(request.Result, false)
+                if (IsLegacyComplete(request.Result, request.ReleasedEncoding)
                     && StringValue(payload?["error"]) is "Debug session is owned by another agent." or "No active debug session.")
                     continue;
                 if (active is not null
-                    && IsComplete(request.Result, false) && request.StartedOrder > lastTransition
+                    && IsLegacyComplete(request.Result, request.ReleasedEncoding) && request.StartedOrder > lastTransition
                     && request.CompletedOrder > request.StartedOrder
                     && SameLegacyMux(active.Parameters?["_meta"], request.Parameters?["_meta"])
                     && StringValue(payload?["error"]) is { } stopError
@@ -932,14 +945,14 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                     continue;
                 }
                 if (active is null && request.StartedOrder > lastTransition && request.CompletedOrder > request.StartedOrder
-                    && LegacyStopped(request.Result))
+                    && LegacyStopped(request.Result, request.ReleasedEncoding))
                 {
                     lastTransition = request.CompletedOrder;
                     continue;
                 }
                 if (active is null || request.StartedOrder <= lastTransition || request.CompletedOrder == 0
                     || !JsonNode.DeepEquals(active.Parameters?["_meta"], request.Parameters?["_meta"])
-                    || !LegacyStopped(request.Result)) return false;
+                    || !LegacyStopped(request.Result, request.ReleasedEncoding)) return false;
                 active = null;
                 unconfirmedStop = null;
                 lastTransition = request.CompletedOrder;
@@ -959,7 +972,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             || cleanup.StartedOrder <= stop.CompletedOrder || cleanup.CompletedOrder <= cleanup.StartedOrder
             || !SameLegacyMux(active.Parameters?["_meta"], stop.Parameters?["_meta"])
             || !SameLegacyMux(active.Parameters?["_meta"], cleanup.Parameters?["_meta"])
-            || !IsComplete(stop.Result, false) || !IsComplete(cleanup.Result, false)
+            || !IsLegacyComplete(stop.Result, stop.ReleasedEncoding) || !IsLegacyComplete(cleanup.Result, cleanup.ReleasedEncoding)
             || cleanup.Parameters?["arguments"] is not JsonObject arguments
             || arguments["force"] is not JsonValue force || !force.TryGetValue<bool>(out var forced) || !forced) return false;
         var stopPayload = LegacyPayload(stop.Result);
@@ -993,7 +1006,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
         var owner = start.Parameters?["_meta"]?.DeepClone();
         var stopped = history.Any(request => StringValue(request.Parameters?["name"]) == "stop_debug"
             && JsonNode.DeepEquals(owner, request.Parameters?["_meta"])
-            && LegacyStopped(request.Result));
+            && LegacyStopped(request.Result, request.ReleasedEncoding));
         if (knownStarted && !stopped && !_clientClosed)
         {
             var parameters = new JsonObject { ["name"] = "stop_debug", ["arguments"] = new JsonObject() };
@@ -1001,15 +1014,21 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             var response = await SendObservedRequestAsync("tools/call", parameters,
                 new RequestId($"legacy-cleanup-{Guid.NewGuid():N}"), CancellationToken.None,
                 TimeSpan.FromSeconds(10), disposing: true).ConfigureAwait(false);
-            stopped = LegacyStopped(response.Result as JsonObject);
+            stopped = LegacyStopped(response.Result as JsonObject, UsesReleasedEncoding(parameters));
         }
         return knownStarted && stopped;
     }
 
-    private static bool LegacyStopped(JsonObject? result)
+    private static bool IsLegacyComplete(JsonObject? result, bool released) => released
+        ? result is { Count: 2 } && result["isError"] is JsonValue flag && flag.TryGetValue<bool>(out var error) && !error
+            && result["content"] is JsonArray { Count: 1 } blocks && StringValue(blocks[0]?["type"]) == "text"
+            && StringValue(blocks[0]?["text"]) is not null
+        : IsComplete(result, false);
+
+    private static bool LegacyStopped(JsonObject? result, bool released)
     {
         var content = LegacyPayload(result);
-        return IsComplete(result, false) && content?["state"]?.GetValue<string>() == "idle"
+        return IsLegacyComplete(result, released) && content?["state"]?.GetValue<string>() == "idle"
             && content["data"]?["success"]?.GetValue<bool>() == true && content["error"] is null;
     }
 
@@ -1079,6 +1098,43 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             ("dap_breakpoints_refused", "DAP_BREAKPOINTS_REFUSED") or
             ("dap_breakpoints_protocol_error", "DAP_BREAKPOINTS_PROTOCOL_ERROR") or
             ("dap_launch_refused", "DAP_LAUNCH_REFUSED");
+    }
+
+    // The legacy route reports an adapter refusal as the released "Launch failed:" /
+    // "Configuration failed:" wording rather than an error code, so a caller that tracks
+    // owned cleanup must recognise that shape explicitly. A run whose cleanup stayed
+    // unconfirmed says so in the same text and is not an owner-cleaned result.
+    internal static bool IsLegacyStartRefusalWording(string error) =>
+        (error.StartsWith("Launch failed:", StringComparison.Ordinal)
+            || error.StartsWith("Configuration failed:", StringComparison.Ordinal))
+        && !error.Contains("unconfirmed", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The legacy route writes one redacted startup diagnostic to stderr when a start fails.
+    /// Stderr is observed asynchronously, so this polls a bounded window rather than
+    /// assuming the line arrived with the tool reply. It returns the emitting line so a
+    /// caller can assert on the whole text, never just that something was written.
+    /// </summary>
+    internal async Task<string> WaitForHostDiagnosticAsync(string phase, string category,
+        TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        var deadline = Stopwatch.StartNew();
+        var limit = timeout ?? TimeSpan.FromSeconds(10);
+        string marker = $"Debugger startup failed (phase: {phase}; category: {category};";
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var lines = StandardErrorLines();
+            var match = lines.FirstOrDefault(line => line.Contains(marker, StringComparison.Ordinal));
+            if (match is not null) return match;
+            if (deadline.Elapsed >= limit)
+            {
+                throw new Xunit.Sdk.XunitException(
+                    $"No startup diagnostic for phase '{phase}' and category '{category}'. Bounded host stderr:\n"
+                    + string.Join("\n", lines.TakeLast(8)));
+            }
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private void AddStandardErrorLine(string line)
@@ -1339,6 +1395,7 @@ internal sealed record ModernMcpRequestObservation(RequestId Id, string Method, 
     internal bool NoLaunchConfirmed { get; set; }
     internal bool CancellationNotified { get; set; }
     internal bool CancellationCleanupConfirmed { get; set; }
+    internal bool ReleasedEncoding { get; set; }
     internal Process? CancellationAdapterWitness { get; set; }
     internal long StartedOrder { get; set; }
     internal long CompletedOrder { get; set; }

@@ -22,26 +22,87 @@ internal static class LinuxRegularJsonFile
     internal static FileStream Open(string path, int maximumBytes, out string resolvedPath)
     {
         using var identity = OpenDescriptor(path, PathOnly | CloseOnExec);
-        if (Stat(identity, "", 0x1000 /* AT_EMPTY_PATH */, StatType | StatSize, out var info) != 0)
-            throw Error(path);
-        if ((info.Mask & (StatType | StatSize)) != (StatType | StatSize) || (info.Mode & 0xf000) != 0x8000)
-            throw new NotRegularJsonFileException();
-        if (info.Size > (ulong)maximumBytes) throw new IOException($"File exceeds {maximumBytes} bytes.");
-        if (FileSystem(identity, out var fs) != 0) throw Error(path);
-        if (!LocalVolume(fs.Type))
-            throw new IOException("The JSON input file is not on a supported local file system.");
-        var descriptor = "/proc/self/fd/" + identity.DangerousGetHandle().ToInt64().ToString(CultureInfo.InvariantCulture);
+        RequireRegular(identity, path, maximumBytes, singleLink: false);
+        RequireLocalVolume(identity, path);
+        var descriptor = DescriptorName(identity);
         resolvedPath = new FileInfo(descriptor).LinkTarget ?? throw new IOException("Could not resolve the open regular file.");
+        return OpenReader(descriptor, null, maximumBytes);
+    }
+
+    internal static SafeFileHandle OpenScopedDirectory(string path)
+    {
+        var directoryFlag = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000UL : 0x10000UL;
+        var directory = OpenScopedDescriptor(-100, path, directoryFlag, NoSymlinks);
+        try { RequireLocalVolume(directory, path); return directory; }
+        catch { directory.Dispose(); throw; }
+    }
+
+    internal static FileStream OpenScopedSource(SafeFileHandle directory, string relative, int maximumBytes)
+    {
+        var retain = false;
+        SafeFileHandle identity;
+        try
+        {
+            directory.DangerousAddRef(ref retain);
+            identity = OpenScopedDescriptor(directory.DangerousGetHandle().ToInt32(), relative, 0, Beneath | NoSymlinks | NoMounts);
+        }
+        finally { if (retain) directory.DangerousRelease(); }
+        using (identity)
+        {
+            var admitted = RequireRegular(identity, relative, maximumBytes, singleLink: true);
+            return OpenReader(DescriptorName(identity), admitted, maximumBytes);
+        }
+    }
+
+    private static FileStream OpenReader(string descriptor, StatInfo? admitted, int maximumBytes)
+    {
         var reader = OpenDescriptor(descriptor, CloseOnExec);
         try
         {
+            if (admitted is { } expected)
+            {
+                var actual = RequireRegular(reader, descriptor, maximumBytes, singleLink: true);
+                if (actual.Inode != expected.Inode || actual.Device != expected.Device)
+                    throw new IOException("The admitted source no longer identifies the readable file.");
+            }
             return new FileStream(reader, FileAccess.Read, 8192, isAsync: false);
         }
-        catch
-        {
-            reader.Dispose();
-            throw;
-        }
+        catch { reader.Dispose(); throw; }
+    }
+
+    private static string DescriptorName(SafeFileHandle identity) =>
+        "/proc/self/fd/" + identity.DangerousGetHandle().ToInt64().ToString(CultureInfo.InvariantCulture);
+
+    private static StatInfo RequireRegular(SafeFileHandle identity, string path, int maximumBytes, bool singleLink)
+    {
+        var required = StatType | StatSize | (singleLink ? StatInode | StatLinks : 0);
+        if (Stat(identity, "", 0x1000 /* AT_EMPTY_PATH */, required, out var info) != 0)
+            throw Error(path);
+        if ((info.Mask & required) != required || (info.Mode & 0xf000) != 0x8000 || (singleLink && info.Links != 1))
+            throw new NotRegularJsonFileException();
+        if (info.Size > (ulong)maximumBytes) throw new IOException($"File exceeds {maximumBytes} bytes.");
+        return info;
+    }
+
+    private static void RequireLocalVolume(SafeFileHandle identity, string path)
+    {
+        if (FileSystem(identity, out var fs) != 0) throw Error(path);
+        if (!LocalVolume(fs.Type)) throw new IOException("The JSON input file is not on a supported local file system.");
+    }
+
+    private const uint StatInode = 0x100;
+    private const uint StatLinks = 0x4;
+    private const ulong NoMounts = 0x1;
+    private const ulong NoSymlinks = 0x4;
+    private const ulong Beneath = 0x8;
+
+    private static SafeFileHandle OpenScopedDescriptor(int directory, string path, ulong flags, ulong resolve)
+    {
+        // openat2 has the same syscall number on the supported Linux x64 and arm64 hosts.
+        var how = new OpenHow { Flags = PathOnly | CloseOnExec | flags, Mode = 0, Resolve = resolve };
+        var fd = OpenAt2(437, directory, path, in how, 24);
+        if (fd < 0) throw Error(path);
+        return new SafeFileHandle(fd, ownsHandle: true);
     }
 
     private static SafeFileHandle OpenDescriptor(string path, int flags)
@@ -88,9 +149,19 @@ internal static class LinuxRegularJsonFile
     private struct StatInfo
     {
         [FieldOffset(0)] internal uint Mask;
+        [FieldOffset(16)] internal uint Links;
         [FieldOffset(28)] internal ushort Mode;
+        [FieldOffset(32)] internal ulong Inode;
         [FieldOffset(40)] internal ulong Size;
+        [FieldOffset(136)] internal ulong Device;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OpenHow { internal ulong Flags, Mode, Resolve; }
+
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern nint OpenAt2(nint syscall, int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        in OpenHow how, nuint size);
 
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct FsInfo { [FieldOffset(0)] internal long Type; }

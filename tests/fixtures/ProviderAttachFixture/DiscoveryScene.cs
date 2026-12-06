@@ -27,6 +27,13 @@ internal sealed class DiscoveryScene
     private readonly DecoySceneState? _decoy;
     private readonly PointerScene? _pointer;
     private readonly DiscoveryObservationWriter? _pointerWriter;
+    private PatternScene? _patterns, _otherPatterns;
+    private Button? _namedButton;
+    private TextBlock? _emptyReadMarker;
+    private GroupBox? _ambiguousReadGroup;
+    private SelectorFaultButton? _selectorFault;
+    private int _namedInvocations, _replacementInvocations, _duplicateInvocations, _namedPointerDown, _namedKeyDown;
+    private bool _replacedNamedButton;
     private int _decoyStateChanges;
     private HostedForegroundGuard? _foregroundGuard;
 
@@ -38,6 +45,7 @@ internal sealed class DiscoveryScene
     private const string EmptyGridAutomationId = "DiscoveryEmptyGrid";
 
     private DiscoveryPostResult? _post;
+    private SnapshotScene? _snapshotScene;
     private readonly FocusSceneState? _focus;
 
     private long _sequence;
@@ -117,7 +125,29 @@ internal sealed class DiscoveryScene
         }
         if (role == "main" && _pointer is not null)
             _pointer.AddControls(content);
-        else if (role == "main")
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
+        {
+            var heldInvoke = Guid.TryParseExact(Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_INVOKE"), "N", out var token)
+                ? token : (Guid?)null;
+            _patterns = new PatternScene(_directory, heldInvoke);
+            if (Environment.GetEnvironmentVariable(DiscoveryContract.EmptyReadMarkerVariable) == "1")
+            {
+                _emptyReadMarker = new TextBlock { Text = string.Empty, MinWidth = 120, MinHeight = 18 };
+                AutomationProperties.SetAutomationId(_emptyReadMarker, DiscoveryContract.EmptyReadMarkerAutomationId);
+                AutomationProperties.SetName(_emptyReadMarker, string.Empty);
+                content.Children.Add(_emptyReadMarker);
+            }
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SELECTOR_FAULT") == "1")
+            {
+                _selectorFault = new SelectorFaultButton { Content = "Unreadable selector witness", Focusable = false, IsHitTestVisible = false };
+                AutomationProperties.SetName(_selectorFault, "Unreadable selector witness");
+                content.Children.Add(_selectorFault);
+            }
+            content.Children.Add(_patterns.Root);
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_DUPLICATES") == "1")
+                AddDuplicatePatterns(content);
+        }
+        else if (role == "main" && _pointer is null)
         {
             // NCD-028: the released ui_query(fields=["selection"]) route reads a
             // DataGrid's own selected rows, so the opt-in main window owns one grid
@@ -125,7 +155,25 @@ internal sealed class DiscoveryScene
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
         }
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
+        {
+            _snapshotScene = new SnapshotScene(
+                Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOT_LARGE"));
+            content.Children.Add(_snapshotScene.Root);
+            // Keep the large field outside the monitor group so its default rows stay unchanged.
+            if (_snapshotScene.Large is { } large)
+                content.Children.Add(large);
+        }
 
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_IDLESS") == "1")
+        {
+            _namedButton = NamedButton("Named receiver without ID", () => ++_namedInvocations);
+            content.Children.Add(_namedButton);
+            var competingRoot = new GroupBox { Header = "Scoped without the receiver", Content = new TextBlock { Text = "Other subtree" } };
+            AutomationProperties.SetAutomationId(competingRoot, DiscoveryContract.MainTitle);
+            content.Children.Add(competingRoot);
+            for (int n = 0; n < 2; n++) content.Children.Add(NamedButton("Ambiguous named receiver", () => ++_duplicateInvocations));
+        }
         var root = new GroupBox
         {
             Header = role,
@@ -148,8 +196,21 @@ internal sealed class DiscoveryScene
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
         AutomationProperties.SetName(window, title);
+        if (role == "main" && _namedButton is not null)
+        {
+            window.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler((_, _) => ++_namedPointerDown), true);
+            window.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, _) => ++_namedKeyDown), true);
+        }
         window.SourceInitialized += (_, _) => CaptureHandle(role, window);
         return window;
+    }
+
+    private static Button NamedButton(string name, Action onInvoke)
+    {
+        var button = new Button { Content = "Activate named receiver", IsHitTestVisible = false, Focusable = false };
+        AutomationProperties.SetName(button, name);
+        button.Click += (_, _) => onInvoke();
+        return button;
     }
 
     private void CaptureHandle(string role, Window window)
@@ -172,6 +233,13 @@ internal sealed class DiscoveryScene
     /// name="selectedIndex"/> -1 leaves the grid with no selection at all, so the two
     /// grids stay distinguishable without any input the fixture would have to send.
     /// </summary>
+    private void AddDuplicatePatterns(Panel panel)
+    {
+        _otherPatterns = new PatternScene();
+        AutomationProperties.SetAutomationId(_otherPatterns.Root, "SecondPatternGroup");
+        panel.Children.Add(_otherPatterns.Root);
+    }
+
     private static DataGrid CreateDiscoveryGrid(string automationId, int selectedIndex)
     {
         var grid = new DataGrid
@@ -360,6 +428,58 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.ReplacePatternButton:
+                if (_replacedNamedButton || _namedButton?.Parent is not Panel panel) return Refuse("no original named receiver");
+                panel.Children.Remove(_namedButton);
+                _namedButton = NamedButton("Named receiver without ID", () => ++_replacementInvocations);
+                panel.Children.Add(_namedButton);
+                _replacedNamedButton = true;
+                panel.UpdateLayout();
+                return true;
+            case DiscoveryContract.PatternSample:
+                return _patterns is not null || Refuse("pattern controls are not enabled");
+            case DiscoveryContract.AddPatternDuplicate:
+                if (_otherPatterns is not null || _patterns?.Root.Parent is not Panel patternPanel)
+                    return Refuse("no original single pattern group");
+                AddDuplicatePatterns(patternPanel);
+                patternPanel.UpdateLayout();
+                return true;
+            case DiscoveryContract.AddAmbiguousRead:
+                if (_ambiguousReadGroup is not null || _main?.Content is not GroupBox { Content: Panel readRoot })
+                    return Refuse("no empty scoped read fixture");
+                var matches = new StackPanel();
+                matches.Children.Add(AmbiguousReadMarker("First scoped match"));
+                matches.Children.Add(AmbiguousReadMarker("Second scoped match"));
+                _ambiguousReadGroup = new GroupBox { Header = "Owned matching children", Content = matches };
+                AutomationProperties.SetAutomationId(_ambiguousReadGroup, "AmbiguousReadScope");
+                readRoot.Children.Add(AmbiguousReadMarker("Outside requested scope"));
+                readRoot.Children.Add(_ambiguousReadGroup);
+                readRoot.UpdateLayout();
+                return true;
+            case DiscoveryContract.ShareToggleName:
+            case DiscoveryContract.RestoreToggleName:
+                return _patterns?.SetSharedToggleName(command.Action == DiscoveryContract.ShareToggleName) == true
+                    || Refuse("no three-state toggle for the name witness");
+            case DiscoveryContract.ArmSelectorFault:
+                if (_selectorFault is not { Armed: false }) return Refuse("no unarmed selector witness");
+                _selectorFault.Armed = true;
+                return true;
+            case DiscoveryContract.DisarmSelectorFault:
+                if (_selectorFault is not { Armed: true }) return Refuse("no armed selector witness");
+                _selectorFault.Armed = false;
+                return true;
+            case DiscoveryContract.ExpandDuplicateBranches:
+                if (_patterns is null || _otherPatterns is null)
+                    return Refuse("two pattern groups are required");
+                _patterns.ExpandBranch();
+                _otherPatterns.ExpandBranch();
+                return true;
+            case DiscoveryContract.SnapshotSample:
+                return _snapshotScene is not null || Refuse("snapshot scene not enabled");
+            case DiscoveryContract.SnapshotChange:
+                return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
+            case DiscoveryContract.SnapshotRestore:
+                return _snapshotScene?.Restore() == true || Refuse("the snapshot scene is already at its start");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.FocusControlA:
@@ -543,6 +663,32 @@ internal sealed class DiscoveryScene
             application.Shutdown();
     }
 
+    private static TextBlock AmbiguousReadMarker(string text)
+    {
+        var marker = new TextBlock { Text = text };
+        AutomationProperties.SetAutomationId(marker, "AmbiguousReadMarker");
+        AutomationProperties.SetName(marker, text);
+        return marker;
+    }
+
+    private sealed class SelectorFaultButton : Button
+    {
+        internal bool Armed { get; set; }
+        internal int FaultReads { get; private set; }
+
+        protected override System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new SelectorFaultPeer(this);
+
+        private sealed class SelectorFaultPeer(SelectorFaultButton owner) : System.Windows.Automation.Peers.ButtonAutomationPeer(owner)
+        {
+            protected override string GetAutomationIdCore()
+            {
+                if (!owner.Armed) return "ArmableSelectorWitness";
+                ++owner.FaultReads;
+                throw new ElementNotAvailableException();
+            }
+        }
+    }
+
     private static DiscoveryWindowFact Fact(string role, string title, string? handle)
         => new(role, title, handle, Visible: false, OwnerHandle: null,
             PlatformHandleDescriptor: null, DiscoveryContract.MarkerName(role));
@@ -578,6 +724,62 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
             _focus?.Snapshot());
+        if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
+        if (_main is not null && _emptyReadMarker is not null)
+            observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["automationId"] = AutomationProperties.GetAutomationId(_emptyReadMarker),
+                ["text"] = _emptyReadMarker.Text,
+            };
+        if (_main is not null && _ambiguousReadGroup is { Content: Panel readRoot } readContainer)
+        {
+            var markers = new System.Text.Json.Nodes.JsonArray();
+            foreach (var child in readRoot.Children)
+                if (child is TextBlock marker)
+                    markers.Add(new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["automationId"] = AutomationProperties.GetAutomationId(marker),
+                        ["name"] = AutomationProperties.GetName(marker),
+                        ["text"] = marker.Text,
+                    });
+            observation["ambiguousRead"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["rootId"] = AutomationProperties.GetAutomationId(readContainer),
+                ["markers"] = markers,
+            };
+        }
+        if (_selectorFault is not null)
+        {
+            observation["selectorFaultArmed"] = _selectorFault.Armed;
+            observation["selectorFaultReads"] = _selectorFault.FaultReads;
+        }
+        if (_otherPatterns is not null && !_exitRequested)
+        {
+            if (!_otherPatterns.Root.IsLoaded) return;
+            observation["otherPatternControls"] = _otherPatterns.Observe();
+        }
+        if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
+        if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
+        if (_namedButton is { IsLoaded: true } button && System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(button) is { } peer)
+            observation["namedButton"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["name"] = peer.GetName(),
+                ["automationId"] = peer.GetAutomationId(),
+                ["supportsInvoke"] = peer.GetPattern(System.Windows.Automation.Peers.PatternInterface.Invoke) is System.Windows.Automation.Provider.IInvokeProvider,
+                ["hitTestVisible"] = button.IsHitTestVisible,
+                ["focusable"] = button.Focusable,
+                ["activations"] = _namedInvocations,
+                ["replacementActivations"] = _replacementInvocations,
+                ["duplicateActivations"] = _duplicateInvocations,
+                ["replaced"] = _replacedNamedButton,
+                ["pointerDown"] = _namedPointerDown,
+                ["keyDown"] = _namedKeyDown,
+            };
+        else if (_namedButton is not null && !_exitRequested)
+        {
+            // Acknowledge the fixture command only after WPF exposes the current receiver's peer.
+            return;
+        }
         _writer.Write(observation, force);
     }
 }

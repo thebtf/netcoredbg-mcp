@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 namespace NetCoreDbg.Mcp.Stateless;
@@ -21,6 +22,16 @@ internal static class NativeCommandLine
         {
             NativeUi.NativeUiFallbackHelper.TryHandle(arguments, out var helperExitCode);
             Environment.ExitCode = helperExitCode;
+            return true;
+        }
+
+        // The bridge-less action helper is a second private one-shot mode: it performs the
+        // released two-frame toggle exchange and must also be handled before MCP serving.
+        if (arguments.Length != 0 &&
+            string.Equals(arguments[0], NativeUi.NativeUiFallbackAction.PipeMode, StringComparison.Ordinal))
+        {
+            NativeUi.NativeUiFallbackAction.TryHandle(arguments, out var actionExitCode);
+            Environment.ExitCode = actionExitCode;
             return true;
         }
 
@@ -77,7 +88,7 @@ internal static class NativeCommandLine
         }
 
         if (projectSpecified && projectFromCwd)
-            return await ErrorAsync("--project-from-cwd cannot be used with --project").ConfigureAwait(false);
+            return await ErrorAsync("--project-from-cwd cannot be used with --project", setupRequested ? 2 : 1).ConfigureAwait(false);
         if (encRequested && !setupRequested)
             return await ErrorAsync("--enc must be used with setup or --setup").ConfigureAwait(false);
         if (setupRequested && encRequested)
@@ -89,6 +100,8 @@ internal static class NativeCommandLine
 
     private static async Task<bool> RunEncSetupAsync()
     {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return await ErrorAsync("The prebuilt Edit and Continue debugger requires Windows x64.", 1).ConfigureAwait(false);
         var script = Path.Combine(AppContext.BaseDirectory, "scripts", "build-netcoredbg-enc.ps1");
         if (!File.Exists(script))
             return await ErrorAsync("EnC setup script is missing from the native host", 1).ConfigureAwait(false);
@@ -131,6 +144,6 @@ internal static class NativeCommandLine
         --version           Show the native host build version and exit.
 
         setup, --setup      Configure the client; download a supported debugger if needed.
-        setup --enc         Install the pinned EnC-capable debugger (PowerShell required).
+        setup --enc         Install the pinned Windows x64 EnC debugger (PowerShell required).
         """;
 }

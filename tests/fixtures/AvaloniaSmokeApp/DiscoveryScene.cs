@@ -27,6 +27,7 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private PatternScene? _patterns;
 
     private string _rejectionReason = string.Empty;
 
@@ -35,6 +36,7 @@ internal sealed class DiscoveryScene
     private long _sequence;
     private bool _exitRequested;
     private Window? _main;
+    private TextBlock? _emptyReadMarker;
     private Window? _modal;
     private Window? _popup;
     private string? _mainHandle;
@@ -82,13 +84,36 @@ internal sealed class DiscoveryScene
         AutomationProperties.SetAutomationId(marker, DiscoveryContract.MarkerAutomationId);
         AutomationProperties.SetName(marker, DiscoveryContract.MarkerName(role));
 
+        Control content;
+        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
+        {
+            _patterns = new PatternScene();
+            var markers = new StackPanel();
+            markers.Children.Add(marker);
+            if (Environment.GetEnvironmentVariable(DiscoveryContract.EmptyReadMarkerVariable) == "1")
+            {
+                _emptyReadMarker = new TextBlock { Text = "", MinWidth = 120, MinHeight = 18 };
+                AutomationProperties.SetAutomationId(_emptyReadMarker, DiscoveryContract.EmptyReadMarkerAutomationId);
+                AutomationProperties.SetName(_emptyReadMarker, "");
+                markers.Children.Add(_emptyReadMarker);
+            }
+            // The released bridge-less reader resolves this subtree again for individual properties.
+            // Its scoped marker reads must not re-enumerate unrelated pattern controls.
+            var groups = new StackPanel { Children = { new DiscoveryRoot(role, markers), _patterns.Root } };
+            content = new DiscoveryRoot(role, groups, "ProviderSelectorRoot");
+            height = 420;
+        }
+        else
+        {
+            content = new DiscoveryRoot(role, marker);
+        }
         var window = new Window
         {
             Title = title,
             Width = width,
             Height = height,
             WindowStartupLocation = WindowStartupLocation.Manual,
-            Content = new DiscoveryRoot(role, marker),
+            Content = content,
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.WindowAutomationId(role));
         window.Opened += (_, _) =>
@@ -256,6 +281,10 @@ internal sealed class DiscoveryScene
                 if (!posted.Dispatched)
                     return Refuse(posted.Reason ?? "the scoped Enter was not posted");
                 return true;
+            case DiscoveryContract.ReplacePatternButton:
+                return _patterns?.ReplaceButton() == true || Refuse("no original button to replace");
+            case DiscoveryContract.PatternSample:
+                return _patterns is not null || Refuse("pattern controls are not enabled");
             case DiscoveryContract.CloseChild:
                 return CloseChild();
             case DiscoveryContract.Exit:
@@ -412,6 +441,13 @@ internal sealed class DiscoveryScene
 
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
+        if (_main is not null && _emptyReadMarker is not null)
+            observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["automationId"] = AutomationProperties.GetAutomationId(_emptyReadMarker),
+                ["text"] = _emptyReadMarker.Text,
+            };
         _writer.Write(observation, force);
     }
 }
@@ -423,13 +459,13 @@ internal sealed class DiscoveryScene
 /// </summary>
 internal sealed class DiscoveryRoot : ContentControl
 {
-    public DiscoveryRoot(string role, Control content)
+    public DiscoveryRoot(string role, Control content, string automationId = DiscoveryContract.RootAutomationId)
     {
         HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Left;
         VerticalContentAlignment = Avalonia.Layout.VerticalAlignment.Top;
         Content = content;
-        AutomationProperties.SetAutomationId(this, DiscoveryContract.RootAutomationId);
-        AutomationProperties.SetName(this, DiscoveryContract.RootAutomationId);
+        AutomationProperties.SetAutomationId(this, automationId);
+        AutomationProperties.SetName(this, automationId);
     }
 
     protected override AutomationPeer OnCreateAutomationPeer() => new DiscoveryRootPeer(this);

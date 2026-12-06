@@ -2,13 +2,15 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
-internal sealed class NativeUiInvokeSession : IAsyncDisposable
+internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
 {
+    private const uint SnapshotHelperMemoryLimit = 128 * 1024 * 1024;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(2);
     private readonly object _gate = new();
@@ -43,6 +45,18 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken, observed);
     }
 
+    internal Task<JsonObject> InvokeLegacyNamedAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
+        string automationId, JsonObject selector, JsonObject expected, Func<bool> authorize, CancellationToken token)
+    {
+        var request = TargetRequest("prepare_legacy_named", target, hwnd);
+        request["automationId"] = automationId;
+        request["namedSelector"] = selector.DeepClone();
+        request["expectedTarget"] = expected.DeepClone();
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridgePath, target, hwnd, request, false, authorize, token, observedInvoke: true)
+            : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", true));
+    }
+
     internal Task<JsonObject> ObserveAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, int maxDepth, int maxChildren,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken)
@@ -55,10 +69,22 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
 
     internal Task<JsonObject> ObserveLegacyAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
         string tool, JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
-        NativeUiHelperLaunch? fallback = null)
+        NativeUiHelperLaunch? fallback, bool snapshot)
     {
-        if (tool is not ("ui_get_window_tree" or "ui_find_element" or "ui_switch_window" or "ui_query"
-                or "ui_focus" or "ui_get_focused_element") ||
+        return ObserveReadOnlyAsync(bridgePath, target, hwnd, tool, arguments, selectedWindow, authorizeDispatch, cancellationToken, fallback, snapshot);
+    }
+
+    internal Task<JsonObject> ReadAttachedTextAsync(string bridgePath, NetCoreDbgSession.ProviderTextTargetLease target, long hwnd,
+        string tool, JsonObject selector, JsonObject? window, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback) =>
+        tool is NativeTextObservation.Extract or NativeTextObservation.State
+            ? ObserveReadOnlyAsync(bridgePath, target, hwnd, tool, selector, window, current, token, fallback)
+            : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
+
+    private Task<JsonObject> ObserveReadOnlyAsync(string bridgePath, INativeUiProcessIdentity target, long hwnd, string tool,
+        JsonObject arguments, JsonObject? selectedWindow, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
+        NativeUiHelperLaunch? fallback, bool snapshot = false)
+    {
+        if (!NativeUiReadContract.SupportsObservation(tool) ||
             (selectedWindow is not null && !NativeUiDiscoveryContract.IsWindowIdentity(selectedWindow)))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNREADABLE"));
         var request = TargetRequest("legacy_discovery", target, hwnd);
@@ -67,15 +93,21 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         request["selectedWindow"] = selectedWindow?.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_LIMIT_EXCEEDED"));
-        return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken, fallback: fallback);
+        return RunAsync(bridgePath, target, hwnd, request, observation: true, authorizeDispatch, cancellationToken,
+            fallback: fallback, snapshot: snapshot && !fallback.HasValue);
     }
+
+    internal Task<JsonObject> ReadAttachedTextRootAsync(string bridge, NetCoreDbgSession.ProviderTextTargetLease lease, long hwnd,
+        Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback) => RunAsync(bridge, lease, hwnd,
+            TargetRequest("bind_window_state_primary", lease, hwnd), observation: true, current, token, fallback: fallback);
 
     internal Task<JsonObject> ReadInitialStateWindowAsync(string bridge, NativeSceneTargetIdentity target, long anchor,
         bool packaged, Func<bool> current, CancellationToken token, NativeUiHelperLaunch? fallback = null) => RunAsync(bridge, target, anchor,
             TargetRequest("bind_window_state_primary", target, anchor), true, current, token, fallback: fallback, packagedObserver: packaged);
 
     internal Task<JsonObject> WindowStateAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, string tool,
-        string? title, JsonObject? selected, (int First, int Second)? transform, Func<bool> authorize, CancellationToken token)
+        string? title, JsonObject? selected, (int First, int Second)? transform, Func<bool> authorize,
+        StealthRestoreHandoff handoff, CancellationToken token)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -88,33 +120,39 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         request["selectedWindow"] = selected?.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(new JsonObject { ["message"] = "The window request exceeds the private frame limit." });
-        return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
+        return RunAsync(bridgePath, target, hwnd, request, false, authorize, token, handoff: transform.HasValue ? handoff : null);
     }
 
     internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
-        Func<bool> current, CancellationToken token)
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
     {
         var request = TargetRequest(NativeForeground.Prepare, target, hwnd);
         request["tool"] = NativeForeground.Tool;
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch);
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
-        bool primary, JsonObject? window, Func<bool> current, CancellationToken token)
+        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
         request["primary"] = primary;
         request["windowTitle"] = null;
         request["selectedWindow"] = window?.DeepClone();
-        request[tool == NativeProviderScroll.Tool ? "scrollSelector" : "focusSelector"] = selector;
-        if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject { ["message"] = "The control request exceeds the private frame limit." });
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch);
+        var scroll = tool == NativeProviderScroll.Tool;
+        request[scroll ? "scrollSelector" : "focusSelector"] = selector;
+        if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject
+        {
+            ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
+        });
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
     private async Task<JsonObject> RunAsync(
-        string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject request, bool observation,
-        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false, NativeUiHelperLaunch? fallback = null, bool packagedObserver = false)
+        string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
+        Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
+        NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var windowState = foreground || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
@@ -125,6 +163,8 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         bool ApproveWindow(JsonObject window) => authorizeDispatch() && (foreground
             ? NativeForeground.MatchesPin(request, window) && IsOwnedTopLevel(new IntPtr(hwnd), target.ProcessId)
             : OwnedWindow(window) && MatchesWindowStateRequest(request, window)) && authorizeDispatch();
+        Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token) => handoff is null
+            ? Task.FromResult(ApproveWindow(window)) : handoff(() => ApproveWindow(window), token);
         JsonObject Refused(string suffix) => windowState ? new JsonObject
         {
             ["message"] = suffix switch
@@ -136,13 +176,19 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             }
         } : observation
             ? NativeUiDiscoveryResult.Error("UI_DISCOVERY_" + suffix)
-            : NativeUiInvokeResult.Refused("UI_INVOKE_" + suffix, observedInvoke);
+            : action
+                ? SlotRefused(suffix)
+                : NativeUiInvokeResult.Refused("UI_INVOKE_" + suffix, observedInvoke);
         CancellationTokenSource operation;
         TaskCompletionSource<bool> completion;
         lock (_gate)
         {
             if (_retired)
-                return observation ? NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND") : NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observedInvoke);
+                return observation
+                    ? NativeUiDiscoveryResult.Error("DEBUG_SESSION_NOT_FOUND")
+                    : action
+                        ? SlotRefused("DEBUG_SESSION_NOT_FOUND")
+                        : NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observedInvoke);
             if (_activeCancellation is not null)
                 return Refused("BUSY");
             if (!TryFinishRetainedCleanup())
@@ -166,14 +212,16 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
             }
             else
             {
-                var pipeName = (observation ? "native-ui-observe-" : "native-ui-invoke-") + CreateToken();
+                // Older configured bridges accept the same request and keep their original response ceiling.
+                var prefix = snapshot ? DiscoveryResponseJson.SnapshotPipePrefix : observation ? "native-ui-observe-" : action ? "native-ui-action-" : "native-ui-invoke-";
+                var pipeName = prefix + CreateToken();
                 var nonce = CreateToken();
                 var isAssembly = bridgePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
                 var executable = isAssembly
                     ? Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } dotnetHost ? dotnetHost : "dotnet.exe"
                     : bridgePath;
                 var processId = target.ProcessId.ToString(CultureInfo.InvariantCulture);
-                var mode = observation ? "--native-ui-observe-pipe" : "--native-ui-invoke-pipe";
+                var mode = observation ? "--native-ui-observe-pipe" : action ? "--native-ui-action-pipe" : "--native-ui-invoke-pipe";
                 string[] arguments = isAssembly
                     ? [bridgePath, mode, pipeName, nonce, processId]
                     : [mode, pipeName, nonce, processId];
@@ -183,15 +231,19 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                     arguments = [.. readOnly.Prefix, pipeName, nonce, processId, target.ProcessIdentity, hwnd.ToString(CultureInfo.InvariantCulture)];
                 }
                 // All observers and the two-phase invoke share the same owned helper slot.
-                launch = NetCoreDbgSession.WindowsProcessTreeOwnership.Start(executable, arguments);
+                launch = snapshot
+                    ? NetCoreDbgSession.WindowsProcessTreeOwnership.Start(executable, arguments, SnapshotHelperMemoryLimit)
+                    : NetCoreDbgSession.WindowsProcessTreeOwnership.Start(executable, arguments);
                 drains = Task.WhenAll(DrainHelperOutputAsync(launch.Output), DrainHelperOutputAsync(launch.Error));
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
                 result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
-                    : observation ? await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
-                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApproveWindow, launch.Process, operation.Token).ConfigureAwait(false)
+                    : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
+                        : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
+                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token).ConfigureAwait(false)
+                    : action ? await client.SendActionAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
                 {
@@ -207,7 +259,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
                             request["maxDepth"]!.GetValue<int>(), request["maxChildren"]!.GetValue<int>()))
                         result = Refused("UNREADABLE");
                     else if (NativeUiDiscoveryContract.Text(result, "kind") == "legacy_discovery" &&
-                        ((fallback.HasValue && result.ContainsKey("target")) ||
+                        ((fallback.HasValue && (result.ContainsKey("target") || result.ContainsKey("namedObservation"))) || (!fallback.HasValue && result.ContainsKey("observedElement")) ||
                          !NativeUiDiscoveryContract.IsLegacyObservation(result, request, target.ProcessIdentity, hwnd,
                              fallback is null ? AttestedOwnedWindow(request, result, target, hwnd) : null)))
                     {
@@ -222,7 +274,9 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         {
             result = observation
                 ? Refused(cancellationToken.IsCancellationRequested || IsRetired() ? "CANCELLED" : "TIMEOUT")
-                : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
+                : action
+                    ? SlotRefused("UNAVAILABLE")
+                    : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
         }
         catch (Exception)
         {
@@ -246,7 +300,11 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)
-            return observation ? Refused("CLEANUP_UNCONFIRMED") : NativeUiInvokeResult.CleanupUnconfirmed(result, observedInvoke);
+        {
+            if (observation) return Refused("CLEANUP_UNCONFIRMED");
+            if (!action) return NativeUiInvokeResult.CleanupUnconfirmed(result, observedInvoke);
+            result["cleanupUnconfirmed"] = true;
+        }
         return result;
     }
 
@@ -332,7 +390,7 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
     /// alternate root.
     /// </summary>
     private static long? AttestedOwnedWindow(JsonObject request, JsonObject result,
-        NativeSceneTargetIdentity target, long boundHwnd)
+        INativeUiProcessIdentity target, long boundHwnd)
     {
         if (!NativeUiDiscoveryContract.TryReadAlternateRoot(request, result, boundHwnd, out var hwnd))
             return null;
@@ -363,7 +421,24 @@ internal sealed class NativeUiInvokeSession : IAsyncDisposable
         catch (Exception) { }
     }
 
-    private static JsonObject TargetRequest(string operation, NativeSceneTargetIdentity target, long hwnd) => new()
+    /// <summary>
+    /// A slot-level refusal of the action route. The slot speaks in its own suffixes; each
+    /// keeps its own meaning rather than collapsing into "the target moved".
+    /// </summary>
+    private static JsonObject SlotRefused(string suffix) => new()
+    {
+        ["status"] = "refused",
+        ["code"] = suffix switch
+        {
+            "DEBUG_SESSION_NOT_FOUND" => "DEBUG_SESSION_NOT_FOUND",
+            "BUSY" => NativeUiActionContract.RefusedBusy,
+            "CLEANUP_UNCONFIRMED" => NativeUiActionContract.RefusedCleanupUnconfirmed,
+            "TARGET_CHANGED" => NativeUiActionContract.RefusedTargetChanged,
+            _ => NativeUiActionContract.RefusedUnavailable,
+        },
+    };
+
+    private static JsonObject TargetRequest(string operation, INativeUiProcessIdentity target, long hwnd) => new()
     {
         ["operation"] = operation,
         ["processId"] = target.ProcessId,

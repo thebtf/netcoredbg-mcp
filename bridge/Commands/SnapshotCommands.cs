@@ -6,6 +6,8 @@ using FlaUI.UIA3;
 
 namespace FlaUIBridge.Commands;
 
+internal sealed class SnapshotObservationLimitException : Exception { }
+
 public static class SnapshotCommands
 {
     private const string FocusField = "focus";
@@ -66,11 +68,11 @@ public static class SnapshotCommands
     }
 
     internal static JsonObject BuildQueryResult(List<string> fields, int maxResults, IReadOnlyList<AutomationElement> elements,
-        UIA3Automation automation, Dictionary<IntPtr, AutomationElement>? windows, int boundProcessId)
+        UIA3Automation automation, Dictionary<IntPtr, AutomationElement>? windows, int boundProcessId, bool snapshot = false)
     {
         var records = new JsonArray();
         foreach (var element in elements.Take(maxResults))
-            records.Add(BuildRecord(element, fields, automation, windows, boundProcessId));
+            records.Add(BuildRecord(element, fields, automation, windows, boundProcessId, snapshot));
 
         return new JsonObject
         {
@@ -132,7 +134,8 @@ public static class SnapshotCommands
         List<string> fields,
         UIA3Automation automation,
         Dictionary<IntPtr, AutomationElement>? windows,
-        int boundProcessId)
+        int boundProcessId,
+        bool snapshot)
     {
         var record = new JsonObject
         {
@@ -146,13 +149,13 @@ public static class SnapshotCommands
                     record[FocusField] = IsFocused(element, automation);
                     break;
                 case SelectionField:
-                    record[SelectionField] = SelectionState(element);
+                    record[SelectionField] = SelectionState(element, snapshot);
                     break;
                 case "value":
-                    record["value"] = ValueState(element);
+                    record["value"] = ValueState(element, snapshot);
                     break;
                 case "text":
-                    record["text"] = TextState(element);
+                    record["text"] = TextState(element, snapshot);
                     break;
                 case "enabled":
                     record["enabled"] = SafeBool(() => element.Properties.IsEnabled.ValueOrDefault);
@@ -168,7 +171,35 @@ public static class SnapshotCommands
         return record;
     }
 
-    private static JsonObject SelectionState(AutomationElement element)
+    internal static string? ReadWholeRange(ITextRange range, int limit)
+    {
+        if (limit < 0) return range.GetText(limit);
+        var text = NativeTextObservation.Complete(range.GetText(limit));
+        if (text is null) return null;
+        if (text.Length == 0) return range.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) == 0 ? text : null;
+        var extent = range.FindText(text, false, false);
+        return extent is not null && extent.Compare(range) ? text : null;
+    }
+
+    internal static JsonObject SelectedTextState(AutomationElement element)
+    {
+        var selection = SelectionState(element, snapshot: false, bounded: true);
+        var state = new JsonObject
+        {
+            ["status"] = "PASS",
+            ["value"] = NativeTextObservation.Complete(ValueState(element, snapshot: false)),
+            ["text"] = NativeTextObservation.Complete(TextState(element, snapshot: false, bounded: true)),
+            ["source"] = (string?)selection["source"] ?? "ui_query",
+            ["selection"] = selection,
+            ["enabled"] = SafeBool(() => element.Properties.IsEnabled.ValueOrDefault),
+            ["visible"] = !SafeBool(() => element.Properties.IsOffscreen.ValueOrDefault)
+        };
+        if (element.Properties.HasKeyboardFocus.TryGetValue(out var focus)) state["focus_within"] = focus;
+        if (selection["end"] is JsonValue end) state["caret_index"] = end.GetValue<int>();
+        return state;
+    }
+
+    private static JsonObject SelectionState(AutomationElement element, bool snapshot, bool bounded = false)
     {
         try
         {
@@ -178,72 +209,94 @@ public static class SnapshotCommands
                 if (ranges is not null && ranges.Length > 0)
                 {
                     var range = ranges[0];
+                    var limit = bounded ? DiscoveryResponseJson.MaximumObservationFrameBytes + 1 : -1;
                     var start = TextOffset(
                         textPattern.DocumentRange,
                         range,
-                        TextPatternRangeEndpoint.Start);
+                        TextPatternRangeEndpoint.Start, limit);
                     var end = TextOffset(
                         textPattern.DocumentRange,
                         range,
-                        TextPatternRangeEndpoint.End);
-                    var selectedText = range.GetText(-1) ?? "";
+                        TextPatternRangeEndpoint.End, limit);
+                    var selectedText = bounded ? ReadWholeRange(range, limit) : ReadRange(range, snapshot);
+                    if (bounded) return NativeTextObservation.Range(start, end, selectedText, ranges.Length);
                     return new JsonObject
                     {
                         ["supported"] = true,
                         ["source"] = "TextPattern",
-                        ["start"] = start,
-                        ["end"] = end,
-                        ["length"] = Math.Max(0, end - start),
-                        ["selected_text"] = selectedText,
-                        ["caret_index"] = end,
+                        ["start"] = start ?? 0,
+                        ["end"] = end ?? 0,
+                        ["length"] = Math.Max(0, (end ?? 0) - (start ?? 0)),
+                        ["selected_text"] = selectedText ?? "",
+                        ["caret_index"] = end ?? 0,
                         ["range_count"] = ranges.Length,
                     };
                 }
             }
         }
-        catch { /* unsupported */ }
+        catch (Exception error) when ((!snapshot || !IsAcquisitionLimit(error)) &&
+            (!bounded || error is not NativeTextLimitException))
+        { /* unsupported */ }
 
         try
         {
             if (element.Patterns.SelectionItem.TryGetPattern(out var pattern))
                 return new JsonObject { ["selected"] = pattern.IsSelected.Value };
         }
-        catch { /* unsupported */ }
+        catch (Exception error) when (!snapshot || !IsAcquisitionLimit(error)) { /* unsupported */ }
         return new JsonObject { ["supported"] = false };
     }
 
-    private static int TextOffset(
+    private static int? TextOffset(
         ITextRange documentRange,
         ITextRange targetRange,
-        TextPatternRangeEndpoint targetEndpoint)
+        TextPatternRangeEndpoint targetEndpoint, int limit)
     {
         var prefix = documentRange.Clone();
         prefix.MoveEndpointByRange(
             TextPatternRangeEndpoint.End,
             targetRange,
             targetEndpoint);
+        if (limit >= 0) return ReadWholeRange(prefix, limit)?.Length;
+        // A prefix is not returned on the wire. The isolated snapshot job bounds this read.
         return (prefix.GetText(-1) ?? "").Length;
     }
 
-    private static string? ValueState(AutomationElement element)
+    private static string ReadRange(ITextRange range, bool snapshot)
+    {
+        const int maximumCharacters = DiscoveryResponseJson.MaximumSnapshotFrameBytes;
+        var text = range.GetText(snapshot ? maximumCharacters + 1 : -1) ?? "";
+        if (snapshot && text.Length > maximumCharacters)
+            throw new SnapshotObservationLimitException();
+        return text;
+    }
+
+    private static bool IsAcquisitionLimit(Exception error) =>
+        error is SnapshotObservationLimitException || error.GetBaseException().HResult == unchecked((int)0x8007000E);
+
+    private static string? ValueState(AutomationElement element, bool snapshot)
     {
         try
         {
             if (element.Patterns.Value.TryGetPattern(out var pattern))
                 return pattern.Value.ValueOrDefault;
         }
-        catch { /* unsupported */ }
+        catch (Exception error) when (!snapshot || !IsAcquisitionLimit(error)) { /* unsupported */ }
         return null;
     }
 
-    private static string TextState(AutomationElement element)
+    private static string TextState(AutomationElement element, bool snapshot, bool bounded = false)
     {
         try
         {
             if (element.Patterns.Text.TryGetPattern(out var pattern))
-                return pattern.DocumentRange.GetText(-1) ?? "";
+                return bounded
+                    ? ReadWholeRange(pattern.DocumentRange, DiscoveryResponseJson.MaximumObservationFrameBytes + 1) ?? throw new InvalidOperationException("Text extent is unknown.")
+                    : ReadRange(pattern.DocumentRange, snapshot);
         }
-        catch { /* fallback to name */ }
+        catch (Exception error) when ((!snapshot || !IsAcquisitionLimit(error)) &&
+            (!bounded || error is not NativeTextLimitException))
+        { /* fallback to name */ }
         return SafeString(() => element.Name);
     }
 

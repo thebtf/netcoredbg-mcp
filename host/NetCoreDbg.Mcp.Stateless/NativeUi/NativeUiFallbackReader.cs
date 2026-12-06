@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using Interop.UIAutomationClient;
 using NativeUiFocusObservation = FlaUIBridge.Commands.NativeUiFocusObservation;
 
@@ -59,7 +60,7 @@ internal static class NativeUiFallbackContainment
 /// invoke. Identity is revalidated after every read: same birth identity, same
 /// retained root handle, same runtime identity.
 /// </summary>
-internal static class NativeUiFallbackReader
+internal static partial class NativeUiFallbackReader
 {
     internal enum SearchMode { Visible, VisibleRichTitle, RealizedFocus }
     private const int UiaProcessId = 30002;
@@ -139,7 +140,12 @@ internal static class NativeUiFallbackReader
                     NativeUiFallbackDiscovery.ToolTree => ObserveTree(automation, top, launch, envelope, window),
                     NativeUiFallbackDiscovery.ToolFind => FindWithinDeadline(automation, process, launch, top, envelope, window),
                     NativeUiFallbackDiscovery.ToolQuery => ObserveQuery(envelope, window),
+                    FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State =>
+                        ObserveTextField(automation, top, rootHwnd, envelope, window),
                     NativeUiFallbackDiscovery.ToolSwitch => RefuseSwitch(envelope, window),
+                    NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, top, launch, envelope, window),
+                    NativeUiPropertyContract.ToolText => ObserveText(automation, top, launch, envelope, window),
+                    NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, top, launch, envelope, window),
                     NativeUiFallbackDiscovery.ToolFocus => RefuseFocus(envelope, window),
                     NativeUiFallbackDiscovery.ToolFocusedElement => ObserveFocusedElement(automation, launch, envelope, window),
                     _ => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
@@ -253,19 +259,27 @@ internal static class NativeUiFallbackReader
 
             scope = root.Element!;
             if (selector.Count == 0)
-                return NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(scope), null);
+                return ObservedFind(window, scope);
         }
 
         var found = Search(automation, scope, automationId, name, controlType, envelope.ProcessId, rootHwnd);
         return found.Outcome switch
         {
-            SearchOutcome.Unique => NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(found.Element!), null),
+            SearchOutcome.Unique => ObservedFind(window, found.Element!),
             SearchOutcome.Ambiguous => NativeUiFallbackDiscovery.Respond(window, null,
                 NativeUiFallbackDiscovery.AmbiguousReason(criteria, found.Matches)),
             // An in-scope element the provider could not read is not an absent element.
             SearchOutcome.Unobservable => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
             _ => NativeUiFallbackDiscovery.Missing(window, criteria),
         };
+    }
+
+    private static JsonObject ObservedFind(JsonObject window, IUIAutomationElement element)
+    {
+        var result = NativeUiFallbackDiscovery.Respond(window, BuildElementInfo(element), null);
+        if (ReadRuntimeId(element) is { Length: > 0 } id)
+            result["observedElement"] = new JsonArray(id.Select(i => (JsonNode)JsonValue.Create(i)!).ToArray());
+        return result;
     }
 
     /// <summary>
@@ -382,7 +396,7 @@ internal static class NativeUiFallbackReader
             : NativeUiFallbackDiscovery.Respond(window, null, NativeUiFallbackDiscovery.SwitchUnavailableReason);
     }
 
-    private static bool Revalidate(CUIAutomation8Class automation, Process process, NativeUiFallbackLaunch launch,
+    internal static bool Revalidate(CUIAutomation8Class automation, Process process, NativeUiFallbackLaunch launch,
         JsonObject window)
     {
         if (process.HasExited || !BirthIdentityHolds(process, launch.ProcessIdentity))
@@ -626,7 +640,12 @@ internal static class NativeUiFallbackReader
     internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
         string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
     {
-        var context = new ReadContext(automation, processId, rootHwnd);
+        return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode);
+    }
+
+    private static SearchResult SearchWithin(ReadContext context, IUIAutomationElement scope, string? automationId, string? name,
+        string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
+    {
         var pending = new Queue<IUIAutomationElement>();
         if (includeSelf)
             pending.Enqueue(scope);
@@ -901,6 +920,25 @@ internal static class NativeUiFallbackReader
             catch (COMException exception)
             {
                 throw new InvalidOperationException("A child element could not be read.", exception);
+            }
+        }
+
+        internal IEnumerable<IUIAutomationElement> ContentDescendants(IUIAutomationElement root,
+            Predicate<IUIAutomationElement>? prune = null)
+        {
+            var pending = new Stack<(IUIAutomationElementArray Children, int Next, int Count)>();
+            var direct = Children(root);
+            pending.Push((direct, 0, direct.Length));
+            while (pending.TryPop(out var branch))
+            {
+                if (branch.Next >= branch.Count) continue;
+                if (!Budget.TryTake()) throw new InvalidOperationException("The read exceeded the observation limit.");
+                pending.Push((branch.Children, branch.Next + 1, branch.Count));
+                var child = ElementAt(branch.Children, branch.Next);
+                if (Classify(child) != ElementScope.Content || prune?.Invoke(child) == true) continue;
+                yield return child;
+                var children = Children(child);
+                pending.Push((children, 0, children.Length));
             }
         }
 

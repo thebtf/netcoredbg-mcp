@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
@@ -32,7 +33,8 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         string method,
         JsonNode? parameters,
         RequestId id,
-        CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+        CancellationToken cancellationToken = default, TimeSpan? timeout = null,
+        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest = null)
     {
         if (Interlocked.CompareExchange(ref _requestInFlight, 1, 0) != 0)
         {
@@ -40,7 +42,7 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         }
         try
         {
-            return await SendFirstRequestCoreAsync(method, parameters, id, cancellationToken, timeout).ConfigureAwait(false);
+            return await SendFirstRequestCoreAsync(method, parameters, id, cancellationToken, timeout, answerServerRequest).ConfigureAwait(false);
         }
         finally
         {
@@ -48,8 +50,37 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         }
     }
 
+    internal Task SendNotificationAsync(string method, CancellationToken cancellationToken, JsonObject? parameters = null) =>
+        _transport.SendMessageAsync(new JsonRpcNotification { Method = method, Params = parameters }, cancellationToken);
+
+    internal Task WaitForFixtureStopAsync(CancellationToken cancellationToken) =>
+        _fixture.WaitForEventAsync("stopped", cancellationToken);
+
+    internal Task WaitForHeldNextAsync(CancellationToken cancellationToken) =>
+        _fixture.WaitForTranscriptKindAsync("next-response-gated", cancellationToken);
+
+    internal void ReleaseNextResponse() => _fixture.ReleaseNextResponse();
+
+    internal async Task<Process> CaptureSingleAdapterAsync()
+    {
+        var transcript = await _fixture.ReadTranscriptAsync().ConfigureAwait(false);
+        var startup = transcript.Single(static entry => entry.Kind == "startup");
+        var adapter = Process.GetProcessById(startup.ProcessId ?? throw new InvalidOperationException("Adapter identity is missing."));
+        try
+        {
+            ModernMcpProcessDriver.ValidateWitness(adapter, startup);
+            return adapter;
+        }
+        catch
+        {
+            adapter.Dispose();
+            throw;
+        }
+    }
+
     private async Task<JsonRpcMessage> SendFirstRequestCoreAsync(
-        string method, JsonNode? parameters, RequestId id, CancellationToken cancellationToken, TimeSpan? timeout)
+        string method, JsonNode? parameters, RequestId id, CancellationToken cancellationToken, TimeSpan? timeout,
+        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest)
     {
         var start = method == "tools/call"
             && parameters?["name"] is JsonValue name
@@ -79,6 +110,11 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         while (true)
         {
             var incoming = await _transport.MessageReader.ReadAsync(token).ConfigureAwait(false);
+            if (incoming is JsonRpcRequest serverRequest && answerServerRequest is not null)
+            {
+                await _transport.SendMessageAsync(answerServerRequest(serverRequest), token).ConfigureAwait(false);
+                continue;
+            }
             if (incoming is JsonRpcMessageWithId correlated && correlated.Id == id)
             {
                 if (start && !priorStartUnconfirmed
@@ -114,6 +150,35 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         {
             throw new InvalidOperationException("The controlled session did not confirm cleanup.");
         }
+        ConfirmSingleControlledStop();
+    }
+
+    internal async Task StopSingleLegacySessionAsync(JsonObject owner, Process adapter, CancellationToken cancellationToken)
+    {
+        var message = await SendFirstRequestAsync("tools/call", new JsonObject
+        {
+            ["name"] = "stop_debug",
+            ["arguments"] = new JsonObject(),
+            ["_meta"] = owner.DeepClone(),
+        }, new RequestId("first-wire-legacy-cleanup"), cancellationToken, timeout: TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        if (message is not JsonRpcResponse { Result: JsonObject result }
+            || ModernMcpProcessDriver.LegacyPayload(result) is not { } payload
+            || payload["state"]?.GetValue<string>() != "idle" || payload["data"]?["success"]?.GetValue<bool>() != true)
+        {
+            throw new InvalidOperationException("The controlled legacy session did not confirm cleanup.");
+        }
+        await adapter.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        var transcript = await _fixture.ReadTranscriptAsync().ConfigureAwait(false);
+        if (transcript.Single(static entry => entry.Kind == "startup").ProcessId != adapter.Id
+            || transcript.Any(static entry => entry.Kind is "descendant" or "second-windowed-descendant-published"))
+        {
+            throw new InvalidOperationException("The exit witness does not cover the controlled adapter family.");
+        }
+        ConfirmSingleControlledStop();
+    }
+
+    private void ConfirmSingleControlledStop()
+    {
         if (_multipleUnconfirmedStarts)
         {
             throw new InvalidOperationException("A prior controlled start remains unresolved.");
@@ -121,7 +186,6 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         _fixture.MarkCleanupConfirmed();
         _startUnconfirmed = false;
     }
-
 
     internal async Task<IReadOnlyList<ModernNativeAction>> ReadNativeActionsAsync(CancellationToken cancellationToken = default)
     {

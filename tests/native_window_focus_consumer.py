@@ -36,6 +36,7 @@ from .native_window_discovery_consumer import (
     Recorder,
     call,
     decoy_observation,
+    publish_fixture_command,
     read_observation,
     require,
     require_fresh_pair,
@@ -244,7 +245,7 @@ class FocusOracle(Oracle):
         self.sequence += 1
         staging = self.directory / "command.tmp"
         staging.write_bytes(json.dumps({"seq": self.sequence, "action": action}, sort_keys=True).encode("utf-8"))
-        staging.replace(self.directory / "command.json")
+        publish_fixture_command(staging, self.directory / "command.json")
         return self.sequence
 
     async def moved(self, action: str, *, seconds: float = 40, next_request: int | None = None) -> dict:
