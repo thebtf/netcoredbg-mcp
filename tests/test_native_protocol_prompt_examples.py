@@ -552,6 +552,23 @@ def test_copying_the_first_peers_lifetime_cannot_pass_for_both(evidence):
     with pytest.raises(ValueError, match="reused an owned-console lifetime"):
         prompt_console.require_pair({"reference": reference, "candidate": copy.deepcopy(reference)})
 
+@pytest.mark.parametrize("method", ["MethodName", "DifferentFunction"])
+def test_rendered_function_example_binds_the_documented_keyword(method):
+    call = f'- Try: add_function_breakpoint(function_name="{method}") — catches all entry paths'
+    text = GUIDE.replace("## The Inspect-Resume Cycle", call + "\n\n## The Inspect-Resume Cycle")
+    request = {"method": "prompts/get", "params": {"name": "debug"}, "id": 2}
+    reply = {"id": 2, "result": prompt_result(text)}
+    exchange = {"request": request, "response": reply}
+    if method != "MethodName":
+        with pytest.raises(ValueError, match="functionBreakpoint"):
+            prompt_console.examples(exchange, function_only=True)
+        return
+    example = prompt_console.examples(exchange, function_only=True)["functionBreakpoint"]
+    assert example["literal"] == 'add_function_breakpoint(function_name="MethodName")'
+    assert example["params"] == {"name": "add_function_breakpoint",
+                                 "arguments": {"function_name": "NativePauseApp.Program.RunLoop"}}
+
+
 SNAPSHOT_GUIDE = """# .NET Debugger Guide
 
 ## Advanced Inspection Tools

@@ -19,6 +19,8 @@ from .native_protocol_content import NOTICE, encoded
 JOURNEY = "prompt-examples-console"
 SNAPSHOT_JOURNEY = "prompt-snapshot-console"
 SNAPSHOT_KEY = "promptSnapshot"
+FUNCTION_JOURNEY = "prompt-function-console"
+FUNCTION_KEY = "promptFunction"
 PROMPT = {"name": "debug"}
 MISTAKES = {"name": "debug-mistakes"}
 CLEANUP_HEADING = "## 7. Using taskkill instead of the process manager"
@@ -40,6 +42,10 @@ SNAPSHOT_SECTIONS = (("Snapshots compare state between stops:", (
     ("snapshotAfter", r'3\. (?P<call>(?P<name>create_snapshot)\("(?P<name_arg>after)"\)) — capture again'),
     ("snapshotDiff", r'4\. (?P<call>(?P<name>diff_snapshots)\("(?P<name1_arg>before)", "(?P<name2_arg>after)"\)) — see exactly what changed'),
 )),)
+FUNCTION_NAME = "NativePauseApp.Program.RunLoop"
+FUNCTION_SECTIONS = (("## Execution Tools Block Automatically", (
+    ("functionBreakpoint", r'- Try: (?P<call>(?P<name>add_function_breakpoint)\(function_name="MethodName"\)) — catches all entry paths'),
+)),)
 HEARTBEAT = re.compile(re.escape(active.HEARTBEAT) + r"([1-9][0-9]*)")
 
 
@@ -51,7 +57,7 @@ def result(exchange):
     return value
 
 
-def examples(exchange, *, snapshot_only=False):
+def examples(exchange, *, snapshot_only=False, function_only=False):
     request, reply = exchange["request"], exchange["response"]
     require(request.get("method") == "prompts/get" and request.get("params") == PROMPT
             and type(request.get("id")) is int and type(reply.get("id")) is int
@@ -71,7 +77,8 @@ def examples(exchange, *, snapshot_only=False):
     require(title_index < len(lines) and lines[title_index] == title and lines.count(title) == 1,
             "not the rendered Debug guide")
     found = {}
-    for heading, patterns in SNAPSHOT_SECTIONS if snapshot_only else SECTIONS:
+    sections = FUNCTION_SECTIONS if function_only else SNAPSHOT_SECTIONS if snapshot_only else SECTIONS
+    for heading, patterns in sections:
         locations = [index for index, line in enumerate(lines) if line == heading]
         require(len(locations) == 1, f"missing or repeated Debug guide section: {heading}")
         start = locations[0] + 1
@@ -89,6 +96,8 @@ def examples(exchange, *, snapshot_only=False):
             arguments = {groups["key"]: int(groups["value"])} if "key" in groups else {}
             if snapshot_only:
                 arguments = {key.removesuffix("_arg"): value for key, value in groups.items() if key.endswith("_arg")}
+            if function_only:
+                arguments = {"function_name": FUNCTION_NAME}
             found[label] = {
                 "promptRequestId": exchange["request"]["id"], "messageIndex": 0,
                 "heading": heading, "line": index + 1, "column": match.start("call") + 1,
@@ -260,9 +269,47 @@ async def exercise_snapshot(prepared, rendered, rendered_tool, setup, resource, 
             "stopRequestId": stop_id}
 
 
-async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False, snapshot_only=False):
-    rendered = examples(await call("prompts/get", PROMPT), snapshot_only=snapshot_only)
-    if not snapshot_only:
+def prepare_function_fixture(checkout, work):
+    prepared = active.prepare(checkout, work)
+    lines = Path(prepared["source"]).read_text(encoding="utf-8-sig").splitlines()
+    declarations = [i for i, line in enumerate(lines, 1) if line.strip() == "private static void RunLoop()"]
+    (definition,) = declarations
+    require(lines[definition].strip() == "{" and lines[definition + 1].strip() == "WriteLifecycleFacts();",
+            "fixture function entry did not match its source marker")
+    return {**prepared, "functionEntryLines": [definition, definition + 1, definition + 2]}
+
+
+async def exercise_function(prepared, rendered, rendered_tool, setup, resource, until, bind_owner, confirm_cleanup):
+    pending = await rendered_tool("functionBreakpoint")
+    require(pending.get("data", {}).get("function") == FUNCTION_NAME,
+            "rendered function breakpoint did not select the requested function")
+    project = prepared["buildProject"]
+    await setup("start_debug", program=prepared["program"], cwd=_recorded_path(project).dirname(project),
+                pre_build=True, build_project=project, build_configuration="Debug")
+    stopped = json.loads(await until(active.STATE, lambda text: json.loads(text).get("state") == "stopped"))
+    identity = bind_owner(stopped)
+    context_id, context = await setup("get_stop_context")
+    data = context.get("data") or {}
+    frames = data.get("frames") or []
+    require(bool(frames) and context.get("state") == "stopped" and data.get("threadId") == stopped.get("currentThreadId"),
+            "missing current thread at the function breakpoint")
+    frame = frames[0]
+    name = frame.get("name", "")
+    require(isinstance(name, str) and (name == FUNCTION_NAME or name.startswith(FUNCTION_NAME + "("))
+            and same_source(frame.get("source"), prepared["source"])
+            and frame.get("line") in prepared["functionEntryLines"], "the first stop was not the original RunLoop entry")
+    output_id, output = await until(active.OUTPUT, lambda text: active.READY in text.splitlines(), with_id=True)
+    require(not heartbeats(output), "the fixture had already run past entry before the function breakpoint")
+    stop_id, reply = await setup("stop_debug")
+    require(reply.get("state") == "idle", "stop_debug did not return idle after the function breakpoint")
+    await confirm_cleanup(stop_id, None)
+    return {"examples": rendered, "frame": frame, "contextRequestId": context_id, "outputRequestId": output_id,
+            "threadId": data["threadId"], "stopRequestId": stop_id, "targetPid": identity["pid"]}
+
+
+async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False, snapshot_only=False, function_only=False):
+    rendered = examples(await call("prompts/get", PROMPT), snapshot_only=snapshot_only, function_only=function_only)
+    if not snapshot_only and not function_only:
         cleanup = cleanup_example(await call("prompts/get", MISTAKES))
 
     async def tool(params):
@@ -310,6 +357,8 @@ async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False, s
                 await asyncio.sleep(active.SETTLE_INTERVAL)
         raise ValueError(failure or f"owned fixture did not settle at {uri}")
 
+    if function_only:
+        return await exercise_function(prepared, rendered, rendered_tool, setup, resource, until, bind_owner, confirm_cleanup)
     project = prepared["buildProject"]
     await setup("start_debug", program=prepared["program"], cwd=_recorded_path(project).dirname(project),
                 pre_build=True, build_project=prepared["buildProject"], build_configuration="Debug")
@@ -381,7 +430,7 @@ async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False, s
             "debugMistakes": {"7": {"cleanup_processes": cleanup}}, "idleRequestId": idle_id}
 
 
-async def observe(wire, prepared, peer, sample_children, *, snapshot_only=False):
+async def observe(wire, prepared, peer, sample_children, *, snapshot_only=False, function_only=False):
     record = {"prepared": prepared, "launchTime": None, "identity": None, "cleanup": None, "error": None}
     needs_stop = False
 
@@ -391,7 +440,7 @@ async def observe(wire, prepared, peer, sample_children, *, snapshot_only=False)
         if name == "start_debug":
             record["launchTime"] = time.time()
             needs_stop = True
-        elif snapshot_only and name == "stop_debug":
+        elif (snapshot_only or function_only) and name == "stop_debug":
             sample_children()
             needs_stop = False
         elif name == "cleanup_processes":
@@ -420,14 +469,14 @@ async def observe(wire, prepared, peer, sample_children, *, snapshot_only=False)
     async def confirm_cleanup(request_id, pids):
         record["cleanup"] = {**await active.termination(record["identity"]),
                              "createTime": record["identity"]["createTime"], "requestId": request_id}
-        if snapshot_only:
+        if snapshot_only or function_only:
             require_snapshot_exit(record, request_id)
         else:
             require_cleanup_witness(record, request_id, pids)
 
     try:
-        mode = {"snapshot_only": True} if snapshot_only else {}
-        record["observed"] = await exercise(call, bind, prepared, confirm_cleanup, live=True, **mode)
+        record["observed"] = await exercise(call, bind, prepared, confirm_cleanup, live=True,
+                                            snapshot_only=snapshot_only, function_only=function_only)
         needs_stop = False
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
@@ -484,9 +533,9 @@ def require_snapshot_exit(record, request_id):
             "snapshot console lifetime was not observed gone after stop_debug")
 
 
-async def verify(side, prepared, *, snapshot_only=False):
+async def verify(side, prepared, *, snapshot_only=False, function_only=False):
     """Rebuild the complete serial journey from raw frames, not stored tool evidence."""
-    record = side[SNAPSHOT_KEY if snapshot_only else "promptExamples"]
+    record = side[FUNCTION_KEY if function_only else SNAPSHOT_KEY if snapshot_only else "promptExamples"]
     require(record["error"] is None, f"prompt console stopped: {record['error']}")
     require(record["prepared"] == prepared, "prompt console fixture identity changed")
     eof = side["eof"]
@@ -519,12 +568,12 @@ async def verify(side, prepared, *, snapshot_only=False):
         return identity
 
     async def confirm_cleanup(request_id, pids):
-        if snapshot_only:
+        if snapshot_only or function_only:
             require_snapshot_exit(record, request_id)
         else:
             require_cleanup_witness(record, request_id, pids)
 
-    observed = await exercise(call, bind, prepared, confirm_cleanup, snapshot_only=snapshot_only)
+    observed = await exercise(call, bind, prepared, confirm_cleanup, snapshot_only=snapshot_only, function_only=function_only)
     require(next(exchanges, None) is None, "extra request in the prompt console wire")
     require(encoded(observed) == encoded(record["observed"]), "stored prompt evidence does not match the raw wire")
     digest = record.get("builtProgramSha256")
