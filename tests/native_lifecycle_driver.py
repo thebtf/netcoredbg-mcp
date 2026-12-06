@@ -49,6 +49,7 @@ from .installed_python_reference import (
 )
 from .installed_reference_consumer import require
 from .native_lifecycle_launch import (
+    ATTACH_METRIC,
     ATTACH_RETRY_WITNESS,
     JOURNEYS,
     LAUNCH_OPTIONS,
@@ -85,7 +86,8 @@ COMPOUND_SCOPES = (
     (SHIM_ALTERNATE, "stock"),
     ("stop-overlap", "controlled"),
 )
-WITNESS_DIRS = {"attach": "attach-oracle", "stop-overlap": "overlap-decoy", "owner-tools": "hygiene-oracle"}
+WITNESS_DIRS = {"attach": "attach-oracle", ATTACH_METRIC: "attach-oracle",
+                "stop-overlap": "overlap-decoy", "owner-tools": "hygiene-oracle"}
 CONTROLLED_ADAPTER = "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/ControlledDapAdapter.csproj"
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "tests/fixtures/NativePauseApp"
@@ -715,12 +717,12 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
                     all(restart_coverage(record["restarts"]).values()) and
                     all(observation_coverage(record["observations"]).values()),
                     "owned launch, observations, both restarts and stop were not all captured")
-        elif scope == "attach":
+        elif scope in ("attach", ATTACH_METRIC):
             require(observed["attach"]["route"] == "attached" and
                     observed["attach"]["targetExit"] == {"code": 0, "forcedByObserver": False} and
                     all(f"witnesses/{witness}/sample-{number}.json" in record["evidence"]
                         for number in (1, 2, 3)), "the passive attach witnesses are incomplete")
-            if record["label"] == "candidate" and record["identity"]["platform"] == "linux-x64":
+            if scope == "attach" and record["label"] == "candidate" and record["identity"]["platform"] == "linux-x64":
                 require(all(f"witnesses/{witness}/{name}" in record["evidence"]
                             for name in ("sample-4.json", ATTACH_RETRY_WITNESS)),
                         "the retained attach retry witnesses are incomplete")
@@ -860,6 +862,8 @@ def slice_description(hashes: dict) -> str:
         return "idle scoped debugger hygiene, process observations and owned termination"
     if hashes.get("journey") == "attach":
         return "separately owned running console, public attach and passive stop"
+    if hashes.get("journey") == ATTACH_METRIC:
+        return "original Linux attach lifetime, before/after RSS, and refusal outside owned attach"
     if hashes.get("journey") == "observations":
         return "one owned lifetime: compatibility, freshness, activity and stop"
     if hashes.get("journey") == "restart":
@@ -1133,6 +1137,8 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     )
     if args.journey in (SHIM_ALTERNATE, STEALTH):
         require(args.platform == "windows-x64", f"{args.journey} is Windows x64 only")
+    if args.journey == ATTACH_METRIC:
+        require(args.platform == "linux-x64", "The attached memory witness runs only on Linux x64")
     if args.journey in (COMPOUND, STEALTH):
         require(os.environ.get("GITHUB_JOB") == "lifecycle" and os.environ.get("GITHUB_SHA") == args.source_sha,
                 "the capture must run in the exact hosted lifecycle job")
@@ -1195,7 +1201,7 @@ def run_owned(
         )
         require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
         entries = {"candidate": executable, "reference": reference}
-        if args.journey in (COMPOUND, SHIM_ALTERNATE, STEALTH, "attach"):
+        if args.journey in (COMPOUND, SHIM_ALTERNATE, STEALTH, "attach", ATTACH_METRIC):
             hashes["referenceEntrySha256"] = pair.sha256(reference)
         if args.journey == STEALTH:
             adapter = load_adapter("stock", checkout, work, args.platform, hashes)
@@ -1222,7 +1228,7 @@ def run_owned(
         identity = {**stamp, **hashes}
         pair.save(archive / "identity.json", identity)
         planned = plans(entries, work, args.journey, shim_inputs=shim_inputs)
-        retain_capture = args.journey in (SHIM_ALTERNATE, "attach")
+        retain_capture = args.journey in (SHIM_ALTERNATE, "attach", ATTACH_METRIC)
         records = run_sides(
             planned,
             platform_key=args.platform,

@@ -120,7 +120,9 @@ ARGUMENTS = ("ncd037-arg-alpha", "ncd037 arg beta")
 PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
 SHIM_ALTERNATE = "shim-alternate"
 LAUNCH_OPTIONS = "launch-options"
-JOURNEYS = ("full", "observations", "restart", "attach", "owner-tools", "cleanup", "startup-failure",
+ATTACH_METRIC = "attach-metric"
+ATTACH_METRIC_WAIT_MS = 200
+JOURNEYS = ("full", "observations", "restart", "attach", ATTACH_METRIC, "owner-tools", "cleanup", "startup-failure",
             "stop-overlap", "mux", SHIM_ALTERNATE, LAUNCH_OPTIONS)
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
@@ -2411,8 +2413,82 @@ async def linux_attach_retry(
                 write_evidence(directory, ATTACH_RETRY_WITNESS, resources)
 
 
+async def observe_attached_memory(peer: Peer, target: tuple[int, float], adapter_pid: int, record: dict,
+                                  *, verify_ownership: bool) -> None:
+    pid, _ = target
+    record["startTicks"] = kernel_start_ticks(target)
+    record["pid"] = pid
+
+    def sample() -> int:
+        process = need(live(*target), "The originally attached fixture exited before reading RSS")
+        rss = process.memory_info().rss
+        require(rss > 0 and kernel_start_ticks(target) == record["startTicks"],
+                "No positive independent RSS reading for the original kernel birth")
+        return rss
+
+    record["rssBeforeBytes"] = sample()
+    observed = await measure_attached_memory(peer, pid, record, "owned")
+    record["rssAfterBytes"] = sample()
+    require_attached_memory(observed, pid, record["rssBeforeBytes"], record["rssAfterBytes"])
+    if verify_ownership:
+        refused = await measure_attached_memory(peer, adapter_pid, record, "adapter")
+        require_metric_refusal(refused)
+
+
+async def measure_attached_memory(peer: Peer, pid: int, record: dict, case: str) -> dict:
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "name": case, "cases": [{"id": case, "transitions": [{
+        "action": {"kind": "wait", "idle_ms": ATTACH_METRIC_WAIT_MS}, "settle": {"idle_ms": 0},
+        "probes": [{"kind": "process.metric", "name": case, "phase": "both", "pid": pid}],
+    }]}]}
+    entry = record[case] = {"requestId": peer.next_id}
+    failed, reply = await peer.call("run_runtime_smoke", {"plan": plan})
+    entry["reply"] = reply
+    require(not failed and "error" not in reply, f"The metric request did not execute: {reply}")
+    return data_of(reply)
+
+
+def metric_observations(reply: dict) -> tuple[dict, dict]:
+    case, = reply["cases"]
+    transition, = case["transitions"]
+    before, = transition["probes"]["before"]
+    after, = transition["probes"]["after"]
+    require(before.get("kind") == after.get("kind") == "process.metric",
+            "The observations are not both process.metric probes")
+    return before, after
+
+
+def require_attached_memory(reply: dict, pid: int, start: int, end: int) -> None:
+    require(reply.get("status") == "PASS" and reply["cleanup"]["status"] == "PASS",
+            f"The installed attached probe did not complete cleanly: {reply}")
+    before, after = metric_observations(reply)
+    require(all(row.get("status") == "PASS" and type(row.get("pid")) is int and row["pid"] == pid
+                for row in (before, after)), "An observation did not identify the original attached PID")
+    baseline, difference = before["value"], after["value"]
+    working_set, delta = baseline["working_set_mb"], difference["working_set_delta_mb"]
+    mib = 1024 * 1024
+    # The external OS reads bracket both probes. Allow the same 1 MiB drift as the installed Windows check.
+    low, high = min(start, end) / mib - 1, max(start, end) / mib + 1
+    require(type(working_set) in (int, float) and type(delta) in (int, float) and
+            all(value > 0 and low <= value <= high for value in (working_set, working_set + delta)),
+            f"RSS {working_set} MiB and delta {delta} MiB do not match original-process reads {start}, {end}")
+    latency = difference["action_latency_ms"]
+    require(type(latency) is int and latency >= ATTACH_METRIC_WAIT_MS - 32 and
+            baseline["private_bytes_mb"] is None and difference["private_bytes_delta_mb"] is None,
+            "The Linux metric fabricated private bytes or did not span the requested wait")
+
+
+def require_metric_refusal(reply: dict) -> None:
+    before, after = metric_observations(reply)
+    require(reply.get("status") == "BLOCKED" and
+            all(row.get("status") == "BLOCKED" and row.get("value") is None and "pid" not in row
+                for row in (before, after)) and
+            before.get("reason") == "owned target process metrics are unavailable",
+            f"The probe did not refuse a process outside its still-attached target: {reply}")
+
+
 async def attach_sibling(
     inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any],
+    *, measure_memory: bool = False,
 ) -> None:
     dotnet = Path(need(shutil.which("dotnet"), "No SDK for the private console fixture")).resolve(strict=True)
     directory = inputs.root / "attach-oracle"
@@ -2478,13 +2554,19 @@ async def attach_sibling(
             require(refusal_of(*terminate) == "Cannot terminate an externally owned process. Use stop_debug for passive detach.",
                     "External target accepted terminate_debug or returned the wrong refusal")
         result["route"] = "attached"
-        if before_children is not None:
+        retry_cleanup = before_children is not None and not measure_memory
+        if retry_cleanup:
             result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
             stopped = await linux_attach_retry(inputs, peer, owned, adapters[0], incarnation,
                                                temporary, directory, stages, result)
         else:
             try:
                 result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
+                if measure_memory:
+                    require(result["duringAttach"]["debuggerAttached"] is True,
+                            "The original target did not observe an active managed attach")
+                    await observe_attached_memory(peer, incarnation, adapters[0]["pid"],
+                                                  result.setdefault("memory", {}), verify_ownership=inputs.peer == "native")
                 ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor),
                             ports.owner("adapter", adapters[0]), ports.owner("external", incarnation)], owned, live)
             finally:
@@ -2493,7 +2575,7 @@ async def attach_sibling(
             result["afterPassiveStop"] = await sample_sibling(directory, 3, incarnation)
         result["managedTransition"] = managed_attachment_transition(
             result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation,
-            after_sequence=4 if before_children is not None else 3)
+            after_sequence=4 if retry_cleanup else 3)
         result["stateAfterStop"] = await state_body(peer)
         result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
         result["remainingAttachScratch"] = (sorted(entry.name for entry in temporary.iterdir()
@@ -2505,6 +2587,11 @@ async def attach_sibling(
                     "Adapter retirement claimed generic CLR detach confirmation")
         require_installed_passive_stop(result, stopped)
         ports.snapshot(stages["portCustody"], "afterStop", live)
+        if measure_memory and inputs.peer == "native":
+            refused = await measure_attached_memory(peer, incarnation[0], result["memory"], "detached")
+            require_metric_refusal(refused)
+            require(kernel_start_ticks(incarnation) == result["memory"]["startTicks"],
+                    "The detached refusal was not for the still-live original fixture")
     finally:
         (directory / "finish").touch()
         forced = False
@@ -3043,9 +3130,14 @@ async def journey(
                                   oracle=inputs.root / "hygiene-oracle")
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "ownerTools": stages["ownerTools"], "stops": []}
-    if inputs.journey == "attach":
-        require({"attach_debug", "stop_debug"} <= set(tools), "The installed peer lacks attach or stop")
-        await attach_sibling(inputs, peer, owned, program, cwd, stages)
+    if inputs.journey in ("attach", ATTACH_METRIC):
+        measure_memory = inputs.journey == ATTACH_METRIC
+        required = {"attach_debug", "stop_debug"}
+        if measure_memory:
+            require(inputs.platform == "linux-x64", "The attached memory witness runs only on Linux x64")
+            required.add("run_runtime_smoke")
+        require(required <= set(tools), f"The installed peer lacks {sorted(required - set(tools))}")
+        await attach_sibling(inputs, peer, owned, program, cwd, stages, measure_memory=measure_memory)
         require(stages["attach"]["route"] == "attached",
                 f"The installed peer did not attach to the independently owned console: {stages['attach']['attachReply']}")
         require(stages["attach"]["targetExit"] == {"code": 0, "forcedByObserver": False},
@@ -3318,7 +3410,7 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     inputs = prepare(arguments)
     outcome = asyncio.run(observe(inputs))
-    if inputs.journey == "attach":
+    if inputs.journey in ("attach", ATTACH_METRIC):
         print("NCD037_ATTACH_OBSERVED", outcome["peer"], outcome["attach"]["route"], flush=True)
     else:
         print("NCD037_LIFECYCLE_OBSERVED", json.dumps(outcome["stops"]), flush=True)
