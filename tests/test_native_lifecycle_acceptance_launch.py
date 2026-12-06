@@ -92,7 +92,8 @@ def option_archive(tmp_path):
                   "start": running, "end": running, "deltas": {"moduleEvents": {}, "outputEvents": 1},
                   "observedActivity": True, "activitySignals": ["outputEvents"], "instructionsExecuted": {"available": False,
                   "reason": "The current NetCoreDbg/DAP capability surface exposes no executed-instruction counter."}}}
-        item = stage["activity"][key] = {"window": observe.activity(window), "osProcessAfter": sample}
+        item = stage["activity"][key] = {"window": observe.activity(window), "osProcessAfter": sample,
+                                          "clientElapsedMs": ms + 1}
         if ms > 1:
             before = line + "\n"
             heartbeat = f"{before}{observe.HEARTBEAT_PREFIX}{ms}\n"
@@ -186,6 +187,7 @@ def test_launch_options_rejects_environment_values_outside_normalized_reply(opti
     ("explicit-prebuild", "wrong MCP operands"), ("nullable", "Nullable freshness retained"),
     ("wrong-config", "successful Release build"), ("early-window", "does not cover|did not cover"),
     ("stale-output", "No new heartbeat"), ("foreign-stop", "different fixture lifetime"),
+    ("missing-client-time", "positive finite client round trip"),
 ])
 def test_launch_options_rejects_rehashed_raw_changes(option_archive, case, message):
     _, _, _, cleanup, frames, _ = option_archive
@@ -206,6 +208,8 @@ def test_launch_options_rejects_rehashed_raw_changes(option_archive, case, messa
         _reply(frames, index, lambda body: body["data"].update(output=stage["factsLine"]))
     elif case == "foreign-stop":
         stage["stop"]["birth"] += 1
+    elif case == "missing-client-time":
+        stage["activity"]["1"].pop("clientElapsedMs")
     with pytest.raises(ValueError, match=message):
         _option_replay(option_archive)
 
@@ -227,6 +231,8 @@ def test_released_linux_options_replay_original(originals):
     result = replay._launch_options(capture, _load(output / "identity.json"),
                                     {"stockShim": {"adapter": {"image": debugger}}})
     assert result["launchOptions"]["build"]["configuration"] == "Release"
+    assert {sample["timing"] for key, sample in result["launchOptions"]["activity"].items()
+            if key in ("1", "default", "30000")} == {"client-time-unavailable-unproven"}
 
 
 @pytest.mark.parametrize("system", ["windows", "linux"])
@@ -240,6 +246,7 @@ def test_paired_full_originals_keep_other_scope_gaps_explicit(originals, system)
     gaps.append("missing-inherited-environment-removal-proof")
     if system == "linux":
         gaps.append("missing-linux-explicit-console-stealth")
+    gaps.append("missing-exact-restart-predecessor-exit-witness")
     assert result["gaps"] == gaps and all(len(result[side]["full"]["launches"]) == 3 for side in ("reference", "actual"))
 
 
@@ -361,6 +368,9 @@ def test_launch_replay_uses_first_running_poll_after_continue(tmp_path, original
 @pytest.mark.parametrize("case, message", [
     ("stale-birth", "entry stop"), ("wrong-argv", "launch settings"), ("restart-build", "No-rebuild restart"),
     ("shim-parent", "parent adapter"), ("stale-heartbeat", "No new heartbeat"), ("surviving-adapter", "before EOF"),
+    ("reused-fixture-pid", "unexpected or missing fixture lifetime"),
+    ("late-predecessor-exit", "Restart did not prove the original lifetime exited"),
+    ("raw-start-generation", "raw launch reply exposed"), ("raw-restart-generation", "raw launch reply exposed"),
 ])
 def test_full_rejects_rehashed_mutations_of_original_witnesses(tmp_path, originals, case, message):
     output = originals / "47572948015-1" / "windows" / "original"
@@ -389,6 +399,24 @@ def test_full_rejects_rehashed_mutations_of_original_witnesses(tmp_path, origina
     elif case == "surviving-adapter":
         adapter = stage["terminalStop"]["adaptersBefore"][0]
         stage["terminalStop"]["remainingBeforeEof"].append({key: adapter[key] for key in ("pid", "birth", "role")})
+    elif case == "late-predecessor-exit":
+        previous, = stage["launches"]
+        later = next(row["id"] for row in reversed(frames) if row.get("params", {}).get("name") == "get_debug_state")
+        stage["restarts"][0]["replacedExit"] = {"pid": previous["pid"], "birth": previous["birth"],
+                                               "exited": True, "beforeRequestId": later}
+    elif case == "reused-fixture-pid":
+        first = stage["launches"][0]["osProcess"]
+        extra = {key: value for key, value in first.items() if key != "cwd"}
+        cleanup["observedProcesses"].append({**extra, "birth": first["birth"] + 15})
+    elif case in ("raw-start-generation", "raw-restart-generation"):
+        generation = stage["launches"][0]["generation"]
+        if case == "raw-start-generation":
+            index = _request(frames, "start_debug", lambda args: args.get("env", {}).get(launch.GENERATION_VARIABLE) == generation)
+        else:
+            index = _request(frames, "restart_debug")
+        request_id = frames[index]["id"]
+        reply = next(row["result"] for row in frames if row["direction"] == "received" and row.get("id") == request_id)
+        reply["sideChannel"] = generation
     for name, record in (("cleanup.json", cleanup), ("observation.json", obs | stage), ("frames.json", frames)):
         side["evidence"][name] = _write(raw / name, record)
     _write(side_file, side)

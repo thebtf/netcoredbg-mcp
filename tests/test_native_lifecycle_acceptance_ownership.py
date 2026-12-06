@@ -93,7 +93,136 @@ def test_originals_replay_preserves_controlled_released_error_and_named_gaps(pla
     expected_paths.update(f"scopes/owner-tools/raw/{side}/witnesses/hygiene-oracle" for side in ("reference", "candidate"))
     if platform == "windows":
         expected_paths.add("managed/cleanup.trx")
+    else:
+        assert traces["actual"]["attach"]["retainedRetry"] is None
+        expected_paths.add(f"scopes/attach/raw/candidate/{ownership._ATTACH_RETRY_RAW}")
     assert {gap["path"] for gap in traces["gaps"]} == expected_paths
+
+
+def _current_attach(monkeypatch):
+    original, previous = _original("linux")
+    identity = {**previous, "attempt": previous["attempt"] + 1}
+    mutation = _Mutation(monkeypatch, original, "attach", "candidate")
+    mutation.record["identity"] = identity
+    mutation.overrides[mutation.side_path] = json.dumps(mutation.record).encode()
+    return original, identity, mutation
+
+
+def test_current_linux_attach_cannot_reuse_historical_gap(monkeypatch):
+    original, identity, _ = _current_attach(monkeypatch)
+    capture = ownership._Capture(original, "attach", "candidate", identity)
+    with pytest.raises(ValueError, match="Missing installed Linux retained-owner cleanup retry evidence"):
+        ownership._attach(capture)
+
+
+def _retry_source(mutation):
+    stage = json.loads((mutation.raw / "observation.json").read_bytes())["attach"]
+    target = stage["target"]["pid"]
+    first_before = stage["afterPassiveStop"]
+    final_after = {**first_before, "sequence": 4}
+    resources = {"adapter": stage["adapter"], "adapterSha256": mutation.record["identity"]["stockAdapterSha256"],
+                 "targetPid": target, "kernelStartTicks": 54321, "uid": 1001,
+                 "stagePath": str(ownership.PurePosixPath(stage["adapter"]["image"]).parent),
+                 "leasePath": "/owned/fixture/tmp/netcoredbg-clr-" + "a" * 32}
+
+    def file(inode, mode, links):
+        return {"device": 91, "inode": inode, "uid": 1001, "mode": mode, "links": links}
+
+    for phase in ("beforeStop", "afterFailure", "afterForeign", "beforeRetry", "afterRetry"):
+        first, last = phase == "beforeStop", phase == "afterRetry"
+        marker_removed = phase in ("beforeRetry", "afterRetry")
+        marker = "ncd037-stage-cleanup-marker"
+        original = {f"clr-debug-pipe-{target}-54321-{end}": file(inode, 0o010600, 2 if first else 1)
+                    for inode, end in enumerate(("in", "out"), 1)}
+        resources[phase] = {"stage": file(3, 0o040700, 0 if last else 2),
+                            "lease": file(4, 0o040700, 2 if first else 0),
+                            "marker": {**file(5, 0o100600, 0 if marker_removed else 1), "size": 0},
+                            "stageEntries": [marker, "netcoredbg"] if first else [] if marker_removed else [marker],
+                            "originals": original, "leased": original if first else {}, "adapterLive": first}
+    failure = {"state": "unknown", "error": ownership.ATTACH_RETAINED_ERROR}
+    denial = {"state": "unknown", "error": "Debug session is owned by another agent."}
+    retry = {"failedStopRequestId": 6, "foreignStopRequestId": 7, "retryRequestId": 8,
+             "failedStopReply": failure, "foreignStopReply": denial,
+             "afterFailedStop": first_before, "resources": resources}
+    mutation.replace_stage("attach", lambda stage: stage.update(retainedRetry=retry, afterPassiveStop=final_after))
+    mutation.replace(ownership._ATTACH_RETRY_RAW, resources)
+    mutation.replace("witnesses/attach-oracle/sample-4.json", final_after)
+    mutation.replace_bytes("witnesses/attach-oracle/sample-4.request", b"")
+
+    def update(frames):
+        for row in frames:
+            if row.get("method") == "tools/call":
+                row["params"]["_meta"] = {"muxSessionId": "agent-A"}
+            if row.get("id") == 7:
+                row["id"] = 9
+        stop = next(row for row in frames if row.get("params", {}).get("name") == "stop_debug")
+        reply = next(row for row in frames if row.get("direction") == "received" and row.get("id") == 6)
+        stop["id"] = reply["id"] = 8
+        additions = []
+        for request, agent, body in ((6, "agent-A", failure), (7, "agent-B", denial)):
+            additions.extend([{**stop, "id": request, "params": {**stop["params"], "_meta": {"muxSessionId": agent}}},
+                              {**reply, "id": request, "result": {"structuredContent": body}}])
+        offset = frames.index(stop)
+        frames[offset:offset] = additions
+
+    mutation.edit("frames.json", update)
+
+
+@pytest.mark.parametrize("defect, error", [
+    (None, None), ("different-inode", "FIFO identity"), ("different-device", "FIFO identity"),
+    ("missing-marker", "marker"), ("replaced-marker", "marker"), ("stage-survived", "stage"),
+    ("stage-gone-before-retry", "stage"), ("lease-survived", "lease"), ("adapter-stayed-live", "adapter did not exit"),
+    ("same-mux", "mux identity"), ("duplicate-retry-id", "retry IDs"),
+    ("second-adapter", "additional adapter lifetime"), ("dead-fixture", "fixture did not prove CLR detach"),
+    ("missing-original", "Raw retained retry resources differ"),
+])
+def test_installed_linux_retry_replays_original_mcp_clr_and_resource_evidence(monkeypatch, defect, error):
+    original, identity, mutation = _current_attach(monkeypatch)
+    _retry_source(mutation)
+    if defect == "same-mux":
+        def use_owner(frames):
+            next(f for f in frames if f.get("id") == 7 and f["direction"] == "sent")["params"]["_meta"]["muxSessionId"] = "agent-A"
+        mutation.edit("frames.json", use_owner)
+    elif defect == "duplicate-retry-id":
+        mutation.replace_stage("attach", lambda stage: stage["retainedRetry"].update(retryRequestId=6))
+    elif defect == "second-adapter":
+        def add_adapter(raw):
+            second = {**raw["stages"]["attach"]["adapter"], "birth": 1.0}
+            raw["observedProcesses"].append(second)
+        mutation.edit("cleanup.json", add_adapter)
+    elif defect == "dead-fixture":
+        def still_debugged(stage):
+            retry = stage["retainedRetry"]
+            retry["afterFailedStop"]["debuggerAttached"] = True
+            mutation.replace("witnesses/attach-oracle/sample-3.json", retry["afterFailedStop"])
+        mutation.replace_stage("attach", still_debugged)
+    elif defect is not None:
+        def change_resource(resources):
+            failed = resources["afterFailure"]
+            original_fifo = next(iter(failed["originals"].values()))
+            if defect in ("different-inode", "different-device", "missing-original"):
+                original_fifo["device" if defect == "different-device" else "inode"] += 100
+            elif defect == "missing-marker":
+                failed["stageEntries"] = []
+            elif defect == "replaced-marker":
+                failed["marker"]["inode"] += 1
+            elif defect == "stage-survived":
+                resources["afterRetry"]["stage"]["links"] = 2
+            elif defect == "stage-gone-before-retry":
+                resources["beforeRetry"]["stage"]["links"] = 0
+            elif defect == "lease-survived":
+                failed["lease"]["links"] = 2
+            else:
+                failed["adapterLive"] = True
+        mutation.edit(ownership._ATTACH_RETRY_RAW, change_resource)
+        if defect != "missing-original":
+            mutation.replace_stage("attach", lambda stage: change_resource(stage["retainedRetry"]["resources"]))
+    capture = ownership._Capture(original, "attach", "candidate", identity)
+    if error is None:
+        assert ownership._attach(capture)["retainedRetry"]["retryRequestId"] == 8
+    else:
+        with pytest.raises(ValueError, match=error):
+            ownership._attach(capture)
 
 
 def test_rehashed_mux_wrong_agent_is_rejected(monkeypatch):
@@ -427,6 +556,34 @@ def test_rehashed_hygiene_cannot_reassign_explicit_clear_wire(monkeypatch, hygie
                   "early": "do not follow the owner-tools sequence"}.get(spoof, "wrong MCP operands for live hygiene")
     with pytest.raises(ValueError, match=reason):
         _replay_hygiene(root, identity)
+
+
+@pytest.mark.parametrize("early", ["lost-prefix", "partial", "already-advanced"])
+def test_hygiene_replay_checks_each_poll_until_first_advancing_heartbeat(monkeypatch, hygiene_archive, early):
+    root, identity, stage = hygiene_archive
+    mutation = _Mutation(monkeypatch, root, "owner-tools", "candidate")
+    first, = stage["requestIds"]["afterOutput"]
+    extra = max(item for ids in stage["requestIds"].values() for item in ids) + 10
+    mutation.replace_stage("ownerTools", lambda owner: owner["hygieneExplicit"]["requestIds"].update(
+        afterOutput=[extra, first]))
+
+    def change(frames):
+        request = next(i for i, row in enumerate(frames) if row["id"] == first and row["direction"] == "sent")
+        reply = frames[request + 1]
+        response = json.loads(reply["result"]["content"][0]["text"])
+        output = response["data"]["output"]
+        response["data"]["output"] = {"lost-prefix": "older output\n", "partial": output[:-1],
+                                      "already-advanced": output}[early]
+        block = {"type": "text", "text": json.dumps(response)}
+        frames[request:request] = [{**frames[request], "id": extra},
+                                   {**reply, "id": extra, "result": {"content": [block]}}]
+
+    mutation.edit("frames.json", change)
+    if early == "partial":
+        assert _replay_hygiene(root, identity)["hygieneExplicit"]["heartbeat"] == stage["heartbeat"]
+    else:
+        with pytest.raises(ValueError, match="replaced output buffer|kept polling"):
+            _replay_hygiene(root, identity)
 
 
 @pytest.mark.parametrize(("field", "replacement"), [("generation", "replacement"), ("startedUnixMs", 3001001)])

@@ -69,6 +69,8 @@ TIMER_GRANULARITY_MS = 15.625
 # The two clocks the peer reports must explain its elapsed time. The RPC has its own
 # timeout; a runnable continuation can resume more than one tick late on a busy runner.
 ELAPSED_CONSISTENCY_MS = 1e-6
+# Client overhead is inside the bracket. Allow one nanosecond for clock conversion.
+CLIENT_CLOCK_TOLERANCE_MS = 1e-6
 
 VERDICTS = frozenset(
     {
@@ -750,8 +752,8 @@ def require_activity(record: dict[str, Any], pid: int, window_ms: int) -> dict[s
         f"{record['end']['debuggeePid']!r}, not {pid}",
     )
     require(
-        record["end"]["state"] in {"running", "stopped", "terminated"},
-        f"The window ended in an unusable state {record['end']['state']!r}",
+        record["end"]["state"] == "running",
+        f"The window ended in state {record['end']['state']!r}, not running",
     )
     require(
         record["observedActivity"] is True,
@@ -791,20 +793,33 @@ def heartbeat_iterations(text: str, *, start: int = 0) -> list[int]:
     return [int(match[1]) for match in HEARTBEAT_LINE.finditer(text, start)]
 
 
-def require_heartbeat(before: str, after: str) -> dict[str, Any]:
-    """Require a complete advancing heartbeat written after the first output snapshot."""
+def heartbeat_candidate(before: str, after: str, *, after_iteration: int = 0) -> dict[str, Any] | None:
+    """Return progress or wait for a complete qualifying line; reject inconsistent output."""
     require(after.startswith(before), "No new heartbeat can be attributed to a replaced output buffer")
     previous = heartbeat_iterations(before)
-    fresh = heartbeat_iterations(after, start=len(before))
-    require(bool(fresh) and fresh[0] > max(previous, default=0) and
+    # A line might start in the old snapshot and only become complete in the new one.
+    fresh = heartbeat_iterations(after, start=before.rfind("\n") + 1)
+    if not fresh:
+        return None
+    require(fresh[0] > max(previous, default=0) and
             all(first < second for first, second in zip(fresh, fresh[1:])),
             "No new heartbeat advanced during the window")
+    if fresh[-1] <= after_iteration:
+        return None
     return {
         "before": len(previous),
         "after": len(previous) + len(fresh),
         "new": len(fresh),
         "sample": f"{HEARTBEAT_PREFIX}{fresh[-1]}",
     }
+
+
+def require_heartbeat(before: str, after: str) -> dict[str, Any]:
+    """Require a heartbeat that became complete after the first output snapshot."""
+    candidate = heartbeat_candidate(before, after)
+    if candidate is None:
+        raise ValueError("No new heartbeat advanced during the window")
+    return candidate
 
 
 def require_stopped_activity(refusal: str, state: str | None) -> dict[str, Any]:

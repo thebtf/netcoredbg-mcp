@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -615,7 +616,8 @@ def test_payload_unwraps_a_legacy_reply() -> None:
     assert observer.data_of(parsed) == {"success": True, "program": "x"}
 
 
-@pytest.mark.parametrize("mirror", [{"state": "running"}, {"state": "idle", "data": {"success": 1}}])
+@pytest.mark.parametrize("mirror", [{"state": "running", "data": {"success": True}},
+                                    {"state": "idle", "data": {"success": 1}}])
 def test_payload_envelopes_disagreeing_mirrors_are_rejected(mirror) -> None:
     with pytest.raises(ValueError, match="disagree"):
         observer.payload(
@@ -625,6 +627,15 @@ def test_payload_envelopes_disagreeing_mirrors_are_rejected(mirror) -> None:
                 "content": [{"type": "text", "text": json.dumps(mirror)}],
             }
         )
+
+
+def test_launch_environment_redaction_decodes_each_text_block():
+    result = {"structuredContent": {"state": "running"}, "content": [
+        {"type": "text", "text": "Started"},
+        {"type": "text", "text": r'{"value":"ncd037\u002dtool\u002db"}'},
+    ]}
+    with pytest.raises(ValueError, match="raw launch reply exposed"):
+        observer.tool_payload("start_debug", result)
 
 
 def test_refusal_is_recognized_in_both_envelopes() -> None:
@@ -1338,6 +1349,26 @@ def test_restart_of_a_different_project_cannot_count_as_this_build(tmp_path: Pat
     assert not observer.names_project(report, tmp_path / "other" / "NativePauseApp.csproj")
 
 
+@pytest.mark.parametrize("tool", ["start_debug", "restart_debug"])
+def test_peer_rejects_generation_leaked_outside_the_launch_payload(monkeypatch, tool):
+    generation = "owned-launch-generation-42"
+    peer = observer.Peer(SimpleNamespace(stdout=object(), stdin=object()), [])
+    args = {"env": {observer.GENERATION_VARIABLE: generation}} if tool == "start_debug" else {"rebuild": False}
+
+    async def begin(name, arguments):
+        return 4
+
+    async def await_response(request, timeout):
+        return {"result": {"structuredContent": {"state": "running"}, "_meta": {"retained": generation}}}
+
+    monkeypatch.setattr(peer, "begin_tool", begin)
+    monkeypatch.setattr(peer, "await_response", await_response)
+    kwargs = {"launch_generation": generation} if tool == "restart_debug" else {}
+    with pytest.raises(ValueError, match="raw launch reply exposed") as failure:
+        asyncio.run(peer.call(tool, args, **kwargs))
+    assert generation not in str(failure.value)
+
+
 def test_restart_request_names_only_the_rebuild_flag() -> None:
     assert observer.restart_request(False) == {"rebuild": False}
     assert observer.restart_request(True) == {"rebuild": True}
@@ -1447,10 +1478,12 @@ class RefusingPeer:
         self.calls: list[str] = []
 
     async def call(
-        self, name: str, arguments: dict[str, Any], timeout: float | None = None
+        self, name: str, arguments: dict[str, Any], timeout: float | None = None, *,
+        launch_generation: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         self.calls.append(name)
         if name == "restart_debug":
+            assert launch_generation is not None
             return False, {"error": self.refusal, "state": "idle"}
         if name == "get_build_diagnostics":
             return False, self.diagnostics or {}

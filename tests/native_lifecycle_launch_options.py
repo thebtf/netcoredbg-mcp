@@ -73,7 +73,8 @@ def require_window_refusal(is_error: bool, body: dict[str, Any]) -> dict[str, An
 
 def require_running_window(
     record: dict[str, Any], pid: int, window_ms: int, *,
-    allow_coarse_minimum: bool = False, client_elapsed_ms: float = 0,
+    client_elapsed_ms: float | None, allow_coarse_minimum: bool = False, historical_coarse_clock: bool = False,
+    historical_without_client_time: bool = False,
 ) -> str:
     launch.require(
         type(record["windowMs"]) is int and record["windowMs"] == window_ms,
@@ -95,18 +96,32 @@ def require_running_window(
         ),
         "Activity did not report finite timing readings",
     )
-    if allow_coarse_minimum and window_ms == 1 and started == ended and elapsed == 0:
-        launch.require(math.isfinite(client_elapsed_ms) and client_elapsed_ms > 0,
-                       "The coarse released observation lacks a valid client round trip")
+    coarse_minimum = allow_coarse_minimum and window_ms == 1 and started == ended and elapsed == 0
+    if not coarse_minimum:
+        launch.require(
+            ended > started
+            and elapsed > 0
+            and abs(elapsed - (ended - started) * 1000) <= observations.ELAPSED_CONSISTENCY_MS
+            and elapsed >= window_ms - observations.TIMER_GRANULARITY_MS,
+            f"Activity readings do not establish a {window_ms} ms window: "
+            f"{started}, {ended}, {elapsed}",
+        )
+    if client_elapsed_ms is None and historical_without_client_time:
+        return "client-time-unavailable-unproven"
+    if (client_elapsed_ms is None or type(client_elapsed_ms) not in (int, float)
+            or not math.isfinite(client_elapsed_ms) or client_elapsed_ms <= 0):
+        raise ValueError(f"Activity did not report a positive finite client round trip: {client_elapsed_ms!r}")
+    if coarse_minimum:
+        launch.require(client_elapsed_ms >= window_ms,
+                       "The coarse released observation lacks a client round trip at least as long as requested")
         return "coarse-released-clock-unproven"
-    launch.require(
-        ended > started
-        and elapsed > 0
-        and abs(elapsed - (ended - started) * 1000) <= observations.ELAPSED_CONSISTENCY_MS
-        and elapsed >= window_ms - observations.TIMER_GRANULARITY_MS,
-        f"Activity readings do not establish a {window_ms} ms window: "
-        f"{started}, {ended}, {elapsed}",
-    )
+    if elapsed > client_elapsed_ms + observations.CLIENT_CLOCK_TOLERANCE_MS:
+        # The authenticated historical receipt crossed one coarse Windows clock tick.
+        if (historical_coarse_clock and allow_coarse_minimum and window_ms == 1
+                and client_elapsed_ms >= window_ms
+                and elapsed <= math.ceil(observations.TIMER_GRANULARITY_MS)):
+            return "coarse-released-clock-unproven"
+        raise ValueError(f"Activity interval {elapsed} ms exceeds the client round trip {client_elapsed_ms} ms")
     return "monotonic-window" if elapsed >= window_ms else "timer-short-unproven"
 
 

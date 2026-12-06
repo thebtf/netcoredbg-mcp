@@ -1,11 +1,14 @@
+import asyncio
 import base64
 import hashlib
 import io
 import json
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
+from . import native_stealth_launch_consumer as consumer
 from .native_stealth_launch_consumer import (
     FRAME,
     MARKER,
@@ -83,6 +86,32 @@ def test_nonactivating_capture_rejects_a_transient_foreground_switch_or_pointer_
     for intermediate in ({**start, "window": TARGET}, {**start, "cursor": [15, 36]}):
         with pytest.raises(ValueError, match="foreground or pointer"):
             require_quiet([start, intermediate, end], 0, ORIGINAL)
+
+
+def test_live_positive_tools_reject_foreground_change_after_settle(monkeypatch):
+    settled, transient = samples(ORIGINAL, TARGET)
+    observations = [settled, transient]
+
+    def take(stage):
+        observations.append({**settled, "stage": stage})
+        return observations[-1]
+
+    async def call(_wire, name, _arguments):
+        if name == "ui_hover":
+            return SimpleNamespace(error="Stealth mode requires ui_bring_to_front", request={"id": 4}, envelope={})
+        return SimpleNamespace(error=None, body={"found": True}, envelope={})
+
+    async def raw_tool(_name, _arguments):
+        return 6, {}
+
+    monkeypatch.setattr(consumer, "call", call)
+    monkeypatch.setattr(consumer, "window_observation", lambda *_: ((64, 48), True))
+    monkeypatch.setattr(consumer, "png_result", lambda *_args, **_kwargs: {})
+    with pytest.raises(ValueError, match="foreground or pointer moved"):
+        asyncio.run(consumer.positive_tools(
+            SimpleNamespace(raw_tool=raw_tool), SimpleNamespace(rows=observations, take=take),
+            None, ORIGINAL, TARGET, False, None, None, settled=0,
+        ))
 
 
 def png(color, target):

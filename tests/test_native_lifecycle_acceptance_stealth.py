@@ -202,8 +202,11 @@ def archive_cell(directory, label, case, slot, *, historical):
             "".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
 
     def process(n, image, parent):
-        return {"pid": offset + n, "birth": (window(n)["birthUtcTicks"] - EPOCH) / 10**7,
-                "parent": parent, "image": image.name}
+        row = {"pid": offset + n, "birth": (window(n)["birthUtcTicks"] - EPOCH) / 10**7,
+               "parent": parent, "image": image.name}
+        if not historical:
+            row["imagePath"] = str(image)
+        return row
 
     def custody(pid, images, inventory):
         row = {"pid": pid, "forced": False, "exit_code": 0, "remaining_observed_processes": 0,
@@ -370,6 +373,72 @@ def test_foreground_must_stay_original_when_denial_guard_releases(tmp_path):
     rows.insert(index, {**rows[index], "stage": None, "window": target})
     save(path, rows)
     with pytest.raises(ValueError, match="foreground or pointer moved"):
+        prove_stealth(tmp_path, identity)
+
+
+@pytest.mark.parametrize(("side", "before_stage"), [
+    ("candidate", "before-stealth-hover"), ("candidate", "before-png"),
+    ("candidate", "before-guarded-denial"), ("reference", "before-stealth-hover"),
+    ("reference", "before-png"),
+])
+def test_positive_foreground_cannot_switch_between_live_tool_brackets(tmp_path, side, before_stage):
+    identity = archive(tmp_path)
+    path = tmp_path / f"stealth/{side}-positive-foreground.json"
+    proof = read(path.with_name(f"{side}-positive-proof.json"))
+    rows = read(path)
+    index = next(i for i, row in enumerate(rows) if row["stage"] == before_stage)
+    rows.insert(index, {**rows[index], "stage": None, "window": proof["target"]})
+    save(path, rows)
+    with pytest.raises(ValueError, match="foreground or pointer moved"):
+        prove_stealth(tmp_path, identity)
+
+
+def test_guarded_denial_must_close_before_explicit_activation_even_with_tied_clocks(tmp_path):
+    identity = archive(tmp_path)
+    directory = tmp_path / "stealth"
+    path = directory / "candidate-positive-foreground.json"
+    proof_path = directory / "candidate-positive-proof.json"
+    results_path = directory / "results.json"
+    rows, proof, results = read(path), read(proof_path), read(results_path)
+    guard = next(i for i, row in enumerate(rows) if row["stage"] == "after-guarded-denial")
+    active = next(i for i, row in enumerate(rows) if row["stage"] == "before-explicit-activation")
+    rows[guard].update({key: rows[active][key] for key in ("monotonicNs", "utcTicks")})
+    rows[guard], rows[active] = rows[active], rows[guard]
+    proof["activationBracket"][0] = rows[guard]
+    results["cases"]["candidate-positive"] = proof
+    save(path, rows)
+    save(proof_path, proof)
+    save(results_path, results)
+    with pytest.raises(ValueError, match="guarded denial.*explicit activation"):
+        prove_stealth(tmp_path, identity)
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_unrelated_stock_process_cannot_vouch_for_a_same_name_target_ancestor(tmp_path, historical):
+    identity = archive(tmp_path, historical=historical)
+    path = tmp_path / "stealth/candidate-positive-custody.json"
+    custody = read(path)
+    peer = custody["peer"]
+    adapter = next(row for row in peer["inventory"] if row["image"] == "netcoredbg.exe")
+    stock = next(image for image in peer["images"] if PureWindowsPath(image).name == "netcoredbg.exe")
+    foreign = str(PureWindowsPath(stock).parent.parent / "foreign" / "netcoredbg.exe")
+    peer["images"].append(foreign)
+    peer["inventory"].append({**adapter, "pid": adapter["pid"] + 1})
+    if not historical:
+        adapter["imagePath"] = foreign
+    save(path, custody)
+    with pytest.raises(ValueError, match="installed stock adapter"):
+        prove_stealth(tmp_path, identity)
+
+
+def test_current_custody_cannot_fall_back_to_a_basename_only_stock_ancestor(tmp_path):
+    identity = archive(tmp_path)
+    path = tmp_path / "stealth/candidate-positive-custody.json"
+    custody = read(path)
+    for row in custody["peer"]["inventory"]:
+        del row["imagePath"]
+    save(path, custody)
+    with pytest.raises(ValueError, match="installed stock adapter"):
         prove_stealth(tmp_path, identity)
 
 

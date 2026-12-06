@@ -40,10 +40,12 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -64,6 +66,9 @@ PROTOCOL = "2025-11-25"
 CLIENT = {"name": "native-lifecycle-launch", "version": "1"}
 MUX_OWNER = "agent-A"
 MUX_OTHER = "agent-B"
+ATTACH_RETRY_WITNESS = "retained-retry.json"
+ATTACH_RETRY_MARKER = "ncd037-stage-cleanup-marker"
+ATTACH_RETAINED_ERROR = "CLR detach is unconfirmed; the attach owner is retained until safe cleanup."
 REQUIRED_TOOLS = (
     "debuggee_activity",
     "get_build_diagnostics",
@@ -378,10 +383,27 @@ def redaction_problems(
 # ------------------------------------------------------------- reply shapes
 
 
-def tool_payload(tool: str, reply: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+def requested_generation(tool: str, arguments: dict[str, Any]) -> str | None:
+    environment = arguments.get("env")
+    if tool == "start_debug" and isinstance(environment, dict):
+        generation = environment.get(GENERATION_VARIABLE)
+        if isinstance(generation, str) and generation:
+            return generation
+    return None
+
+
+def tool_payload(tool: str, reply: dict[str, Any], *, launch_generation: str | None = None) -> tuple[bool, dict[str, Any]]:
     if tool in ("start_debug", "restart_debug"):
-        raw = json.dumps(reply, ensure_ascii=False)
-        require(not any(value in raw for value in (*SECRET_VALUES, INHERITED_ENV_VALUE)),
+        raw_text = [json.dumps(reply, ensure_ascii=False)]
+        for block in reply.get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(text := block.get("text"), str):
+                continue
+            try:
+                raw_text.append(json.dumps(json.loads(text), ensure_ascii=False))
+            except json.JSONDecodeError:
+                pass  # Plain text is already represented in the original envelope.
+        values = (*SECRET_VALUES, INHERITED_ENV_VALUE, launch_generation)
+        require(not any(value and value in text for text in raw_text for value in values),
                 "The raw launch reply exposed a fixture environment value")
     return payload(reply)
 
@@ -583,11 +605,13 @@ class Peer:
         return request_id
 
     async def call(
-        self, name: str, arguments: dict[str, Any], timeout: float = CALL_TIMEOUT
+        self, name: str, arguments: dict[str, Any], timeout: float = CALL_TIMEOUT, *,
+        launch_generation: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         reply = await self.await_response(await self.begin_tool(name, arguments), timeout)
         require("result" in reply, f"{name} failed at protocol level: {reply.get('error')}")
-        return tool_payload(name, reply["result"])
+        return tool_payload(name, reply["result"],
+                            launch_generation=requested_generation(name, arguments) or launch_generation)
 
 
 # ------------------------------------------------------------ process owners
@@ -1481,7 +1505,8 @@ async def restart_and_observe(
     diagnostics_before = await read_build_report(peer)
 
     is_error, body = await peer.call(
-        "restart_debug", restart_request(rebuild), timeout=RESTART_TIMEOUT
+        "restart_debug", restart_request(rebuild), timeout=RESTART_TIMEOUT,
+        launch_generation=previous["generation"],
     )
     refusal = refusal_of(is_error, body)
     if refusal is not None:
@@ -1506,6 +1531,11 @@ async def restart_and_observe(
             }
         )
         require(False, f"restart_debug(rebuild={rebuild}) was refused: {refusal}")
+    replaced = (previous["pid"], previous["birth"])
+    require(owned.generations.get(previous["label"]) == replaced, "Restart predecessor was not retained")
+    require(await owned.gone(previous["label"]),
+            f"The replaced fixture {previous['pid']} survived restart_debug(rebuild={rebuild})")
+    replaced_exit = {"pid": replaced[0], "birth": replaced[1], "exited": True, "beforeRequestId": peer.next_id}
     entry = None
     if stop_at_entry:
         program = Path(previous["program"])
@@ -1522,11 +1552,6 @@ async def restart_and_observe(
     )
     owned.sample()
 
-    require(
-        await owned.gone(previous["label"]),
-        f"The replaced fixture {previous['pid']} survived restart_debug(rebuild={rebuild})",
-    )
-    replaced = (previous["pid"], previous["birth"])
     identity_now = (facts["pid"], facts["startedUnixMs"])
     require(
         identity_now != (previous["pid"], previous["startedUnixMs"]),
@@ -1613,6 +1638,7 @@ async def restart_and_observe(
         "startedUnixMs": facts["startedUnixMs"],
         "replacedPid": previous["pid"],
         "replacedBirth": previous["birth"],
+        "replacedExit": replaced_exit,
         "program": previous["program"],
         "cwd": facts["cwd"],
         "argv": facts["argv"],
@@ -1647,6 +1673,7 @@ async def stop_and_confirm(peer: Peer, owned: Owned, generation: str) -> dict[st
             f"stop_debug did not report success: {refusal or body}")
     require(await owned.gone(generation), f"Generation {generation} survived stop_debug")
     idle = await await_idle(peer)
+    owned.sample()
     return {
         "kind": body.get("kind") or "stop_debug_success",
         "generation": generation,
@@ -2102,9 +2129,10 @@ def validate_attach_sample(record: dict[str, Any], sequence: int, incarnation: t
             "Attach witness process birth disagrees with the independent operating system identity")
 
 
-def managed_attachment_transition(before: dict, attached: dict, after_stop: dict, incarnation: tuple[int, float]) -> str:
+def managed_attachment_transition(before: dict, attached: dict, after_stop: dict, incarnation: tuple[int, float],
+                                  *, after_sequence: int = 3) -> str:
     states = []
-    for number, sample in enumerate((before, attached, after_stop), start=1):
+    for number, sample in zip((1, 2, after_sequence), (before, attached, after_stop), strict=True):
         validate_attach_sample(sample, number, incarnation)
         state = sample.get("debuggerAttached")
         require(type(state) is bool, "The owned process did not report its managed debugger state")
@@ -2145,6 +2173,195 @@ async def sample_sibling(directory: Path, number: int, incarnation: tuple[int, f
     validate_attach_sample(reading, number, incarnation)
     require(live(*incarnation) is not None, "The fixture exited before sample verification")
     return reading
+
+
+def retry_stat(value: os.stat_result) -> dict[str, int]:
+    return {"device": value.st_dev, "inode": value.st_ino, "uid": value.st_uid,
+            "mode": value.st_mode, "links": value.st_nlink}
+
+
+def require_retry_snapshot(resources: dict, phase: str) -> None:
+    before, current = resources["beforeStop"], resources[phase]
+    uid = resources["uid"]
+    ticks = resources["kernelStartTicks"]
+    require(type(uid) is int and uid >= 0 and type(ticks) is int and ticks > 0,
+            "Invalid Linux retry UID or target kernel birth")
+    prefix = f"clr-debug-pipe-{resources['targetPid']}-{ticks}"
+    names = {prefix + "-in", prefix + "-out"}
+
+    def real_inode(info):
+        return (type(info["device"]) is int and info["device"] >= 0 and
+                type(info["inode"]) is int and info["inode"] > 0)
+
+    require(set(before["originals"]) == names == set(current["originals"]),
+            "Retry must observe both original target CLR FIFO names")
+    initial = phase == "beforeStop"
+    retried = phase == "afterRetry"
+    marker_removed = phase in ("beforeRetry", "afterRetry")
+    for name in names:
+        original = before["originals"][name]
+        require(real_inode(original) and original["device"] == before["lease"]["device"] and
+                original["uid"] == uid and original["mode"] in (stat.S_IFIFO | 0o600, stat.S_IFIFO | 0o700) and
+                original["links"] == 2 and current["originals"][name] == {**original, "links": 2 if initial else 1},
+                "Original CLR FIFO identity or 2-to-1 link count changed")
+    require(len({(item["device"], item["inode"]) for item in before["originals"].values()}) == 2,
+            "Both original CLR FIFOs identify the same inode")
+    require(current["leased"] == (before["originals"] if initial else {}),
+            "Private CLR lease did not alias the originals or was not removed")
+    require(current["adapterLive"] is initial, "Exact stock adapter did not exit before the retry")
+    for key, removed in (("stage", retried), ("lease", not initial)):
+        pinned = before[key]
+        require(real_inode(pinned) and pinned["uid"] == uid and pinned["mode"] == stat.S_IFDIR | 0o700 and
+                pinned["links"] in (1, 2) and current[key] == {**pinned, "links": 0 if removed else pinned["links"]},
+                f"Pinned private {key} has the wrong identity or removal state")
+    marker = before["marker"]
+    require(real_inode(marker) and marker["uid"] == uid and marker["mode"] == stat.S_IFREG | 0o600 and
+            marker["size"] == 0 and
+            marker["links"] == 1 and marker["device"] == before["stage"]["device"] and
+            current["marker"] == {**marker, "links": 0 if marker_removed else 1},
+            "The exact bounded marker did not persist until observer removal")
+    entries = current["stageEntries"]
+    require((ATTACH_RETRY_MARKER in entries and "netcoredbg" in entries) if initial else
+            entries == ([] if marker_removed else [ATTACH_RETRY_MARKER]),
+            "The pinned stock stage did not retain only the marker until retry")
+
+
+async def linux_attach_retry(
+    inputs: Inputs, peer: Peer, owned: Owned, adapter: dict, incarnation: tuple[int, float],
+    temporary: Path, directory: Path, stages: dict[str, Any], result: dict[str, Any],
+) -> tuple[bool, dict]:
+    adapter_id = adapter["pid"], adapter["birth"]
+    image = Path(adapter["image"])
+    stage = image.parent
+    require(stage.parent == Path("/tmp") and re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", stage.name) is not None,
+            "The verified stock executable is not in its private stage")
+    process = need(live(*adapter_id), "The exact stock adapter is no longer live")
+    require(owned.ancestry(adapter_id) and Path(process.exe()) == image and peer.mux_session == MUX_OWNER,
+            "Cannot bind the stage to the original owned adapter and MCP session")
+    env = process.environ()
+    lease = Path(need(env.get("TMPDIR"), "The owned stock adapter has no CLR FIFO lease"))
+    require(lease.parent == temporary and re.fullmatch(r"netcoredbg-clr-[0-9a-f]{32}", lease.name) is not None,
+            "The stock adapter is not using the fixture's exact private CLR lease")
+    pid = incarnation[0]
+    target_stat = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii")
+    # Fields following the parenthesized command begin at field 3. Field 22 is kernel start time.
+    ticks = int(target_stat.rsplit(")", 1)[1].split()[19])
+    require(ticks > 0 and live(*incarnation) is not None, "The exact fixture vanished during kernel birth sampling")
+    fifo_names = [f"clr-debug-pipe-{pid}-{ticks}-{direction}" for direction in ("in", "out")]
+    uid = os.geteuid()
+    retry = result["retainedRetry"] = {}
+    resources = retry["resources"] = {"adapter": adapter, "targetPid": pid, "kernelStartTicks": ticks,
+                                       "uid": uid, "stagePath": str(stage), "leasePath": str(lease)}
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    async def stop(key, session):
+        request = retry[key] = await peer.begin_tool("stop_debug", {}, mux_session=session)
+        await peer.await_response(request)
+        return mux_reply(peer.frames, request, "stop_debug", {}, session)
+
+    with ExitStack() as stack:
+        def pin(path, *, parent=None, private=True):
+            handle = os.open(path, flags, dir_fd=parent)
+            stack.callback(os.close, handle)
+            entry = os.fstat(handle)
+            expected = (uid, 0o700) if private else (0, 0o1777)
+            require((entry.st_uid, stat.S_IMODE(entry.st_mode)) == expected,
+                    "Retry refused to use a directory without its expected owner-only or sticky mode")
+            return handle
+
+        temp_handle = pin(temporary)
+        lease_handle = pin(lease.name, parent=temp_handle)
+        shared_handle = pin(stage.parent, private=False)
+        stage_handle = pin(stage.name, parent=shared_handle)
+        exe = os.open(image.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=stage_handle)
+        with os.fdopen(exe, "rb") as stream:
+            executable = os.fstat(exe)
+            running = (Path("/proc") / str(adapter_id[0]) / "exe").stat()
+            require(stat.S_ISREG(executable.st_mode) and executable.st_uid == uid and executable.st_nlink == 1 and
+                    os.path.samestat(executable, running) and live(*adapter_id) is not None and owned.ancestry(adapter_id),
+                    "Pinned stage executable does not identify the original live stock adapter")
+            resources["adapterSha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(resources["adapterSha256"] == sha256(inputs.debugger), "Pinned executable bytes differ from the stock adapter")
+
+        def verify_entry(parent, name, handle, *, removed=False):
+            pinned = os.fstat(handle)
+            try:
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                require(removed and pinned.st_nlink == 0, "Pinned retry resource disappeared before removal")
+            else:
+                require(not removed and os.path.samestat(current, pinned), "Pinned retry entry was replaced or survived removal")
+            return pinned
+
+        verify_entry(shared_handle, stage.name, stage_handle)
+        marker = os.open(ATTACH_RETRY_MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=stage_handle)
+        stack.callback(os.close, marker)
+        marker_present = True
+
+        def remove_marker():
+            verify_entry(stage_handle, ATTACH_RETRY_MARKER, marker)
+            os.unlink(ATTACH_RETRY_MARKER, dir_fd=stage_handle)
+
+        def snapshot(phase):
+            initial = phase == "beforeStop"
+            final = phase == "afterRetry"
+            pinned_marker = verify_entry(stage_handle, ATTACH_RETRY_MARKER, marker,
+                                         removed=phase in ("beforeRetry", "afterRetry"))
+            lease_stat = verify_entry(temp_handle, lease.name, lease_handle, removed=not initial)
+            stage_stat = verify_entry(shared_handle, stage.name, stage_handle, removed=final)
+            require(live(*incarnation) is not None and live(*owned.anchor) is not None,
+                    "The independently owned fixture or original MCP peer exited during retry sampling")
+            owned.sample()
+            resources[phase] = {
+                "stage": retry_stat(stage_stat), "lease": retry_stat(lease_stat),
+                "stageEntries": [] if final else sorted(os.listdir(stage_handle)),
+                "marker": {**retry_stat(pinned_marker), "size": pinned_marker.st_size},
+                "originals": {name: retry_stat(os.stat(name, dir_fd=temp_handle, follow_symlinks=False))
+                              for name in fifo_names},
+                "leased": {name: retry_stat(os.stat(name, dir_fd=lease_handle, follow_symlinks=False))
+                           for name in os.listdir(lease_handle)} if initial else {},
+                "adapterLive": live(*adapter_id) is not None,
+            }
+            require_retry_snapshot(resources, phase)
+            require(not any(row["role"] == "adapter" or Path(row["image"]).name == image.name
+                            for key, row in owned.known.items() if key != adapter_id),
+                    "A second adapter was observed in the original MCP peer's process tree")
+
+        try:
+            snapshot("beforeStop")
+            ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor), ports.owner("adapter", adapter),
+                        ports.owner("external", incarnation)], owned, live)
+            custody = stages["portCustody"]
+            failure = await stop("failedStopRequestId", MUX_OWNER)
+            retry["failedStopReply"] = failure[1]
+            require(refusal_of(*failure) == ATTACH_RETAINED_ERROR and state_event(failure[1]) == "unknown",
+                    "The blocked stage removal did not retain the original attach owner")
+            snapshot("afterFailure")
+            ports.snapshot(custody, "afterFailedStop", live)
+            retry["afterFailedStop"] = await sample_sibling(directory, 3, incarnation)
+            require(managed_attachment_transition(result["before"], result["duringAttach"], retry["afterFailedStop"],
+                                                   incarnation) == "observed-detached",
+                    "The original fixture did not prove CLR detach before the cleanup retry")
+            foreign = await stop("foreignStopRequestId", MUX_OTHER)
+            retry["foreignStopReply"] = foreign[1]
+            require_mux_refusal("stop_debug", foreign[1], MUX_OWNER)
+            snapshot("afterForeign")
+            remove_marker()
+            marker_present = False
+            snapshot("beforeRetry")
+            custody["retryRequestId"] = peer.next_id
+            stopped = await stop("retryRequestId", MUX_OWNER)
+            result["stopReply"] = stopped[1]
+            snapshot("afterRetry")
+            result["afterPassiveStop"] = await sample_sibling(directory, 4, incarnation)
+            return stopped
+        finally:
+            try:
+                if marker_present:
+                    remove_marker()
+            finally:
+                write_evidence(directory, ATTACH_RETRY_WITNESS, resources)
 
 
 async def attach_sibling(
@@ -2214,16 +2431,22 @@ async def attach_sibling(
             require(refusal_of(*terminate) == "Cannot terminate an externally owned process. Use stop_debug for passive detach.",
                     "External target accepted terminate_debug or returned the wrong refusal")
         result["route"] = "attached"
-        try:
+        if before_children is not None:
             result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
-            ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor),
-                        ports.owner("adapter", adapters[0]), ports.owner("external", incarnation)], owned, live)
-        finally:
-            stopped = await peer.call("stop_debug", {})
-            result["stopReply"] = stopped[1]
-        result["afterPassiveStop"] = await sample_sibling(directory, 3, incarnation)
+            stopped = await linux_attach_retry(inputs, peer, owned, adapters[0], incarnation,
+                                               temporary, directory, stages, result)
+        else:
+            try:
+                result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
+                ports.begin(stages, peer.next_id, [ports.owner("peer", owned.anchor),
+                            ports.owner("adapter", adapters[0]), ports.owner("external", incarnation)], owned, live)
+            finally:
+                stopped = await peer.call("stop_debug", {})
+                result["stopReply"] = stopped[1]
+            result["afterPassiveStop"] = await sample_sibling(directory, 3, incarnation)
         result["managedTransition"] = managed_attachment_transition(
-            result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation)
+            result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation,
+            after_sequence=4 if before_children is not None else 3)
         result["stateAfterStop"] = await state_body(peer)
         result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
         result["remainingAttachScratch"] = (sorted(entry.name for entry in temporary.iterdir()
@@ -2606,7 +2829,7 @@ def mux_reply(
     require(reply.get("jsonrpc") == "2.0" and "error" not in reply and
             isinstance(reply.get("result"), dict),
             f"{tool} request {request_id} did not return a tool result: {reply}")
-    return tool_payload(tool, reply["result"])
+    return tool_payload(tool, reply["result"], launch_generation=requested_generation(tool, arguments))
 
 
 def require_mux_refusal(tool: str, body: dict, owner: str) -> str:
@@ -2921,7 +3144,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     process = await spawn(inputs.entry, peer_arguments, project, env)
     owned = Owned.anchor_at(process.pid, inputs.entry,
                             shim.debugger if shim is not None else inputs.debugger, program)
-    peer = Peer(process, frames, mux_session=MUX_OWNER if inputs.journey == "mux" else None)
+    mux = inputs.journey == "mux" or (inputs.journey == "attach" and inputs.platform == "linux-x64" and inputs.peer == "native")
+    peer = Peer(process, frames, mux_session=MUX_OWNER if mux else None)
     outcome: dict[str, Any] | None = None
     failure: BaseException | None = None
     spoken: dict[str, Any] | None = None

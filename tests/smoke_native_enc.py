@@ -394,7 +394,8 @@ async def run(candidate: Path, check: Callable[..., None]) -> None:
         edit_line = unique_line("iteration = unchecked(iteration + 1);")
         break_line = unique_line("if (iteration % 20 == 0)")
         env = os.environ.copy()
-        for key in ("NETCOREDBG_PROJECT_ROOT", "MCP_PROJECT_ROOT"):
+        for key in ("NETCOREDBG_PROJECT_ROOT", "MCP_PROJECT_ROOT", "NCD037_ATTACH_ORACLE_DIR",
+                    "NCD037_HYGIENE_ORACLE_DIR", "NCD_INSTALL_ENTRY_RECEIPT"):
             env.pop(key, None)
         env.update(
             NETCOREDBG_PATH=str(Path(debugger).resolve()),

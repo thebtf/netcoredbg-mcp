@@ -208,6 +208,41 @@ def test_socket_census_binds_active_lifetimes_after_pid_reuse(tmp_path):
                   json.loads((raw / "frames.json").read_bytes()))
 
 
+@pytest.mark.parametrize("mutation", [None, "census-at-retry", "retry-by-foreign", "reply-after-retry", "lost-failure-census"])
+def test_attach_custody_brackets_first_owner_stop_and_distinct_retry(tmp_path, mutation):
+    _archive(tmp_path, {"platform": "linux-x64"})
+    raw = tmp_path / "scopes" / "attach" / "raw" / "candidate"
+    cleanup = json.loads((raw / "cleanup.json").read_bytes())
+    stages = cleanup["stages"]
+    record = stages["portCustody"]
+    record.update(retryRequestId=7, afterFailedStop=record["afterStop"])
+    stages["attach"]["retainedRetry"] = {"failedStopRequestId": 5, "foreignStopRequestId": 6, "retryRequestId": 7}
+    frames = []
+    for request, name, owner in ((4, "attach_debug", "agent-A"), (5, "stop_debug", "agent-A"),
+                                 (6, "stop_debug", "agent-B"), (7, "stop_debug", "agent-A")):
+        frames.extend([{"direction": "sent", "jsonrpc": "2.0", "id": request, "method": "tools/call",
+                        "params": {"name": name, "arguments": {}, "_meta": {"muxSessionId": owner}}},
+                       {"direction": "received", "jsonrpc": "2.0", "id": request, "result": {}}])
+    if mutation == "census-at-retry":
+        record["stopRequestId"] = 7
+    elif mutation == "retry-by-foreign":
+        frames[6]["params"]["_meta"]["muxSessionId"] = "agent-B"
+    elif mutation == "reply-after-retry":
+        frames[3], frames[7] = frames[7], frames[3]
+    elif mutation == "lost-failure-census":
+        record["afterFailedStop"] = []
+
+    def verify():
+        verify_record(record, "attach", stages, cleanup["peerIdentity"], cleanup["observedProcesses"],
+                      cleanup["eof"], cleanup["remaining"], frames)
+
+    if mutation is None:
+        verify()
+    else:
+        with pytest.raises(ValueError, match="shutdown|retry|afterFailedStop"):
+            verify()
+
+
 def test_socket_claim_cannot_omit_the_actual_mcp_interpreter(tmp_path):
     identity = {"platform": "windows-x64"}
     _archive(tmp_path, identity, "missing-real-server")

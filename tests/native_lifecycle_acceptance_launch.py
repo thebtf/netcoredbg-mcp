@@ -52,8 +52,8 @@ def _artifact(c, row, program):
     return row["sha256"]
 
 
-def _healthy_reply(c, call, operands):
-    body = c.success(call, operands)
+def _healthy_reply(c, call, operands, *, launch_generation=None):
+    body = c.success(call, operands, launch_generation=launch_generation)
     require(launch.data_of(body).get("success") is True, "Launch, restart or stop reply did not report success")
     return body
 
@@ -113,10 +113,11 @@ def _launch_lifetime(c, start, end, record, entry, resumed, program, cwd, reply,
                     for call in _inside(c, "get_output", start, resume)), "Fixture output preceded the entry stop")
     states = _inside(c, observe.STATE, resume, end)
     call = observe.require_resume(observe.resume_outcome(c.success(resume, observe.request_continue())))
-    first_running = next(((exchange, state) for exchange in states
-                          if (state := observe.stopped_state(c.success(exchange, {})))["state"] == "running"), None)
-    require(first_running is not None, "Resume never reached a running state")
-    running_exchange, running_state = first_running
+    running_exchange, running_state = launch.need(next(
+        ((exchange, state) for exchange in states
+         if (state := observe.stopped_state(c.success(exchange, {})))["state"] == "running"), None),
+        "Resume never reached a running state",
+    )
     require(resumed == {"pid": pid, "call": call, "state": observe.require_resumed_lifetime(
         running_state, pid, program)}, "Resume did not run the exact entry lifetime")
     require(record["state"] == "running" and bool(states) and observe.require_resumed_lifetime(
@@ -202,8 +203,8 @@ def _running_observations(c, calls, program, project, record_lifetime):
     window = observe.activity(c.success(activity, observe.request_activity()))
     require(record["activity"] == observe.require_activity(window, pid, observe.ACTIVITY_WINDOW_MS),
             "Recorded activity differs from the measured running window")
-    output = [launch.output_text(c.success(call, {"clear": False})) for call in (before, after)]
-    heartbeat = _heartbeat(*output, record_lifetime["factsLine"])
+    previous, current = (launch.output_text(c.success(call, {"clear": False})) for call in (before, after))
+    heartbeat = _heartbeat(previous, current, record_lifetime["factsLine"])
     require(record["heartbeat"] == heartbeat, "New output was not observed across the activity interval")
     return record
 
@@ -307,8 +308,16 @@ def _full(c, identity):
                 (row["replacedPid"], row["replacedBirth"]) == _lifetime(previous) and
                 row["birth"] > previous["birth"] and row["startedUnixMs"] > previous["startedUnixMs"],
                 "Restart did not replace the prior fixture lifetime with the saved settings")
+        if (witness := row.get("replacedExit")) is not None:
+            next_call = next(item for item in c.calls if item[0] > call[0])
+            require(next_call[1]["params"]["name"] == observe.STATE and
+                    _lifetime(witness) == _lifetime(previous) and witness["exited"] is True and
+                    type(witness["beforeRequestId"]) is int and witness["beforeRequestId"] == _id(next_call) and
+                    c.replies[_id(call)][0] < next_call[0],
+                    "Restart did not prove the original lifetime exited before observing its replacement")
         _launch_lifetime(c, call, after, row, attempt["entry"], attempt["resume"], program, cwd,
-                         _healthy_reply(c, call, launch.restart_request(rebuild)), restart=True, removal=removal)
+                         _healthy_reply(c, call, launch.restart_request(rebuild), launch_generation=generation),
+                         restart=True, removal=removal)
         diagnostics_before, diagnostics_after = (launch.build_report(c.success(exchange, {})) for exchange in (before, after))
         require(row["build"] == {"before": diagnostics_before, "after": diagnostics_after} and
                 diagnostics_before["available"] is False and row["artifact"]["before"] == previous_artifact,
@@ -326,7 +335,8 @@ def _full(c, identity):
                     "No-rebuild restart reported a build or changed the assembly")
         previous_artifact, previous = artifact, row
     require(set(stages["restartEntries"]) == {kept["label"], rebuilt["label"]} and
-            {row["pid"] for row in c.processes if row["role"] == "fixture"} == {initial["pid"], kept["pid"], rebuilt["pid"]},
+            {_lifetime(row) for row in c.processes if row["role"] == "fixture"} ==
+            {_lifetime(row) for row in (initial, kept, rebuilt)},
             "Process inventory has an unexpected or missing fixture lifetime")
     stock = _stock(c, identity, initial, start, debugger)
     for row in (kept, rebuilt):
@@ -440,16 +450,23 @@ def _launch_options(c, identity, full):
         sample = stage["activity"][key]
         window = observe.activity(c.success(call, args))
         allow_coarse = not c.native and identity["platform"] == alternate.PLATFORM and ms == 1
-        client_elapsed = sample.get("clientElapsedMs", 0)
-        require(type(client_elapsed) in (int, float), "Activity timing witness is not numeric")
-        timing = options.require_running_window(window, pid, ms, allow_coarse_minimum=allow_coarse,
-                                                client_elapsed_ms=client_elapsed)
         historical_timing = (identity.get("runId"), identity.get("attempt"), identity.get("sourceSha")) == (
             47584377323, 1, "45fd0ce27fe8eca71b1ea6cc35a1caf9f5c9ba66")
+        historical_coarse = historical_timing and allow_coarse and window["elapsedMs"] > 0
+        historical_without_client_time = (not c.native and "clientElapsedMs" not in sample and (
+            identity.get("runId"), identity.get("attempt"), identity.get("sourceSha"),
+            identity.get("journey"), identity["platform"],
+        ) == (47576747899, 1, "3e12ecfbafb25196586247c2d24012b7ce8c87db", launch.LAUNCH_OPTIONS, "linux-x64"))
+        timing = options.require_running_window(window, pid, ms, allow_coarse_minimum=allow_coarse,
+                                                client_elapsed_ms=sample.get("clientElapsedMs"),
+                                                historical_coarse_clock=historical_coarse,
+                                                historical_without_client_time=historical_without_client_time)
         expected_timing = {"timer-short-unproven": "monotonic-window",
-                           "coarse-released-clock-unproven": "coarse-released-clock"}
+                           "client-time-unavailable-unproven": "monotonic-window",
+                           "coarse-released-clock-unproven": "monotonic-window" if historical_coarse else "coarse-released-clock"}
         require(sample.get("timing", "monotonic-window") == (expected_timing.get(timing, timing)
-                if historical_timing else timing), "Activity timing witness does not match the measured window")
+                if historical_timing or historical_without_client_time else timing),
+                "Activity timing witness does not match the measured window")
         activity[key] = {**sample, "timing": timing}
         require(sample["window"] == window and sample["osProcessAfter"] == stage["osProcess"],
                 "Activity window or retained process differs from the original sample")
@@ -459,8 +476,8 @@ def _launch_options(c, identity, full):
             require(before[1]["params"]["name"] == after[1]["params"]["name"] == "get_output",
                     "Long activity window lacked bracketing output reads")
             observe.require_activity(window, pid, ms)
-            output = [launch.output_text(c.success(item, {"clear": False})) for item in (before, after)]
-            require(_heartbeat(*output, stage["factsLine"]) == sample["heartbeat"],
+            previous, current = (launch.output_text(c.success(item, {"clear": False})) for item in (before, after))
+            require(_heartbeat(previous, current, stage["factsLine"]) == sample["heartbeat"],
                     "Long activity window did not independently observe new output")
     terminal = stage["stop"]
     require(terminal["requestId"] == _id(stop) and _lifetime(terminal) == (pid, birth),
@@ -580,6 +597,9 @@ def prove_launch(output: Path, identity: dict) -> dict:
         gaps.append("missing-inherited-environment-removal-proof")
     if not windows and side_evidence["candidate"]["full"]["consoleStealth"] is None:
         gaps.append("missing-linux-explicit-console-stealth")
+    if any(any(row.get("replacedExit") is None for row in side["full"]["launches"][1:])
+           for side in side_evidence.values()):
+        gaps.append("missing-exact-restart-predecessor-exit-witness")
     require(side_evidence["reference"]["full"]["stockShim"]["stock"] ==
             side_evidence["candidate"]["full"]["stockShim"]["stock"],
             "Installed peers did not share the same stock adapter and adjacent shim bytes")

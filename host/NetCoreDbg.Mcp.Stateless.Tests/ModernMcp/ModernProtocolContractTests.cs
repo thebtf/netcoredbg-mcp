@@ -80,7 +80,7 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public async Task LegacyCompat_Attach_TerminateFallbackRetainsOwnerUntilOwnedTargetExits()
+    public async Task LegacyCompat_Attach_TerminateRefusalRetainsOwnerUntilExternalTargetExits()
     {
         if (!OperatingSystem.IsWindows()) return;
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -94,17 +94,14 @@ public sealed class ModernProtocolContractTests
             var attached = await LegacyConsoleCallAsync(driver, "attach_debug", new JsonObject { ["process_id"] = target.Id }, owner);
             Assert.True(attached["data"]?["success"]?.GetValue<bool>());
             var before = (await driver.ReadNativeActionsAsync()).Count;
-            var fallback = await LegacyConsoleCallAsync(driver, "terminate_debug", new JsonObject(), owner, TimeSpan.FromSeconds(15));
-            Assert.Contains("unconfirmed", fallback["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            var refused = await LegacyConsoleCallAsync(driver, "terminate_debug", new JsonObject(), owner);
+            Assert.Equal("Cannot terminate an externally owned process. Use stop_debug for passive detach.",
+                refused["error"]?.GetValue<string>());
             Assert.False(target.HasExited);
             var denied = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), other);
             Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
             var actions = (await driver.ReadNativeActionsAsync()).Skip(before).Where(static item => item.Kind == "request").ToArray();
-            Assert.DoesNotContain(actions, static item => item.Command == "terminate");
-            var disconnects = actions.Where(static item => item.Command == "disconnect").ToArray();
-            Assert.True(disconnects.Length <= 1);
-            if (disconnects.Length == 1)
-                Assert.False(JsonNode.Parse(disconnects[0].Detail!)?["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
+            Assert.DoesNotContain(actions, static item => item.Command is "terminate" or "disconnect");
             await FixtureProcess.StopOwnedTargetAsync(target);
             _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
             Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());

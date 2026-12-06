@@ -438,15 +438,14 @@ def require_no_input(rows):
     )
 
 
-async def positive_tools(wire, samples, original_dir, original, target, candidate, workspace, hd):
+async def positive_tools(wire, samples, original_dir, original, target, candidate, workspace, hd, *, settled):
     selector = {"automation_id": "HostedStealthWitness"}
     pointer = {"automation_id": "HostedStealthAbsentHoverControl"}
-    start = len(samples.rows)
     samples.take("before-stealth-hover")
     hover = await call(wire, "ui_hover", pointer)
     require(hover_refusal(hover), f"hover did not return the stealth refusal: {hover.envelope}")
     samples.take("after-stealth-hover")
-    require_quiet(samples.rows, start, original)
+    require_quiet(samples.rows, settled, original)
 
     start = len(samples.rows)
     samples.take("before-png")
@@ -477,9 +476,9 @@ async def positive_tools(wire, samples, original_dir, original, target, candidat
         "coveredTargetSize": size,
     }
     if not candidate:
+        require_quiet(samples.rows, settled, original)
         return facts
 
-    start = len(samples.rows)
     signal(original_dir, "foreground-guard.begin")
     try:
         guard = await sample_fixture(original_dir)
@@ -507,7 +506,7 @@ async def positive_tools(wire, samples, original_dir, original, target, candidat
             "original fixture did not retain keyboard focus while locked",
         )
         samples.take("after-guarded-denial")
-        require_quiet(samples.rows, start, original)
+        require_quiet(samples.rows, settled, original)
     finally:
         signal(original_dir, "foreground-guard.end")
         released = await sample_fixture(original_dir)
@@ -516,7 +515,7 @@ async def positive_tools(wire, samples, original_dir, original, target, candidat
         )
 
     before = samples.take("before-explicit-activation")
-    require_quiet(samples.rows, start, original)
+    require_quiet(samples.rows, settled, original)
     activated = await call(wire, "ui_bring_to_front", {})
     after = samples.take("after-explicit-activation")
     require(
@@ -674,6 +673,7 @@ async def launch(
     await asyncio.sleep(max(0, settle_at - time.monotonic()))
     state = await call(wire, "get_debug_state", {})
     require(state_pid(state) == target["pid"], "public DAP state names a different debuggee")
+    settled = len(samples.rows)
     samples.take("after-restore-window")
     if case == "positive":
         path = require_settled_restore(samples.rows, start, original, target, shown["utcTicks"])[:3]
@@ -693,6 +693,7 @@ async def launch(
             candidate,
             target_dir.parent,
             hd,
+            settled=settled,
         )
     else:
         ending = samples.rows[release_index:]

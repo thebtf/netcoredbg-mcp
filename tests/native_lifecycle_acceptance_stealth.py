@@ -33,6 +33,7 @@ CASES = ("positive", "foreign", "destination")
 ROLES = ("original", "foreign", "target")
 IDENTITY = ("sourceSha", "hostSha256", "wheelSha256", "referenceEntrySha256", "runId", "attempt", "jobId")
 HISTORICAL = ("1631189281f46e5d08c70f897735df0e48e9ea7d", 47575296081, 1, 145847133473)
+LEGACY_CUSTODY = {HISTORICAL, ("9e181d34d10df3af30f82c67173ba16aaef9e1ef", 47589643109, 1, 145892744855)}
 OLD_FAILURE = "ObservationError: invalid PNG result"
 UNIX_EPOCH_TICKS = 621355968000000000
 HOVER = {"automation_id": "HostedStealthAbsentHoverControl"}
@@ -152,7 +153,7 @@ def owned_window(window):
     return window
 
 
-def check_custody(rows, fixtures, candidate, old_failure, workspace, program):
+def check_custody(rows, fixtures, candidate, old_failure, workspace, program, *, legacy_paths):
     require(set(rows) == {"peer", "original", "foreign"} and all(map(exited_cleanly, rows.values())),
             "Stealth custody did not settle naturally to zero survivors")
     for custody in rows.values():
@@ -194,13 +195,28 @@ def check_custody(rows, fixtures, candidate, old_failure, workspace, program):
                 f"Process custody disagrees with the observed {role} birth")
         lifetimes.append((pid, ready["birthUtcTicks"]))
     target_pid = lifetimes[-1][0]
-    parent = inventories["peer"][target_pid]["parent"]
-    ancestors = set()
     indexed = inventories["peer"]
+    child = indexed[target_pid]
+    parent = child["parent"]
+    ancestors = set()
+    stock_ancestors = []
     while parent in indexed and parent not in ancestors and parent != peer["pid"]:
+        ancestor = indexed[parent]
+        require(type(ancestor["birth"]) in (int, float) and 0 < ancestor["birth"] <= child["birth"],
+                "Process custody ancestry has an incompatible birth")
         ancestors.add(parent)
-        parent = indexed[parent]["parent"]
-    require(parent == peer["pid"] and any(indexed[pid]["image"].lower() == stock.name for pid in ancestors)
+        if ancestor["image"].lower() == stock.name:
+            stock_ancestors.append(ancestor)
+        child = ancestor
+        parent = child["parent"]
+    stock_observed = any(isinstance(row.get("imagePath"), str) and PureWindowsPath(row["imagePath"]) == stock
+                         for row in stock_ancestors)
+    if legacy_paths and all("imagePath" not in row for row in indexed.values()):
+        # Older captures retained the two projections of the same exe() observation separately.
+        stock_observed = (len(stock_ancestors) == 1
+                          and sum(row["image"].lower() == stock.name for row in indexed.values()) == 1
+                          and {path for path in images if path.name.lower() == stock.name} == {stock})
+    require(parent == peer["pid"] and stock_observed
             and len({*(pid for pid, _ in lifetimes), peer["pid"]}) == 4,
             "Target is not a separate owned lifetime under the installed stock adapter")
     return [*lifetimes, (peer["pid"], indexed[peer["pid"]]["birth"])], peer["pid"]
@@ -303,8 +319,9 @@ def prove_cell(directory, label, case, proof, historical, identity):
 
     fixtures = {role: fixture_log(directory / f"{label}-{role}-fixture.jsonl", role,
                                   not historical or role != "target") for role in ROLES}
+    legacy_paths = tuple(identity[key] for key in ("sourceSha", "runId", "attempt", "jobId")) in LEGACY_CUSTODY
     lifetimes, peer_pid = check_custody(read_json(directory / f"{label}-custody.json"), fixtures,
-                                         candidate, historical, workspace, program)
+                                       candidate, historical, workspace, program, legacy_paths=legacy_paths)
     foreground = f"{label}-foreground.json"
     rows = read_json(directory / foreground)
     require(rows and all(positive_int(row["monotonicNs"]) and positive_int(row["utcTicks"]) for row in rows)
@@ -439,15 +456,23 @@ def prove_cell(directory, label, case, proof, historical, identity):
             left, right = map(stage, (before_stage, after_stage))
             require(settled < left < right and rows[left]["monotonicNs"] <= first[1] <= last[2] <= rows[right]["monotonicNs"],
                     "Independent foreground bracket does not enclose the raw request")
-            return rows[left:right + 1]
+            return left, right
 
-        require_quiet(bracket("before-stealth-hover", "after-stealth-hover", hover, hover), 0, original)
-        png_bracket = require_quiet(bracket("before-png", "after-png", find, screenshot), 0, original)
+        _, hover_end = bracket("before-stealth-hover", "after-stealth-hover", hover, hover)
+        png_start, png_end = bracket("before-png", "after-png", find, screenshot)
+        require(hover_end < png_start, "Stealth hover did not finish before PNG capture")
+        png_bracket = [rows[png_start], rows[png_end]]
         require(historical or png_bracket == proof["pngBracket"], "PNG receipt replays a different foreground bracket")
         controls["png"] = screenshot_proof(screenshot, proof, target, candidate, workspace,
                                            directory / "reference-positive-hd.png", historical)
         if candidate:
             denial, retained, activation, later = calls[5:9]
+            guard_start, guard_end = bracket("before-guarded-denial", "after-guarded-denial", denial, retained)
+            activation_start, activation_end = bracket("before-explicit-activation", "after-explicit-activation",
+                                                     activation, activation)
+            require(png_end < guard_start < guard_end < activation_start,
+                    "PNG capture and guarded denial must finish before explicit activation")
+            require_quiet(rows[settled:activation_start + 1], 0, original)
             anchors.update(denialRequest=denial, retainedStealthRequest=retained,
                            activationRequest=activation, postStealthHoverRequest=later)
             check_activation(denial, target, original, activated=False)
@@ -455,11 +480,8 @@ def prove_cell(directory, label, case, proof, historical, identity):
             require(hover_refusal(retained[0]) and not hover_refusal(later[0])
                     and "not supported" in (later[0].error or "").lower(),
                     "Raw hover outcomes do not distinguish denied and successful activation")
-            guarded = bracket("before-guarded-denial", "after-guarded-denial", denial, retained)
-            active = bracket("before-explicit-activation", "after-explicit-activation", activation, activation)
-            require_quiet(rows[rows.index(guarded[0]):rows.index(active[0]) + 1], 0, original)
-            require(matches(active[0], original) and matches(active[-1], target)
-                    and [active[0], active[-1]] == proof["activationBracket"],
+            require(matches(rows[activation_end], target)
+                    and [rows[activation_start], rows[activation_end]] == proof["activationBracket"],
                     "Explicit activation did not independently move foreground to the same target")
             guard = [row for row in fixtures["original"] if row["stage"] == "sample" and row["guard"]
                      and row["guard"]["state"] in ("locked", "released")][:3]
@@ -467,11 +489,13 @@ def prove_cell(directory, label, case, proof, historical, identity):
                     and all(in_foreground(row, original) for row in guard)
                     and positive_int(guard[0]["guard"]["keyboardHwnd"])
                     and guard[0]["guard"]["keyboardHwnd"] == guard[1]["guard"]["keyboardHwnd"]
-                    and png_bracket[-1]["utcTicks"] - CLOCK_TICK <= guard[0]["utcTicks"] <= guarded[0]["utcTicks"] + CLOCK_TICK
-                    and guarded[0]["utcTicks"] - CLOCK_TICK <= guard[1]["utcTicks"] <= guarded[-1]["utcTicks"] + CLOCK_TICK
-                    and guarded[-1]["utcTicks"] - CLOCK_TICK <= guard[2]["utcTicks"] <= active[0]["utcTicks"] + CLOCK_TICK,
+                    and rows[png_end]["utcTicks"] - CLOCK_TICK <= guard[0]["utcTicks"] <= rows[guard_start]["utcTicks"] + CLOCK_TICK
+                    and rows[guard_start]["utcTicks"] - CLOCK_TICK <= guard[1]["utcTicks"] <= rows[guard_end]["utcTicks"] + CLOCK_TICK
+                    and rows[guard_end]["utcTicks"] - CLOCK_TICK <= guard[2]["utcTicks"] <= rows[activation_start]["utcTicks"] + CLOCK_TICK,
                     "Independent original foreground lock did not span the denied activation")
             controls["guardFixtureSequences"] = [row["sequence"] for row in guard]
+        else:
+            require_quiet(rows[settled:png_end + 1], 0, original)
     if ended is not None:
         anchors["stopRequest"] = calls[-1]
         def wire_utc(stamp):

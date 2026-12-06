@@ -89,6 +89,15 @@ def test_refused_wire_rejects_missing_or_contradictory_controlled_evidence(tmp_p
         observer.require_refused_wire(held, final, program, tmp_path, "witness", platform=LOCAL_PLATFORM)
 
 
+@pytest.mark.parametrize("event", ["process", "continued", "stopped"])
+def test_refused_wire_rejects_plain_events_showing_the_debuggee_started(tmp_path, event):
+    program = tmp_path / "Console.dll"
+    held, final = transcript(program, tmp_path)
+    final.append({"kind": "event", "event": event})
+    with pytest.raises(ValueError, match="actual debuggee or a completed launch"):
+        observer.require_refused_wire(held, final, program, tmp_path, "witness", platform=LOCAL_PLATFORM)
+
+
 def mcp_result(body, *, wheel=False):
     text = [{"type": "text", "text": json.dumps(body)}]
     result = {"isError": False, "content": text}

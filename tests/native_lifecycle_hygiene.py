@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tests.native_lifecycle_observations import (
-    HEARTBEAT_PREFIX, heartbeat_iterations, require, same_path, stopped_state,
+    HEARTBEAT_PREFIX, heartbeat_candidate, heartbeat_iterations, require, same_path, stopped_state,
 )
 
 if TYPE_CHECKING:
@@ -95,6 +95,11 @@ def _output_text(output: dict[str, Any]) -> str:
 
 def _heartbeat(output: dict[str, Any]) -> int:
     return max(heartbeat_iterations(_output_text(output)), default=0)
+
+
+def advancing_heartbeat(before: str, current: dict[str, Any], threshold: int) -> int | None:
+    candidate = heartbeat_candidate(before, _output_text(current), after_iteration=threshold)
+    return None if candidate is None else int(candidate["sample"].removeprefix(HEARTBEAT_PREFIX))
 
 
 async def observe_explicit_hygiene(
@@ -301,14 +306,9 @@ async def observe_explicit_hygiene(
 
     async def wait_heartbeat():
         while True:
-            text = _output_text(await read("afterOutput", "get_output", {}))
-            require(text.startswith(before_text), "Hygiene fixture output lost the original prefix")
-            fresh = heartbeat_iterations(text, start=len(before_text))
-            require(not fresh or (fresh[0] > before_heartbeat and
-                    all(first < second for first, second in zip(fresh, fresh[1:]))),
-                    "Hygiene fixture heartbeat did not advance")
-            if fresh and fresh[-1] > last_iteration:
-                return fresh[-1]
+            latest = advancing_heartbeat(before_text, await read("afterOutput", "get_output", {}), last_iteration)
+            if latest is not None:
+                return latest
             await asyncio.sleep(0.15)
 
     try:

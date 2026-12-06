@@ -121,7 +121,7 @@ def require_refused_wire(
             require(raw_response.get("message") == expected_message, "The DAP refusal does not match the release code")
     for row in final:
         kind = row.get("kind")
-        event = None
+        event = row.get("event") if kind == "event" else None
         if kind == "wire-event":
             raw_event = json.loads(row["rawPayload"])
             require(isinstance(raw_event, dict) and raw_event.get("type") == "event" and

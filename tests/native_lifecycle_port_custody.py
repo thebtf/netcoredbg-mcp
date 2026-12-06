@@ -81,7 +81,7 @@ def sample(owners, live):
 
 
 def _tracked(record):
-    return {_key(endpoint) for phase in ("beforeStop", "afterStop", "afterEof")
+    return {_key(endpoint) for phase in ("beforeStop", "afterFailedStop", "afterStop", "afterEof")
             for row in record.get(phase, []) for endpoint in row.get("endpoints", [])}
 
 
@@ -162,6 +162,10 @@ def _authorities(scope, stages, anchor, processes, at_shutdown):
         ident = _ident(row)
         _require(ident not in known, "duplicate owned process identity")
         known[ident] = row
+    if scope == "attach" and stage.get("retainedRetry") is not None:
+        _require(not any((row["role"] == "adapter" or row.get("image", "").rsplit("/", 1)[-1] == "netcoredbg") and
+                         ident not in expected["adapter"] for ident, row in known.items()),
+                 "an additional adapter lifetime was observed during retry or peer EOF")
     attached = set().union(*expected.values())
     ready = {_ident(row) for row in at_shutdown}
     _require(anchor["role"] == "peer" and known.get(_ident(anchor)) == anchor and expected["adapter"] and
@@ -196,9 +200,9 @@ def _validate_phase(rows, phase, scope, expected):
         seen.add(ident)
         if row["status"] == "unavailable":
             raise ValueError(f"unavailable {phase} census of {role}: {row['note']}")
-        should_live = phase == "beforeStop" or (phase == "afterStop" and
+        should_live = phase == "beforeStop" or (phase in ("afterFailedStop", "afterStop") and
                       (role == "external" or (role == "peer" and scope != "stop-overlap")))
-        if phase == "afterStop" and role == "helper":
+        if phase in ("afterFailedStop", "afterStop") and role == "helper":
             permitted = ("live", "exited")
         else:
             permitted = ("live",) if should_live else ("exited",)
@@ -226,17 +230,47 @@ def verify_record(record, scope, stages, anchor, processes, eof, remaining, fram
     stops = [frame for frame in frames if frame.get("direction") == "sent" and
              frame.get("method") == "tools/call" and frame["params"]["name"] == SCOPES[scope][1]]
     _require(type(stop_id) is int and stops, "no owner shutdown request")
-    shutdown = stops[0] if scope == "cleanup" else stops[-1]
+    retry = stages["attach"].get("retainedRetry") if scope == "attach" else None
+    shutdown = stops[0] if scope == "cleanup" or retry is not None else stops[-1]
     _require(shutdown["id"] == stop_id and
              shutdown["params"]["arguments"] == ({"force": True} if scope == "cleanup" else {}),
              "pre-stop census does not name the owner shutdown request")
-    if scope != "stop-overlap":
-        replies = [frame for frame in frames[frames.index(shutdown) + 1:]
+
+    def reply_index(request):
+        indexes = [index for index, frame in enumerate(frames)
                    if frame.get("direction") == "received" and type(frame.get("id")) is int and
-                   frame["id"] == stop_id and "method" not in frame and "result" in frame and "error" not in frame]
-        _require(len(replies) == 1, "missing ordered owner shutdown reply")
+                   frame["id"] == request["id"] and "method" not in frame and "result" in frame and "error" not in frame]
+        _require(len(indexes) == 1 and indexes[0] > frames.index(request), "missing ordered owner shutdown reply")
+        return indexes[0]
+
+    phases = ("beforeStop", "afterStop", "afterEof")
+    if retry is not None:
+        first, foreign, last = (retry[key] for key in ("failedStopRequestId", "foreignStopRequestId", "retryRequestId"))
+        _require(all(type(request) is int and request > 0 for request in (first, foreign, last)) and
+                 len({first, foreign, last}) == 3 and [frame["id"] for frame in stops] == [first, foreign, last] and
+                 first == stop_id and last == record["retryRequestId"],
+                 "the first shutdown, foreign refusal and final retry are not distinct ordered requests")
+        attach = [frame for frame in frames if frame.get("direction") == "sent" and
+                  frame.get("method") == "tools/call" and frame["params"]["name"] == "attach_debug"]
+        _require(len(attach) == 1 and reply_index(attach[0]) < frames.index(shutdown), "attach did not precede shutdown")
+        meta = attach[0]["params"].get("_meta")
+        denial_meta = stops[1]["params"].get("_meta")
+        _require(isinstance(meta, dict) and isinstance(meta.get("muxSessionId"), str) and meta["muxSessionId"] and
+                 isinstance(denial_meta, dict) and isinstance(denial_meta.get("muxSessionId"), str) and
+                 denial_meta["muxSessionId"] and denial_meta["muxSessionId"] != meta["muxSessionId"] and
+                 stops[0]["params"].get("_meta") == stops[-1]["params"].get("_meta") == meta and
+                 all(frame["params"]["arguments"] == {} for frame in stops), "shutdown retry mux owner or operands differ")
+        for request, next_request in zip(stops, stops[1:]):
+            _require(reply_index(request) < frames.index(next_request), "shutdown reply crossed the next retry request")
+        reply_index(stops[-1])
+        phases = ("beforeStop", "afterFailedStop", "afterStop", "afterEof")
+    else:
+        _require("retryRequestId" not in record and "afterFailedStop" not in record and
+                 (scope != "attach" or len(stops) == 1), "retry census is missing its retained attach proof")
+        if scope != "stop-overlap":
+            reply_index(shutdown)
     expected = _authorities(scope, stages, anchor, processes, record["ownedAtShutdown"])
-    for phase in ("beforeStop", "afterStop", "afterEof"):
+    for phase in phases:
         _validate_phase(record[phase], phase, scope, expected)
     _require(record["residual"] == {"checked": len(_tracked(record)), "retained": []},
              f"tracked endpoint remained after EOF or could not be checked: {record['residual']}")

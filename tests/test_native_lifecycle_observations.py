@@ -628,6 +628,14 @@ def test_a_running_window_with_output_is_accepted() -> None:
     assert record["deltas"]["outputEvents"] == 2
 
 
+@pytest.mark.parametrize("state", ["stopped", "terminated"])
+def test_a_window_ending_without_running_is_not_full_activity(state) -> None:
+    record = observations.activity(activity_body())
+    record["end"]["state"] = state
+    with pytest.raises(ValueError, match="window ended .*not running"):
+        observations.require_activity(record, 4242, 2500)
+
+
 def test_a_window_shorter_than_requested_is_refused() -> None:
     body = activity_body(window_ms=2500, elapsedMs=2000.0, startedAt=1000.0, endedAt=1002.0)
     with pytest.raises(ValueError, match="too short"):
@@ -723,6 +731,27 @@ def test_a_new_heartbeat_line_proves_the_interval_produced_output() -> None:
         "after": 2,
         "new": 1,
         "sample": "NATIVE_PAUSE_HEARTBEAT iteration=40",
+    }
+
+
+@pytest.mark.parametrize("split_at", [6, -1, -2])
+def test_completing_an_existing_partial_line_proves_new_heartbeat(split_at) -> None:
+    previous = "NATIVE_PAUSE_HEARTBEAT iteration=20\r\n"
+    fresh = "NATIVE_PAUSE_HEARTBEAT iteration=40\r\n"
+    assert observations.require_heartbeat(previous + fresh[:split_at], previous + fresh) == {
+        "before": 1, "after": 2, "new": 1, "sample": "NATIVE_PAUSE_HEARTBEAT iteration=40",
+    }
+
+
+def test_heartbeat_polls_wait_until_progress_crosses_the_observed_trace() -> None:
+    before = "NATIVE_PAUSE_HEARTBEAT iteration=20\nNATIVE_PAUSE_HEART"
+    completed = before + "BEAT iteration=40\n"
+    beyond_trace = completed + "NATIVE_PAUSE_HEARTBEAT iteration=60\n"
+
+    assert observations.heartbeat_candidate(before, before, after_iteration=40) is None
+    assert observations.heartbeat_candidate(before, completed, after_iteration=40) is None
+    assert observations.heartbeat_candidate(before, beyond_trace, after_iteration=40) == {
+        "before": 1, "after": 3, "new": 2, "sample": "NATIVE_PAUSE_HEARTBEAT iteration=60",
     }
 
 

@@ -89,27 +89,64 @@ def activity_window(window_ms: int) -> dict:
 
 def test_one_millisecond_window_does_not_need_a_heartbeat_but_needs_the_same_pid():
     record = activity_window(1)
-    options.require_running_window(record, 42, 1)
+    options.require_running_window(record, 42, 1, client_elapsed_ms=1.5)
     record["end"]["debuggeePid"] = 43
     with pytest.raises(ValueError, match="retained running PID 42"):
-        options.require_running_window(record, 42, 1)
+        options.require_running_window(record, 42, 1, client_elapsed_ms=1.5)
 
 
 @pytest.mark.parametrize(("reported", "requested"), [(2, 1), (999, 1000), (29999, 30000)])
 def test_activity_refuses_a_nearby_window_even_if_its_timing_is_consistent(reported, requested):
     with pytest.raises(ValueError, match=f"Expected exactly {requested} ms"):
-        options.require_running_window(activity_window(reported), 42, requested)
+        options.require_running_window(activity_window(reported), 42, requested, client_elapsed_ms=requested + 1)
 
 
 def test_only_released_minimum_may_report_zero_without_proving_a_duration():
     record = activity_window(1)
-    record.update(endedAt=record["startedAt"], elapsedMs=0)
+    # Released Windows reference in run 47589643109/1.
+    record.update(startedAt=957.343, endedAt=957.343, elapsedMs=0.0)
     with pytest.raises(ValueError, match="do not establish a 1 ms window"):
         options.require_running_window(record, 42, 1, client_elapsed_ms=1.5)
     assert options.require_running_window(
-        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=0.7,
+        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=1.6008,
     ) == "coarse-released-clock-unproven"
     assert record["elapsedMs"] == 0
+
+
+def test_coarse_minimum_rejects_a_round_trip_shorter_than_the_request():
+    record = activity_window(1)
+    record.update(endedAt=record["startedAt"], elapsedMs=0)
+    with pytest.raises(ValueError, match="coarse released observation.*client round trip"):
+        options.require_running_window(record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=0.7)
+
+
+def test_positive_window_cannot_exceed_the_client_round_trip():
+    with pytest.raises(ValueError, match="exceeds the client round trip"):
+        options.require_running_window(activity_window(1000), 42, 1000, client_elapsed_ms=1)
+
+
+def test_historical_positive_coarse_receipt_stays_unproven_without_changing_its_readings():
+    record = activity_window(1)
+    # Released Windows reference in run 47584377323/1.
+    elapsed = 15.99999999996271
+    record.update(startedAt=676.484, endedAt=676.5, elapsedMs=elapsed)
+    with pytest.raises(ValueError, match="exceeds the client round trip"):
+        options.require_running_window(record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=10.6924)
+    assert options.require_running_window(
+        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=10.6924, historical_coarse_clock=True,
+    ) == "coarse-released-clock-unproven"
+    assert record["elapsedMs"] == elapsed
+
+
+@pytest.mark.parametrize(("window", "elapsed", "client_elapsed"), [(1, 16, 0.7), (1, 1000, 10.6924), (1000, 1010, 1000)])
+def test_historical_coarse_receipt_cannot_excuse_other_positive_overruns(window, elapsed, client_elapsed):
+    record = activity_window(window)
+    record.update(endedAt=record["startedAt"] + elapsed / 1000, elapsedMs=elapsed)
+    with pytest.raises(ValueError, match="exceeds the client round trip"):
+        options.require_running_window(
+            record, 42, window, allow_coarse_minimum=True, client_elapsed_ms=client_elapsed,
+            historical_coarse_clock=True,
+        )
 
 
 @pytest.mark.parametrize("window_ms", [1, 1000, 30000])
@@ -117,15 +154,17 @@ def test_a_real_short_measurement_does_not_prove_the_requested_wait(window_ms):
     record = activity_window(window_ms)
     elapsed = window_ms - 0.2441
     record.update(endedAt=record["startedAt"] + elapsed / 1000, elapsedMs=elapsed)
-    assert options.require_running_window(record, 42, window_ms) == "timer-short-unproven"
+    assert options.require_running_window(
+        record, 42, window_ms, client_elapsed_ms=window_ms,
+    ) == "timer-short-unproven"
 
 
 def test_maximum_activity_window_rejects_fabricated_short_timing():
     record = activity_window(30000)
-    options.require_running_window(record, 42, 30000)
+    options.require_running_window(record, 42, 30000, client_elapsed_ms=30001)
     record.update(endedAt=31.0, elapsedMs=1000)
     with pytest.raises(ValueError, match="do not establish a 30000 ms window"):
-        options.require_running_window(record, 42, 30000)
+        options.require_running_window(record, 42, 30000, client_elapsed_ms=30001)
 
 
 def test_retained_fixture_rejects_a_reused_pid(monkeypatch):

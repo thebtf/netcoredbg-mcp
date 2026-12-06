@@ -11,10 +11,11 @@ from xml.etree import ElementTree
 from . import native_lifecycle_startup_failure as startup
 from .native_lifecycle_driver import clean_eof, validate_mux_archive
 from .native_lifecycle_launch import (
-    BIRTH_TOLERANCE_MS, FACTS_PREFIX, adapter_transcript, cleanup_process_scope, data_of,
-    managed_attachment_transition, only_entry, owner_termination_kind, tool_payload, refusal_of,
-    require, require_installed_passive_stop, require_owned_cleanup, sha256, state_event,
-    stop_overlap_reply,
+    ATTACH_RETAINED_ERROR, ATTACH_RETRY_WITNESS, BIRTH_TOLERANCE_MS, FACTS_PREFIX, MUX_OTHER, MUX_OWNER,
+    adapter_transcript, cleanup_process_scope, data_of, managed_attachment_transition, mux_reply,
+    only_entry, owner_termination_kind, tool_payload, refusal_of, requested_generation, require,
+    require_installed_passive_stop, require_mux_refusal, require_owned_cleanup, require_retry_snapshot,
+    sha256, state_event, stop_overlap_reply,
 )
 
 
@@ -25,6 +26,17 @@ SCOPES = {
 }
 OLD_ABORT = "ValueError: Terminate must report a terminal state and prove exit of the exact owned target before peer EOF"
 EXTERNAL_TERMINATE = "Cannot terminate an externally owned process. Use stop_debug for passive detach."
+HISTORICAL_LINUX_ATTACH = {
+    (47572948015, 1, "b3655eda9f22388ef65b4eca55e91fc92137c622"),
+    (47578083225, 1, "52574581215d97ad8c90a52ccc7177eaed27abf4"),
+    (47579790853, 1, "9f364fd563ba705e831c7ad4625669c3cf909d5e"),
+    (47581600396, 1, "06af1b64bd5300e9797e9d84605932817c3f8468"),
+    (47582730665, 1, "7eb496962f72852f1ef6135f1cb09ee4aacc4eb5"),
+    (47584377323, 1, "45fd0ce27fe8eca71b1ea6cc35a1caf9f5c9ba66"),
+    (47589643109, 1, "9e181d34d10df3af30f82c67173ba16aaef9e1ef"),
+}
+_ATTACH_RETRY_RAW = f"witnesses/attach-oracle/{ATTACH_RETRY_WITNESS}"
+_ATTACH_RETRY_GAP = "historical installed Linux attach did not exercise retained-owner cleanup retry"
 WINDOWS_ATTACH = {
     "LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach": 1,
     "LegacyAttach_ConfigurationRefusedWithoutAttachReply_SendsOnePassiveDisconnect": 1,
@@ -166,7 +178,7 @@ class _Capture:
         require(path.read_bytes().endswith(b"\n"), f"incomplete DAP transcript: {name}")
         return adapter_transcript(path)
 
-    def exchange(self, call, arguments=None, body=None):
+    def exchange(self, call, arguments=None, body=None, *, launch_generation=None):
         index, frame = call
         reply_index, reply = self.replies[frame["id"]]
         tool = frame["params"]["name"]
@@ -175,13 +187,14 @@ class _Capture:
         if arguments is not None:
             require(json.dumps(frame["params"]["arguments"], sort_keys=True) == json.dumps(arguments, sort_keys=True),
                     f"wrong MCP operands for {tool}")
-        result = tool_payload(tool, reply["result"])
+        result = tool_payload(tool, reply["result"],
+                              launch_generation=requested_generation(tool, frame["params"]["arguments"]) or launch_generation)
         if body is not None:
             require(result[1] == body, f"{tool} reply differs from the raw observation")
         return result
 
-    def success(self, call, arguments=None, body=None):
-        result = self.exchange(call, arguments, body)
+    def success(self, call, arguments=None, body=None, *, launch_generation=None):
+        result = self.exchange(call, arguments, body, launch_generation=launch_generation)
         require(refusal_of(*result) is None, f"{call[1]['params']['name']} refused the operation")
         return result[1]
 
@@ -284,12 +297,57 @@ def _mux(c):
     return c.trace(calls, target=target, fixtureFactsRequestId=facts_request, ownership=c.stage)
 
 
+def _attach_retry(c, calls, target, adapter):
+    retry = c.stage["retainedRetry"]
+    failed, foreign, stopped = calls[-4:-1]
+    for (_, frame), arguments, session in zip(calls, ({}, {"process_id": target[0]}, {}, {}, {}, {}, {}),
+                                                   (MUX_OWNER,) * 4 + (MUX_OTHER, MUX_OWNER, MUX_OWNER), strict=True):
+        mux_reply(c.frames, frame["id"], frame["params"]["name"], arguments, session)
+    require([call[1]["id"] for call in (failed, foreign, stopped)] ==
+            [retry[key] for key in ("failedStopRequestId", "foreignStopRequestId", "retryRequestId")],
+            "Retained retry IDs do not name the ordered MCP shutdown requests")
+    failure = c.exchange(failed, {}, retry["failedStopReply"])
+    require(refusal_of(*failure) == ATTACH_RETAINED_ERROR and state_event(failure[1]) == "unknown",
+            "The first owner stop did not report unconfirmed retained cleanup")
+    denied = c.exchange(foreign, {}, retry["foreignStopReply"])
+    require_mux_refusal("stop_debug", denied[1], MUX_OWNER)
+    resources = c.read_json(_ATTACH_RETRY_RAW)
+    require(resources == retry["resources"], "Raw retained retry resources differ from the observation")
+    stage = PurePosixPath(resources["stagePath"])
+    lease = PurePosixPath(resources["leasePath"])
+    require(stage == adapter.parent and stage.parent == PurePosixPath("/tmp") and
+            re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", stage.name) is not None and
+            lease.is_absolute() and ".." not in lease.parts and lease.parent.name == "tmp" and
+            re.fullmatch(r"netcoredbg-clr-[0-9a-f]{32}", lease.name) is not None and
+            resources["adapterSha256"] == c.record["identity"]["stockAdapterSha256"] and
+            resources["adapter"] == c.stage["adapter"] and resources["targetPid"] == target[0],
+            "Raw retry resources are not bound to the exact stock adapter and independent fixture")
+    for phase in ("beforeStop", "afterFailure", "afterForeign", "beforeRetry", "afterRetry"):
+        require_retry_snapshot(resources, phase)
+    require(not any((row["role"] == "adapter" or c.path_type(row["image"]).name == adapter.name) and
+                    _lifetime(row) != _lifetime(c.stage["adapter"]) for row in c.processes),
+            "An additional adapter lifetime was observed across passive cleanup and retry")
+    samples = (c.stage["before"], c.stage["duringAttach"], retry["afterFailedStop"])
+    require(managed_attachment_transition(*samples, target) == "observed-detached",
+            "The same fixture did not prove CLR detach before the original owner retried")
+    return retry
+
+
 def _attach(c):
     stage = c.stage
-    names = (["get_debug_state"] if c.native and c.path_type is PurePosixPath else []) + ["attach_debug"]
+    linux_candidate = c.native and c.platform == "linux-x64"
+    identity = c.record["identity"]
+    historical = linux_candidate and (identity["runId"], identity["attempt"], identity["sourceSha"]) in HISTORICAL_LINUX_ATTACH
+    needs_retry = linux_candidate and not historical
+    if needs_retry:
+        require(isinstance(stage.get("retainedRetry"), dict), "Missing installed Linux retained-owner cleanup retry evidence")
+    else:
+        require("retainedRetry" not in stage and _ATTACH_RETRY_RAW not in c.record["evidence"],
+                "A historical or unaffected attach observation cannot supply retained retry proof")
+    names = (["get_debug_state"] if linux_candidate else []) + ["attach_debug"]
     if c.native:
         names.append("terminate_debug")
-    calls = c.sequence(names + ["stop_debug", "get_debug_state"])
+    calls = c.sequence(names + ["stop_debug"] * (3 if needs_retry else 1) + ["get_debug_state"])
     target = _lifetime(stage["target"])
     require(stage["route"] == "attached" and target not in c.by_identity and
             stage["target"]["parent"] == c.peer["parent"][0], "attested attach target is not a separate sibling")
@@ -310,11 +368,16 @@ def _attach(c):
                 "native termination did not refuse the external target")
     stopped, state = calls[-2:]
     c.success(state, {}, stage["stateAfterStop"])
-    samples = [stage[key] for key in ("before", "duringAttach", "afterPassiveStop")]
+    retry = _attach_retry(c, calls, target, adapter) if needs_retry else None
+    samples = [stage["before"], stage["duringAttach"]]
+    if retry is not None:
+        samples.append(retry["afterFailedStop"])
+    samples.append(stage["afterPassiveStop"])
     c.witness("attach-oracle", samples)
     require(len({sample["startedUnixMs"] for sample in samples}) == 1,
             "external target process birth disagrees between consecutive fixture samples")
-    require(managed_attachment_transition(samples[0], samples[1], samples[2], target) == "observed-detached" and
+    require(managed_attachment_transition(samples[0], samples[1], samples[-1], target,
+                                          after_sequence=len(samples)) == "observed-detached" and
             stage["targetExit"] == {"code": 0, "forcedByObserver": False} and
             stage["remainingAttachScratch"] == [], "same external lifetime did not detach and exit naturally")
     require_installed_passive_stop(stage, c.exchange(stopped, {}, stage["stopReply"]))
@@ -322,7 +385,7 @@ def _attach(c):
         require("CLR detach is unconfirmed" in stage["stopReply"].get("message", ""),
                 "native passive stop claimed generic CLR detach confirmation")
     return c.trace(calls, target=stage["target"], adapter=stage["adapter"], samples=samples,
-                   targetExit=stage["targetExit"], remainingAttachScratch=[])
+                   targetExit=stage["targetExit"], remainingAttachScratch=[], retainedRetry=retry)
 
 
 def _cleanup(c):
@@ -360,8 +423,8 @@ _HYGIENE_GAP = "historical owner-tools capture omitted live hygieneExplicit evid
 
 
 def _explicit_hygiene(c, calls, source_file, launch, environment):
-    from .native_lifecycle_hygiene import _heartbeat, _line
-    from .native_lifecycle_observations import HEARTBEAT_PREFIX, require_heartbeat, stopped_state
+    from .native_lifecycle_hygiene import _heartbeat, _line, _output_text, advancing_heartbeat
+    from .native_lifecycle_observations import HEARTBEAT_PREFIX, stopped_state
 
     source = c.path_type(source_file)
     stage = c.stage["hygieneExplicit"]
@@ -512,11 +575,16 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
     agrees("resumeAfterClear", read("resumeAfterClear", "continue_execution", {}))
     agrees("finalState", state(read("finalState", "get_debug_state", {}), "running"))
     second = completion(2, "secondCompletion")
-    after_output = read_group("afterOutput", "get_output", {}, repeated=True)[-1]
-    require_heartbeat(before_output["output"], after_output["output"])
-    after_heartbeat = _heartbeat(after_output)
+    threshold = max(before_heartbeat, *logged)
+    outputs = read_group("afterOutput", "get_output", {}, repeated=True)
+    after_heartbeat = None
+    for index, current in enumerate(outputs):
+        after_heartbeat = advancing_heartbeat(_output_text(before_output), current, threshold)
+        if after_heartbeat is not None:
+            require(index == len(outputs) - 1, "live hygiene kept polling after confirming the heartbeat")
+            break
+    require(after_heartbeat is not None, "live hygiene did not resume past the original trace site")
     agrees("heartbeat", {"before": before_heartbeat, "after": after_heartbeat})
-    require(after_heartbeat > max(before_heartbeat, *logged), "live hygiene did not resume past the original trace site")
     require(not iterations(agrees("finalTraceLog", read("finalTrace", "get_trace_log", {}))),
             "live hygiene tracepoint fired again after resuming")
     require(next(phase, None) is None and ids == consumed, "unaccounted live hygiene tools or request IDs")
@@ -774,6 +842,9 @@ def prove_ownership(output: Path, identity: dict) -> dict:
                 require(capture.anchor not in seen, "repeated peer lifetime across isolated scopes")
                 seen.add(capture.anchor)
                 trace[scope] = replay(capture)
+                if scope == "attach" and capture.native and platform == "linux-x64" and trace[scope]["retainedRetry"] is None:
+                    gaps.append({"path": (capture.raw / _ATTACH_RETRY_RAW).relative_to(output).as_posix(),
+                                 "error": _ATTACH_RETRY_GAP})
                 if scope == "owner-tools" and trace[scope]["hygieneExplicit"] is None:
                     gaps.append({"path": (capture.raw / _HYGIENE_ORACLE).relative_to(output).as_posix(),
                                  "error": _HYGIENE_GAP})
