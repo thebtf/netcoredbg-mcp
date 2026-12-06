@@ -18,6 +18,8 @@ from .native_output_parity import (
     require_v1_scope_breakpoint,
     require_v1_scope_result,
     require_v1_scope_modules,
+    require_v2_preflight_output,
+    require_v2_preflight_result,
 )
 from .native_smoke_app_diagnostics import CONDITION, require_acquired
 
@@ -367,6 +369,50 @@ def test_v1_scope_runs_one_fixture_per_installed_peer(platform):
     assert capture_cells(platform, "smoke-v1-scope", diagnostic=False) == [
         ("candidate", None), ("reference", None),
     ]
+
+
+@pytest.mark.parametrize("defect", [None, "other-run", "skipped-clear", "failed-baseline", "replayed-output"])
+def test_v2_preflight_requires_original_durable_clear_and_output(defect):
+    step = {"id": "debug_preflight", "kind": "debug_hygiene_preflight", "status": "PASS", "result": {
+        "status": "PASS", "cleared": {"breakpoints": 1}, "remaining_breakpoints": [], "cleanup_errors": [],
+    }}
+    probe = {"path": "output.field.original", "status": "PASS", "value": "fixture-nonce"}
+    transition = {"id": "probe", "status": "PASS", "actions": [{"status": "PASS"}],
+                  "probes": {"before": [], "after": [probe]}}
+    result = {"run_id": "admitted", "final": True, "status": "PASS", "lifecycle_status": "PASS",
+              "baseline": {"status": "PASS", "steps": [step]}, "cleanup": {"status": "PASS"},
+              "cases": [{"id": "run_probe", "status": "PASS", "transitions": [transition]}]}
+    if defect == "other-run":
+        result["run_id"] = "old-run"
+    elif defect == "skipped-clear":
+        step["result"]["cleared"]["breakpoints"] = 0
+    elif defect == "failed-baseline":
+        step["status"] = "FAIL"
+    elif defect == "replayed-output":
+        probe["value"] = "different-fixture"
+    if defect is None:
+        require_v2_preflight_result(result, "admitted", "fixture-nonce")
+    else:
+        with pytest.raises(ValueError, match="v2 preflight"):
+            require_v2_preflight_result(result, "admitted", "fixture-nonce")
+
+
+@pytest.mark.parametrize("defect", [None, "early-crossing", "duplicate-nonce", "changed-prefix"])
+def test_v2_preflight_requires_new_output_past_the_cleared_line(defect):
+    marker = "source=oracle reason=ready marker=original"
+    paused = ["earlier output", marker]
+    continued = [*paused, "NCD042 after barrier"]
+    if defect == "early-crossing":
+        paused.append("NCD042 after barrier")
+    elif defect == "duplicate-nonce":
+        continued.insert(-1, marker)
+    elif defect == "changed-prefix":
+        continued[0] = "replaced output"
+    if defect is None:
+        require_v2_preflight_output(paused, continued, marker)
+    else:
+        with pytest.raises(ValueError, match="v2 preflight"):
+            require_v2_preflight_output(paused, continued, marker)
 
 
 def test_v1_diagnostic_selects_only_native_linux_durable():

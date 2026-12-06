@@ -17,7 +17,7 @@ from uuid import uuid4
 import psutil
 
 from .installed_reference_consumer import CLIENT, PROTOCOL
-from .native_inspection_runner import InspectionWire, data
+from .native_inspection_runner import InspectionWire, data, top_fixture_frame
 from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
@@ -29,8 +29,9 @@ BASELINE_LAUNCH = "smoke-baseline-launch"
 V1_OUTPUT = "smoke-v1-output"
 V1_LAUNCH = "smoke-v1-launch"
 V1_SCOPE = "smoke-v1-scope"
+V2_PREFLIGHT = "smoke-v2-preflight"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
-PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, *PAIRED_MODES)
+PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -1196,6 +1197,189 @@ async def exercise_v1_scope(call, wire, family, workspace, program, evidence, ad
         save(evidence / "v1-scope-observations.json", proof)
 
 
+def require_v2_preflight_result(result, run_id, nonce):
+    require(result.get("run_id") == run_id and result.get("final") is True
+            and result.get("status") == result.get("lifecycle_status") == "PASS" and not result.get("stopped"),
+            f"The v2 preflight did not retain the original passing durable run: {result}")
+    baseline = result["baseline"]
+    steps = baseline["steps"]
+    require(baseline["status"] == "PASS" and [(step["id"], step["kind"], step["status"]) for step in steps]
+            == [("debug_preflight", "debug_hygiene_preflight", "PASS")],
+            f"Wrong v2 preflight baseline status or step order: {baseline}")
+    clear = steps[0]["result"]
+    require(clear["status"] == "PASS" and clear["cleared"]["breakpoints"] == 1
+            and clear["remaining_breakpoints"] == clear["cleanup_errors"] == [],
+            f"The v2 preflight did not report clearing the original breakpoint: {clear}")
+    (case,) = result["cases"]
+    (transition,) = case["transitions"]
+    (probe,) = transition["probes"]["after"]
+    require(case["id"] == "run_probe" and transition["id"] == "probe"
+            and case["status"] == transition["status"] == probe["status"] == result["cleanup"]["status"] == "PASS"
+            and [action["status"] for action in transition["actions"]] == ["PASS"]
+            and transition["probes"]["before"] == []
+            and probe["path"] == "output.field.original" and probe["value"] == nonce,
+            f"The v2 preflight did not observe the original fixture nonce in its after phase: {transition}")
+
+
+def require_v2_preflight_output(paused, continued, marker):
+    line_output = "NCD042 after barrier"
+    require(paused[-1:] == [marker] and paused.count(marker) == 1 and line_output not in paused
+            and continued == [*paused, line_output],
+            "The v2 preflight did not cross the original line only after continue with the original output retained")
+
+
+async def exercise_v2_preflight(call, wire, family, workspace, program, evidence, adapter, environment,
+                                target, ticks, nonce, launched_at, read, wait_outputs):
+    source = program.parents[3] / "Program.cs"
+    lines = source.read_text(encoding="utf-8").splitlines()
+    stage_line = lines.index('Console.Error.WriteLine("NCD042 final stderr");') + 1
+    original_line = lines.index('Console.WriteLine("NCD042 after barrier");') + 1
+    marker = f"source=oracle reason=ready marker={nonce}"
+    after_path, exit_path = (workspace / f"{nonce}.{phase}" for phase in ("after", "exit"))
+    proof = {"nonce": nonce, "fixtureTicks": ticks, "source": str(source), "stageLine": stage_line,
+             "originalLine": original_line, "peerPid": wire.process.pid, "driverPid": family.owner,
+             "launchRequestedAt": launched_at}
+    neighbor = None
+    neighbor_nonce = uuid4().hex
+    neighbor_paths = {phase: workspace / f"{neighbor_nonce}.{phase}" for phase in ("identity", "after", "exit")}
+    neighbor_proof = proof["neighbor"] = {"nonce": neighbor_nonce, "forced": False}
+    stdout_log, stderr_log = evidence / "neighbor-stdout.log", evidence / "neighbor-stderr.log"
+
+    def observe_original(stage, *, live):
+        pids = peer_descendants(family, wire.process)
+        rows = {role: process_observation(family, pid) for role, (pid, _) in owned.items()}
+        proof[stage] = {"processes": rows, "peerDescendants": pids, "observedAt": monotonic()}
+        require(all((rows[role]["live"] and rows[role]["birth"] == birth) is live
+                    and (not live or pid in pids) for role, (pid, birth) in owned.items()),
+                f"The original v2 preflight process lifetime changed at {stage}: {rows}")
+
+    async def staged_frame(label):
+        return top_fixture_frame(await call("get_call_stack", label, levels=1),
+                                 lambda line: line == stage_line, source, lambda _: True)
+
+    try:
+        require(stage_line < original_line and family.sample(program) and family.current_targets() == [target],
+                "Could not identify the original v2 preflight target and future breakpoint")
+        (adapter_id,) = family.current_adapters(str(adapter))
+        require(adapter_id[0] != target[0], "Expected a distinct stock debugger for v2 preflight")
+        owned = proof["owned"] = {"target": target, "adapter": adapter_id}
+        observe_original("beforeRelease", live=True)
+        neighbor_cmd = [environment["DOTNET_HOST_PATH"], str(program)]
+        with stdout_log.open("xb") as stdout, stderr_log.open("xb") as stderr:
+            neighbor = await asyncio.create_subprocess_exec(
+                *neighbor_cmd, cwd=program.parent, stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                env={**environment, "NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": neighbor_nonce,
+                     "NCD042_SMOKE_ORACLE": "1"},
+            )
+        async with asyncio.timeout(8):
+            while stdout_log.read_bytes().splitlines()[-1:] != [b"NCD042 before barrier"]:
+                require(neighbor.returncode is None, "The independent fixture exited before its first barrier")
+                await asyncio.sleep(.035)
+        pid, neighbor_ticks = map(int, neighbor_paths["identity"].read_text(encoding="utf-8").split())
+        before = neighbor_proof["before"] = process_observation(family, neighbor.pid)
+        neighbor_proof["fixtureTicks"] = neighbor_ticks
+        require(pid == neighbor.pid and before["live"] and before["parent"] == family.owner
+                and abs(before["birth"] - neighbor_ticks / 10_000_000) < 1
+                and pid not in peer_descendants(family, wire.process),
+                "The independent fixture was not a live sibling outside the debugger family")
+
+        require_bound_status(await call("output_checkpoint", "v2-preflight-checkpoint", name="before-release"), "PASS")
+        for line, label in ((stage_line, "stage"), (original_line, "original")):
+            data(await call("add_breakpoint", f"v2-preflight-arm-{label}", file=str(source), line=line), state="running")
+        after_path.touch(exist_ok=False)
+        proof["afterReleasedAt"] = monotonic()
+        async with asyncio.timeout(8):
+            while True:
+                state = await call("get_debug_state", "v2-preflight-await-stage")
+                data(state)
+                if state["state"] == "stopped":
+                    break
+                await asyncio.sleep(.035)
+        proof["stageFrame"] = await staged_frame("v2-preflight-stage-frame")
+        paused_stdout, paused_stderr = await wait_outputs(marker, AFTER)
+        proof["pausedOutput"] = {"stdout": paused_stdout, "stderr": paused_stderr}
+        require("NCD042 after barrier" not in paused_stdout and not exit_path.exists(),
+                "The future breakpoint line was reached before generated v2 preflight")
+        data(await call("remove_breakpoint", "v2-preflight-remove-stage", file=str(source), line=stage_line), state="stopped")
+        points = data(await call("list_breakpoints", "v2-preflight-before-validation"), state="stopped")
+        require_v1_scope_breakpoint(points, source, original_line)
+
+        arguments = {"debug_preflight": True, "probe": {"kind": "output.field", "name": "original",
+                     "checkpoint": "before-release", "source": "oracle", "reason": "ready", "field": "marker"}}
+        generated = {"schema": "netcoredbg.runtime_smoke.v2", "plan_name": "run-probe-original", "case_count": 1,
+                     "transition_count": 1, "action_kind": "ui.noop", "probe_kind": "output.field",
+                     "probe_name": "original", "probe_phase": "after", "debug_preflight": True}
+        save(evidence / "v2-preflight-request.json", arguments)
+        validation = data(await call("runtime_smoke_validate_probe", "v2-preflight-validate", **arguments))
+        require(validation.get("can_run") is True and validation.get("run_created") is False
+                and not validation.get("run_id") and validation.get("generated_plan") == generated,
+                f"The released generated v2 preflight was not admitted without execution: {validation}")
+        require(data(await call("list_breakpoints", "v2-preflight-after-validation"), state="stopped") == points,
+                "Validation changed the original verified breakpoint")
+        observe_original("afterValidation", live=True)
+
+        admission = data(await call("runtime_smoke_run_probe", "v2-preflight-run", **arguments))
+        run_id = proof["runId"] = admission.get("run_id")
+        require(isinstance(run_id, str) and bool(run_id) and admission.get("run_created") is True
+                and admission.get("generated_plan") == generated and admission["validation"]["can_run"] is True,
+                f"The validated generated v2 preflight was not admitted: {admission}")
+        await call("runtime_smoke_wait_for_result", "v2-preflight-wait", run_id=run_id, timeout_ms=8000)
+        result = data(await call("runtime_smoke_get_result", "v2-preflight-result", run_id=run_id))
+        require(data(await call("list_breakpoints", "v2-preflight-after-clear"), state="stopped") == {},
+                f"The original breakpoint remained after the generated v2 preflight: {result}")
+        proof["clearedFrame"] = await staged_frame("v2-preflight-cleared-frame")
+        require((await read("stdout", label="v2-preflight-still-paused")).splitlines() == paused_stdout,
+                "The original fixture crossed the future breakpoint before the consumer continued it")
+        observe_original("beforeContinue", live=True)
+
+        async with family.monitor_shutdown():
+            resume = await wire.request_tool("v2-preflight-continue", "continue_execution")
+            stdout, stderr = await wait_outputs("NCD042 after barrier", "NCD042 final stderr")
+            proof["continuedOutput"] = {"stdout": stdout, "stderr": stderr}
+            require_v2_preflight_output(paused_stdout, stdout, marker)
+            require(stderr == [*paused_stderr, "NCD042 final stderr"] and not exit_path.exists(),
+                    "Unexpected original output or released exit barrier after crossing the breakpoint")
+            observe_original("pastBreakpoint", live=True)
+            exit_path.touch(exist_ok=False)
+            proof["exitReleasedAt"] = monotonic()
+            terminal = await wire.take(resume)
+            require("error" not in terminal and "protocolError" not in terminal
+                    and (terminal.get("state") == "terminated"
+                         or (terminal.get("state") == "running" and terminal.get("exit_code") == 0)),
+                    f"The original fixture did not exit on its own release: {terminal}")
+            require(data(await call("stop_debug", "v2-preflight-owner-stop")).get("success") is True,
+                    "The original debugger did not settle after the fixture exited")
+            async with asyncio.timeout(5):
+                while any((row := process_observation(family, pid))["live"] and row["birth"] == birth
+                          for pid, birth in owned.values()):
+                    await asyncio.sleep(.035)
+        observe_original("goneBeforeEof", live=False)
+        data(await call("get_debug_state", "v2-preflight-idle-before-eof"), state="idle")
+        after = neighbor_proof["after"] = process_observation(family, neighbor.pid)
+        require(after["live"] and after["birth"] == before["birth"] and after["parent"] == family.owner
+                and neighbor.pid not in peer_descendants(family, wire.process)
+                and not any(neighbor_paths[phase].exists() for phase in ("after", "exit")),
+                "The original cleanup affected the independent fixture or released its barriers")
+        neighbor_paths["after"].touch(exist_ok=False)
+        neighbor_paths["exit"].touch(exist_ok=False)
+        neighbor_proof["exit"] = await neighbor.wait()
+        require(neighbor_proof["exit"] == 0
+                and f"source=oracle reason=ready marker={neighbor_nonce}".encode() in stdout_log.read_bytes().splitlines(),
+                "The independent fixture did not emit its distinct nonce and exit after release")
+        require_v2_preflight_result(result, run_id, nonce)
+        return proof
+    finally:
+        if neighbor is not None and neighbor.returncode is None:
+            try:
+                neighbor.kill()
+            except ProcessLookupError:
+                pass
+            else:
+                neighbor_proof["forced"] = True
+            neighbor_proof["exit"] = await neighbor.wait()
+        save(evidence / "v2-preflight-observations.json", proof)
+
+
 async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment,
                    mode=None, diagnostic=False):
     ids = count(1)
@@ -1226,7 +1410,7 @@ async def exercise(wire, family, workspace: Path, program: Path, side, evidence,
                 await asyncio.sleep(0.035)
 
     project = program.parents[3]
-    oracle_output = journey in ("mixed-output-oracle", V1_OUTPUT)
+    oracle_output = journey in ("mixed-output-oracle", V1_OUTPUT, V2_PREFLIGHT)
     launch_env = {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce,
                   "NCD042_SMOKE_ORACLE": "1" if oracle_output else "0"}
     if journey == V1_OUTPUT:
@@ -1276,6 +1460,10 @@ async def exercise(wire, family, workspace: Path, program: Path, side, evidence,
     if journey == V1_SCOPE:
         return await exercise_v1_scope(call, wire, family, workspace, program, evidence, adapter, target, ticks, nonce,
                                        launched_at, before_out, wait_outputs)
+
+    if journey == V2_PREFLIGHT:
+        return await exercise_v2_preflight(call, wire, family, workspace, program, evidence, adapter, environment,
+                                           target, ticks, nonce, launched_at, read, wait_outputs)
 
     if journey != V1_OUTPUT:
         require_bound_status(await call("output_checkpoint", "mark-middle", name="middle"), "PASS")
