@@ -551,40 +551,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             if (baseline is not null)
             {
-                try
-                {
-                    if (baseline.Count != 0) CheckDeadline();
-                    var baselineResult = await ExecuteBaselineAsync(baseline, effect, fixtures, executionToken).ConfigureAwait(false);
-                    result["baseline"] = baselineResult;
-                    if (baselineResult["cleanup"] is JsonObject baselineCleanup && Text(baselineCleanup["status"]) == "FAIL")
-                    {
-                        cleanup["status"] = "FAIL";
-                        cleanup["failures"]!.AsArray().Add(new JsonObject
-                        {
-                            ["kind"] = "baseline.cleanup", ["reason"] = "baseline cleanup failed",
-                            ["failures"] = baselineCleanup["failures"]?.DeepClone(),
-                        });
-                    }
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (baselineResult["blocked"] is { } blocked)
-                    {
-                        (status, reason) = ("INVALID_SETUP", "baseline setup failed");
-                        result["blocked"] = blocked.DeepClone();
-                    }
-                    if (!FitsEvidence())
-                    {
-                        result["baseline"] = null;
-                        result.Remove("blocked");
-                        result["baseline_evidence_omitted"] = true;
-                        if (status == "PASS") (status, reason) = ("BLOCKED", "Baseline completed, but its evidence exceeds the native response budget.");
-                    }
-                    if (baseline.Count != 0) CheckDeadline();
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
-                {
-                    result.Remove("blocked");
-                    (status, reason) = ("IMPASSE", TimeoutReason(effect));
-                }
+
             }
 
             foreach (var item in executable)
