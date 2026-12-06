@@ -571,36 +571,53 @@ internal sealed class NativeShimStage
         }
     }
 
-    internal static void ValidateScopedDestinationFile(SafeFileHandle parent, string name)
+    internal static SafeFileHandle? PinScopedDestinationFile(SafeFileHandle parent, string name)
     {
-        using var handle = OpenFixtureDestinationHandle(parent, name, validateOnly: true);
-    }
-
-    internal static FileStream OpenScopedDestinationFile(SafeFileHandle parent, string name)
-    {
-        var handle = OpenFixtureDestinationHandle(parent, name, validateOnly: false)!;
-        try { return new FileStream(handle, FileAccess.Write, 8192, isAsync: false); }
-        catch { handle.Dispose(); throw; }
-    }
-
-    private static SafeFileHandle? OpenFixtureDestinationHandle(SafeFileHandle parent, string name, bool validateOnly)
-    {
-        var access = (validateOnly ? 0u : 0x40000000u) | 0x00100000 | 0x80;
-        SafeFileHandle handle;
-        try { handle = OpenRelativeName(parent, name, access, 0, 1, directory: false); }
+        SafeFileHandle identity;
+        try { identity = OpenRelativeName(parent, name, 0x00100000 | 0x80, 1 | 2 | 4, 1, directory: false); }
         catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 })
         {
-            if (validateOnly) return null;
-            handle = OpenRelativeName(parent, name, access, 0, 2, directory: false);
+            return null;
         }
         try
         {
-            if (GetFileTypeWindows(handle) != 1 || !GetFileInformationByHandle(handle, out var info)
-                || (info.Attributes & (0x400 | 0x40 | 0x10)) != 0 || info.NumberOfLinks != 1)
-                throw new IOException("Fixture destination is not an admitted regular file.");
-            return handle;
+            RequireFixtureRegularFile(identity);
+            EnsureStableIdentity(identity);
+            return identity;
         }
-        catch { handle.Dispose(); throw; }
+        catch { identity.Dispose(); throw; }
+    }
+
+    internal static FileStream OpenScopedDestinationFile(SafeFileHandle parent, string name, ref SafeFileHandle? identity)
+    {
+        var writer = OpenRelativeName(parent, name, 0x40000000u | 0x00100000 | 0x80,
+            0, identity is null ? 2u : 1u, directory: false);
+        SafeFileHandle? createdIdentity = null;
+        try
+        {
+            RequireFixtureRegularFile(writer);
+            var admitted = identity ?? (createdIdentity = PinScopedDestinationFile(parent, name)
+                ?? throw new IOException("Could not retain the created fixture destination."));
+            RequireSameHandle(admitted, writer, directory: false);
+            var stream = new FileStream(writer, FileAccess.Write, 8192, isAsync: false);
+            identity = admitted;
+            return stream;
+        }
+        catch (Exception exception)
+        {
+            createdIdentity?.Dispose();
+            writer.Dispose();
+            if (identity is null)
+                throw new LegacyFixtureWriteUnconfirmedException("Fixture was created but could not be bound for writing; do not retry automatically.", exception);
+            throw;
+        }
+    }
+
+    private static void RequireFixtureRegularFile(SafeFileHandle handle)
+    {
+        if (GetFileTypeWindows(handle) != 1 || !GetFileInformationByHandle(handle, out var info)
+            || (info.Attributes & (0x400 | 0x40 | 0x10)) != 0 || info.NumberOfLinks != 1)
+            throw new IOException("Fixture destination is not an admitted regular file.");
     }
 
     [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]

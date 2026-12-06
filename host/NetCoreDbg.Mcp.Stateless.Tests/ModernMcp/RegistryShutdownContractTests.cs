@@ -1072,7 +1072,8 @@ public sealed class RegistryShutdownContractTests
             "missing-action" => [],
             _ => [[callerLine, otherLine], [callerLine]],
         };
-        Assert.Equal(Enumerable.Repeat("setBreakpoints", expectedReplacements.Length).Append("disconnect"), effects.Select(entry => entry.Command));
+        Assert.Equal(Enumerable.Repeat("setBreakpoints", expectedReplacements.Length).Append("terminate").Append("disconnect"),
+            effects.Select(entry => entry.Command));
         for (int index = 0; index < expectedReplacements.Length; index++)
         {
             var replacement = DapArguments(effects[index]);

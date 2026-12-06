@@ -2,12 +2,22 @@ using Microsoft.Win32.SafeHandles;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
+internal sealed class LegacyFixtureWriteUnconfirmedException(string message, Exception inner) : IOException(message, inner);
+
 internal sealed class LegacyFixtureWriteScope : IDisposable
 {
     private readonly string _prefix;
     private readonly SafeFileHandle _root;
     private readonly List<SafeFileHandle>? _windowsPins;
     private readonly Dictionary<string, SafeFileHandle>? _windowsParents;
+    private readonly Dictionary<string, Destination> _destinations = new(StringComparer.Ordinal);
+
+    private sealed class Destination(SafeFileHandle parent, string name, SafeFileHandle? identity)
+    {
+        internal SafeFileHandle Parent { get; } = parent;
+        internal string Name { get; } = name;
+        internal SafeFileHandle? Identity = identity;
+    }
 
     private LegacyFixtureWriteScope(string root, SafeFileHandle directory, List<SafeFileHandle>? windowsPins = null)
     {
@@ -31,26 +41,39 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
         return new LegacyFixtureWriteScope(root, LinuxRegularJsonFile.OpenScopedDirectory(root));
     }
 
-    internal void ValidateDestination(string absolutePath)
-    {
-        var relative = GetRelativeDestination(absolutePath);
-        if (_windowsPins is null)
-        {
-            LinuxRegularJsonFile.ValidateScopedDestination(_root, relative);
-            return;
-        }
-
-        var (parent, name) = PinWindowsDestinationParent(relative);
-        NativeShimStage.ValidateScopedDestinationFile(parent, name);
-    }
+    internal void ValidateDestination(string absolutePath) => BindDestination(GetRelativeDestination(absolutePath));
 
     internal FileStream OpenDestination(string absolutePath)
     {
-        var relative = GetRelativeDestination(absolutePath);
-        if (_windowsPins is null) return LinuxRegularJsonFile.OpenScopedDestination(_root, relative);
+        var destination = BindDestination(GetRelativeDestination(absolutePath));
+        return _windowsPins is null
+            ? LinuxRegularJsonFile.OpenScopedDestination(destination.Parent, destination.Name, ref destination.Identity)
+            : NativeShimStage.OpenScopedDestinationFile(destination.Parent, destination.Name, ref destination.Identity);
+    }
 
-        var (parent, name) = PinWindowsDestinationParent(relative);
-        return NativeShimStage.OpenScopedDestinationFile(parent, name);
+    private Destination BindDestination(string relative)
+    {
+        if (_destinations.TryGetValue(relative, out var destination)) return destination;
+
+        if (_windowsPins is not null)
+        {
+            var (parent, name) = PinWindowsDestinationParent(relative);
+            destination = new(parent, name, NativeShimStage.PinScopedDestinationFile(parent, name));
+        }
+        else
+        {
+            var separator = relative.LastIndexOf('/');
+            var parent = separator < 0 ? _root : LinuxRegularJsonFile.OpenScopedDestinationParent(_root, relative[..separator]);
+            var name = relative[(separator + 1)..];
+            try { destination = new(parent, name, LinuxRegularJsonFile.PinScopedDestinationFile(parent, name)); }
+            catch
+            {
+                if (parent != _root) parent.Dispose();
+                throw;
+            }
+        }
+        _destinations.Add(relative, destination);
+        return destination;
     }
 
     private string GetRelativeDestination(string absolutePath)
@@ -69,6 +92,12 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
 
     public void Dispose()
     {
+        foreach (var destination in _destinations.Values)
+        {
+            destination.Identity?.Dispose();
+            if (_windowsPins is null && destination.Parent != _root) destination.Parent.Dispose();
+        }
+        _destinations.Clear();
         if (_windowsPins is null) _root.Dispose();
         else for (var index = _windowsPins.Count - 1; index >= 0; index--) _windowsPins[index].Dispose();
     }

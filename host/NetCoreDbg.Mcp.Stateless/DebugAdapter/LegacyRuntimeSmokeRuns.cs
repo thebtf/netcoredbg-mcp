@@ -26,6 +26,7 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
     internal LegacySmokeV1Scope? V1 { get; init; }
     internal JsonObject? PlanCleanupEvidence { get; set; }
+    internal bool ConfirmedFixtureCleanupRefusal { get; set; }
     internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
     internal int TracepointsRemoved { get; private set; }
     internal string? TracepointCleanupFailure { get; private set; }
@@ -210,7 +211,8 @@ internal sealed class LegacyRuntimeSmokeRuns
                 var cleanup = result?["cleanup"] as JsonObject ?? effect?.PlanCleanupEvidence;
                 if (effect?.TracepointCleanupFailure is not null ||
                     (result is null && effect?.EvaluationUnresolved == true) ||
-                    ((result is not null || cleanup is not null) && NeedsPermanentCleanupHold(cleanup) && !IsConfirmedRegistryRefusal(cleanup)) ||
+                    ((result is not null || cleanup is not null) && NeedsPermanentCleanupHold(cleanup) &&
+                     effect?.ConfirmedFixtureCleanupRefusal != true && !IsConfirmedRegistryRefusal(cleanup)) ||
                     (cancellationToken.IsCancellationRequested && effect?.EvaluationUnresolved == true))
                     _directCleanupUnconfirmed = true;
                 run.Cleanup = cleanup;
@@ -310,7 +312,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (!active && workerRetained is null && !_directCleanupUnconfirmed && resetEvidence is not null &&
                 _cleanupUnconfirmed is Run recoverable && SameOwner(recoverable, owner) &&
                 recoverable.Effect?.EvaluationUnresolved != true && recoverable.Effect?.TracepointCleanupFailure is null &&
-                IsConfirmedRegistryRefusal(recoverable.Result?["cleanup"] as JsonObject))
+                (recoverable.Effect?.ConfirmedFixtureCleanupRefusal == true || IsConfirmedRegistryRefusal(recoverable.Result?["cleanup"] as JsonObject)))
             {
                 resetEvidence();
                 _cleanupUnconfirmed = null;

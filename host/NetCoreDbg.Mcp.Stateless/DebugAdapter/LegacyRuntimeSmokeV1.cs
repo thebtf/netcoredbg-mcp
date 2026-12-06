@@ -446,7 +446,7 @@ internal static class LegacyRuntimeSmokeV1
             {
                 try
                 {
-                    var cleanup = await FinishAsync(teardown, scope, fixtures).ConfigureAwait(false);
+                    var cleanup = await FinishAsync(teardown, scope, fixtures, effect).ConfigureAwait(false);
                     if (effect is not null) effect.PlanCleanupEvidence = cleanup;
                     result["cleanup"] = cleanup;
                 }
@@ -536,7 +536,7 @@ internal static class LegacyRuntimeSmokeV1
     }
 
     private static async Task<JsonObject> FinishAsync(LegacySmokeV1Teardown teardown, LegacySmokeV1Scope? scope,
-        LegacyFixtureRestoreExecution? fixtures)
+        LegacyFixtureRestoreExecution? fixtures, LegacyRuntimeSmokeEffect? effect)
     {
         LegacySmokeV1CleanupObservation observed;
         try
@@ -548,7 +548,11 @@ internal static class LegacyRuntimeSmokeV1
         {
             observed = Unavailable(exception.Message);
         }
-        return CleanupResult(teardown, observed);
+        var cleanup = CleanupResult(teardown, observed);
+        if (effect is not null && fixtures is { HasUnconfirmedWrite: false } && observed.Restores is not null &&
+            cleanup["failures"] is JsonArray { Count: > 0 } failures && failures.All(static row => Text(row?["operation"]) == Restore))
+            effect.ConfirmedFixtureCleanupRefusal = true;
+        return cleanup;
 
         LegacySmokeV1CleanupObservation Unavailable(string error) => new(null, null, error, null, null, null);
     }

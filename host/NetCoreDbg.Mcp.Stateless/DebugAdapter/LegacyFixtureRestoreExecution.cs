@@ -90,7 +90,13 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         var byteCount = ReferenceEquals(content, output) ? bytes.Length : StrictUtf8.GetByteCount(content);
 
         cancellationToken.ThrowIfCancellationRequested();
-        var writer = _scope.OpenDestination(entry.Path);
+        FileStream writer;
+        try { writer = _scope.OpenDestination(entry.Path); }
+        catch (LegacyFixtureWriteUnconfirmedException)
+        {
+            MarkUnconfirmed(entry.Path);
+            throw;
+        }
         try
         {
             await using (writer.ConfigureAwait(false))
@@ -102,8 +108,8 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         }
         catch (Exception exception) when (IsFileFailure(exception))
         {
-            (_unconfirmed ??= new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)).Add(entry.Path);
-            throw new IOException("Fixture write is unconfirmed; do not retry automatically.", exception);
+            MarkUnconfirmed(entry.Path);
+            throw new LegacyFixtureWriteUnconfirmedException("Fixture write is unconfirmed; do not retry automatically.", exception);
         }
 
         var result = new JsonObject
@@ -121,11 +127,20 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         for (int index = 0; index < requests.Length; index++)
         {
             var request = requests[index];
-            try { outcomes[index] = new(_requests[request].Path, await RestoreAsync(request, CancellationToken.None).ConfigureAwait(false), null); }
-            catch (Exception exception) when (IsFileFailure(exception)) { outcomes[index] = new(_requests[request].Path, null, exception.Message); }
+            var path = _requests[request].Path;
+            try { outcomes[index] = new(path, await RestoreAsync(request, CancellationToken.None).ConfigureAwait(false), null); }
+            catch (Exception exception) when (IsFileFailure(exception))
+            {
+                outcomes[index] = new(path, null, exception.Message);
+            }
         }
         return outcomes;
     }
+
+    internal bool HasUnconfirmedWrite => _unconfirmed is not null;
+
+    private void MarkUnconfirmed(string path) =>
+        (_unconfirmed ??= new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)).Add(path);
 
     private static FileStream OpenBaseline(string path, out string resolved)
     {

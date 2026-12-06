@@ -31,6 +31,32 @@ public sealed class LegacyFixtureWriteScopeTests
         Assert.Equal("restored", File.ReadAllText(target));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ValidateDestination_OrdinaryNestedFile_RestoresEachDeclaration(bool exists)
+    {
+        if (!Supported) return;
+        using var fixture = new Fixture();
+        var target = Path.Combine(fixture.Parent, "fixture.txt");
+        if (exists) File.WriteAllText(target, "previous bytes");
+        using var scope = Open(fixture.Root);
+
+        ValidateDestination(scope, target);
+        ValidateDestination(scope, target);
+        if (exists) Assert.Equal("previous bytes", File.ReadAllText(target));
+        else Assert.False(File.Exists(target));
+
+        TryRestore(scope, target);
+        Assert.Equal("restored", File.ReadAllText(target));
+        using (var file = OpenDestination(scope, target))
+        {
+            file.Write("second"u8);
+            file.SetLength(file.Position);
+        }
+        Assert.Equal("second", File.ReadAllText(target));
+    }
+
     [Fact]
     public void OpenDestination_AdjacentRootWithSamePrefix_LeavesItsFileAlone()
     {

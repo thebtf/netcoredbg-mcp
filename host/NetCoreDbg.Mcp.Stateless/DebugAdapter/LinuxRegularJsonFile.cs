@@ -57,56 +57,71 @@ internal static class LinuxRegularJsonFile
         }
     }
 
-    internal static void ValidateScopedDestination(SafeFileHandle directory, string relative) =>
-        UseScopedDestination(directory, relative, validateOnly: true);
+    internal static SafeFileHandle OpenScopedDestinationParent(SafeFileHandle root, string relative) =>
+        OpenDestinationDescriptor(root, relative, PathOnly | DirectoryFlag);
 
-    internal static FileStream OpenScopedDestination(SafeFileHandle directory, string relative) =>
-        UseScopedDestination(directory, relative, validateOnly: false)!;
+    internal static SafeFileHandle? PinScopedDestinationFile(SafeFileHandle parent, string name)
+    {
+        SafeFileHandle identity;
+        try { identity = OpenDestinationDescriptor(parent, name, PathOnly); }
+        catch (FileNotFoundException) { return null; }
 
-    private static FileStream? UseScopedDestination(SafeFileHandle directory, string relative, bool validateOnly)
+        try { RequireRegular(identity, name, long.MaxValue, singleLink: true); return identity; }
+        catch { identity.Dispose(); throw; }
+    }
+
+    internal static FileStream OpenScopedDestination(SafeFileHandle parent, string name, ref SafeFileHandle? identity)
+    {
+        if (identity is { } admitted)
+        {
+            var expected = RequireRegular(admitted, name, long.MaxValue, singleLink: true);
+            // Reopen the admitted descriptor, not the path, so only that regular file is opened for I/O.
+            var writer = OpenDescriptor(DescriptorName(admitted), WriteOnly | CloseOnExec);
+            try
+            {
+                RequireDestinationIdentity(writer, name, expected);
+                using var current = OpenDestinationDescriptor(parent, name, PathOnly);
+                RequireDestinationIdentity(current, name, expected);
+                return new FileStream(writer, FileAccess.Write, 8192, isAsync: false);
+            }
+            catch { writer.Dispose(); throw; }
+        }
+
+        var created = OpenDestinationDescriptor(parent, name, WriteOnly | Create | Exclusive, mode: 438); // 0666 before umask
+        SafeFileHandle? createdIdentity = null;
+        try
+        {
+            var expected = RequireRegular(created, name, long.MaxValue, singleLink: true);
+            createdIdentity = OpenDestinationDescriptor(parent, name, PathOnly);
+            RequireDestinationIdentity(createdIdentity, name, expected);
+            var stream = new FileStream(created, FileAccess.Write, 8192, isAsync: false);
+            identity = createdIdentity;
+            return stream;
+        }
+        catch (Exception exception)
+        {
+            createdIdentity?.Dispose();
+            created.Dispose();
+            throw new LegacyFixtureWriteUnconfirmedException("Fixture was created but could not be bound for writing; do not retry automatically.", exception);
+        }
+    }
+
+    private static void RequireDestinationIdentity(SafeFileHandle handle, string name, StatInfo expected)
+    {
+        var actual = RequireRegular(handle, name, long.MaxValue, singleLink: true);
+        if (actual.Inode != expected.Inode || actual.Device != expected.Device)
+            throw new IOException("The admitted destination no longer identifies the writable file.");
+    }
+
+    private static SafeFileHandle OpenDestinationDescriptor(SafeFileHandle parent, string name, ulong flags, ulong mode = 0)
     {
         var retain = false;
         try
         {
-            directory.DangerousAddRef(ref retain);
-            var root = directory.DangerousGetHandle().ToInt32();
-            var separator = relative.LastIndexOf('/');
-            using var parent = separator < 0 ? null : OpenScopedDescriptor(root, relative[..separator], PathOnly | DirectoryFlag, ScopedResolution);
-            var parentFd = parent?.DangerousGetHandle().ToInt32() ?? root;
-            var leaf = relative[(separator + 1)..];
-
-            SafeFileHandle identity;
-            try { identity = OpenScopedDescriptor(parentFd, leaf, PathOnly, ScopedResolution); }
-            catch (FileNotFoundException)
-            {
-                if (validateOnly) return null;
-
-                // The exclusive create must use the parent held during the absence check.
-                var created = OpenScopedDescriptor(parentFd, leaf, WriteOnly | Create | Exclusive, ScopedResolution, mode: 438); // 0666 before umask
-                return OpenWriter(created, relative, null);
-            }
-            using (identity)
-            {
-                var admitted = RequireRegular(identity, relative, long.MaxValue, singleLink: true);
-                if (validateOnly) return null;
-
-                var writer = OpenDescriptor(DescriptorName(identity), WriteOnly | CloseOnExec);
-                return OpenWriter(writer, relative, admitted);
-            }
+            parent.DangerousAddRef(ref retain);
+            return OpenScopedDescriptor(parent.DangerousGetHandle().ToInt32(), name, flags, ScopedResolution, mode);
         }
-        finally { if (retain) directory.DangerousRelease(); }
-    }
-
-    private static FileStream OpenWriter(SafeFileHandle writer, string path, StatInfo? admitted)
-    {
-        try
-        {
-            var actual = RequireRegular(writer, path, long.MaxValue, singleLink: true);
-            if (admitted is { } expected && (actual.Inode != expected.Inode || actual.Device != expected.Device))
-                throw new IOException("The admitted destination no longer identifies the writable file.");
-            return new FileStream(writer, FileAccess.Write, 8192, isAsync: false);
-        }
-        catch { writer.Dispose(); throw; }
+        finally { if (retain) parent.DangerousRelease(); }
     }
 
     private static FileStream OpenReader(string descriptor, StatInfo? admitted, int maximumBytes)
