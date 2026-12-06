@@ -726,7 +726,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-x64, linux-x64]
+        platform: ${{ fromJSON(inputs.scope == 'smoke-nested-oracles' && inputs.mode == 'diagnostic' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -739,7 +739,7 @@ jobs:
             8.0.x
             10.0.x
       - name: Check nested source effects and affected smoke callers
-        if: inputs.scope == 'smoke-nested-oracles'
+        if: inputs.scope == 'smoke-nested-oracles' && inputs.mode != 'diagnostic'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
@@ -747,7 +747,7 @@ jobs:
           --logger 'trx;LogFileName=nested-oracles.trx'
           --results-directory "${{ runner.temp }}/nested-oracle-managed"
       - name: Retain original focused nested source tests
-        if: always() && inputs.scope == 'smoke-nested-oracles'
+        if: always() && inputs.scope == 'smoke-nested-oracles' && inputs.mode != 'diagnostic'
         uses: actions/upload-artifact@v7
         with:
           name: managed-NCD-044-nested-oracles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -768,7 +768,7 @@ jobs:
         run: python -m tests.native_value_runner ${{ matrix.platform }} --smoke-evaluation
       - name: Compare three nested smoke sources on one stopped target per installed peer
         if: inputs.scope == 'smoke-nested-oracles' && matrix.platform == 'windows-x64'
-        run: python -m tests.native_value_runner windows-x64 --smoke-nested-oracles
+        run: python -m tests.native_value_runner windows-x64 ${{ inputs.mode == 'diagnostic' && '--smoke-nested-diagnostic' || '--smoke-nested-oracles' }}
       - name: Compare a running smoke probe through both installed peers
         if: inputs.scope == 'smoke-running-evaluation-stock'
         run: python -m tests.native_value_runner ${{ matrix.platform }} --smoke-running-evaluation
