@@ -730,6 +730,9 @@ async def exercise_v1_output(call, family, peer, workspace, program, evidence, a
 
 
 def require_v1_launch(result, program, *, phase, run_id):
+    if run_id is not None:
+        require(result.get("run_id") == run_id and result.get("final") is True,
+                f"The durable v1 launch did not return the original run's final result: {result}")
     steps = result["completed_steps"]
     require(result["status"] == "PASS" and result["action_count"] == 2 and result["failed_assertions"] == []
             and [(row["phase"], row["name"], row["status"]) for row in steps]
@@ -745,8 +748,7 @@ def require_v1_launch(result, program, *, phase, run_id):
     if run_id is None:
         require(not result.get("run_id"), "The direct v1 launch returned a different run receipt")
     else:
-        require(result.get("run_id") == run_id and result.get("final") is True
-                and result.get("lifecycle_status") == "PASS" and not result.get("stopped"),
+        require(result.get("lifecycle_status") == "PASS" and not result.get("stopped"),
                 "The durable v1 launch did not return the admitted run's successful final result")
     cleanup = result["cleanup"]
     stop = cleanup["debug_stop"]
@@ -784,13 +786,81 @@ def peer_descendants(family, peer):
     return [child.pid for child in process.children(recursive=True)]
 
 
-async def exercise_v1_launch(call, family, peer, workspace, program, evidence, adapter, environment, mode):
+def read_v1_target_inputs(process, target, cwd, expected_env):
+    pid, birth = target
+    try:
+        original = process(pid)
+        if original.create_time() != birth or original.status() == psutil.STATUS_ZOMBIE:
+            return None
+        observed_cwd = original.cwd()
+        env = original.environ()
+        markers = {key: env[key] for key in expected_env if key in env}
+        current = process(pid)
+        if (current.create_time() == birth and current.is_running() and current.status() != psutil.STATUS_ZOMBIE
+                and Path(observed_cwd) == cwd and markers == expected_env):
+            return {"cwd": observed_cwd, "env": markers}
+    except (OSError, psutil.Error):
+        return None
+    return None
+
+
+async def read_v1_launch_result(call, run_id, proof, observe_timeout=None):
+    async def read(record, name, label, **kwargs):
+        record["requestedAt"] = monotonic()
+        try:
+            record["reply"] = await call(name, label, **kwargs)
+            return record["reply"]
+        finally:
+            record["returnedAt"] = monotonic()
+
+    wait_record = proof["wait"] = {}
+    wait = data(await read(wait_record, "runtime_smoke_wait_for_result", "v1-launch-wait",
+                           run_id=run_id, timeout_ms=12000))
+    result_record = proof["result"] = {}
+    result = data(await read(result_record, "runtime_smoke_get_result", "v1-launch-result", run_id=run_id))
+    expired = (wait.get("reason") == "runtime smoke wait timed out" and wait.get("status") == "BLOCKED"
+               and wait.get("lifecycle_status") == "RUNNING" and wait.get("run_id") == run_id
+               and wait.get("final") is False)
+    if (observe_timeout is not None and expired and result.get("status") == "RUNNING"
+            and result.get("run_id") == run_id and result.get("final") is False):
+        observe_timeout()
+        status = proof["cleanupStatus"] = {}
+        try:
+            async with asyncio.timeout(2):
+                await read(status, "cleanup_processes", "v1-launch-timeout-process-status", force=False)
+        except (TimeoutError, OSError, ValueError) as exc:
+            status["failure"] = type(exc).__name__
+        # Two server waits cross the first 30-second DAP deadline without exceeding the wire's 15-second read.
+        late = proof["lateWaits"] = []
+        for attempt in (1, 2):
+            receipt = {}
+            late.append(receipt)
+            try:
+                reply = await read(receipt, "runtime_smoke_wait_for_result", f"v1-launch-late-wait-{attempt}",
+                                   run_id=run_id, timeout_ms=12000)
+            except (TimeoutError, OSError, ValueError) as exc:
+                receipt["failure"] = type(exc).__name__
+                break
+            outcome = reply.get("data") or {}
+            if (outcome.get("final") is not False or outcome.get("run_id") != run_id
+                    or outcome.get("reason") != "runtime smoke wait timed out"):
+                break
+    if observe_timeout is not None and expired and result.get("run_id") == run_id and result.get("final") is True:
+        raise ValueError(f"The durable v1 launch settled only after the original wait timed out: {result}")
+    return result
+
+
+async def exercise_v1_launch(call, family, peer, workspace, program, evidence, adapter, environment, mode,
+                             *, diagnostic=False):
     durable = mode == "durable"
     nonce, neighbor_nonce = uuid4().hex, uuid4().hex
     identity = workspace / f"{nonce}.identity"
     neighbor_paths = {stage: workspace / f"{neighbor_nonce}.{stage}" for stage in ("identity", "after", "exit")}
     marker = f"source=oracle reason=ready marker={neighbor_nonce}"
-    launch = {"program": str(program), "cwd": str(program.parent),
+    launch_cwd = program.parent if diagnostic else workspace / "fixture-cwd"
+    if not diagnostic:
+        launch_cwd.mkdir()
+    launch = {"program": str(program), "cwd": str(launch_cwd),
               "env": {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce}}
     plan = {"schema": "netcoredbg.runtime_smoke.v1",
             "assertions": [{"op": "debug.output_assert_since", "checkpoint": "before", "regex": False,
@@ -817,6 +887,29 @@ async def exercise_v1_launch(call, family, peer, workspace, program, evidence, a
     sibling = {"nonce": neighbor_nonce, "command": command, "forced": False}
     proof = {"mode": mode, "nonce": nonce, "peerPid": peer.pid, "driverPid": family.owner, "neighbor": sibling}
     execution = neighbor = None
+    if diagnostic:
+        peer_identity = process_observation(family, peer.pid)
+
+    def observe_timeout():
+        proof["atTimeout"] = snapshot = {"sampledAt": monotonic(), "inputOpen": not peer.stdin.is_closing(),
+                                        "fixtureIdentityPublished": identity.exists()}
+        identities = {"peer": (peer.pid, peer_identity["birth"]), **proof.get("owned", {})}
+        if "sessionHost" in proof:
+            identities["sessionHost"] = proof["sessionHost"]
+        for role, (pid, birth) in identities.items():
+            try:
+                row = snapshot[role] = process_observation(family, pid)
+            except (OSError, psutil.Error) as exc:
+                snapshot[role] = {"pid": pid, "originalBirth": birth, "unavailable": type(exc).__name__}
+                continue
+            row["originalBirth"] = birth
+            if row["live"] and row["birth"] == birth:
+                try:
+                    wchan = Path(f"/proc/{pid}/wchan").read_text(encoding="ascii").strip()
+                    if wchan not in {"", "0"} and family.process(pid).create_time() == birth:
+                        row["wchan"] = wchan
+                except (OSError, psutil.Error):
+                    pass
 
     async def execute():
         if not durable:
@@ -825,8 +918,7 @@ async def exercise_v1_launch(call, family, peer, workspace, program, evidence, a
         run_id = proof["runId"] = admission.get("run_id")
         require(isinstance(run_id, str) and bool(run_id) and admission["validation"]["plan_source"] == source,
                 f"The durable v1 launch did not admit the validated JSON file: {admission}")
-        await call("runtime_smoke_wait_for_result", "v1-launch-wait", run_id=run_id, timeout_ms=12000)
-        return data(await call("runtime_smoke_get_result", "v1-launch-result", run_id=run_id))
+        return await read_v1_launch_result(call, run_id, proof, observe_timeout if diagnostic else None)
 
     try:
         data(await call("get_debug_state", "v1-launch-initial-idle"), state="idle")
@@ -889,11 +981,20 @@ async def exercise_v1_launch(call, family, peer, workspace, program, evidence, a
                     if all(live[name]["live"] and live[name]["birth"] == birth and pid in descendants
                            for name, (pid, birth) in owned.items()):
                         proof.update(owned=owned, live=live, livePeerDescendants=descendants, aliveObservedAt=monotonic())
+                        if diagnostic and live["adapter"]["parent"] in descendants:
+                            host = process_observation(family, live["adapter"]["parent"])
+                            if host["live"]:
+                                proof["sessionHost"] = (host["pid"], host["birth"])
+                if "owned" in proof and "launchInputs" not in proof:
+                    observed = read_v1_target_inputs(family.process, proof["owned"]["target"], launch_cwd, launch["env"])
+                    if observed is not None:
+                        proof["launchInputs"] = observed
             # The v1 plan does not wait for console output. Observe the family while the call is in flight.
             await asyncio.wait({execution}, timeout=.01)
         result = await execution
         require_v1_launch(result, program, phase="step" if durable else "launch", run_id=proof.get("runId"))
         require("owned" in proof, "The v1 launch returned without an independently observed target and stock adapter")
+        require("launchInputs" in proof, "The original live v1 target did not prove its requested cwd and two fixture markers")
         require(family.current_targets() == [proof["owned"]["target"]]
                 and family.current_adapters(str(adapter)) == [proof["owned"]["adapter"]],
                 "The v1 launch did not use one original debugger family")
@@ -946,15 +1047,18 @@ async def exercise_v1_launch(call, family, peer, workspace, program, evidence, a
         save(evidence / "v1-launch-observations.json", proof)
 
 
-async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment, mode=None):
+async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment,
+                   mode=None, diagnostic=False):
     ids = count(1)
 
     async def call(name, label=None, /, **args):
         return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
 
-    if journey in (BASELINE_LAUNCH, V1_LAUNCH):
-        launch_journey = exercise_baseline_launch if journey == BASELINE_LAUNCH else exercise_v1_launch
-        return await launch_journey(call, family, wire.process, workspace, program, evidence, adapter, environment, mode)
+    if journey == BASELINE_LAUNCH:
+        return await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence, adapter, environment, mode)
+    if journey == V1_LAUNCH:
+        return await exercise_v1_launch(call, family, wire.process, workspace, program, evidence, adapter, environment,
+                                        mode, diagnostic=diagnostic)
 
     nonce = uuid4().hex
     identity = workspace / f"{nonce}.identity"
@@ -1164,7 +1268,7 @@ async def stop_output_fixture(call, family, target, ticks, nonce):
     }
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None):
+async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None, *, diagnostic=False):
     family = Family()
     out.mkdir()
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
@@ -1193,9 +1297,9 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             # NativeOutputApp exits on its own after 45 seconds without the first release.
             # Bound this journey from before launch so such an exit cannot pass as cleanup.
             owned_cleanup = journey in PRE_EOF_JOURNEYS
-            async with asyncio.timeout(35 if owned_cleanup else None):
+            async with asyncio.timeout(60 if diagnostic else 35 if owned_cleanup else None):
                 fixture = await exercise(wire, family, cwd, program, side, out, journey,
-                                         adapter=adapter, environment=environment, mode=mode)
+                                         adapter=adapter, environment=environment, mode=mode, diagnostic=diagnostic)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -1254,7 +1358,17 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
         )
 
 
-async def capture(platform, journey="stock-output-boundary"):
+def capture_cells(platform, journey, *, diagnostic):
+    if diagnostic:
+        require(platform == "linux-x64" and journey == V1_LAUNCH,
+                "Diagnostic mode is only for the installed Linux durable v1 launch")
+        return [("candidate", "durable")]
+    modes = ("direct", "durable") if journey in PAIRED_MODES else (None,)
+    return [(side, mode) for side in ("candidate", "reference") for mode in modes]
+
+
+async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
+    cells = capture_cells(platform, journey, diagnostic=diagnostic)
     root, inputs = prepare(platform, FIXTURE)
     evidence = root / "evidence"
     native, wheel, project, sdk = (
@@ -1287,26 +1401,25 @@ async def capture(platform, journey="stock-output-boundary"):
         },
     )
     failures = []
-    for side, entry in (("candidate", native), ("reference", wheel)):
-        modes = ("direct", "durable") if journey in PAIRED_MODES else (None,)
-        for mode in modes:
-            path = Path(side, mode) if mode else Path(side)
-            cwd = root / path
-            cwd.mkdir(parents=True)
-            env = private_env(cwd, platform, sdk, entry, side == "candidate")
-            copytree(stock.parent, cwd / "stock")
-            adapter = cwd / "stock" / stock.name
-            require(sha256(adapter) == digest, "Installed peer would use a different debugger")
-            out = evidence / path
-            out.parent.mkdir(exist_ok=True)
-            try:
-                await observe(side, entry, adapter, env, cwd, out, program, journey, mode)
-            except (ValueError, OSError) as exc:
-                failures.append(f"{mode}: {exc}" if mode else str(exc))
+    for side, mode in cells:
+        entry = native if side == "candidate" else wheel
+        path = Path(side, mode) if mode else Path(side)
+        cwd = root / path
+        cwd.mkdir(parents=True)
+        env = private_env(cwd, platform, sdk, entry, side == "candidate")
+        copytree(stock.parent, cwd / "stock")
+        adapter = cwd / "stock" / stock.name
+        require(sha256(adapter) == digest, "Installed peer would use a different debugger")
+        out = evidence / path
+        out.parent.mkdir(exist_ok=True)
+        try:
+            await observe(side, entry, adapter, env, cwd, out, program, journey, mode, diagnostic=diagnostic)
+        except (ValueError, OSError) as exc:
+            failures.append(f"{mode}: {exc}" if mode else str(exc))
     save(
         evidence / "summary.json",
         {"card": "NCD-042" if journey == "stock-output-boundary" else "NCD-044",
-         "diagnostic": journey, "failures": failures},
+         "diagnostic": journey, **({"cells": cells} if diagnostic else {}), "failures": failures},
     )
     require(not failures, "; ".join(failures))
 
@@ -1317,5 +1430,6 @@ if __name__ == "__main__":
     parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics",
                                               *PRE_EOF_JOURNEYS),
                         default="stock-output-boundary")
+    parser.add_argument("--diagnostic", action="store_true", help="Observe only the installed Linux durable v1 launch")
     args = parser.parse_args()
-    asyncio.run(capture(args.platform, args.journey))
+    asyncio.run(capture(args.platform, args.journey, diagnostic=args.diagnostic))

@@ -1,7 +1,12 @@
+import asyncio
+
 import pytest
 
 from .native_output_parity import (
     BEFORE,
+    capture_cells,
+    read_v1_launch_result,
+    read_v1_target_inputs,
     require_bound_status,
     require_full_clear,
     require_limited_search,
@@ -187,3 +192,109 @@ def test_v1_launch_rejects_unbound_lifetimes(defect):
         proof["neighbor"]["after"]["live"] = False
     with pytest.raises(ValueError, match="v1 launch"):
         require_v1_launch_lifetimes(proof)
+
+
+@pytest.mark.parametrize("defect", [None, "replacement", "missing-marker", "wrong-nonce", "default-cwd"])
+def test_v1_target_inputs_require_same_lifetime_and_exact_markers(tmp_path, defect):
+    expected_env = {"NCD042_OUTPUT_DIR": str(tmp_path), "NCD042_OUTPUT_NONCE": "original"}
+    expected_cwd = tmp_path / "requested-cwd"
+    original = (41, 100.0)
+    births = iter((100.0, 101.0 if defect == "replacement" else 100.0))
+
+    class Process:
+        def __init__(self, pid):
+            assert pid == original[0]
+            self.birth = next(births)
+
+        def create_time(self):
+            return self.birth
+
+        def is_running(self):
+            return True
+
+        def status(self):
+            return "stopped"
+
+        def cwd(self):
+            return str(tmp_path if defect == "default-cwd" else expected_cwd)
+
+        def environ(self):
+            values = {**expected_env, "UNRELATED": "never retain"}
+            if defect == "missing-marker":
+                del values["NCD042_OUTPUT_DIR"]
+            if defect == "wrong-nonce":
+                values["NCD042_OUTPUT_NONCE"] = "foreign"
+            return values
+
+    observed = read_v1_target_inputs(Process, original, expected_cwd, expected_env)
+    if defect is None:
+        assert observed == {"cwd": str(expected_cwd), "env": expected_env}
+    else:
+        assert observed is None
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "late-stop", "cleanup-timeout", "wrong-run", "already-final"])
+def test_v1_durable_diagnostic_preserves_first_outcome_without_retry(outcome):
+    run_id = "original"
+    pending = {"run_id": run_id, "final": False, "status": "RUNNING"}
+    expired = {**pending, "status": "BLOCKED", "reason": "runtime smoke wait timed out", "lifecycle_status": "RUNNING"}
+    terminal = {"run_id": run_id, "final": True, "status": "PASS"}
+    original_result = {**pending, "run_id": "foreign"} if outcome == "wrong-run" else pending
+    if outcome == "already-final":
+        original_result = terminal
+    cleanup = {"error": "A debug session transition is in progress.", "state": "unknown"}
+    calls, observations = [], []
+    proof = {}
+
+    async def call(name, _label, **args):
+        calls.append((name, args))
+        if name == "cleanup_processes":
+            assert observations == ["before-eof"]
+            if outcome == "cleanup-timeout":
+                raise TimeoutError
+            return cleanup
+        assert args["run_id"] == run_id
+        if name == "runtime_smoke_get_result":
+            result = original_result
+        elif len(calls) == 4 and outcome == "late-stop":
+            result = terminal
+        else:
+            result = expired
+        return {"state": "unknown", "data": result}
+
+    probe = read_v1_launch_result(call, run_id, proof, lambda: observations.append("before-eof"))
+    if outcome == "already-final":
+        with pytest.raises(ValueError, match="settled only after the original wait timed out"):
+            asyncio.run(probe)
+    else:
+        result = asyncio.run(probe)
+        assert result == original_result
+        with pytest.raises(ValueError, match="v1 launch.*'final': False"):
+            require_v1_launch(result, None, phase="step", run_id=run_id)
+    assert proof["wait"]["reply"]["data"] == expired
+    assert proof["result"]["reply"]["data"] == original_result
+    assert calls[:2] == [
+        ("runtime_smoke_wait_for_result", {"run_id": run_id, "timeout_ms": 12000}),
+        ("runtime_smoke_get_result", {"run_id": run_id}),
+    ]
+    if outcome in {"wrong-run", "already-final"}:
+        assert len(calls) == 2 and observations == []
+    else:
+        assert calls[2:] == [("cleanup_processes", {"force": False})] + [
+            ("runtime_smoke_wait_for_result", {"run_id": run_id, "timeout_ms": 12000})
+        ] * (1 if outcome == "late-stop" else 2)
+        if outcome == "cleanup-timeout":
+            assert proof["cleanupStatus"]["failure"] == "TimeoutError"
+        else:
+            assert proof["cleanupStatus"]["reply"] == cleanup
+        assert proof["lateWaits"][-1]["reply"]["data"] == (terminal if outcome == "late-stop" else expired)
+
+
+def test_v1_diagnostic_selects_only_native_linux_durable():
+    assert capture_cells("linux-x64", "smoke-v1-launch", diagnostic=True) == [("candidate", "durable")]
+    assert capture_cells("linux-x64", "smoke-v1-launch", diagnostic=False) == [
+        ("candidate", "direct"), ("candidate", "durable"), ("reference", "direct"), ("reference", "durable"),
+    ]
+    for platform, journey in (("windows-x64", "smoke-v1-launch"), ("linux-x64", "smoke-v1-output")):
+        with pytest.raises(ValueError, match="Linux durable v1 launch"):
+            capture_cells(platform, journey, diagnostic=True)

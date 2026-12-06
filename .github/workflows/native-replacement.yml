@@ -45,7 +45,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
-      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-launch' && (inputs.mode == 'preflight' && 'Controlled legacy smoke launch / NCD-044' || 'Installed legacy smoke launch / NCD-044') ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-launch' && (inputs.mode == 'preflight' && 'Controlled legacy smoke launch / NCD-044' || inputs.mode == 'diagnostic' && 'Linux durable legacy smoke launch diagnostic / NCD-044' || 'Installed legacy smoke launch / NCD-044') ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup / NCD-044' ||
@@ -224,9 +224,9 @@ on:
         default: normal
       mode:
         type: choice
-        description: Check mode for expression, bootstrap, smoke tracepoint, and legacy smoke launch scopes
+        description: Check mode; diagnostic with smoke-v1-launch runs only the installed Linux native durable file cell
         default: auto
-        options: [auto, preflight, qualification]
+        options: [auto, preflight, qualification, diagnostic]
       lifecycle_journey:
         description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
@@ -538,7 +538,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic' && '["linux-x64"]' || (inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -574,8 +574,11 @@ jobs:
         if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output'
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-output
       - name: Compare plan-owned legacy launches through installed MCP peers
-        if: inputs.scope == 'smoke-v1-launch'
+        if: inputs.scope == 'smoke-v1-launch' && inputs.mode != 'diagnostic'
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-launch
+      - name: Observe the original durable launch and its stop without retrying cleanup
+        if: inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic'
+        run: python -m tests.native_output_parity linux-x64 --journey smoke-v1-launch --diagnostic
       - name: Check app diagnostics and affected plan callers
         if: always() && inputs.scope == 'smoke-app-diagnostics'
         shell: pwsh
