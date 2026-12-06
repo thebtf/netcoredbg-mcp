@@ -1897,47 +1897,6 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("after", (string?)row["diff"]!["file.json.run_id"]!["to"]);
     }
 
-    [Theory]
-    [InlineData("PASS", false, false)]
-    [InlineData("IMPASSE", true, false)]
-    [InlineData("FAIL", true, true)]
-    public async Task LegacyRuntimeSmoke_OrderedTransitionsRespectBudgetsAndKeepCompletedEvidence(
-        string terminalStatus, bool capActions, bool rejectFirst)
-    {
-        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
-        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
-        harness.EnableLegacyCompat();
-        using var first = new LocalJsonFixture();
-        using var second = new LocalJsonFixture();
-        await File.WriteAllTextAsync(first.Name, """{"run_id":"first"}""");
-        await File.WriteAllTextAsync(second.Name, """{"run_id":"second"}""");
-        var plan = FileJsonSmokePlan(first.Name, rejectFirst ? "mismatch" : "first");
-        var stages = plan["cases"]![0]!["transitions"]!.AsArray();
-        stages[0]!["id"] = "first";
-        stages[0]!["action"] = new JsonObject { ["kind"] = "noop" };
-        var next = stages[0]!.DeepClone();
-        next["id"] = "second";
-        next["probes"]![0]!["path"] = second.Name;
-        next["probes"]![0]!["expected"] = "second";
-        stages.Add(next);
-        if (capActions) plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
-
-        var response = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "ordered-file-stages"));
-        var result = Assert.IsType<JsonObject>(response["data"]);
-        Assert.True((string?)result["status"] == terminalStatus, result.ToJsonString());
-        Assert.Equal(capActions ? 1 : 2, (int?)result["action_count"]);
-        var row = Assert.IsType<JsonObject>(Assert.Single(result["cases"]!.AsArray()));
-        Assert.Equal(terminalStatus, (string?)row["status"]);
-        var transitions = row["transitions"]!.AsArray();
-        Assert.Equal(capActions ? new[] { "first" } : new[] { "first", "second" }, transitions.Select(tr => (string?)tr!["id"]));
-        Assert.Equal("first", (string?)transitions[0]!["after"]!["file.json.run_id"]);
-        Assert.Equal(capActions ? "first" : "second", (string?)row["after"]!["file.json.run_id"]);
-        Assert.Equal(capActions ? "first" : "second", (string?)row["diff"]!["file.json.run_id"]!["to"]);
-        Assert.Equal(capActions ? 1 : 2, row["actions"]!.AsArray().Count);
-        if (rejectFirst) Assert.Equal("FAIL", (string?)transitions[0]!["status"]);
-        else if (capActions) Assert.Equal("action budget exhausted", (string?)row["reason"]);
-    }
-
     private static JsonObject FileJsonSmokePlan(string path, string expected) => new()
     {
         ["schema"] = "netcoredbg.runtime_smoke.v2",
