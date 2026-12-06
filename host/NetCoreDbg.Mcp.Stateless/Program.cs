@@ -215,13 +215,22 @@ internal static partial class Program
                             : null;
                     }
 
-                    try
+                    if (!sessions.LegacyCompat ||
+                        context.JsonRpcMessage is not JsonRpcRequest { Method: RequestMethods.PromptsGet } request ||
+                        !ToolCatalog.IsReleasedEncoding(request.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion))
                     {
                         await next(context, cancellationToken).ConfigureAwait(false);
+                        return;
                     }
-                    catch (NativePrompts.InvalidPromptArgumentsException error) when (sessions.LegacyCompat &&
-                        context.JsonRpcMessage is JsonRpcRequest { Method: RequestMethods.PromptsGet } request &&
-                        ToolCatalog.IsReleasedEncoding(request.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion))
+
+                    try
+                    {
+                        if (request.Params is JsonObject promptParams && promptParams["arguments"] is not null and not JsonObject)
+                            throw new NativePrompts.InvalidPromptArgumentsException();
+
+                        await next(context, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (NativePrompts.InvalidPromptArgumentsException error)
                     {
                         // The SDK exception formatter only projects object-valued diagnostic data.
                         await context.Server.SendMessageAsync(new JsonRpcError
