@@ -16,12 +16,13 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Baseline supports debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints,
         PreparedCleanup? Cleanup);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
-        int? WaitMs, int SettleMs);
+        HeadlessAction? Action, int SettleMs);
+    private readonly record struct HeadlessAction(int? WaitMs);
 
     private abstract record CleanupStep;
     private sealed record StopCleanupStep(string Mode) : CleanupStep;
@@ -40,11 +41,13 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private const string BaselineLaunchKind = "isolated_profile.launch";
 
+    private const string BaselineControlKind = "control_set";
     private const string BaselineHygieneKind = "debug_hygiene_preflight";
     private const string BaselineRestoreKind = "fixture.restore";
 
     private abstract record BaselineStep(string Id, string Kind);
     private sealed record BaselineLaunchStep(string Id, JsonObject Launch) : BaselineStep(Id, BaselineLaunchKind);
+    private sealed record BaselineControlStep(string Id, HeadlessAction Action) : BaselineStep(Id, BaselineControlKind);
     private sealed record BaselineHygieneStep(string Id, LegacySmokeHygiene Hygiene) : BaselineStep(Id, BaselineHygieneKind);
     private sealed record BaselineRestoreStep(string Id, LegacyFixtureRestoreRequest Request) : BaselineStep(Id, BaselineRestoreKind);
 
@@ -131,31 +134,17 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (node is not JsonObject transition) return "each transition must be an object";
                 if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
                 if (transition["id"] is not null && Text(transition["id"]) is null) return "transition id must be a string";
-                int? waitMs = null;
-                if (transition.ContainsKey("action"))
+                HeadlessAction? action = null;
+                if (transition.TryGetPropertyValue("action", out var rawAction))
                 {
-                    if (transition["action"] is not JsonObject action) return "unsupported action";
-                    switch (Text(action["kind"]))
-                    {
-                        case "noop" or "ui.noop" when Only(action, "kind"):
-                            break;
-                        case "wait" when Only(action, "kind", "idle_ms"):
-                            if (!TryWaitDuration(action, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
-                            waitMs = duration;
-                            break;
-                        default:
-                            return "only noop, ui.noop and wait without extra action fields are supported";
-                    }
+                    if (PrepareHeadlessAction(rawAction, out var preparedAction) is { } actionError) return actionError;
+                    action = preparedAction;
                 }
                 int settleMs = 250;
-                if (transition.ContainsKey("settle"))
+                if (transition.TryGetPropertyValue("settle", out var rawSettle))
                 {
-                    if (transition["settle"] is not JsonObject settle || !Only(settle, "idle_ms")) return "only settle idle_ms=0 or the default settle is supported";
-                    if (settle.ContainsKey("idle_ms"))
-                    {
-                        if (settle["idle_ms"] is not JsonValue idle || !idle.TryGetValue<int>(out int ms) || ms != 0) return "only settle idle_ms=0 or the default settle is supported";
-                        settleMs = 0;
-                    }
+                    if (rawSettle is not JsonObject settle || !Only(settle, "idle_ms")) return "only settle idle_ms is supported";
+                    if (!TryDuration(settle, 250, out settleMs)) return "settle idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
                 }
                 var probes = transition["probes"] as IEnumerable<JsonNode?>;
                 var before = new List<JsonObject>();
@@ -174,7 +163,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
                 }
-                prepared.Add(new SmokeTransition(transition, before, after, waitMs, settleMs));
+                prepared.Add(new SmokeTransition(transition, before, after, action, settleMs));
             }
             HashSet<JsonObject>? guardedTracepoints = null;
             List<CleanupStep>? cleanupSteps = null;
@@ -242,6 +231,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                     baseline.Add(new BaselineLaunchStep(id, launch));
                     launches = true;
                     break;
+                case BaselineControlKind:
+                    if (!Only(step, "id", "kind", "action")) return "unsupported baseline step field";
+                    if (PrepareHeadlessAction(step["action"], out var action) is { } actionError) return actionError;
+                    baseline.Add(new BaselineControlStep(id, action));
+                    break;
                 case BaselineHygieneKind:
                     if (!Only(step, "id", "kind", "file", "clear_breakpoints", "clear_trace_log", "clear_exception_filters"))
                         return "unsupported baseline step field";
@@ -259,7 +253,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     baseline.Add(new BaselineRestoreStep(id, new($"baseline.steps[{baseline.Count}]", path, null, baselineFile)));
                     break;
                 default:
-                    return "only isolated_profile.launch, debug_hygiene_preflight and fixture.restore are supported in baseline.steps";
+                    return "only isolated_profile.launch, control_set, debug_hygiene_preflight and fixture.restore are supported in baseline.steps";
             }
         }
         return null;
@@ -339,10 +333,27 @@ internal static class LegacyRuntimeSmokeFileRunner
         Only(step, "kind", "path", "baseline_file") && Text(step["path"]) is { Length: > 0 } path &&
         Text(step["baseline_file"]) is { Length: > 0 } file ? new(location, path, null, file) : null;
 
-    private static bool TryWaitDuration(JsonObject action, out int duration)
+    private static string? PrepareHeadlessAction(JsonNode? raw, out HeadlessAction prepared)
     {
-        duration = 0;
-        if (!action.TryGetPropertyValue("idle_ms", out var raw)) return true;
+        prepared = default;
+        if (raw is not JsonObject action) return "unsupported action";
+        switch (Text(action["kind"]))
+        {
+            case "noop" or "ui.noop" when Only(action, "kind"):
+                return null;
+            case "wait" when Only(action, "kind", "idle_ms"):
+                if (!TryDuration(action, 0, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
+                prepared = new(duration);
+                return null;
+            default:
+                return "only noop, ui.noop and wait without extra action fields are supported";
+        }
+    }
+
+    private static bool TryDuration(JsonObject input, int fallback, out int duration)
+    {
+        duration = fallback;
+        if (!input.TryGetPropertyValue("idle_ms", out var raw)) return true;
         long ms;
         bool valid = Text(raw) is string text
             ? long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out ms)
@@ -426,7 +437,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (Text(probe["kind"]) != "file.json") return "unsupported native smoke probe kind";
         if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native file observation requires Windows or 64-bit Linux";
         if (!Only(probe, "kind", "phase", "phases", "name", "path", "jsonpath", "expected", "expect")) return "unsupported probe field";
-        string? path = Text(probe["path"]);
+        string? path = Text(probe["path"]) is { Length: > 0 } rawPath ? ResolveFileProbePath(rawPath) : null;
         if (path is null || !LocalFilePath(path)) return OperatingSystem.IsWindows()
             ? "file path must be on a Windows drive reported as fixed, without device names or alternate streams"
             : "file path must be an absolute local Linux path";
@@ -456,6 +467,14 @@ internal static class LegacyRuntimeSmokeFileRunner
             !JsonIntegerInput.TryRead(value["line"], out line) || line is < 1 or > int.MaxValue) return false;
         try { file = Path.GetFullPath(path); return true; }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return false; }
+    }
+
+    private static string? ResolveFileProbePath(string path)
+    {
+        if (Path.IsPathFullyQualified(path)) return path;
+        // The published probe resolves relative to the server, not to --project.
+        // Do not normalize before the ordinary local-file rules check the components.
+        return Path.IsPathRooted(path) ? null : Path.Combine(Environment.CurrentDirectory, path);
     }
 
     private static bool LocalFilePath(string path)
@@ -758,15 +777,12 @@ internal static class LegacyRuntimeSmokeFileRunner
                             if (beforeComplete)
                             {
                                 metricClock.Start();
-                                if (transition.WaitMs is int waitMs)
+                                if (transition.Action is { } action)
                                 {
-                                    var actionClock = Stopwatch.StartNew();
-                                    if (waitMs != 0) await Task.Delay(waitMs, executionToken).ConfigureAwait(false);
+                                    var completed = await ExecuteHeadlessActionAsync(action, executionToken).ConfigureAwait(false);
                                     CheckDeadline();
-                                    actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = actionClock.ElapsedMilliseconds });
+                                    actions.Add(completed);
                                 }
-                                else if (transition.Data.ContainsKey("action"))
-                                    actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
                                 if (transition.SettleMs != 0) await Task.Delay(transition.SettleMs, executionToken).ConfigureAwait(false);
                                 CheckDeadline();
                                 settled = true;
@@ -967,6 +983,15 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
+    private static async ValueTask<JsonObject> ExecuteHeadlessActionAsync(HeadlessAction action, CancellationToken token)
+    {
+        if (action.WaitMs is not int waitMs)
+            return new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 };
+        var clock = Stopwatch.StartNew();
+        if (waitMs != 0) await Task.Delay(waitMs, token).ConfigureAwait(false);
+        return new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = clock.ElapsedMilliseconds };
+    }
+
     private static async Task<JsonObject> ExecuteBaselineAsync(List<BaselineStep> baseline, LegacyRuntimeSmokeEffect? effect,
         FixtureEffects? fixtures, CancellationToken cancellationToken)
     {
@@ -996,6 +1021,10 @@ internal static class LegacyRuntimeSmokeFileRunner
                         ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("launch") },
                         ["next_step"] = "Connect a service adapter for launch."
                     };
+            }
+            else if (step is BaselineControlStep control)
+            {
+                data = await ExecuteHeadlessActionAsync(control.Action, cancellationToken).ConfigureAwait(false);
             }
             else if (step is BaselineRestoreStep restore)
             {
@@ -1027,7 +1056,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 ["reason"] = "baseline setup failed",
                 ["requested"] = new JsonObject { ["step_id"] = step.Id, ["kind"] = step.Kind },
-                ["accepted"] = new JsonObject { ["baseline_step_kinds"] = new JsonArray("control_set", BaselineHygieneKind, "fixture.restore", BaselineLaunchKind) },
+                ["accepted"] = new JsonObject { ["baseline_step_kinds"] = new JsonArray(BaselineControlKind, BaselineHygieneKind, BaselineRestoreKind, BaselineLaunchKind) },
                 ["next_step"] = "Fix the failing baseline step before running cases."
             };
             break;
@@ -1552,7 +1581,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     private static async Task<JsonObject> ObserveAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
         CancellationToken cancellationToken)
     {
-        string path = Text(probe["path"])!;
+        string path = ResolveFileProbePath(Text(probe["path"])!)!;
         string expression = Text(probe["jsonpath"])!;
         string name = Text(probe["name"]) is string n && n.Length > 0 ? n : "file.json";
         var result = new JsonObject { ["name"] = name, ["kind"] = "file.json", ["status"] = "FAIL", ["value"] = null, ["resolved_path"] = path };
